@@ -346,6 +346,43 @@ ORDER BY pg_class.oid;
 	return StringUtil::Replace(base_query, "${SCHEMA}", PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()));
 }
 
+//! A literal that reads the same whether the server has standard_conforming_strings on or off
+static string WriteNameLiteral(const string &name) {
+	auto literal = PostgresUtils::WriteLiteral(name);
+	if (literal.find('\\') == string::npos) {
+		return literal;
+	}
+	return "E" + StringUtil::Replace(literal, "\\", "\\\\");
+}
+
+string PostgresTableSet::GetExistsQuery(ClientContext &context, const string &table_name) const {
+	// Asked of PostgreSQL only: other servers are not known to have these functions, and a query on the catalog
+	// tables reads the snapshot of the transaction
+	auto version = catalog.Cast<PostgresCatalog>().GetPostgresVersion();
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	if (!is_postgres || version < PostgresVersion(9, 4) || PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return string();
+	}
+	// The name is resolved the way a statement of the transaction resolves it: with the catalog as it is now, also
+	// when the snapshot of the transaction is older, and with the changes of the transaction itself
+	auto qualified_name = PostgresUtils::WriteIdentifier(schema.name.GetIdentifierName()) + "." +
+	                      PostgresUtils::WriteIdentifier(table_name);
+	// 1259 is pg_class: its name is not resolved, a temporary table can have that name. The functions and the
+	// operator are named with their schema, those of a user with the same name are not called
+	return "SELECT 1 WHERE (pg_catalog.pg_identify_object(1259, pg_catalog.to_regclass(" +
+	       WriteNameLiteral(qualified_name) +
+	       "), 0)).type OPERATOR(pg_catalog.=) ANY (ARRAY['table', 'view', 'materialized view', 'foreign table'])";
+}
+
+string PostgresTableSet::GetNameCheckQuery(ClientContext &context, const string &table_name) const {
+	// The rows of the catalog, read on a pooled connection as by the staleness query: unlike to_regclass this needs
+	// no access to the schema, which another session does not have to a temporary schema
+	return "SELECT 1 FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid "
+	       "WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = " +
+	       WriteNameLiteral(schema.name.GetIdentifierName()) + " AND relname = " + WriteNameLiteral(table_name);
+}
+
 string PostgresTableSet::GetSnapshotQuery(ClientContext &context, PostgresVersion version) {
 	if (!PostgresUtils::StalenessQueryEnabled(context) || !PostgresUtils::GetCustomStalenessQuery(context).empty()) {
 		// a custom query can return something that changes without a transaction
