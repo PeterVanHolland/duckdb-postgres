@@ -83,8 +83,7 @@ static bool ContainsNullByte(const string &query) {
 
 void PostgresConnection::VerifyNoNullByte(const string &query) {
 	if (ContainsNullByte(query)) {
-		throw InvalidInputException("Failed to execute query \"%s\": Postgres does not support NULL-bytes in queries",
-		                            query);
+		throw InvalidInputException("Failed to execute query: Postgres does not support NULL-bytes in queries");
 	}
 }
 
