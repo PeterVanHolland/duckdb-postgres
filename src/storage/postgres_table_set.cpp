@@ -21,8 +21,9 @@
 
 namespace duckdb {
 
-PostgresTableSet::PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> table_result_p)
-    : PostgresInSchemaSet(schema, !table_result_p), table_result(std::move(table_result_p)) {
+PostgresTableSet::PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> table_result_p,
+                                   bool entries_loaded)
+    : PostgresInSchemaSet(schema, !table_result_p && entries_loaded), table_result(std::move(table_result_p)) {
 }
 
 string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const string &schema, const string &table) {
@@ -305,6 +306,32 @@ unique_ptr<PostgresResult> PostgresTableSet::RunLoadQuery(ClientContext &context
 	return std::move(results[0]);
 }
 
+//! Folds the ASCII letters of a name like DuckDB folds names, whatever the locale of the server
+static string FoldName(const string &name) {
+	return "translate(" + name + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
+}
+
+vector<string> PostgresTableSet::FindEntryNames(PostgresTransaction &transaction, const string &table_name) {
+	auto &context = *transaction.GetContext();
+	auto schema_name = PostgresUtils::WriteLiteral(schema.name.GetIdentifierName());
+	auto folded_name = FoldName(PostgresUtils::WriteLiteral(table_name));
+	string query;
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		query = "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = " + schema_name +
+		        " AND " + FoldName("table_name") + "=" + folded_name + " ORDER BY table_name;";
+	} else {
+		query = "SELECT relname FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN "
+		        "('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = " +
+		        schema_name + " AND " + FoldName("relname") + "=" + folded_name + " ORDER BY relname;";
+	}
+	auto result = RunLoadQuery(context, transaction, query);
+	vector<string> names;
+	for (idx_t row = 0; row < result->Count(); row++) {
+		names.push_back(result->GetString(row, 0));
+	}
+	return names;
+}
+
 PostgresStalenessMode PostgresTableSet::StalenessMode(ClientContext &context) const {
 	if (!PostgresUtils::StalenessQueryEnabled(context)) {
 		return PostgresStalenessMode::NONE;
@@ -429,7 +456,8 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 	return table_info;
 }
 
-optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name) {
+optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name,
+                                                         bool lazy_load) {
 	auto &context = *transaction.GetContext();
 	auto mode = StalenessMode(context);
 	auto query = GetTableInfoQuery(transaction, schema, table_name);
@@ -457,7 +485,7 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 	auto table_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, *table_info);
 	auto result = CreateEntry(transaction, std::move(table_entry));
 	SetEntryLoaded(context, table_name, check);
-	if (mode == PostgresStalenessMode::WHOLE_SET) {
+	if (mode == PostgresStalenessMode::WHOLE_SET && !lazy_load) {
 		// the table was created by this transaction, or by someone else: the marker of the set has changed
 		SetEntryModified(context, transaction, table_name, /*dropped=*/false);
 	}

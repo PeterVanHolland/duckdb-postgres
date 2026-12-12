@@ -65,11 +65,15 @@ public:
 	virtual bool SupportReload() const {
 		return false;
 	}
-	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
-	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name);
+	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held.
+	//! A lazy load is the first lookup of an entry, not a change of it
+	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name,
+	                                               bool lazy_load = false);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
+	//! The names in Postgres of the entries whose name matches case insensitively
+	virtual vector<string> FindEntryNames(PostgresTransaction &transaction, const string &name);
 	//! Whether or not the catalog set contains dependencies to itself that have
 	//! to be resolved WHILE loading
 	virtual bool HasInternalDependencies() const {
@@ -122,6 +126,18 @@ private:
 	void ClearEntriesLocked();
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
+	//! Whether the entries can be loaded one by one as they are looked up (LAZY_LOAD)
+	bool LazyLoad() const;
+	//! Whether they are, until all of them are loaded
+	bool LoadsLazily() const;
+	//! Returns with entry_lock held, the entries of a set that loads lazily are not loaded
+	unique_lock<mutex> LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction);
+	//! The cached entry if it was loaded or checked for the active statement, or else the entry from Postgres
+	optional_ptr<CatalogEntry> GetOrReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                            const string &name);
+	//! Loads the entry of the name or of its case insensitive match, must be called with load_lock held
+	optional_ptr<CatalogEntry> LookupEntry(ClientContext &context, PostgresTransaction &transaction, const string &name,
+	                                       string &entry_name);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be
 	//! called with entry_lock held
 	optional_ptr<shared_ptr<CatalogEntry>> FindEntryLocked(const string &name, string &entry_name);
@@ -134,6 +150,8 @@ private:
 	void VerifyEntries(ClientContext &context, PostgresTransaction &transaction);
 	//! Whether nothing was committed in Postgres since the set was checked the last time
 	bool SnapshotUnchanged(ClientContext &context, idx_t query_number);
+	//! Whether the cached entries have a marker of the set, looked up ones only with a custom staleness query
+	bool ChecksSet(PostgresStalenessMode mode) const;
 	//! Loads the entries that were removed from the cache with InvalidateEntry
 	void ReloadInvalidatedEntries(ClientContext &context, PostgresTransaction &transaction);
 
@@ -145,6 +163,8 @@ private:
 	mutex load_lock;
 	unordered_map<string, shared_ptr<CatalogEntry>> entries;
 	case_insensitive_map_t<string> entry_map;
+	//! Looked up names without an entry of their own in Postgres, with the entry that serves them
+	unordered_map<string, string> name_matches;
 	atomic<bool> is_loaded;
 	atomic<thread_id> loading_thread;
 	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
@@ -173,6 +193,8 @@ struct PostgresResultSlice {
 	PostgresResultSlice(shared_ptr<PostgresResult> result_p, idx_t start, idx_t end)
 	    : result(std::move(result_p)), start(start), end(end) {
 	}
+	//! The whole result
+	explicit PostgresResultSlice(unique_ptr<PostgresResult> result);
 
 	PostgresResult &GetResult() {
 		return *result;

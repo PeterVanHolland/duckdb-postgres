@@ -2,6 +2,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
 
+#include "postgres_result.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
@@ -24,6 +25,16 @@ optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const
 	if (entry != entries.end()) {
 		return &entry->second;
 	}
+	if (!is_loaded && LazyLoad()) {
+		// only a name without an entry of its own in Postgres is served by the entry of another spelling
+		auto match = name_matches.find(name);
+		if (match == name_matches.end()) {
+			return nullptr;
+		}
+		entry_name = match->second;
+		entry = entries.find(entry_name);
+		return entry == entries.end() ? nullptr : &entry->second;
+	}
 	// check the case insensitive map
 	auto name_entry = entry_map.find(name);
 	if (name_entry == entry_map.end()) {
@@ -43,7 +54,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	VerifyEntry(context, transaction, name);
 	string entry_name;
 	{
-		auto l = LoadEntriesForRead(context, transaction);
+		auto l = LoadEntriesForLookup(context, transaction);
 		auto entry = FindEntryLocked(name, entry_name);
 		if (entry) {
 			auto result = transaction.ReferenceEntry(*entry);
@@ -60,7 +71,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	{
 		lock_guard<mutex> lock(load_lock);
 		// try loading the entry again - maybe there has been a change remotely
-		auto entry = ReloadEntry(transaction, entry_name);
+		auto entry = LookupEntry(context, transaction, name, entry_name);
 		{
 			lock_guard<mutex> l(entry_lock);
 			invalidated_entries.erase(entry_name);
@@ -77,7 +88,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	// can have a name that only differs in case: load the new entries, they are compared case insensitively
 	VerifyEntries(context, transaction);
 	ReloadInvalidatedEntries(context, transaction);
-	auto l = LoadEntriesForRead(context, transaction);
+	auto l = LoadEntriesForLookup(context, transaction);
 	auto entry = FindEntryLocked(name, entry_name);
 	if (!entry) {
 		return nullptr;
@@ -168,6 +179,10 @@ PostgresStalenessCheck PostgresCatalogSet::RunStalenessCheck(ClientContext &cont
 }
 
 void PostgresCatalogSet::LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction) {
+	if (LoadsLazily()) {
+		// all the entries replace the ones that were looked up one by one
+		ClearEntriesLocked();
+	}
 	loading_thread = ThreadUtil::GetThreadId();
 	try {
 		auto mode = StalenessMode(context);
@@ -226,6 +241,94 @@ void PostgresCatalogSet::TryLoadEntries(ClientContext &context, PostgresTransact
 	LoadEntriesLocked(context, transaction);
 }
 
+bool PostgresCatalogSet::LazyLoad() const {
+	return SupportReload() && catalog.Cast<PostgresCatalog>().lazy_load;
+}
+
+bool PostgresCatalogSet::LoadsLazily() const {
+	// not while all the entries are being loaded
+	return !is_loaded && loading_thread == thread_id() && LazyLoad();
+}
+
+unique_lock<mutex> PostgresCatalogSet::LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction) {
+	if (!LazyLoad()) {
+		return LoadEntriesForRead(context, transaction);
+	}
+	while (true) {
+		{
+			unique_lock<mutex> l(entry_lock);
+			if (is_loaded || LoadsLazily()) {
+				return l;
+			}
+		}
+		// wait for the full load of another thread, a failed one leaves the entries to the lookups
+		lock_guard<mutex> lock(load_lock);
+	}
+}
+
+optional_ptr<CatalogEntry> PostgresCatalogSet::GetOrReloadEntry(ClientContext &context,
+                                                                PostgresTransaction &transaction, const string &name) {
+	{
+		auto mode = StalenessMode(context);
+		lock_guard<mutex> l(entry_lock);
+		auto entry = entries.find(name);
+		auto staleness = entry_staleness.find(name);
+		idx_t checked_at = staleness == entry_staleness.end() ? 0 : staleness->second.checked_at;
+		checked_at = MaxValue<idx_t>(checked_at, set_checked_at);
+		if (entry != entries.end() && (mode == PostgresStalenessMode::NONE || checked_at > transaction.active_query)) {
+			return transaction.ReferenceEntry(entry->second);
+		}
+	}
+	return ReloadEntry(transaction, name, LoadsLazily());
+}
+
+optional_ptr<CatalogEntry> PostgresCatalogSet::LookupEntry(ClientContext &context, PostgresTransaction &transaction,
+                                                           const string &name, string &entry_name) {
+	if (!LazyLoad()) {
+		return ReloadEntry(transaction, entry_name);
+	}
+	{
+		// a listing or another lookup can have loaded entries while this lookup has waited for the lock
+		lock_guard<mutex> l(entry_lock);
+		FindEntryLocked(name, entry_name);
+	}
+	auto entry = GetOrReloadEntry(context, transaction, entry_name);
+	if (entry || !LoadsLazily()) {
+		return entry;
+	}
+	if (entry_name != name) {
+		// the entry that has served the name is gone
+		entry_name = name;
+		entry = GetOrReloadEntry(context, transaction, name);
+	}
+	if (!entry) {
+		for (auto &match : FindEntryNames(transaction, name)) {
+			if (match == name) {
+				continue;
+			}
+			entry = GetOrReloadEntry(context, transaction, match);
+			if (entry) {
+				entry_name = match;
+				break;
+			}
+		}
+	}
+	lock_guard<mutex> l(entry_lock);
+	name_matches.erase(name);
+	if (entry && entry_name != name) {
+		name_matches[name] = entry_name;
+	}
+	return entry;
+}
+
+vector<string> PostgresCatalogSet::FindEntryNames(PostgresTransaction &transaction, const string &name) {
+	throw InternalException("PostgresCatalogSet does not support FindEntryNames");
+}
+
+bool PostgresCatalogSet::ChecksSet(PostgresStalenessMode mode) const {
+	return is_loaded || (mode == PostgresStalenessMode::WHOLE_SET && LoadsLazily());
+}
+
 bool PostgresCatalogSet::SnapshotUnchanged(ClientContext &context, idx_t query_number) {
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	string snapshot;
@@ -276,7 +379,7 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	string entry_name;
 	string entry_snapshot;
 	{
-		auto l = LoadEntriesForRead(context, transaction);
+		auto l = LoadEntriesForLookup(context, transaction);
 		if (set_checked_at > query_number) {
 			return;
 		}
@@ -311,7 +414,7 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	auto check = RunStalenessCheck(context, transaction, entry_name, /*use_transaction_connection=*/false);
 
 	lock_guard<mutex> l(entry_lock);
-	if (!is_loaded) {
+	if (!is_loaded && !LoadsLazily()) {
 		return;
 	}
 	auto staleness = entry_staleness.find(entry_name);
@@ -344,7 +447,7 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 	idx_t query_number = transaction.active_query;
 	{
 		lock_guard<mutex> l(entry_lock);
-		if (!is_loaded || set_checked_at > query_number) {
+		if (!ChecksSet(mode) || set_checked_at > query_number) {
 			// when not loaded: the entries are read from Postgres by the caller
 			return;
 		}
@@ -363,7 +466,7 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 	vector<pair<string, string>> changed;
 	{
 		lock_guard<mutex> l(entry_lock);
-		if (!is_loaded || set_checked_at >= check.checked_at) {
+		if (!ChecksSet(mode) || set_checked_at >= check.checked_at) {
 			return;
 		}
 		if (mode == PostgresStalenessMode::WHOLE_SET) {
@@ -425,7 +528,13 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 			}
 		}
 	}
-	if (reload) {
+	if (reload && LoadsLazily()) {
+		// the entries are looked up again one by one
+		ClearEntriesLocked();
+		lock_guard<mutex> l(entry_lock);
+		set_signature = check.set_signature;
+		set_checked_at = check.checked_at;
+	} else if (reload) {
 		ClearEntriesLocked();
 		LoadEntriesLocked(context, transaction);
 	}
@@ -473,7 +582,8 @@ void PostgresCatalogSet::ReloadInvalidatedEntries(ClientContext &context, Postgr
 	}
 }
 
-optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(PostgresTransaction &transaction, const string &name) {
+optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(PostgresTransaction &transaction, const string &name,
+                                                           bool lazy_load) {
 	throw InternalException("PostgresCatalogSet does not support ReloadEntry");
 }
 
@@ -546,8 +656,13 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 
 void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &transaction,
                               const std::function<void(CatalogEntry &)> &callback) {
-	// remove the entries that were changed in Postgres from the cache, and load them again
-	VerifyEntries(context, transaction);
+	if (LazyLoad() && !is_loaded) {
+		// a listing loads all the entries before it restores the ones that an error has removed
+		TryLoadEntries(context, transaction);
+	} else {
+		// remove the entries that were changed in Postgres from the cache, and load them again
+		VerifyEntries(context, transaction);
+	}
 	ReloadInvalidatedEntries(context, transaction);
 	auto l = LoadEntriesForRead(context, transaction);
 	for (auto &entry : entries) {
@@ -593,6 +708,7 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 	lock_guard<mutex> entry_guard(entry_lock);
 	entry_map.clear();
 	entries.clear();
+	name_matches.clear();
 	invalidated_entries.clear();
 	entry_staleness.clear();
 	set_signature.clear();
@@ -603,6 +719,10 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
     : PostgresCatalogSet(schema.ParentCatalog(), is_loaded), schema(schema) {
+}
+
+PostgresResultSlice::PostgresResultSlice(unique_ptr<PostgresResult> result_p)
+    : result(result_p.release()), start(0), end(result->Count()) {
 }
 
 optional_ptr<CatalogEntry> PostgresInSchemaSet::CreateEntry(PostgresTransaction &transaction,
