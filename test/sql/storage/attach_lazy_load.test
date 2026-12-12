@@ -16,6 +16,18 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Lazy_Load_Mixed"')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "LAZY_LOAD_MIXED"')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS lazy_load_mixed')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS lazy_load_stale')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS lazy_load_other')
+
+statement ok
 CALL enable_logging('PostgresQueryLog')
 
 query I
@@ -31,7 +43,7 @@ SELECT count(*) FROM s.public.pg_numtypes
 # every lookup introspected its own table, none introspected a whole schema
 query I
 SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=%' AND query NOT LIKE '%translate(relname%'
+WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=%'
 ----
 0
 
@@ -66,7 +78,7 @@ SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%r
 ----
 3
 
-# a name that only matches case insensitively takes a second lookup that compares the names case insensitively
+# a name without a table of its own is compared case insensitively, then the table of that name is introspected
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE "Lazy_Load_Mixed" AS SELECT 7 AS x')
 
@@ -83,6 +95,12 @@ SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%r
 query I
 SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
 WHERE query LIKE '%=translate(''lazy_load_mixed''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%AND relname=''Lazy_Load_Mixed''%'
 ----
 1
 
@@ -113,41 +131,286 @@ SELECT * FROM s.public.samecasename
 ----
 hello world
 
-# with the staleness check, a cached table that was altered on the server is read again
+# ---------------------------------------------------------------------------
+# Without the staleness check, a statement that fails because a table was changed outside of DuckDB removes the
+# lazily loaded tables it has used from the cache
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE lazy_load_stale AS SELECT 1 AS a, 2 AS b, 3 AS c')
+
+query III
+SELECT * FROM s.public.lazy_load_stale
+----
+1	2	3
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_stale DROP COLUMN b')
+
+statement error
+SELECT * FROM s.public.lazy_load_stale
+----
+column "b" does not exist
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT * FROM s.public.lazy_load_stale
+----
+1	3
+
+# the table was introspected again, alone
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%AND relname=''lazy_load_stale''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=%'
+----
+0
+
+# a table that does not exist any more
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_stale RENAME TO lazy_load_other')
+
+statement error
+SELECT * FROM s.public.lazy_load_stale
+----
+lazy_load_stale" does not exist
+
+# DuckDB lists every schema for the suggestion of this error: the lookups are lazy again when the cache is cleared
+statement error
+SELECT * FROM s.public.lazy_load_stale
+----
+Table with name lazy_load_stale does not exist
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_other RENAME TO lazy_load_stale')
+
+# ---------------------------------------------------------------------------
+# With the staleness check, a lazily loaded table is checked once per statement like any other cached table, and
+# only a table that has changed is introspected again
+# ---------------------------------------------------------------------------
 statement ok
 SET GLOBAL pg_staleness_query_enabled = TRUE
 
-query I
-SELECT i FROM s.public.lazy_load_new
+query II
+SELECT * FROM s.public.lazy_load_stale
 ----
-42
+1	3
+
+query I
+SELECT x FROM s.public.lazy_load_mixed
+----
+7
 
 statement ok
-CALL postgres_execute('s', 'ALTER TABLE lazy_load_new ADD COLUMN j INT')
+CALL truncate_duckdb_logs()
+
+query II
+SELECT * FROM s.public.lazy_load_stale
+----
+1	3
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%current_snapshot()%relname = ''lazy_load_stale''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%'
+----
+0
+
+# DROP COLUMN only updates pg_attribute
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_stale DROP COLUMN c')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT * FROM s.public.lazy_load_stale
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_stale ADD COLUMN d INTEGER')
+
+query II
+SELECT * FROM s.public.lazy_load_stale
+----
+1	NULL
+
+# each change introspected the table once, and no whole schema
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%AND relname=''lazy_load_stale''%'
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=''lazy_load_stale''%'
+----
+0
+
+# a table that is renamed outside of DuckDB does not serve its old spellings any more
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE "Lazy_Load_Mixed" RENAME TO "LAZY_LOAD_MIXED"')
+
+query I
+SELECT x FROM s.public.lazy_load_mixed
+----
+7
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE lazy_load_mixed AS SELECT 8 AS x')
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE "LAZY_LOAD_MIXED" RENAME TO "Lazy_Load_Mixed"')
+
+query I
+SELECT x FROM s.public.lazy_load_mixed
+----
+8
+
+query I
+SELECT x FROM s.public."Lazy_Load_Mixed"
+----
+7
+
+# a table that is looked up for the first time in a transaction with an older snapshot is read as it is now
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.public.pg_numtypes
+----
+4
+
+statement ok con2
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_new ADD COLUMN j INTEGER')
 
 query II
 SELECT * FROM s.public.lazy_load_new
 ----
 42	NULL
 
-# the lookup of a table that is not cached yet drops the stale cached tables as well
 statement ok
-CALL postgres_execute('s', 'ALTER TABLE lazy_load_new ADD COLUMN k INT')
+COMMIT
+
+# a table that is dropped outside of DuckDB is gone at the next statement
+statement ok
+CALL postgres_execute('s', 'DROP TABLE lazy_load_stale')
+
+statement error
+SELECT * FROM s.public.lazy_load_stale
+----
+Table with name lazy_load_stale does not exist
+
+# ---------------------------------------------------------------------------
+# A custom staleness query has one marker for the tables of a schema: when it changes, the tables that were looked
+# up are dropped from the cache and looked up again
+# ---------------------------------------------------------------------------
+statement ok
+SET GLOBAL pg_staleness_query='SELECT pg_class.oid, relname, pg_class.xmin /* custom staleness */ FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN (''r'',''v'',''m'',''f'',''p'') AND pg_namespace.nspname = ${SCHEMA} ORDER BY pg_class.oid'
+
+statement ok
+CALL truncate_duckdb_logs()
 
 query I
-SELECT count(*) >= 0 FROM s.public.pg_bytetypes
+SELECT count(*) FROM s.public.pg_numtypes JOIN s.public.lazy_load_new ON (true)
 ----
-true
+4
+
+# the query ran once for the statement that introspected both tables
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%custom staleness%''public''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%AND relname=%'
+----
+2
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public.pg_numtypes JOIN s.public.lazy_load_new ON (true)
+----
+4
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%custom staleness%''public''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_new ADD COLUMN k INTEGER')
+
+statement ok
+CALL truncate_duckdb_logs()
 
 query III
 SELECT * FROM s.public.lazy_load_new
 ----
 42	NULL	NULL
 
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%AND relname=''lazy_load_new''%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=%'
+----
+0
+
+statement ok
+RESET GLOBAL pg_staleness_query
+
 statement ok
 RESET GLOBAL pg_staleness_query_enabled
 
-# listing the tables introspects the whole schema once
+# ---------------------------------------------------------------------------
+# Listing the tables introspects the whole schema once, in place of the tables that were looked up
+# ---------------------------------------------------------------------------
+query I
+SELECT count(*) FROM s.public.pg_numtypes
+----
+4
+
+query III
+SELECT * FROM s.public.lazy_load_new
+----
+42	NULL	NULL
+
+query I
+SELECT x FROM s.public."Lazy_Load_Mixed"
+----
+7
+
+# without the staleness check the cached table keeps its columns
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE lazy_load_new DROP COLUMN j')
+
+statement ok
+CALL truncate_duckdb_logs()
+
 query I
 SELECT count(*) > 100 FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'public'
 ----
@@ -155,10 +418,50 @@ true
 
 query I
 SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query LIKE '%relpages%' AND query LIKE '%nspname IN (''public'')%'
-AND query NOT LIKE '%AND relname=%' AND query NOT LIKE '%translate(relname%'
+WHERE query LIKE '%relpages%' AND query LIKE '%nspname IN (''public'')%' AND query NOT LIKE '%AND relname=%'
 ----
 1
+
+# every table is listed once, also the ones that lookups had cached
+query I
+SELECT count(*) = count(DISTINCT table_name) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'public'
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'public'
+EXCEPT
+SELECT * FROM postgres_query('s', 'SELECT count(DISTINCT attrelid) FROM pg_attribute JOIN pg_class ON attrelid = pg_class.oid WHERE relnamespace = ''public''::regnamespace AND relkind IN (''r'', ''v'', ''m'', ''f'', ''p'') AND attnum > 0 AND NOT attisdropped')
+----
+
+query II
+SELECT table_name, count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'public'
+AND table_name IN ('pg_numtypes', 'lazy_load_new', 'Lazy_Load_Mixed', 'lazy_load_mixed') GROUP BY ALL ORDER BY ALL
+----
+Lazy_Load_Mixed	1
+lazy_load_mixed	1
+lazy_load_new	1
+pg_numtypes	1
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'lazy_load_new' ORDER BY column_index
+----
+i
+k
+
+# the loaded tables serve the lookups
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT * FROM s.public.lazy_load_new
+----
+42	NULL
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%'
+----
+0
 
 # a missing table is looked up on the server, then DuckDB lists every schema for a suggestion
 statement error
@@ -171,6 +474,9 @@ CALL postgres_execute('s', 'DROP TABLE lazy_load_new')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE "Lazy_Load_Mixed"')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE lazy_load_mixed')
 
 statement ok
 DETACH s
