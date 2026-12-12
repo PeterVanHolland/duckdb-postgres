@@ -396,9 +396,11 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 	} else if (pgtypename == "float8") {
 		return LogicalType::DOUBLE;
 	} else if (pgtypename == "numeric") {
-		auto width = ((type_info.type_modifier - sizeof(int32_t)) >> 16) & 0xffff;
-		auto scale = (((type_info.type_modifier - sizeof(int32_t)) & 0x7ff) ^ 1024) - 1024;
-		if (type_info.type_modifier == -1 || width < 0 || scale < 0 || width > 38) {
+		// PostgreSQL 15 and later accept a scale below zero or above the precision
+		auto modifier = type_info.type_modifier - NumericCast<int64_t>(sizeof(int32_t));
+		auto width = (modifier >> 16) & 0xffff;
+		auto scale = ((modifier & 0x7ff) ^ 1024) - 1024;
+		if (type_info.type_modifier == -1 || width < 1 || width > 38 || scale < 0 || scale > width) {
 			if (type_config.numeric_as_varchar) {
 				postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
 				return LogicalType::VARCHAR;
@@ -406,7 +408,7 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 			postgres_type.info = PostgresTypeAnnotation::NUMERIC_AS_DOUBLE;
 			return LogicalType::DOUBLE;
 		}
-		return LogicalType::DECIMAL(width, scale);
+		return LogicalType::DECIMAL(NumericCast<uint8_t>(width), NumericCast<uint8_t>(scale));
 	} else if (pgtypename == "char" || pgtypename == "bpchar") {
 		postgres_type.info = PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
 		return LogicalType::VARCHAR;
