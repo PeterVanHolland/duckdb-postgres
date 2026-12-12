@@ -38,6 +38,7 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
       postgres_types(std::move(info.postgres_types)), postgres_names(std::move(info.postgres_names)),
       postgres_type_names(std::move(info.postgres_type_names)),
       postgres_assignment_type_names(std::move(info.postgres_assignment_type_names)),
+      postgres_interval_modifiers(std::move(info.postgres_interval_modifiers)),
       column_defaults(std::move(info.column_defaults)) {
 	if (postgres_types.size() != columns.LogicalColumnCount() ||
 	    column_defaults.size() != columns.LogicalColumnCount()) {

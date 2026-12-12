@@ -53,6 +53,7 @@ struct PostgresTableInfo {
 	vector<string> postgres_names;
 	vector<string> postgres_type_names;
 	vector<string> postgres_assignment_type_names;
+	vector<int64_t> postgres_interval_modifiers;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
 	unordered_map<int64_t, idx_t> attnum_to_logical;
@@ -98,6 +99,9 @@ public:
 	//! The names of the types that assigned values are cast to instead of the column types, empty for most columns.
 	//! A cast to a domain over a character or bit string type cuts a value to the length of the domain
 	vector<string> postgres_assignment_type_names;
+	//! The type modifier of each column whose type is a domain over an interval with fields, -1 for the others. A
+	//! text assigned to such a column is read by the input function of the interval, not by a cast
+	vector<int64_t> postgres_interval_modifiers;
 	//! How Postgres fills in each column when it is not specified in an INSERT
 	vector<PostgresColumnDefault> column_defaults;
 	//! The approximate number of pages a table consumes in Postgres
