@@ -125,6 +125,9 @@ private:
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be
 	//! called with entry_lock held
 	optional_ptr<shared_ptr<CatalogEntry>> FindEntryLocked(const string &name, string &entry_name);
+	//! Counts the cached entries whose names differ from the name in case only, other_name is set to one of them.
+	//! Must be called with entry_lock held
+	idx_t FindOtherCaseLocked(const string &name, string &other_name);
 	//! Must be called with entry_lock held
 	bool InvalidateEntryLocked(const string &name);
 	//! Makes sure that the cached entry reflects everything that was committed in Postgres before the current
