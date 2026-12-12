@@ -481,6 +481,7 @@ void PostgresConnection::ReadFirstChunk(optional_ptr<ClientContext> context, con
 unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<ClientContext> context,
                                                                  const string &query, const PostgresParameters &params,
                                                                  int format) {
+	VerifyNoNullByte(query);
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
