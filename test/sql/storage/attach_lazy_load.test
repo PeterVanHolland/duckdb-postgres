@@ -402,6 +402,20 @@ WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=%'
 ----
 0
 
+# a listing reads the marker once as well
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) > 100 FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'public'
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%custom staleness%''public''%'
+----
+1
+
 # a view of a transaction that is rolled back is gone from the cache
 statement ok
 SET pg_enable_remote_pushdown = false
@@ -438,20 +452,6 @@ does not exist
 
 statement ok
 DETACH s2
-
-# a listing reads the marker once as well
-statement ok
-CALL truncate_duckdb_logs()
-
-query I
-SELECT count(*) > 100 FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'public'
-----
-true
-
-query I
-SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%custom staleness%''public''%'
-----
-1
 
 statement ok
 RESET GLOBAL pg_staleness_query
