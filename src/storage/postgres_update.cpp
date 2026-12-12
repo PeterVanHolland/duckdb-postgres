@@ -102,8 +102,9 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 	auto &connection = transaction.GetConnection();
 	// create a temporary table to stream the update data into
 	result->update_table_name = "update_data_" + UUID::ToString(UUID::GenerateRandomUUID());
-	// the introspection through information_schema does not give the name of every type
-	bool native_types = !PostgresUtils::UseInformationSchemaIntrospection(context);
+	// the introspection through information_schema gives the name of every type only in some databases
+	bool native_types = !PostgresUtils::UseInformationSchemaIntrospection(context) ||
+	                    postgres_table.catalog.Cast<PostgresCatalog>().InformationSchemaHasTypeNames();
 	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types));
 	// generate the final UPDATE sql
 	result->update_sql = GetUpdateSQL(result->update_table_name, postgres_table, columns);
