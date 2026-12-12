@@ -65,8 +65,10 @@ public:
 	virtual bool SupportReload() const {
 		return false;
 	}
-	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
-	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name);
+	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held.
+	//! A lazy load is the first lookup of an entry, not a change of it
+	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name,
+	                                               bool lazy_load = false);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;

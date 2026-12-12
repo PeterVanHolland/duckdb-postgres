@@ -273,7 +273,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetOrReloadEntry(ClientContext &c
 			return transaction.ReferenceEntry(entry->second);
 		}
 	}
-	return ReloadEntry(transaction, name);
+	return ReloadEntry(transaction, name, LoadsLazily());
 }
 
 optional_ptr<CatalogEntry> PostgresCatalogSet::LookupEntry(ClientContext &context, PostgresTransaction &transaction,
@@ -565,7 +565,8 @@ void PostgresCatalogSet::ReloadInvalidatedEntries(ClientContext &context, Postgr
 	}
 }
 
-optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(PostgresTransaction &transaction, const string &name) {
+optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(PostgresTransaction &transaction, const string &name,
+                                                           bool lazy_load) {
 	throw InternalException("PostgresCatalogSet does not support ReloadEntry");
 }
 

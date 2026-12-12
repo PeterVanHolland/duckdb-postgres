@@ -402,6 +402,43 @@ WHERE query LIKE '%relpages%' AND query NOT LIKE '%AND relname=%'
 ----
 0
 
+# a view of a transaction that is rolled back is gone from the cache
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s2 (TYPE POSTGRES, LAZY_LOAD true)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+query I
+SELECT count(*) FROM s2.public.pg_numtypes
+----
+4
+
+statement ok
+BEGIN
+
+statement ok
+CREATE VIEW s2.public.lazy_load_view AS SELECT 42 AS i
+
+query I
+SELECT i FROM s2.public.lazy_load_view
+----
+42
+
+statement ok
+ROLLBACK
+
+statement error
+DESCRIBE s2.public.lazy_load_view
+----
+does not exist
+
+statement ok
+DETACH s2
+
 # a listing reads the marker once as well
 statement ok
 CALL truncate_duckdb_logs()

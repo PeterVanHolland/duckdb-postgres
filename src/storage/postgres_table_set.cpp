@@ -456,7 +456,8 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 	return table_info;
 }
 
-optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name) {
+optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name,
+                                                         bool lazy_load) {
 	auto &context = *transaction.GetContext();
 	auto mode = StalenessMode(context);
 	auto query = GetTableInfoQuery(transaction, schema, table_name);
@@ -484,7 +485,7 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 	auto table_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, *table_info);
 	auto result = CreateEntry(transaction, std::move(table_entry));
 	SetEntryLoaded(context, table_name, check);
-	if (mode == PostgresStalenessMode::WHOLE_SET && !LoadsLazily()) {
+	if (mode == PostgresStalenessMode::WHOLE_SET && !lazy_load) {
 		// the table was created by this transaction, or by someone else: the marker of the set has changed
 		SetEntryModified(context, transaction, table_name, /*dropped=*/false);
 	}
