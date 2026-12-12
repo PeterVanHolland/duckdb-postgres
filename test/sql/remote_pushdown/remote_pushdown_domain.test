@@ -1,0 +1,179 @@
+# name: test/sql/remote_pushdown/remote_pushdown_domain.test
+# description: A value assigned to a column of a domain is checked against the length of the domain, not cut to it
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_domain')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_nested')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_text')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_bits')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_positive')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_domain_text AS VARCHAR(3) CHECK (VALUE <> ''no'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_domain_nested AS rp_domain_text')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_domain_bits AS BIT(3)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_domain_positive AS INTEGER CHECK (VALUE > 0)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_domain (id INTEGER PRIMARY KEY, v VARCHAR, d rp_domain_text,
+n rp_domain_nested, b rp_domain_bits, p rp_domain_positive)')
+
+statement ok
+INSERT INTO s.rp_domain VALUES (1, 'abcd', 'ab', 'ab', '101', 1)
+
+# a value for a domain over a character or bit string type is cast to that type, the assignment checks the length
+query II
+EXPLAIN UPDATE s.rp_domain SET n = v, b = v, p = v
+----
+physical_plan	<REGEX>:.*SET "n" = CAST\("v" AS "pg_catalog"."varchar"\), "b" = CAST\("v" AS "pg_catalog"."bit"\), "p" = CAST\("v" AS "public"."rp_domain_positive"\).*
+
+statement error
+UPDATE s.rp_domain SET d = v
+----
+value too long for type character varying(3)
+
+# a domain over another domain
+statement error
+UPDATE s.rp_domain SET n = v || 'e'
+----
+value too long for type character varying(3)
+
+statement error
+UPDATE s.rp_domain SET b = '101' || id
+----
+bit string length 4 does not match type bit(3)
+
+statement error
+INSERT INTO s.rp_domain (id, d) SELECT id + 1, v FROM s.rp_domain
+----
+value too long for type character varying(3)
+
+statement error
+INSERT INTO s.rp_domain (id, v) VALUES (1, 'wxyz') ON CONFLICT (id) DO UPDATE SET d = excluded.v
+----
+value too long for type character varying(3)
+
+statement error
+MERGE INTO s.rp_domain AS t USING (SELECT 1 AS id, 'wxyz' AS v) AS src ON t.id = src.id
+WHEN MATCHED THEN UPDATE SET d = src.v
+----
+value too long for type character varying(3)
+
+statement error
+MERGE INTO s.rp_domain AS t USING (SELECT 2 AS id, 'wxyz' AS v) AS src ON t.id = src.id
+WHEN NOT MATCHED THEN INSERT (id, d) VALUES (src.id, src.v)
+----
+value too long for type character varying(3)
+
+# the constraints of the domains are still checked
+statement error
+UPDATE s.rp_domain SET d = 'no' || left(v, 0)
+----
+violates check constraint
+
+statement error
+UPDATE s.rp_domain SET p = id - 1
+----
+violates check constraint
+
+query IIIIII
+SELECT * FROM s.rp_domain
+----
+1	abcd	ab	ab	101	1
+
+# values that fit are stored
+query I
+UPDATE s.rp_domain SET d = substr(v, 2), n = left(v, 3), b = '11' || id, p = id + 6
+----
+1
+
+query I
+INSERT INTO s.rp_domain (id, d) SELECT id + 1, left(v, 2) FROM s.rp_domain
+----
+1
+
+query IIIIII
+SELECT * FROM s.rp_domain ORDER BY id
+----
+1	abcd	bcd	abc	111	7
+2	NULL	ab	NULL	NULL	NULL
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_domain')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_domain_nested')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_domain_text')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_domain_bits')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_domain_positive')
+
+# every character and bit string type and its array
+foreach base_type VARCHAR(3) CHAR(3) BIT(3) VARBIT(3)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_domain_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_type')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_array_type')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_domain_type AS {base_type}')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_domain_array_type AS {base_type}[]')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_domain_types (v VARCHAR, d rp_domain_type, a rp_domain_array_type)')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS types (TYPE POSTGRES, SCHEMA 'public')
+
+query II
+EXPLAIN UPDATE types.rp_domain_types SET d = v, a = v
+----
+physical_plan	<REGEX>:.*SET "d" = CAST\("v" AS "pg_catalog"."(varchar|bpchar|bit|varbit)"\), "a" = CAST\("v" AS "pg_catalog"."_(varchar|bpchar|bit|varbit)"\).*
+
+statement ok
+DETACH types
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_domain_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_domain_type')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_domain_array_type')

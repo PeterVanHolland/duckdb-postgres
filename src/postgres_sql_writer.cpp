@@ -2985,6 +2985,11 @@ static string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDef
 		known = false;
 		return "?";
 	}
+	if (index < pg_table.postgres_assignment_type_names.size() &&
+	    !pg_table.postgres_assignment_type_names[index].empty()) {
+		// a cast to the column type would cut the value
+		return pg_table.postgres_assignment_type_names[index];
+	}
 	return type_name;
 }
 
