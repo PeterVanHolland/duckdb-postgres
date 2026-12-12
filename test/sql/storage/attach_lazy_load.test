@@ -148,10 +148,7 @@ SELECT * FROM s.public.samecasename
 ----
 hello world
 
-# ---------------------------------------------------------------------------
-# Without the staleness check, a statement that fails because a table was changed outside of DuckDB removes the
-# lazily loaded tables it has used from the cache
-# ---------------------------------------------------------------------------
+# without the staleness check, a statement that fails on a changed table removes the tables it used from the cache
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE lazy_load_stale AS SELECT 1 AS a, 2 AS b, 3 AS c')
 
@@ -198,7 +195,7 @@ SELECT * FROM s.public.lazy_load_stale
 ----
 lazy_load_stale" does not exist
 
-# DuckDB lists every schema for the suggestion of this error: the lookups are lazy again when the cache is cleared
+# the next lookup finds no table, and DuckDB lists every schema for a suggestion
 statement error
 SELECT * FROM s.public.lazy_load_stale
 ----
@@ -207,10 +204,7 @@ Table with name lazy_load_stale does not exist
 statement ok
 CALL postgres_execute('s', 'ALTER TABLE lazy_load_other RENAME TO lazy_load_stale')
 
-# ---------------------------------------------------------------------------
-# With the staleness check, a lazily loaded table is checked once per statement like any other cached table, and
-# only a table that has changed is introspected again
-# ---------------------------------------------------------------------------
+# with the staleness check, a cached table is checked once per statement and only a changed table is read again
 statement ok
 SET GLOBAL pg_staleness_query_enabled = TRUE
 
@@ -344,10 +338,7 @@ SELECT * FROM s.public.lazy_load_stale
 ----
 Table with name lazy_load_stale does not exist
 
-# ---------------------------------------------------------------------------
-# A custom staleness query has one marker for the tables of a schema: when it changes, the tables that were looked
-# up are dropped from the cache and looked up again
-# ---------------------------------------------------------------------------
+# a custom staleness query runs once per statement, and its change drops the tables that were looked up
 statement ok
 SET GLOBAL pg_staleness_query='SELECT pg_class.oid, relname, pg_class.xmin /* custom staleness */ FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN (''r'',''v'',''m'',''f'',''p'') AND pg_namespace.nspname = ${SCHEMA} ORDER BY pg_class.oid'
 
@@ -431,9 +422,7 @@ RESET GLOBAL pg_staleness_query
 statement ok
 RESET GLOBAL pg_staleness_query_enabled
 
-# ---------------------------------------------------------------------------
-# Listing the tables introspects the whole schema once, in place of the tables that were looked up
-# ---------------------------------------------------------------------------
+# listing the tables introspects the whole schema once, in place of the tables that were looked up
 query I
 SELECT count(*) FROM s.public.pg_numtypes
 ----

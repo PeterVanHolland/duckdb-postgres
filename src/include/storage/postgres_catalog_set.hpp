@@ -146,8 +146,7 @@ private:
 	void VerifyEntries(ClientContext &context, PostgresTransaction &transaction);
 	//! Whether nothing was committed in Postgres since the set was checked the last time
 	bool SnapshotUnchanged(ClientContext &context, idx_t query_number);
-	//! Whether the cached entries are checked as a whole: all of them are loaded, or the ones that were looked up
-	//! have the marker of a custom staleness query
+	//! Whether the cached entries have a marker of the set, looked up ones only with a custom staleness query
 	bool ChecksSet(PostgresStalenessMode mode) const;
 	//! Loads the entries that were removed from the cache with InvalidateEntry
 	void ReloadInvalidatedEntries(ClientContext &context, PostgresTransaction &transaction);
@@ -160,8 +159,7 @@ private:
 	mutex load_lock;
 	unordered_map<string, shared_ptr<CatalogEntry>> entries;
 	case_insensitive_map_t<string> entry_map;
-	//! Lazy load: looked up names without an entry of their own in Postgres -> the entry that matches case
-	//! insensitively (protected by entry_lock)
+	//! Looked up names without an entry of their own in Postgres, with the entry that serves them
 	unordered_map<string, string> name_matches;
 	atomic<bool> is_loaded;
 	atomic<thread_id> loading_thread;
