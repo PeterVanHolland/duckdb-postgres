@@ -13,6 +13,9 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS null_byte_query')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS null_byte_secrets')
+
+statement ok
 CALL postgres_execute('s', 'CREATE TABLE null_byte_query(i INTEGER, v VARCHAR)')
 
 statement ok
@@ -51,7 +54,7 @@ statement ok
 CALL postgres_execute('s', 'INSERT INTO null_byte_query VALUES (3, ''c'')')
 
 statement error
-CALL postgres_execute('s', 'DELETE FROM null_byte_query WHERE i > 0' || chr(0) || ' AND i = 2')
+CALL postgres_execute('s', 'DELETE FROM null_byte_query WHERE i > 0' || chr(0) || ' AND i = 2', prepare=false)
 ----
 Failed to execute query: Postgres does not support NULL-bytes in queries
 
@@ -75,7 +78,7 @@ DESCRIBE FROM postgres_query('s', 'SELECT 1 AS x' || chr(0) || ', 2 AS y')
 ----
 Failed to execute query: Postgres does not support NULL-bytes in queries
 
-# the plain query modes execute the statement prepared in bind, which has no query text to check at execution
+# the plain query modes execute the statement prepared in bind, no text is sent then
 foreach mode PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY
 
 statement error
@@ -202,3 +205,6 @@ SELECT catalog_name, available_connections, cache_misses - getvariable('cache_mi
 FROM postgres_configure_pool(catalog_name='s_pool')
 ----
 s_pool	1	TRUE
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE null_byte_query')
