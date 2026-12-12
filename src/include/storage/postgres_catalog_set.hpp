@@ -128,9 +128,12 @@ private:
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
 	//! Returns with entry_lock held, the entries of a set that loads lazily are not loaded
 	unique_lock<mutex> LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction);
-	//! Lazy load: loads the entry of the name, or else the entry that matches it case insensitively. entry_name is
-	//! set to its name in Postgres. Must be called with load_lock held
-	optional_ptr<CatalogEntry> LookupEntry(PostgresTransaction &transaction, const string &name, string &entry_name);
+	//! The cached entry if it was loaded or checked for the active statement, or else ReloadEntry
+	optional_ptr<CatalogEntry> GetOrReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                            const string &name);
+	//! Loads the entry of the name or of its case insensitive match, must be called with load_lock held
+	optional_ptr<CatalogEntry> LookupEntry(ClientContext &context, PostgresTransaction &transaction, const string &name,
+	                                       string &entry_name);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be
 	//! called with entry_lock held
 	optional_ptr<shared_ptr<CatalogEntry>> FindEntryLocked(const string &name, string &entry_name);

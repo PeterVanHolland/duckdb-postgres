@@ -120,6 +120,23 @@ SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%r
 ----
 5
 
+# another spelling asks for a table of its own name, then the cached table serves it without being read again
+query I
+SELECT x FROM s.public.LAZY_LOAD_Mixed
+----
+7
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%'
+----
+6
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%relpages%AND relname=''Lazy_Load_Mixed''%'
+----
+1
+
 # a cached table of another spelling does not hide the table of the exact spelling
 query I
 SELECT * FROM s.public."SameCaseName"
@@ -225,6 +242,20 @@ query I
 SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%'
 ----
 0
+
+# a new spelling of a table that the statement has checked reads no marker and no table again
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public."Lazy_Load_Mixed" a JOIN s.public.Lazy_Load_MIXED b ON (true)
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relname = ''Lazy_Load_Mixed''%'
+----
+1
 
 # DROP COLUMN only updates pg_attribute
 statement ok
