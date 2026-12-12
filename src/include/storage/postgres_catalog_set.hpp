@@ -70,6 +70,9 @@ public:
 	//! The name of the one entry that Postgres has for the name in any case, also when it cannot be loaded. False
 	//! when there is none or more than one, or when the set cannot tell
 	virtual bool GetOnlyCase(PostgresTransaction &transaction, const string &name, string &only_name);
+	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
+	//! case only is the one entry that Postgres has for it in any case
+	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;

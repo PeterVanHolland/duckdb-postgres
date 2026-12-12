@@ -43,13 +43,14 @@ PostgresTransaction &GetPostgresTransaction(CatalogTransaction transaction) {
 	return transaction.transaction->Cast<PostgresTransaction>();
 }
 
-void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name) {
+void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &entry_name) {
 	DropInfo info;
 	info.type = catalog_type;
-	info.SetName(Identifier(name));
+	info.SetQualifiedName(Identifier(), name, Identifier(entry_name));
 	info.cascade = false;
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
-	DropEntry(context, info);
+	// a CREATE statement replaces the entry of its own name only
+	GetCatalogSet(catalog_type).DropEntry(PostgresTransaction::Get(context, catalog), info);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
@@ -186,9 +187,13 @@ void PostgresSchemaEntry::Scan(CatalogType type, const std::function<void(Catalo
 }
 
 void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
-	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, info.GetQualifiedName().Name()));
 	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
-	GetCatalogSet(info.type).DropEntry(postgres_transaction, info);
+	auto &catalog_set = GetCatalogSet(info.type);
+	// the statement finds its entry without regard to case, Postgres needs the name of the entry
+	auto entry_name =
+	    catalog_set.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
+	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
+	catalog_set.DropEntry(postgres_transaction, info);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction transaction,

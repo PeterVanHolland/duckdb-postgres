@@ -61,7 +61,7 @@ private:
 	void AlterTable(PostgresTransaction &transaction, AddColumnInfo &info);
 	void AlterTable(PostgresTransaction &transaction, RemoveColumnInfo &info);
 
-	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
+	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &entry_name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
 

@@ -548,6 +548,23 @@ bool PostgresCatalogSet::GetOnlyCase(PostgresTransaction &transaction, const str
 	return false;
 }
 
+string PostgresCatalogSet::GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name) {
+	auto entry = GetEntry(context, transaction, name);
+	if (!entry || entry->name.GetIdentifierName() == name) {
+		return name;
+	}
+	{
+		lock_guard<mutex> l(entry_lock);
+		// a name that was dropped itself keeps its meaning
+		if (dropped_entries.find(name) != dropped_entries.end()) {
+			return name;
+		}
+	}
+	// several entries can have the name in another case, and one with the exact name can be missing in the cache
+	string only_name;
+	return GetOnlyCase(transaction, name, only_name) ? only_name : name;
+}
+
 bool PostgresCatalogSet::GetOnlyCaseInResult(PostgresResult &result, idx_t name_column, const string &name,
                                              string &only_name) {
 	idx_t count = 0;

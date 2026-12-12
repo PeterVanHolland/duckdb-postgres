@@ -647,6 +647,9 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
+	auto schema_name =
+	    schemas.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
+	info.SetName(Identifier(schema_name));
 	return schemas.DropEntry(postgres_transaction, info);
 }
 

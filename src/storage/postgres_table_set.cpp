@@ -576,7 +576,7 @@ string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<C
 	return ss.str();
 }
 
-string GetPostgresCreateTable(CreateTableInfo &info) {
+string GetPostgresCreateTable(CreateTableInfo &info, const string &schema_name) {
 	for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
 		auto &col = info.columns.GetColumnMutable(LogicalIndex(i));
 		col.SetType(PostgresUtils::ToPostgresType(col.GetType()));
@@ -587,10 +587,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		ss << "IF NOT EXISTS ";
 	}
-	if (!info.GetQualifiedName().Schema().empty()) {
-		ss << PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
-		ss << ".";
-	}
+	ss << PostgresUtils::WriteIdentifier(schema_name) << ".";
 	ss << PostgresUtils::WriteIdentifier(info.GetTableName().GetIdentifierName());
 	ss << PostgresColumnsToSQL(info.columns, info.constraints);
 	ss << ";";
@@ -598,7 +595,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 }
 
 optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info) {
-	auto create_sql = GetPostgresCreateTable(info.Base());
+	auto create_sql = GetPostgresCreateTable(info.Base(), schema.name.GetIdentifierName());
 	transaction.Query(create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));
