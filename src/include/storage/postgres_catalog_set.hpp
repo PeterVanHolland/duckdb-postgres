@@ -86,6 +86,11 @@ protected:
 	virtual string GetExistsQuery(ClientContext &context, const string &entry_name) const {
 		return string();
 	}
+	//! Whether Postgres answers the query of GetExistsQuery, which returns no query anymore once this is false.
+	//! Postgres can be asked for that here: must not be called with entry_lock held
+	virtual bool SupportsExistsQuery(ClientContext &context, PostgresTransaction &transaction) {
+		return true;
+	}
 	//! Query that returns a row if the catalog of Postgres has an entry with the name, for the staleness check of
 	//! a name that Postgres did not have. Empty if there is none: the name is checked with the staleness query
 	virtual string GetNameCheckQuery(ClientContext &context, const string &entry_name) const {

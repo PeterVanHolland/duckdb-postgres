@@ -1,0 +1,216 @@
+# name: test/sql/storage/catalog_cache_exact_name_refused.test
+# description: With pg_use_information_schema_introspection a server that refuses to be asked for an exact name keeps the lookup that it had
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# creates a database and a role
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS adm (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('adm', 'DROP DATABASE IF EXISTS exact_name_refused WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('adm', 'DROP ROLE IF EXISTS exact_name_refused_role')
+
+statement ok
+CALL postgres_execute('adm', 'CREATE DATABASE exact_name_refused', use_transaction = false)
+
+statement ok
+CALL postgres_execute('adm', 'CREATE ROLE exact_name_refused_role')
+
+statement ok
+ATTACH 'dbname=exact_name_refused' AS owner (TYPE POSTGRES)
+
+# the role stands for a server that does not have the function: in this database only a superuser can call it
+statement ok
+CALL postgres_execute('owner', 'REVOKE EXECUTE ON FUNCTION pg_catalog.pg_identify_object(oid, oid, integer) FROM PUBLIC')
+
+statement ok
+CALL postgres_execute('owner', 'CREATE TABLE "EXACT_REFUSED_T" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('owner', 'GRANT SELECT ON "EXACT_REFUSED_T" TO exact_name_refused_role')
+
+statement ok
+SET pg_use_information_schema_introspection = TRUE
+
+statement ok
+ATTACH 'dbname=exact_name_refused options=''-c role=exact_name_refused_role''' AS r (TYPE POSTGRES)
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# Postgres refuses before the transaction starts, and the cached table answers for a name in another case
+statement ok
+BEGIN
+
+query I
+SELECT x FROM r.public."EXACT_REFUSED_T"
+----
+2
+
+query I
+SELECT x FROM r.public.exact_refused_t
+----
+2
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM r.public.exact_refused_t
+----
+2
+
+# asked once whether it can be asked, and never for a name
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0
+
+# The cache is cleared inside a transaction that has started: Postgres is asked on another connection, and its
+# refusal does not end the transaction. The table that was loaded again answers as it is, it is not loaded twice
+statement ok
+BEGIN
+
+query I
+SELECT x FROM r.public."EXACT_REFUSED_T"
+----
+2
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM r.public.exact_refused_t
+----
+2
+
+query I
+SELECT x FROM r.public."EXACT_REFUSED_T"
+----
+2
+
+statement ok
+COMMIT
+
+query III
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%'), count(*) FILTER (WHERE query LIKE '%information_schema.columns%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0	1
+
+# A connection that a statement has put into a transaction of the server without the scanner: Postgres is not asked
+# on it, the refusal would end that transaction
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('r', 'BEGIN', use_transaction = false)
+
+query I
+SELECT x FROM r.public."EXACT_REFUSED_T"
+----
+2
+
+query I
+SELECT x FROM r.public.exact_refused_t
+----
+2
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0
+
+# a connection without the setting asks without that precaution, as before: the refusal is not kept for it
+statement error con2
+SELECT x FROM r.public.exact_refused_t
+----
+permission denied for function pg_identify_object
+
+# A probe that fails with an error that says nothing about what the server supports (a cancelled query, raised here
+# by a function that the probe calls in place of pg_relation_size): the statement fails, and the next one asks again
+statement ok
+CALL postgres_execute('owner', 'CREATE FUNCTION pg_catalog.pg_relation_size(integer, text) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $f$ BEGIN RAISE EXCEPTION ''exact name probe cancelled'' USING ERRCODE = ''57014''; END $f$', use_transaction = false)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement error
+SELECT x FROM owner.public."EXACT_REFUSED_T"
+----
+exact name probe cancelled
+
+statement error
+SELECT x FROM owner.public."EXACT_REFUSED_T"
+----
+exact name probe cancelled
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%EXISTS%pg_identify_object%'
+----
+2
+
+# a probe that returns no row is a refusal as well
+statement ok
+CALL postgres_execute('owner', 'CREATE OR REPLACE FUNCTION pg_catalog.pg_relation_size(integer, text) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $f$ BEGIN RETURN 0; END $f$', use_transaction = false)
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM owner.public."EXACT_REFUSED_T"
+----
+2
+
+query I
+SELECT x FROM owner.public.exact_refused_t
+----
+2
+
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0
+
+statement ok
+CALL postgres_execute('owner', 'DROP FUNCTION pg_catalog.pg_relation_size(integer, text)', use_transaction = false)
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+DETACH r
+
+statement ok
+DETACH owner
+
+statement ok
+CALL postgres_execute('adm', 'DROP DATABASE exact_name_refused WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('adm', 'DROP ROLE exact_name_refused_role')

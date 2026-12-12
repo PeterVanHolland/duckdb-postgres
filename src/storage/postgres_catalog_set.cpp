@@ -168,6 +168,15 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 				asked_name = name;
 			}
 			auto exists_query = entry_name != name ? GetExistsQuery(context, name) : string();
+			if (!exists_query.empty() && !SupportsExistsQuery(context, transaction)) {
+				// the cached entry answers for the name as it is
+				exists_query.clear();
+				lock_guard<mutex> l(entry_lock);
+				auto cached = find_cached();
+				if (cached) {
+					return cached;
+				}
+			}
 			optional_ptr<CatalogEntry> entry;
 			if (!exists_query.empty()) {
 				if (find_in_other_case(exists_query, absent, entry)) {

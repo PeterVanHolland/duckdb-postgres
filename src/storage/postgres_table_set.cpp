@@ -355,19 +355,12 @@ static string WriteNameLiteral(const string &name) {
 	return "E" + StringUtil::Replace(literal, "\\", "\\\\");
 }
 
-string PostgresTableSet::GetExistsQuery(ClientContext &context, const string &table_name) const {
-	// Asked of PostgreSQL only: other servers are not known to have these functions, and a query on the catalog
-	// tables reads the snapshot of the transaction
-	auto version = catalog.Cast<PostgresCatalog>().GetPostgresVersion();
-	bool is_postgres =
-	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
-	if (!is_postgres || version < PostgresVersion(9, 4) || PostgresUtils::UseInformationSchemaIntrospection(context)) {
-		return string();
-	}
+//! Query that returns a row if Postgres has a table (or a view and the like) with this name
+static string WriteExistsQuery(const string &schema_name, const string &table_name) {
 	// The name is resolved the way a statement of the transaction resolves it: with the catalog as it is now, also
 	// when the snapshot of the transaction is older, and with the changes of the transaction itself
-	auto qualified_name = PostgresUtils::WriteIdentifier(schema.name.GetIdentifierName()) + "." +
-	                      PostgresUtils::WriteIdentifier(table_name);
+	auto qualified_name =
+	    PostgresUtils::WriteIdentifier(schema_name) + "." + PostgresUtils::WriteIdentifier(table_name);
 	// to_regclass answers from the catalog cache of the session, which can still say that a name has no table after
 	// another session has created one. pg_relation_size is called first: it locks a relation, also one that does
 	// not exist (0), and a session reads what the others have changed when it gets such a lock.
@@ -377,6 +370,28 @@ string PostgresTableSet::GetExistsQuery(ClientContext &context, const string &ta
 	       "(pg_catalog.pg_identify_object(1259, pg_catalog.to_regclass(" +
 	       WriteNameLiteral(qualified_name) +
 	       "), 0)).type END OPERATOR(pg_catalog.=) ANY (ARRAY['table', 'view', 'materialized view', 'foreign table'])";
+}
+
+string PostgresTableSet::GetExistsQuery(ClientContext &context, const string &table_name) const {
+	// a query on the catalog tables is no replacement: it reads the snapshot of the transaction
+	if (catalog.Cast<PostgresCatalog>().GetNameQuerySupport(context) == PostgresNameQuerySupport::UNSUPPORTED) {
+		return string();
+	}
+	return WriteExistsQuery(schema.name.GetIdentifierName(), table_name);
+}
+
+string PostgresTableSet::GetExistsProbeQuery(PostgresVersion version) {
+	// what a lookup sends, for a table that every PostgreSQL has
+	auto query = "SELECT 1 WHERE EXISTS (" + WriteExistsQuery("pg_catalog", "pg_class") + ")";
+	auto has_written_query = PostgresTransaction::GetHasWrittenQuery(version);
+	if (!has_written_query.empty()) {
+		query += " AND (" + has_written_query + ") IS NOT NULL";
+	}
+	return query;
+}
+
+bool PostgresTableSet::SupportsExistsQuery(ClientContext &context, PostgresTransaction &transaction) {
+	return transaction.ProbeNameQuerySupport(context) == PostgresNameQuerySupport::SUPPORTED;
 }
 
 string PostgresTableSet::GetNameCheckQuery(ClientContext &context, const string &table_name) const {

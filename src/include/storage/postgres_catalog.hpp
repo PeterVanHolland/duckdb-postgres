@@ -34,6 +34,9 @@ class PostgresCatalog;
 class PostgresSchemaEntry;
 struct PostgresCacheInvalidation;
 
+//! Whether a server answers the query that asks for a table by its exact name
+enum class PostgresNameQuerySupport : uint8_t { UNKNOWN, SUPPORTED, UNSUPPORTED };
+
 class PostgresCatalog : public Catalog {
 public:
 	explicit PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, string attach_path, AccessMode access_mode,
@@ -149,6 +152,14 @@ public:
 	//! The snapshot that was read after the statement with this query number has started, if any
 	bool GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at);
 
+	//! Whether the server supports the query that asks for a table by its exact name
+	//! (PostgresTableSet::GetExistsQuery). With pg_use_information_schema_introspection that is not known until the
+	//! server was asked
+	PostgresNameQuerySupport GetNameQuerySupport(ClientContext &context);
+	//! Asks the server if that is not known, and returns what is known then. The query can fail: it is not sent on a
+	//! connection that is in a transaction of the server. An answer of the server is kept until the cache is cleared
+	PostgresNameQuerySupport ProbeNameQuerySupport(ClientContext &context, PostgresConnection &connection);
+
 	//! Whether or not this catalog should search a specific type with the standard priority
 	CatalogLookupBehavior CatalogTypeLookupRule(CatalogType type) const override {
 		switch (type) {
@@ -170,6 +181,9 @@ private:
 	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
 	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
+
+	//! GetNameQuerySupport, with the generation of an answer that is not known: ClearCache changes it
+	PostgresNameQuerySupport GetNameQuerySupport(ClientContext &context, idx_t &generation);
 
 	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
 	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);
@@ -196,6 +210,10 @@ private:
 	mutex staleness_snapshot_lock;
 	string staleness_snapshot;
 	idx_t staleness_snapshot_checked_at = 0;
+	//! See GetNameQuerySupport
+	mutex name_query_lock;
+	PostgresNameQuerySupport name_query_support = PostgresNameQuerySupport::UNKNOWN;
+	idx_t name_query_generation = 0;
 
 	PostgresAwsRdsTokenConfig rds_token_config;
 	std::mutex rds_token_mutex;
