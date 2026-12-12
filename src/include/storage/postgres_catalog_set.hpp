@@ -108,8 +108,6 @@ protected:
 	//! An entry was created or dropped in Postgres by this transaction: the markers that are stored for it (or for
 	//! the set) do not describe it any more
 	void SetEntryModified(ClientContext &context, PostgresTransaction &transaction, const string &name, bool dropped);
-	//! Whether the entries are loaded one by one as they are looked up (LAZY_LOAD), until all of them are loaded
-	bool LoadsLazily() const;
 
 private:
 	//! The staleness state of a cached entry (PER_ENTRY)
@@ -128,9 +126,13 @@ private:
 	void ClearEntriesLocked();
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
+	//! Whether the entries can be loaded one by one as they are looked up (LAZY_LOAD)
+	bool LazyLoad() const;
+	//! Whether they are, until all of them are loaded
+	bool LoadsLazily() const;
 	//! Returns with entry_lock held, the entries of a set that loads lazily are not loaded
 	unique_lock<mutex> LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction);
-	//! The cached entry if it was loaded or checked for the active statement, or else ReloadEntry
+	//! The cached entry if it was loaded or checked for the active statement, or else the entry from Postgres
 	optional_ptr<CatalogEntry> GetOrReloadEntry(ClientContext &context, PostgresTransaction &transaction,
 	                                            const string &name);
 	//! Loads the entry of the name or of its case insensitive match, must be called with load_lock held

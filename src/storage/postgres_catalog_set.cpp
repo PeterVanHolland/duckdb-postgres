@@ -25,7 +25,7 @@ optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const
 	if (entry != entries.end()) {
 		return &entry->second;
 	}
-	if (LoadsLazily()) {
+	if (!is_loaded && LazyLoad()) {
 		// only a name without an entry of its own in Postgres is served by the entry of another spelling
 		auto match = name_matches.find(name);
 		if (match == name_matches.end()) {
@@ -244,9 +244,13 @@ void PostgresCatalogSet::TryLoadEntries(ClientContext &context, PostgresTransact
 	LoadEntriesLocked(context, transaction);
 }
 
+bool PostgresCatalogSet::LazyLoad() const {
+	return SupportReload() && catalog.Cast<PostgresCatalog>().lazy_load;
+}
+
 bool PostgresCatalogSet::LoadsLazily() const {
 	// not while all the entries are being loaded
-	return !is_loaded && loading_thread == thread_id() && SupportReload() && catalog.Cast<PostgresCatalog>().lazy_load;
+	return !is_loaded && loading_thread == thread_id() && LazyLoad();
 }
 
 unique_lock<mutex> PostgresCatalogSet::LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction) {
