@@ -508,3 +508,198 @@ query I
 SELECT COUNT(*) FROM s.rp_j2
 ----
 6
+
+# one table that is written with and without its schema is not pushed down
+query I
+SELECT COUNT(*) FROM s.rp_j1 JOIN s.public.rp_j1 ON true
+----
+36
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1 JOIN s.public.rp_j1 ON true
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# DuckDB's name of the default schema
+query I
+SELECT COUNT(*) FROM s.main.rp_j1 JOIN s.public.rp_j1 ON true
+----
+36
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_j_copy AS SELECT COUNT(*) AS c FROM s.public.rp_j1 JOIN s.rp_j1 ON true
+
+query I
+SELECT c FROM s.rp_j_copy
+----
+36
+
+statement ok
+DROP TABLE s.rp_j_copy
+
+# the database gets another name
+statement ok
+ALTER DATABASE s SET ALIAS TO s_renamed
+
+query I
+SELECT COUNT(*) FROM s_renamed.rp_j1 JOIN s_renamed.public.rp_j1 ON true
+----
+36
+
+statement ok
+ALTER DATABASE s_renamed SET ALIAS TO s
+
+# the same in the database that is in use, where a table can be written without any qualifier
+statement ok
+USE s
+
+query I
+SELECT COUNT(*) FROM rp_j1 JOIN public.rp_j1 ON true
+----
+36
+
+query I
+SELECT COUNT(*) FROM rp_j1 JOIN s.rp_j1 ON true
+----
+36
+
+statement ok
+USE memory
+
+# two schemas that are written without the database are told apart, a table without a schema is in the default one
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA IF NOT EXISTS rp_j_other')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s_two (TYPE POSTGRES, SCHEMA ['public', 'rp_j_other'])
+
+statement ok
+CREATE OR REPLACE TABLE s_two.rp_j_other.rp_j1 AS SELECT 1 AS i
+
+statement ok
+USE s_two
+
+query II
+EXPLAIN SELECT COUNT(*) FROM public.rp_j1 JOIN rp_j_other.rp_j1 ON true
+----
+physical_plan	<REGEX>:(?s).*\("public"\."rp_j1" INNER JOIN "rp_j_other"\."rp_j1" ON TRUE\).*
+
+query I
+SELECT COUNT(*) FROM public.rp_j1 JOIN rp_j_other.rp_j1 ON true
+----
+6
+
+query I
+SELECT COUNT(*) FROM rp_j1 JOIN rp_j_other.rp_j1 ON true
+----
+6
+
+query II
+EXPLAIN SELECT COUNT(*) FROM rp_j1 JOIN rp_j_other.rp_j1 ON true
+----
+physical_plan	<REGEX>:(?s).*\("public"\."rp_j1" INNER JOIN "rp_j_other"\."rp_j1" ON TRUE\).*
+
+query I
+SELECT COUNT(*) FROM rp_j1 JOIN public.rp_j1 ON true
+----
+36
+
+statement ok
+USE memory
+
+# the pushdown of a view over such a join translates count_if
+statement ok
+CREATE OR REPLACE VIEW s_two.rp_j_view AS
+SELECT count_if(true) AS c FROM s_two.rp_j1 JOIN s_two.rp_j_other.rp_j1 ON true
+
+query I
+SELECT c FROM s_two.rp_j_view
+----
+6
+
+statement ok
+DROP VIEW s_two.rp_j_view
+
+# DuckDB's name of the default schema beside another schema is pushed down
+query II
+EXPLAIN SELECT COUNT(*) FROM s_two.main.rp_j1 JOIN s_two.rp_j_other.rp_j1 ON true
+----
+physical_plan	<REGEX>:(?s).*\("public"\."rp_j1" INNER JOIN "rp_j_other"\."rp_j1" ON TRUE\).*
+
+query I
+SELECT COUNT(*) FROM s_two.main.rp_j1 JOIN s_two.rp_j1 ON true
+----
+36
+
+statement ok
+DROP SCHEMA s_two.rp_j_other CASCADE
+
+statement ok
+DETACH s_two
+
+# a table with the name that the subquery beside it has is not pushed down
+query I
+SELECT COUNT(*) FROM s.rp_j1 AS unnamed_subquery, (SELECT 1)
+----
+6
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1 AS unnamed_subquery, (SELECT 1)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT COUNT(*) FROM s.rp_j1, (SELECT 1), (SELECT 2) AS unnamed_subquery2, (SELECT 3)
+----
+6
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1, (SELECT 1), (SELECT 2) AS unnamed_subquery2, (SELECT 3)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# subqueries without an alias are written with the names that DuckDB gives them
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1, (SELECT 1), (SELECT 2), (SELECT 3)
+----
+physical_plan	<REGEX>:(?s).*AS "unnamed_subquery"\).*AS "unnamed_subquery2"\).*AS "unnamed_subquery3"\).*
+
+# a name that no subquery of the FROM clause has is pushed down
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1 AS unnamed_subquery1, (SELECT 1), (SELECT 2)
+----
+physical_plan	<REGEX>:(?s).*AS "unnamed_subquery1" .*AS "unnamed_subquery"\).*AS "unnamed_subquery2"\).*
+
+# a column names the subquery that DuckDB reads it from
+query III
+SELECT unnamed_subquery.v, unnamed_subquery2.v, unnamed_subquery3.v
+FROM (SELECT min(i) + 10 AS v FROM s.rp_j1), (SELECT min(i) + 20 AS v FROM s.rp_j1),
+     (SELECT min(i) + 30 AS v FROM s.rp_j1)
+----
+10	20	30
+
+# every query numbers its own subqueries
+query II
+SELECT unnamed_subquery.w, unnamed_subquery2.v
+FROM (SELECT min(i) + 30 AS w FROM s.rp_j1),
+     (SELECT unnamed_subquery2.v FROM (SELECT min(i) AS a FROM s.rp_j1), (SELECT min(i) + 20 AS v FROM s.rp_j1))
+----
+30	20
+
+query II
+EXPLAIN SELECT unnamed_subquery.w, unnamed_subquery2.v
+FROM (SELECT min(i) + 30 AS w FROM s.rp_j1),
+     (SELECT unnamed_subquery2.v FROM (SELECT min(i) AS a FROM s.rp_j1), (SELECT min(i) + 20 AS v FROM s.rp_j1))
+----
+physical_plan	<REGEX>:(?s).*SELECT \("unnamed_subquery"\)\."w", \("unnamed_subquery2"\)\."v" FROM.*
+
+# the alias in a subquery is no name of the FROM clause around it
+query I
+SELECT unnamed_subquery.i FROM (SELECT i FROM s.rp_j1 AS unnamed_subquery) ORDER BY 1 LIMIT 1
+----
+0
+
+query II
+EXPLAIN SELECT unnamed_subquery.i FROM (SELECT i FROM s.rp_j1 AS unnamed_subquery) ORDER BY 1 LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*"unnamed_subquery"\)?\."i".*

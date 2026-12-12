@@ -41,7 +41,8 @@ class PostgresCapabilities {
 public:
 	PostgresCapabilities() {
 	}
-	explicit PostgresCapabilities(PostgresPushdownInfo info_p) : info(std::move(info_p)) {
+	explicit PostgresCapabilities(PostgresPushdownInfo info_p, optional_ptr<const Catalog> catalog_p = nullptr)
+	    : info(std::move(info_p)), catalog(catalog_p) {
 	}
 
 	bool Supports(RemoteCapability capability) const;
@@ -66,6 +67,8 @@ public:
 	static bool TryGetConstantValue(const ParsedExpression &expr, Value &result);
 	//! The name of a SEMI or ANTI join, which is written as a subquery over its left side
 	static Identifier SemiJoinName(const TableRef &left);
+	//! The name that DuckDB gives a subquery without an alias, they are counted from 1 in every query
+	static string UnnamedSubqueryName(idx_t index);
 
 private:
 	bool SupportsFunction(const FunctionExpression &func);
@@ -89,6 +92,7 @@ private:
 
 private:
 	PostgresPushdownInfo info;
+	optional_ptr<const Catalog> catalog;
 	//! Whether the writer pins the C collation for string ordering (and falls back to local execution where it
 	//! cannot) - not possible for statements, which cannot be executed locally instead
 	bool writer_pins_collation = true;
