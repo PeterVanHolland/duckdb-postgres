@@ -66,6 +66,8 @@ struct PostgresCacheInvalidation {
 	string name;
 	//! Remove all tables of the schema from the cache
 	bool all_tables = false;
+	//! The statement drops the entry
+	bool dropped = false;
 };
 
 //! The result of serializing a query or statement for Postgres

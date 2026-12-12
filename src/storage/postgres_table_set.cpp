@@ -464,6 +464,24 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 	return result;
 }
 
+bool PostgresTableSet::GetOnlyCase(PostgresTransaction &transaction, const string &table_name, string &only_name) {
+	auto &context = *transaction.GetContext();
+	auto schema_literal = PostgresUtils::WriteLiteral(schema.name.GetIdentifierName());
+	auto table_literal = PostgresUtils::WriteLiteral(table_name);
+	// Postgres narrows the names down by their length, they are compared as the cache compares them
+	string query;
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		query = "SELECT table_name FROM information_schema.tables WHERE table_schema = " + schema_literal +
+		        " AND length(table_name) = length(" + table_literal + ")";
+	} else {
+		query = "SELECT relname FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN "
+		        "('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = " +
+		        schema_literal + " AND length(relname) = length(" + table_literal + ")";
+	}
+	auto result = RunLoadQuery(context, transaction, query);
+	return GetOnlyCaseInResult(*result, 0, table_name, only_name);
+}
+
 // FIXME - this is almost entirely copied from TableCatalogEntry::ColumnsToSQL - should be unified
 string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<Constraint>> &constraints) {
 	std::stringstream ss;
