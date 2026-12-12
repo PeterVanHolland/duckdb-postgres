@@ -141,6 +141,8 @@ public:
 	static PostgresCatalog &GetCatalogByName(ClientContext &context, const std::string &name);
 
 	static void DeduplicateColumns(vector<Identifier> &names);
+	//! Sets the client encoding of the session to UTF8, the encoding of every string that DuckDB sends and reads
+	static void RequireUTF8(PGconn *conn);
 
 private:
 	static mutex libpq_init_lock;

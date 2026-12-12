@@ -96,7 +96,24 @@ PGconn *PostgresUtils::PGConnectInternal(const string &dsn, const string &attach
 		}
 	}
 	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
+	try {
+		RequireUTF8(conn);
+	} catch (...) {
+		PQfinish(conn);
+		throw;
+	}
 	return conn;
+}
+
+void PostgresUtils::RequireUTF8(PGconn *conn) {
+	// the server reports the encoding on every change, so this costs no round trip when it is UTF8
+	auto client_encoding = PQparameterStatus(conn, "client_encoding");
+	if (client_encoding && StringUtil::CIEquals(client_encoding, "UTF8")) {
+		return;
+	}
+	if (PQsetClientEncoding(conn, "UTF8") != 0) {
+		throw IOException("Unable to set the client encoding of Postgres to UTF8: %s", PQerrorMessage(conn));
+	}
 }
 
 string PostgresUtils::TypeToString(const LogicalType &input) {
