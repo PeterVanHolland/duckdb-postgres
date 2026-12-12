@@ -251,13 +251,19 @@ bool PostgresCatalogSet::LoadsLazily() const {
 }
 
 unique_lock<mutex> PostgresCatalogSet::LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction) {
-	if (LoadsLazily()) {
-		unique_lock<mutex> l(entry_lock);
-		if (LoadsLazily()) {
-			return l;
-		}
+	if (!LazyLoad()) {
+		return LoadEntriesForRead(context, transaction);
 	}
-	return LoadEntriesForRead(context, transaction);
+	while (true) {
+		{
+			unique_lock<mutex> l(entry_lock);
+			if (is_loaded || LoadsLazily()) {
+				return l;
+			}
+		}
+		// wait for the full load of another thread, a failed one leaves the entries to the lookups
+		lock_guard<mutex> lock(load_lock);
+	}
 }
 
 optional_ptr<CatalogEntry> PostgresCatalogSet::GetOrReloadEntry(ClientContext &context,
