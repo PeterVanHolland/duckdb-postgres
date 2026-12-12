@@ -2528,9 +2528,7 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
 			// a SEMI / ANTI join filters the left side - which keeps the name it is bound to
 			auto &left = *join.left;
-			Identifier binding_name = left.alias.empty() && left.type == TableReferenceType::BASE_TABLE
-			                              ? left.Cast<BaseTableRef>().Table()
-			                              : left.alias;
+			auto binding_name = PostgresCapabilities::SemiJoinName(left);
 			string result = "(SELECT * FROM " + WriteTableRef(left) + " WHERE ";
 			result += join.type == JoinType::SEMI ? "EXISTS" : "NOT EXISTS";
 			result += " (SELECT 1 FROM " + WriteTableRef(*join.right, true) + " WHERE " +

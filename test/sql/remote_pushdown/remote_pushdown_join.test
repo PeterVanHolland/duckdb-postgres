@@ -327,3 +327,184 @@ statement error
 SELECT * FROM s.rp_j1 JOIN s.rp_j1 ON true
 ----
 duplicate alias
+
+# a FROM clause that binds one name twice is not pushed down, Postgres does not accept it
+query I
+SELECT COUNT(*) FROM s.rp_j1 JOIN s.rp_j1 ON true
+----
+36
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1 JOIN s.rp_j1 ON true
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT COUNT(*) FROM s.rp_j1 JOIN s.rp_j1 USING (i)
+----
+6
+
+query I
+SELECT COUNT(*) FROM s.rp_j1, s.rp_j1, s.rp_j1
+----
+216
+
+query I
+SELECT c FROM (SELECT COUNT(*) AS c FROM s.rp_j1 JOIN s.rp_j1 ON true)
+----
+36
+
+# the name of the table in a join below belongs to the reference of that join
+query I
+SELECT COUNT(*) FROM s.rp_j1 JOIN (s.rp_j1 JOIN s.rp_j2 ON rp_j1.i = rp_j2.k) ON true
+----
+24
+
+# two spellings of one table
+statement ok
+CREATE OR REPLACE TABLE s."Rp_J_Mixed" AS SELECT 7 AS x
+
+query I
+SELECT COUNT(*) FROM s."Rp_J_Mixed" JOIN s.rp_j_mixed ON true
+----
+1
+
+statement ok
+DROP TABLE s."Rp_J_Mixed"
+
+# a CTE or an alias that is used twice, an alias that is the name of a table, a table function that is used twice
+query I
+WITH c AS (SELECT i FROM s.rp_j1) SELECT COUNT(*) FROM c JOIN c ON true
+----
+36
+
+query I
+SELECT COUNT(*) FROM s.rp_j1 q JOIN s.rp_j2 q ON true
+----
+42
+
+query I
+SELECT COUNT(*) FROM s.rp_j1 JOIN (SELECT 1 AS z) rp_j1 ON true
+----
+6
+
+query I
+SELECT COUNT(*) FROM s.rp_j1, range(2), range(2)
+----
+24
+
+# a table function beside a table with the name of the function
+statement ok
+CREATE OR REPLACE TABLE s."range" AS SELECT 1 AS x
+
+query I
+SELECT COUNT(*) FROM s.public."range", range(2)
+----
+2
+
+statement ok
+DROP TABLE s."range"
+
+# the right side of a SEMI join is a subquery in Postgres, where the name is free
+query I
+SELECT COUNT(*) FROM s.rp_j1 SEMI JOIN s.rp_j1 ON true
+----
+6
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1 SEMI JOIN s.rp_j1 ON true
+----
+physical_plan	<REGEX>:(?s).*\(SELECT \* FROM "public"\."rp_j1" WHERE EXISTS \(SELECT 1 FROM "public"\."rp_j1" WHERE TRUE\)\) AS "rp_j1".*
+
+query I
+SELECT COUNT(*) FROM s.rp_j1 SEMI JOIN (s.rp_j1 JOIN s.rp_j2 ON rp_j1.i = rp_j2.k) ON true
+----
+6
+
+# a reference with an alias beside one without is pushed down
+query I
+SELECT COUNT(*) FROM s.rp_j1 a JOIN s.rp_j1 ON a.i = rp_j1.i
+----
+6
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s.rp_j1 a JOIN s.rp_j1 ON a.i = rp_j1.i
+----
+physical_plan	<REGEX>:(?s).*\("public"\."rp_j1" AS "a" INNER JOIN "public"\."rp_j1" ON \("a"\."i" = "rp_j1"\."i"\)\).*
+
+# two tables of two schemas that share a name are pushed down, Postgres accepts them
+statement ok
+ATTACH 'dbname=postgresscanner' AS s_all (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s_all.rp_j_other
+
+statement ok
+CREATE OR REPLACE TABLE s_all.rp_j_other.rp_j1 AS SELECT 1 AS i
+
+query I
+SELECT COUNT(*) FROM s_all.public.rp_j1 JOIN s_all.rp_j_other.rp_j1 ON true
+----
+6
+
+query II
+EXPLAIN SELECT COUNT(*) FROM s_all.public.rp_j1 JOIN s_all.rp_j_other.rp_j1 ON true
+----
+physical_plan	<REGEX>:(?s).*\("public"\."rp_j1" INNER JOIN "rp_j_other"\."rp_j1" ON TRUE\).*
+
+# the name that a SEMI join keeps for its left side is an alias in Postgres
+query I
+SELECT COUNT(*) FROM s_all.public.rp_j1 SEMI JOIN s_all.public.rp_j2 ON true, s_all.rp_j_other.rp_j1
+----
+6
+
+# an alias that is the name of a table of another schema is not pushed down
+statement ok
+CREATE OR REPLACE TABLE s_all.rp_j_other.rp_j2 AS SELECT 1 AS k
+
+query I
+SELECT COUNT(*) FROM s_all.public.rp_j1 rp_j2 JOIN s_all.rp_j_other.rp_j2 ON true
+----
+6
+
+statement ok
+DROP SCHEMA s_all.rp_j_other CASCADE
+
+statement ok
+DETACH s_all
+
+# in statements that change data
+statement ok
+CREATE OR REPLACE TABLE s.rp_j_copy AS SELECT COUNT(*) AS c FROM s.rp_j1 JOIN s.rp_j1 ON true
+
+query I
+SELECT c FROM s.rp_j_copy
+----
+36
+
+statement ok
+UPDATE s.rp_j_copy SET c = 37 FROM s.rp_j1, s.rp_j1
+
+query I
+SELECT c FROM s.rp_j_copy
+----
+37
+
+statement ok
+MERGE INTO s.rp_j_copy USING s.rp_j_copy ON true WHEN MATCHED THEN UPDATE SET c = 38
+
+query I
+SELECT c FROM s.rp_j_copy
+----
+38
+
+statement ok
+DROP TABLE s.rp_j_copy
+
+statement ok
+DELETE FROM s.rp_j2 USING s.rp_j1, s.rp_j1 WHERE k = 8
+
+query I
+SELECT COUNT(*) FROM s.rp_j2
+----
+6
