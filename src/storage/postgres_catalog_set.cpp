@@ -656,7 +656,10 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 
 void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &transaction,
                               const std::function<void(CatalogEntry &)> &callback) {
-	if (!LoadsLazily()) {
+	if (LoadsLazily()) {
+		// a listing loads all the entries, the ones that an error removes meanwhile are loaded again below
+		TryLoadEntries(context, transaction);
+	} else {
 		// remove the entries that were changed in Postgres from the cache, and load them again
 		VerifyEntries(context, transaction);
 	}
