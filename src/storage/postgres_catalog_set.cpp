@@ -182,13 +182,12 @@ PostgresStalenessCheck PostgresCatalogSet::RunStalenessCheck(ClientContext &cont
 }
 
 void PostgresCatalogSet::LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction) {
-	bool lazy = LoadsLazily();
+	if (LoadsLazily()) {
+		// all the entries replace the ones that were looked up one by one
+		ClearEntriesLocked();
+	}
 	loading_thread = ThreadUtil::GetThreadId();
 	try {
-		if (lazy) {
-			// all the entries replace the ones that were looked up one by one
-			ClearEntriesLocked();
-		}
 		auto mode = StalenessMode(context);
 		PostgresStalenessCheck check;
 		if (mode != PostgresStalenessMode::NONE) {
