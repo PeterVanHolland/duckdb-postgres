@@ -71,10 +71,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	{
 		lock_guard<mutex> lock(load_lock);
 		// try loading the entry again - maybe there has been a change remotely
-		auto entry = GetOrReloadEntry(context, transaction, entry_name);
-		if (!entry && LoadsLazily()) {
-			entry = LookupEntry(context, transaction, name, entry_name);
-		}
+		auto entry = LookupEntry(context, transaction, name, entry_name);
 		{
 			lock_guard<mutex> l(entry_lock);
 			invalidated_entries.erase(entry_name);
@@ -265,8 +262,7 @@ unique_lock<mutex> PostgresCatalogSet::LoadEntriesForLookup(ClientContext &conte
 
 optional_ptr<CatalogEntry> PostgresCatalogSet::GetOrReloadEntry(ClientContext &context,
                                                                 PostgresTransaction &transaction, const string &name) {
-	if (catalog.Cast<PostgresCatalog>().lazy_load) {
-		// another lookup or a listing can have loaded the entry while this lookup has waited for the lock
+	{
 		auto mode = StalenessMode(context);
 		lock_guard<mutex> l(entry_lock);
 		auto entry = entries.find(name);
@@ -282,7 +278,18 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetOrReloadEntry(ClientContext &c
 
 optional_ptr<CatalogEntry> PostgresCatalogSet::LookupEntry(ClientContext &context, PostgresTransaction &transaction,
                                                            const string &name, string &entry_name) {
-	optional_ptr<CatalogEntry> entry;
+	if (!LazyLoad()) {
+		return ReloadEntry(transaction, entry_name);
+	}
+	{
+		// a listing or another lookup can have loaded entries while this lookup has waited for the lock
+		lock_guard<mutex> l(entry_lock);
+		FindEntryLocked(name, entry_name);
+	}
+	auto entry = GetOrReloadEntry(context, transaction, entry_name);
+	if (entry || !LoadsLazily()) {
+		return entry;
+	}
 	if (entry_name != name) {
 		// the entry that has served the name is gone
 		entry_name = name;
