@@ -368,11 +368,15 @@ string PostgresTableSet::GetExistsQuery(ClientContext &context, const string &ta
 	// when the snapshot of the transaction is older, and with the changes of the transaction itself
 	auto qualified_name = PostgresUtils::WriteIdentifier(schema.name.GetIdentifierName()) + "." +
 	                      PostgresUtils::WriteIdentifier(table_name);
+	// to_regclass answers from the catalog cache of the session, which can still say that a name has no table after
+	// another session has created one. pg_relation_size is called first: it locks a relation, also one that does
+	// not exist (0), and a session reads what the others have changed when it gets such a lock.
 	// 1259 is pg_class: its name is not resolved, a temporary table can have that name. The functions and the
 	// operator are named with their schema, those of a user with the same name are not called
-	return "SELECT 1 WHERE (pg_catalog.pg_identify_object(1259, pg_catalog.to_regclass(" +
+	return "SELECT 1 WHERE CASE WHEN pg_catalog.pg_relation_size(0, 'main') IS NULL THEN "
+	       "(pg_catalog.pg_identify_object(1259, pg_catalog.to_regclass(" +
 	       WriteNameLiteral(qualified_name) +
-	       "), 0)).type OPERATOR(pg_catalog.=) ANY (ARRAY['table', 'view', 'materialized view', 'foreign table'])";
+	       "), 0)).type END OPERATOR(pg_catalog.=) ANY (ARRAY['table', 'view', 'materialized view', 'foreign table'])";
 }
 
 string PostgresTableSet::GetNameCheckQuery(ClientContext &context, const string &table_name) const {

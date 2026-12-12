@@ -10,7 +10,7 @@ require-env POSTGRES_TEST_DATABASE_AVAILABLE
 statement ok
 ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
 
-foreach table_name "EXACT_NAME_TW" "Exact_Name_Tw" "EXACT_NAME_TE" "EXACT_NAME_TR" "Exact_Name_Tr" "EXACT_NAME_TF" "Exact_Name_Tf" "EXACT_NAME_TG" "Exact_Name_Tg" "EXACT_NAME_TH" "Exact_Name_Th" "EXACT_NAME_TZ" "Exact_Name_Tz" "EXACT_NAME_TS" "Exact_Name_Ts" "EXACT_NAME_TO" "Exact_Name_To" "EXACT_NAME_TY" "Exact_Name_Ty" "Exact_Name_Tb" "EXACT_NAME_TB" "EXACT_NAME_TC" "Exact_Name_Tc" "EXACT_NAME_TD" "Exact_Name_Td" "EXACT_NAME_TK" "Exact_Name_Tk" "EXACT_NAME_TN" "EXACT_NAME_TU" "Exact_Name_Tu" "EXACT_NAME_TI" "Exact_Name_Ti" exact_name_tg_away exact_name_tr_away exact_name_ta_away "EXACT_NAME_T2" "Exact_Name_T2" "EXACT_NAME_TA" "Exact_Name_Ta" "EXACT_NAME_TJ" "EXACT_NAME_TV" "Exact_Name_Tv" "EXACT_NAME_TX" "EXACT_NAME\TQ" "Exact_Name\Tq" "EXACT_NAME\''TP"
+foreach table_name "EXACT_NAME_TW" "Exact_Name_Tw" "EXACT_NAME_TE" "EXACT_NAME_TR" "Exact_Name_Tr" "EXACT_NAME_TF" "Exact_Name_Tf" "EXACT_NAME_TG" "Exact_Name_Tg" "EXACT_NAME_TH" "Exact_Name_Th" "EXACT_NAME_TZ" "Exact_Name_Tz" "EXACT_NAME_TS" "Exact_Name_Ts" "EXACT_NAME_TM" exact_name_tm "EXACT_NAME_TO" "Exact_Name_To" "EXACT_NAME_TY" "Exact_Name_Ty" "Exact_Name_Tb" "EXACT_NAME_TB" "EXACT_NAME_TC" "Exact_Name_Tc" "EXACT_NAME_TD" "Exact_Name_Td" "EXACT_NAME_TK" "Exact_Name_Tk" "EXACT_NAME_TN" "EXACT_NAME_TU" "Exact_Name_Tu" "EXACT_NAME_TI" "Exact_Name_Ti" exact_name_tg_away exact_name_tr_away exact_name_ta_away "EXACT_NAME_T2" "Exact_Name_T2" "EXACT_NAME_TA" "Exact_Name_Ta" "EXACT_NAME_TJ" "EXACT_NAME_TV" "Exact_Name_Tv" "EXACT_NAME_TX" "EXACT_NAME\TQ" "Exact_Name\Tq" "EXACT_NAME\''TP"
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS {table_name}')
@@ -46,6 +46,9 @@ CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TZ" AS SELECT 2 AS x')
 
 statement ok
 CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TS" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TM" AS SELECT 2 AS x')
 
 statement ok
 CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TO" AS SELECT 2 AS x')
@@ -186,6 +189,41 @@ COMMIT
 
 query I con1
 SELECT x FROM s.public."Exact_Name_Ts"
+----
+1
+
+# The session of a transaction has answered that Postgres has no table with a name. Another client creates one:
+# the next statement of the transaction is not answered from what the session remembers
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.public."EXACT_NAME_TM" VALUES (3)
+
+# the transaction has a lock on the catalog table itself
+query I con1
+SELECT * FROM postgres_query('s', 'SELECT count(*) > 0 FROM pg_catalog.pg_class')
+----
+true
+
+query I con1
+SELECT min(x) FROM s.public.exact_name_tm
+----
+2
+
+statement ok con2
+CALL postgres_execute('ext', 'CREATE TABLE exact_name_tm AS SELECT 1 AS x')
+
+statement error con1
+SELECT min(x) FROM s.public.exact_name_tm
+----
+does not exist
+
+statement ok con1
+ROLLBACK
+
+query I con1
+SELECT min(x) FROM s.public.exact_name_tm
 ----
 1
 
@@ -841,7 +879,7 @@ SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%p
 statement ok
 RESET pg_use_information_schema_introspection
 
-foreach table_name "EXACT_NAME_TW" "Exact_Name_Tw" "EXACT_NAME_TE" "EXACT_NAME_TR" "Exact_Name_Tr" "EXACT_NAME_TF" "Exact_Name_Tf" "EXACT_NAME_TG" "Exact_Name_Tg" "EXACT_NAME_TH" "Exact_Name_Th" "EXACT_NAME_TZ" "Exact_Name_Tz" "EXACT_NAME_TS" "Exact_Name_Ts" "EXACT_NAME_TO" "Exact_Name_To" "EXACT_NAME_TY" "Exact_Name_Ty" "Exact_Name_Tb" "EXACT_NAME_TB" "EXACT_NAME_TC" "Exact_Name_Tc" "EXACT_NAME_TD" "EXACT_NAME_TK" "Exact_Name_Tk" "EXACT_NAME_TN" "EXACT_NAME_TU" "Exact_Name_Tu" "EXACT_NAME_TI" "EXACT_NAME\TQ" "Exact_Name\Tq" "EXACT_NAME\''TP" "EXACT_NAME_TJ" "EXACT_NAME_TV" "Exact_Name_Tv" "EXACT_NAME_TX" "EXACT_NAME_TA" "Exact_Name_Ta" "EXACT_NAME_T2" "Exact_Name_T2"
+foreach table_name "EXACT_NAME_TW" "Exact_Name_Tw" "EXACT_NAME_TE" "EXACT_NAME_TR" "Exact_Name_Tr" "EXACT_NAME_TF" "Exact_Name_Tf" "EXACT_NAME_TG" "Exact_Name_Tg" "EXACT_NAME_TH" "Exact_Name_Th" "EXACT_NAME_TZ" "Exact_Name_Tz" "EXACT_NAME_TS" "Exact_Name_Ts" "EXACT_NAME_TM" exact_name_tm "EXACT_NAME_TO" "Exact_Name_To" "EXACT_NAME_TY" "Exact_Name_Ty" "Exact_Name_Tb" "EXACT_NAME_TB" "EXACT_NAME_TC" "Exact_Name_Tc" "EXACT_NAME_TD" "EXACT_NAME_TK" "Exact_Name_Tk" "EXACT_NAME_TN" "EXACT_NAME_TU" "Exact_Name_Tu" "EXACT_NAME_TI" "EXACT_NAME\TQ" "Exact_Name\Tq" "EXACT_NAME\''TP" "EXACT_NAME_TJ" "EXACT_NAME_TV" "Exact_Name_Tv" "EXACT_NAME_TX" "EXACT_NAME_TA" "Exact_Name_Ta" "EXACT_NAME_T2" "Exact_Name_T2"
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE {table_name}')
