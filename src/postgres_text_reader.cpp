@@ -12,16 +12,13 @@ namespace duckdb {
 PostgresTextReader::PostgresTextReader(ClientContext &context, PostgresConnection &con_p,
                                        const vector<column_t> &column_ids, const PostgresBindData &bind_data,
                                        optional_ptr<PostgresPreparedStatement> prepared_statement)
-    : PostgresResultReader(con_p, column_ids, bind_data, prepared_statement), context(context) {
+    : PostgresResultReader(context, con_p, column_ids, bind_data, prepared_statement) {
 }
 
-PostgresTextReader::~PostgresTextReader() {
-	Reset();
-}
+PostgresTextReader::~PostgresTextReader() = default;
 
 void PostgresTextReader::BeginCopy(ClientContext &context, const string &sql) {
-	result = Query(context, sql, 0);
-	row_offset = 0;
+	BeginStream(context, sql, 0);
 }
 
 struct PostgresListParser {
@@ -277,13 +274,13 @@ void PostgresTextReader::ConvertCTID(Vector &source, Vector &target, idx_t count
 	}
 }
 
-void PostgresTextReader::ConvertBlob(Vector &source, Vector &target, idx_t count) {
-	// ctids have the format (page_index, row_in_page)
+static void ConvertHexBlob(Vector &source, Vector &target, idx_t count, bool has_hex_prefix) {
 	UnifiedVectorFormat vdata;
 	source.ToUnifiedFormat(vdata);
 	auto strings = UnifiedVectorFormat::GetData<string_t>(vdata);
 	auto result = FlatVector::GetDataMutable<string_t>(target);
 
+	idx_t prefix_size = has_hex_prefix ? 2 : 0;
 	for (idx_t i = 0; i < count; i++) {
 		if (!vdata.validity.RowIsValid(i)) {
 			// NULL value - skip
@@ -293,20 +290,25 @@ void PostgresTextReader::ConvertBlob(Vector &source, Vector &target, idx_t count
 		auto blob_str = strings[i];
 		auto str = blob_str.GetData();
 		auto size = blob_str.GetSize();
-		if (size < 2 || str[0] != '\\' || str[1] != 'x') {
+		if (has_hex_prefix && (size < 2 || str[0] != '\\' || str[1] != 'x')) {
 			throw InvalidInputException("Incorrect blob format - expected \\x... for blob");
 		}
 		if (size % 2 != 0) {
 			throw InvalidInputException("Blob size must be modulo 2 (\\xAA)");
 		}
 		string result_blob;
-		for (idx_t i = 2; i < size; i += 2) {
+		for (idx_t i = prefix_size; i < size; i += 2) {
 			int byte_a = Blob::HEX_MAP[static_cast<uint8_t>(str[i])];
 			int byte_b = Blob::HEX_MAP[static_cast<uint8_t>(str[i + 1])];
 			result_blob += UnsafeNumericCast<data_t>((byte_a << 4) + byte_b);
 		}
 		result[i] = StringVector::AddStringOrBlob(target, result_blob);
 	}
+}
+
+void PostgresTextReader::ConvertBlob(Vector &source, Vector &target, idx_t count) {
+	// bytea in the hex format: \x0123...
+	ConvertHexBlob(source, target, count, true);
 }
 
 static void ConvertGeometry(Vector &source, Vector &target, idx_t count) {
@@ -363,6 +365,10 @@ void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const Pos
 		ConvertCTID(source, target, count);
 		return;
 	}
+	if (postgres_type.info == PostgresTypeAnnotation::HEX_BLOB) {
+		ConvertHexBlob(source, target, count, false);
+		return;
+	}
 	switch (target.GetType().id()) {
 	case LogicalTypeId::LIST:
 		ConvertList(source, target, postgres_type, count);
@@ -382,9 +388,6 @@ void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const Pos
 }
 
 PostgresReadResult PostgresTextReader::Read(DataChunk &output) {
-	if (!result) {
-		return PostgresReadResult::FINISHED;
-	}
 	if (scan_chunk.data.empty()) {
 		// initialize the scan chunk
 		vector<LogicalType> types;
@@ -394,18 +397,28 @@ PostgresReadResult PostgresTextReader::Read(DataChunk &output) {
 		scan_chunk.Initialize(context, types);
 	}
 	scan_chunk.Reset();
+	// the values are copied from the result, so the chunk can be filled with the rows of several result chunks
 	idx_t output_offset = 0;
-	for (; output_offset < STANDARD_VECTOR_SIZE && row_offset < result->Count(); row_offset++, output_offset++) {
-		for (idx_t output_idx = 0; output_idx < output.ColumnCount(); output_idx++) {
-			auto col_idx = column_ids[output_idx];
-			auto &out_vec = scan_chunk.data[output_idx];
-			if (result->IsNull(row_offset, output_idx)) {
-				FlatVector::SetNull(out_vec, output_offset, true);
-				continue;
+	bool finished = false;
+	while (output_offset < STANDARD_VECTOR_SIZE) {
+		if (!result || row_offset >= result->Count()) {
+			if (!NextResultChunk()) {
+				finished = true;
+				break;
 			}
-			auto col_data = FlatVector::GetDataMutable<string_t>(out_vec);
-			col_data[output_offset] =
-			    StringVector::AddStringOrBlob(out_vec, result->GetStringRef(row_offset, output_idx));
+			continue;
+		}
+		for (; output_offset < STANDARD_VECTOR_SIZE && row_offset < result->Count(); row_offset++, output_offset++) {
+			for (idx_t output_idx = 0; output_idx < output.ColumnCount(); output_idx++) {
+				auto &out_vec = scan_chunk.data[output_idx];
+				if (result->IsNull(row_offset, output_idx)) {
+					FlatVector::SetNull(out_vec, output_offset, true);
+					continue;
+				}
+				auto col_data = FlatVector::GetDataMutable<string_t>(out_vec);
+				col_data[output_offset] =
+				    StringVector::AddStringOrBlob(out_vec, result->GetStringRef(row_offset, output_idx));
+			}
 		}
 	}
 	scan_chunk.SetChildCardinality(output_offset);
@@ -421,18 +434,8 @@ PostgresReadResult PostgresTextReader::Read(DataChunk &output) {
 	}
 	output.SetChildCardinality(scan_chunk.size());
 
-	bool finished = row_offset >= result->Count();
-	if (finished) {
-		// The result set is fully consumed. Reset immediately to free the PGresult.
-		Reset();
-		return PostgresReadResult::FINISHED;
-	}
-	return PostgresReadResult::HAVE_MORE_TUPLES;
-}
-
-void PostgresTextReader::Reset() {
-	result.reset();
-	row_offset = 0;
+	// the chunk is full unless the result is fully consumed
+	return finished ? PostgresReadResult::FINISHED : PostgresReadResult::HAVE_MORE_TUPLES;
 }
 
 } // namespace duckdb

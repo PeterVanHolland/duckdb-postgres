@@ -23,17 +23,34 @@ class PostgresTransaction;
 
 enum class PostgresQueryMode { AUTO, COPY_BINARY, PLAIN_QUERY_BINARY, PLAIN_QUERY_TEXT };
 
+//! How a scan of an attached database reads its result, resolved by PostgresCatalog::GetReadProtocol
+enum class PostgresReadProtocol {
+	//! COPY (...) TO STDOUT (FORMAT "binary")
+	COPY_BINARY,
+	//! a plain query with results in the binary format
+	PLAIN_QUERY_BINARY,
+	//! a plain query with results in the binary format, scans that read a column that can only be read with the
+	//! text protocol use the text format (Redshift, which does not support the binary COPY protocol)
+	PLAIN_QUERY_BINARY_WITH_TEXT_FALLBACK,
+	//! a plain query with results in the text format
+	PLAIN_QUERY_TEXT,
+	//! the binary COPY protocol was requested, but the server does not support it (Redshift)
+	COPY_BINARY_UNSUPPORTED
+};
+
 struct PostgresTypeData {
 	int64_t type_modifier = 0;
 	string type_name;
 	string type_schema;
 	idx_t array_dimensions = 0;
+	//! The server the type comes from - some type names (e.g. "geometry") have server-specific semantics
+	PostgresInstanceType instance_type = PostgresInstanceType::POSTGRES;
 };
 
 struct PostgresTypeConfig {
 	bool array_as_varchar = false;
 	bool numeric_as_varchar = false;
-	bool numeric_nan_as_null = true;
+	bool numeric_nan_as_null = false;
 
 	static PostgresTypeConfig FromContext(optional_ptr<ClientContext> context);
 };
@@ -51,7 +68,15 @@ enum class PostgresTypeAnnotation {
 	GEOM_BOX,
 	GEOM_PATH,
 	GEOM_POLYGON,
-	GEOM_CIRCLE
+	GEOM_CIRCLE,
+	//! hex encoded binary data without the "\\x" prefix (Redshift VARBYTE)
+	HEX_BLOB,
+	//! Redshift INTERVAL YEAR TO MONTH - the binary format is the number of months (int32)
+	INTERVAL_YEAR_TO_MONTH,
+	//! Redshift INTERVAL DAY TO SECOND - the binary format is the number of microseconds (int64)
+	INTERVAL_DAY_TO_SECOND,
+	//! Redshift HLLSKETCH - can only be read using the text protocol
+	TEXT_PROTOCOL_ONLY
 };
 
 struct PostgresType {
@@ -77,6 +102,11 @@ enum class PostgresConnectCheck { THROW_ON_CONNECTION_BAD, RETURN_ON_CONNECTION_
 class PostgresUtils {
 public:
 	static PGconn *PGConnect(const string &dsn, const string &attach_path);
+	//! The error message of a failed result (or of the connection if there is no result) - without the excerpt
+	//! of the query that libpq adds for errors with a position, as the query can contain the values of filters
+	static string GetErrorMessage(PGresult *result, PGconn *conn);
+	//! The extra_info of the exception for a failed result - its SQLSTATE, if the server sent one
+	static unordered_map<string, string> GetErrorInfo(PGresult *result);
 
 	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
 	static bool StalenessQueryEnabled(ClientContext &context);
@@ -89,6 +119,8 @@ public:
 	                                     PostgresType &postgres_type);
 	static string TypeToString(const LogicalType &input);
 	static string PostgresOidToName(uint32_t oid);
+	//! Maps the OIDs of the Redshift-specific types to the type names, returns an empty string for other OIDs
+	static string RedshiftOidToName(uint32_t oid);
 	static uint32_t ToPostgresOid(const LogicalType &input);
 	static uint32_t TypeNameToPostgresOid(const string &type_name);
 	static bool SupportedPostgresOid(const LogicalType &input);
@@ -104,6 +136,8 @@ public:
 
 	static PostgresQueryMode ExtractQueryMode(ClientContext &ctx);
 	static PostgresQueryMode ExtractQueryMode(Value &value);
+	//! The value of the pg_use_text_protocol setting
+	static bool ExtractUseTextProtocol(ClientContext &ctx);
 	static PostgresCatalog &GetCatalogByName(ClientContext &context, const std::string &name);
 
 	static void DeduplicateColumns(vector<Identifier> &names);

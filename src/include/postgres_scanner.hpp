@@ -60,6 +60,9 @@ public:
 	bool emit_ctid = false;
 	bool use_transaction = true;
 	bool use_text_protocol = false;
+	//! Plain queries with binary results are used, but a scan falls back to the text protocol when it reads a column
+	//! that can only be read using the text protocol
+	bool text_protocol_fallback = false;
 	//! Set by postgres_query's bind when the statement returns no columns (a command like DDL, or
 	//! DML without RETURNING). InitGlobalState executes it and returns a single-row Success result.
 	bool command_only = false;
@@ -67,6 +70,8 @@ public:
 	bool clear_catalog_cache = false;
 	idx_t max_threads = 1;
 	PostgresTypeConfig type_config;
+	//! The server the scan reads from - set in PrepareBind
+	PostgresInstanceType instance_type = PostgresInstanceType::POSTGRES;
 
 	string limit_clause;
 

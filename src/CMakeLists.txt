@@ -14,6 +14,7 @@ add_library(
   postgres_connection.cpp
   postgres_copy_from.cpp
   postgres_copy_to.cpp
+  postgres_ducklake_stats.cpp
   postgres_extension.cpp
   postgres_filter_pushdown.cpp
   postgres_hstore.cpp
@@ -21,6 +22,7 @@ add_library(
   postgres_pin_connection.cpp
   postgres_prepared_statement.cpp
   postgres_query.cpp
+  postgres_sql_writer.cpp
   postgres_result_reader.cpp
   postgres_scanner.cpp
   postgres_secrets.cpp

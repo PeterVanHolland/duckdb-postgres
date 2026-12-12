@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include "postgres_oauth.hpp"
 #include "postgres_filter_pushdown.hpp"
@@ -34,6 +35,8 @@ struct PostgresLocalState : public LocalTableFunctionState {
 	vector<column_t> column_ids;
 	TableFilterSet *filters;
 	string col_names;
+	//! Whether this scan reads using the text protocol (see PostgresBindData::text_protocol_fallback)
+	bool use_text_protocol = false;
 	//! Connection owned by the global state (pinned or transaction connection), if this thread uses it
 	optional_ptr<PostgresConnection> global_connection;
 	//! Pool connection ID of global_connection
@@ -108,9 +111,33 @@ void PostgresScanFunction::PrepareBind(PostgresVersion version, ClientContext &c
                                        int64_t approx_num_pages, optional_ptr<PostgresCatalog> pg_catalog) {
 	// resolve the protocol before any decision that depends on it (ctid scan, max threads)
 	// note that bind_data.use_text_protocol holds the value of the pg_use_text_protocol setting here
+	bind_data.instance_type = version.type_v;
 	if (pg_catalog) {
-		// for an attached database the mode set at ATTACH time decides
-		bind_data.use_text_protocol = pg_catalog->UseTextProtocol(bind_data.query_mode, bind_data.use_text_protocol);
+		// for an attached database the catalog decides. A COPY is used when the reader is neither in the text
+		// protocol nor in the PLAIN_QUERY_BINARY query mode (see PostgresInitInternal and PostgresBinaryReader)
+		switch (pg_catalog->GetReadProtocol(bind_data.query_mode, bind_data.use_text_protocol)) {
+		case PostgresReadProtocol::COPY_BINARY:
+		case PostgresReadProtocol::PLAIN_QUERY_BINARY:
+			bind_data.use_text_protocol = false;
+			break;
+		case PostgresReadProtocol::PLAIN_QUERY_BINARY_WITH_TEXT_FALLBACK:
+			bind_data.query_mode = PostgresQueryMode::PLAIN_QUERY_BINARY;
+			bind_data.use_text_protocol = false;
+			bind_data.text_protocol_fallback = true;
+			break;
+		case PostgresReadProtocol::PLAIN_QUERY_TEXT:
+			bind_data.use_text_protocol = true;
+			break;
+		case PostgresReadProtocol::COPY_BINARY_UNSUPPORTED:
+			if (!bind_data.command_only) {
+				throw BinderException("Redshift does not support the binary COPY protocol (requested with the "
+				                      "'COPY_BINARY' query mode or the USE_TEXT_PROTOCOL FALSE attach option), use "
+				                      "query mode 'PLAIN_QUERY_BINARY' or 'PLAIN_QUERY_TEXT'");
+			}
+			// a command is executed as a plain query and reads no result
+			bind_data.use_text_protocol = false;
+			break;
+		}
 	} else if (version.type_v == PostgresInstanceType::REDSHIFT) {
 		// no attached database (postgres_scan over a dsn) - Redshift does not support the binary COPY protocol
 		bind_data.use_text_protocol = true;
@@ -148,13 +175,8 @@ void PostgresScanFunction::PrepareBind(PostgresVersion version, ClientContext &c
 }
 
 PostgresBindData::PostgresBindData(ClientContext &context, const Identifier &catalog_name_p)
-    : catalog_name(catalog_name_p), query_mode(PostgresUtils::ExtractQueryMode(context)) {
-	Value text_protocol;
-	if (context.TryGetCurrentSetting("pg_use_text_protocol", text_protocol)) {
-		if (BooleanValue::Get(text_protocol)) {
-			use_text_protocol = true;
-		}
-	}
+    : catalog_name(catalog_name_p), query_mode(PostgresUtils::ExtractQueryMode(context)),
+      use_text_protocol(PostgresUtils::ExtractUseTextProtocol(context)) {
 }
 
 void PostgresBindData::SetTablePages(idx_t approx_num_pages) {
@@ -210,6 +232,16 @@ static bool ContainsCastToVarchar(const PostgresType &type) {
 	return false;
 }
 
+static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector<column_t> &column_ids) {
+	for (auto column_id : column_ids) {
+		if (column_id < bind_data.postgres_types.size() &&
+		    bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static string WriteColumnNames(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
                                bool &col_names_required) {
 	string col_names;
@@ -233,6 +265,12 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 			col_names_required = true;
 		} else {
 			col_names += PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
+			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY &&
+			    !lstate.use_text_protocol) {
+				throw NotImplementedException("Error reading table \"%s\" - column \"%s\" can only be read using the "
+				                              "text protocol, use pg_query_mode = 'PLAIN_QUERY_TEXT'",
+				                              bind_data.table_name, bind_data.names[column_id]);
+			}
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
 				col_names += "::VARCHAR";
 				col_names_required = true;
@@ -264,9 +302,12 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 
 	auto &bind_data = bind_data_p->Cast<PostgresBindData>();
 
+	lstate.use_text_protocol = bind_data.use_text_protocol ||
+	                           (bind_data.text_protocol_fallback && RequiresTextProtocol(bind_data, lstate.column_ids));
 	bool col_names_required = false;
 	string col_names = WriteColumnNames(bind_data, lstate, col_names_required);
-	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data.names);
+	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data.names,
+	                                                                bind_data.instance_type);
 
 	string filter;
 
@@ -303,7 +344,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	if (!bind_data.limit_clause.empty()) {
 		query += bind_data.limit_clause;
 	}
-	if (!(bind_data.use_text_protocol || bind_data.query_mode == PostgresQueryMode::PLAIN_QUERY_BINARY)) {
+	if (!(lstate.use_text_protocol || bind_data.query_mode == PostgresQueryMode::PLAIN_QUERY_BINARY)) {
 		query = StringUtil::Format("COPY (%s) TO STDOUT (FORMAT \"binary\");", query);
 	}
 	lstate.sql = std::move(query);
@@ -359,8 +400,13 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	pg_catalog = &attached_catalog.Get<PostgresCatalog>();
 
 	PostgresPoolConnection pinned_connection;
+	unique_lock<mutex> transaction_connection_lock;
 	if (bind_data.pinned_connection_id > 0) {
 		pinned_connection = pg_catalog->GetConnectionPool().UnpinConnection(bind_data.pinned_connection_id);
+	} else {
+		// the scans of a statement share the connection of the transaction, and DuckDB can initialize them in
+		// parallel (e.g. the scans in different recursive CTEs) - a materializing scan reads its whole COPY here
+		transaction_connection_lock = PostgresTransaction::Get(context, *pg_catalog).LockConnection();
 	}
 	result->SetConnectionSource(std::move(attached_catalog), bind_data.use_transaction, std::move(pinned_connection));
 	PostgresConnection &con = result->GetConnection(context);
@@ -383,7 +429,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// fire it — and hand back a rowcount result through the materialized-collection
 		// fast path (PostgresScan returns gstate.collection directly, and GetLocalState short-circuits
 		// when a collection is present, so no postgres scan connection is opened).
-		unique_ptr<PostgresResult> pg_res = con.Query(context, bind_data.sql);
+		unique_ptr<PostgresResult> pg_res = con.Query(context, bind_data.sql, bind_data.params);
 		HandleCatalogCache(context, bind_data);
 		vector<LogicalType> rowcount_types {LogicalType::BIGINT};
 		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), rowcount_types);
@@ -406,7 +452,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		for (auto column_id : input.column_ids) {
 			types.push_back(column_id == COLUMN_IDENTIFIER_ROW_ID ? LogicalType::BIGINT : bind_data.types[column_id]);
 		}
-		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+		// the collection is allocated by the buffer manager: it is subject to the memory limit and can be spilled
+		// to disk
+		auto materialized = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), types);
 		DataChunk scan_chunk;
 		scan_chunk.Initialize(Allocator::Get(context), types);
 
@@ -415,6 +463,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		ColumnDataAppendState append_state;
 		materialized->InitializeAppend(append_state);
 		while (true) {
+			// the result is read in the initialization of the scan, the executor does not check for interrupts here
+			context.InterruptCheck();
 			scan_chunk.Reset();
 			lstate.ScanChunk(context, bind_data, *result, scan_chunk);
 			if (scan_chunk.size() == 0) {
@@ -523,8 +573,8 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
 PostgresGlobalState::~PostgresGlobalState() {
 	if (pinned_connection) {
 		try {
-			PostgresCatalog &catalog = attached_catalog.Get<PostgresCatalog>();
-			catalog.GetConnectionPool().PinConnection(std::move(pinned_connection));
+			// attached_catalog keeps the pool of the connection alive
+			pinned_connection.PinBack();
 		} catch (...) {
 			// suppress
 		}
@@ -558,10 +608,11 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		    bind_data.prepared_statement->GetPoolConnectionId() == global_connection_id) {
 			prepared_statement = bind_data.prepared_statement.get();
 		}
-		if (bind_data.use_text_protocol) {
+		if (use_text_protocol) {
 			reader = make_uniq<PostgresTextReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		} else {
-			reader = make_uniq<PostgresBinaryReader>(GetConnection(), column_ids, bind_data, prepared_statement);
+			reader =
+			    make_uniq<PostgresBinaryReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		}
 	}
 	while (true) {

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "dbconnector/attached.hpp"
+#include "dbconnector/connect.hpp"
 
 #include <memory>
 #include "duckdb/main/attached_database.hpp"
@@ -23,6 +24,7 @@
 #include "duckdb/common/enums/access_mode.hpp"
 #include "postgres_aws.hpp"
 #include "postgres_connection.hpp"
+#include "storage/postgres_capabilities.hpp"
 #include "storage/postgres_schema_set.hpp"
 #include "storage/postgres_connection_pool.hpp"
 #include "storage/postgres_secret_storage.hpp"
@@ -30,6 +32,7 @@
 namespace duckdb {
 class PostgresCatalog;
 class PostgresSchemaEntry;
+struct PostgresCacheInvalidation;
 
 class PostgresCatalog : public Catalog {
 public:
@@ -78,26 +81,54 @@ public:
 
 	DatabaseSize GetDatabaseSize(ClientContext &context) override;
 
+	//! Whether the database default collation orders strings byte-wise, like DuckDB
+	bool HasBinaryCollation() const {
+		return capabilities.GetInfo().binary_collation;
+	}
 	PostgresVersion GetPostgresVersion() const {
 		return version;
 	}
 
+	//! How scans of this database read their results, given the query mode of the scan and the value of the
+	//! pg_use_text_protocol setting. This is the single place where that decision is made for an attached
+	//! database, so every scan path (table scans, postgres_query/CONNECT, ...) agrees.
+	PostgresReadProtocol GetReadProtocol(PostgresQueryMode query_mode, bool use_text_protocol_setting) const;
+	//! Whether writes to this database use plain INSERT statements with text values instead of the binary
+	//! COPY FROM protocol
 	bool UseTextProtocol(PostgresQueryMode query_mode, bool use_text_protocol_setting) const;
 
 	//! Label all postgres scans in the sub-tree as requiring materialization
 	//! This is used for e.g. insert queries that have both (1) a scan from a postgres table, and (2) a sink into one
 	static void MaterializePostgresScans(PhysicalOperator &op);
 	static bool IsPostgresScan(const string &name);
+	//! Whether the sub-tree initializes scans of this database again while it runs - a recursive CTE initializes the
+	//! scans of every iteration, on its own thread, so they can use the connection of the transaction at any time
+	bool ReinitializesPostgresScans(const PhysicalOperator &op) const;
 
 	//! Whether or not this is an in-memory Postgres database
 	bool InMemory() override;
 	string GetDBPath() override;
 
 	bool Supports(RemoteCapability capability) const override {
-		return capability == RemoteCapability::IS_REMOTE || capability == RemoteCapability::CONNECT;
+		if (!remote_pushdown_enabled) {
+			return capability == RemoteCapability::IS_REMOTE || capability == RemoteCapability::CONNECT;
+		}
+		return capabilities.Supports(capability);
 	}
+	bool SupportsPushdown(const ParsedExpression &expression) override;
+	bool SupportsPushdown(const TableRef &ref) override;
+	bool SupportsPushdown(const QueryNode &node) override;
+	bool SupportsPushdown(const SQLStatement &statement) override;
+	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override;
+	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<SQLStatement> statement) override;
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, const string &sql) override;
 	string GetConnectDisplay() override;
+
+	//! Returns the ID of the pinned connection that runs the statements the client issues while CONNECT-ed to this
+	//! database, pinning a connection first if there is none yet. All the statements of the CONNECT session run on
+	//! this connection, so that the transactions the client issues (BEGIN / COMMIT / ROLLBACK) and the Postgres
+	//! session state span them
+	uint64_t GetConnectSessionConnection(ClientContext &context);
 
 	PostgresConnectionPool &GetConnectionPool() {
 		return *connection_pool;
@@ -110,6 +141,13 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
+
+	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
+	//! PostgresStalenessCheck::checked_at of that check. Only the latest one is kept
+	void SetStalenessSnapshot(idx_t checked_at, const string &snapshot);
+	//! The snapshot that was read after the statement with this query number has started, if any
+	bool GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at);
 
 	//! Whether or not this catalog should search a specific type with the standard priority
 	CatalogLookupBehavior CatalogTypeLookupRule(CatalogType type) const override {
@@ -129,18 +167,35 @@ private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
 
 	void RegisterSecretStorage();
+	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
+	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
+	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
 
 	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
 	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);
 
 private:
 	PostgresVersion version;
+	PostgresCapabilities capabilities;
+	bool remote_pushdown_enabled = false;
+	//! Whether table scans can be parallelized with ctid ranges (pg_use_ctid_scan, the protocol and the version at
+	//! attach time) - otherwise plain table scans are pushed down as well
+	bool parallel_scans_supported = false;
+	//! The Postgres session time zone at attach time
+	string remote_time_zone;
 	PostgresSchemaSet schemas;
 	shared_ptr<PostgresConnectionPool> connection_pool;
 	Identifier default_schema;
 	SecretStorageTable secret_storage_table;
 	//! Overrides what the shell prompt displays for this catalog - see GetConnectDisplay
 	string connect_display;
+	//! The CONNECT sessions of the clients
+	std::shared_ptr<dbconnector::connect::ConnectSessions<PostgresConnection>> connect_sessions;
+
+	//! See SetStalenessSnapshot
+	mutex staleness_snapshot_lock;
+	string staleness_snapshot;
+	idx_t staleness_snapshot_checked_at = 0;
 
 	PostgresAwsRdsTokenConfig rds_token_config;
 	std::mutex rds_token_mutex;
