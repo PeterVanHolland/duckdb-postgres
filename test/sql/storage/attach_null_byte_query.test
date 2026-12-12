@@ -38,6 +38,26 @@ FROM postgres_query('s', 'SELECT 1', preliminary_queries=['DELETE FROM null_byte
 ----
 Failed to execute query: Postgres does not support NULL-bytes in queries
 
+# the message does not hold the query text
+statement error
+CALL postgres_execute('s', 'DELETE FROM null_byte_query WHERE v <> ''secret_value''' || chr(0), prepare=false)
+----
+<!REGEX>:(?s).*secret_value.*
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO null_byte_query VALUES (3, ''c'')')
+
+statement error
+CALL postgres_execute('s', 'DELETE FROM null_byte_query WHERE i > 0' || chr(0) || ' AND i = 2')
+----
+Failed to execute query: Postgres does not support NULL-bytes in queries
+
+statement ok
+ROLLBACK
+
 query II
 SELECT * FROM s.null_byte_query ORDER BY i
 ----
@@ -80,6 +100,11 @@ FROM postgres_query('s', 'SELECT 1 AS x' || chr(0) || ', 2 AS y', query_mode='PL
 ----
 Failed to execute query: Postgres does not support NULL-bytes in queries
 
+statement error
+FROM postgres_query('s', 'SELECT 1', preliminary_queries=['SELECT 1' || chr(0) || 'x'], connection=getvariable('conn'))
+----
+Failed to execute query: Postgres does not support NULL-bytes in queries
+
 query I
 FROM postgres_query('s', 'SELECT 42', connection=getvariable('conn'))
 ----
@@ -88,11 +113,11 @@ FROM postgres_query('s', 'SELECT 42', connection=getvariable('conn'))
 statement ok
 SELECT postgres_close_pinned_connection('s', getvariable('conn'))
 
-# a table scan reads with COPY, or with a plain query when the text protocol is used
-foreach text_protocol false true
+# a table scan reads with COPY or with a plain query
+foreach query_mode COPY_BINARY PLAIN_QUERY_TEXT PLAIN_QUERY_BINARY
 
 statement ok
-SET pg_use_text_protocol = {text_protocol}
+SET pg_query_mode = '{query_mode}'
 
 statement error
 SELECT count(*) FROM s.null_byte_query WHERE v = 'a' || chr(0)
@@ -102,7 +127,7 @@ Failed to execute query: Postgres does not support NULL-bytes in queries
 endloop
 
 statement ok
-RESET pg_use_text_protocol
+RESET pg_query_mode
 
 statement ok
 ATTACH 'dbname=postgresscanner' AS s_schema (TYPE POSTGRES, SCHEMA 'public' || chr(0) || 'x')
@@ -115,7 +140,7 @@ Failed to execute query: Postgres does not support NULL-bytes in queries
 statement ok
 DETACH s_schema
 
-# the name of the secret storage table is written into the statement that creates the table
+# the name of the secret storage table goes into SQL as it is
 statement error
 ATTACH 'dbname=postgresscanner' AS s_secrets (TYPE POSTGRES,
                                               SECRET_STORAGE_TABLE 'null_byte_secrets (i INTEGER)' || chr(0) || 'x')
@@ -171,7 +196,7 @@ FROM postgres_query('s_pool', 'SELECT 42')
 ----
 42
 
-# the connection failed the health check when it was taken from the pool, it was discarded and a new one was opened
+# the connection failed the health check, a new one was opened
 query III
 SELECT catalog_name, available_connections, cache_misses - getvariable('cache_misses_before') > 0
 FROM postgres_configure_pool(catalog_name='s_pool')
