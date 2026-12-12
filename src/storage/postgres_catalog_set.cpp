@@ -638,8 +638,10 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 
 void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &transaction,
                               const std::function<void(CatalogEntry &)> &callback) {
-	// remove the entries that were changed in Postgres from the cache, and load them again
-	VerifyEntries(context, transaction);
+	if (!LoadsLazily()) {
+		// remove the entries that were changed in Postgres from the cache, and load them again
+		VerifyEntries(context, transaction);
+	}
 	ReloadInvalidatedEntries(context, transaction);
 	auto l = LoadEntriesForRead(context, transaction);
 	for (auto &entry : entries) {
