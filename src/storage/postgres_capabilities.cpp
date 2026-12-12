@@ -713,6 +713,76 @@ static bool PostgresJoinTreeHasCoalescingJoin(const TableRef &ref) {
 	return PostgresJoinTreeHasCoalescingJoin(*join.left) || PostgresJoinTreeHasCoalescingJoin(*join.right);
 }
 
+Identifier PostgresCapabilities::SemiJoinName(const TableRef &left) {
+	return left.alias.empty() && left.type == TableReferenceType::BASE_TABLE ? left.Cast<BaseTableRef>().Table()
+	                                                                         : left.alias;
+}
+
+//! A name that a FROM clause binds, with the schema that a table without an alias is written with
+struct PostgresFromName {
+	Identifier name;
+	Identifier schema;
+	bool aliased = true;
+};
+
+//! Whether Postgres accepts the names that a FROM clause binds. DuckDB accepts a name twice when nothing refers to
+//! it, Postgres only for two tables without an alias that are not the same table
+static bool PostgresFromNamesAreUnique(const TableRef &ref, vector<PostgresFromName> &names) {
+	PostgresFromName from_name;
+	from_name.name = ref.alias;
+	switch (ref.type) {
+	case TableReferenceType::JOIN: {
+		auto &join = ref.Cast<JoinRef>();
+		vector<PostgresFromName> hidden_names;
+		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
+			// written as a subquery under the name of the left side, the right side is a subquery within
+			if (ref.alias.empty()) {
+				from_name.name = PostgresCapabilities::SemiJoinName(*join.left);
+			}
+			if (!PostgresFromNamesAreUnique(*join.right, hidden_names)) {
+				return false;
+			}
+			break;
+		}
+		// a join with an alias hides the names of both sides
+		auto &join_names = ref.alias.empty() ? names : hidden_names;
+		if (!PostgresFromNamesAreUnique(*join.left, join_names) ||
+		    !PostgresFromNamesAreUnique(*join.right, join_names)) {
+			return false;
+		}
+		break;
+	}
+	case TableReferenceType::BASE_TABLE:
+		if (ref.alias.empty()) {
+			auto &name = ref.Cast<BaseTableRef>().GetQualifiedName();
+			from_name.name = name.Name();
+			from_name.schema = name.Schema();
+			from_name.aliased = false;
+		}
+		break;
+	case TableReferenceType::TABLE_FUNCTION: {
+		// without an alias a table function is written under the name of the function
+		auto &function = *ref.Cast<TableFunctionRef>().function;
+		if (ref.alias.empty() && function.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			from_name.name = function.Cast<FunctionExpression>().FunctionName();
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	if (from_name.name.empty()) {
+		return true;
+	}
+	for (auto &other : names) {
+		if (other.name == from_name.name && (other.aliased || from_name.aliased || other.schema == from_name.schema)) {
+			return false;
+		}
+	}
+	names.push_back(std::move(from_name));
+	return true;
+}
+
 //===--------------------------------------------------------------------===//
 // Result modifiers
 //===--------------------------------------------------------------------===//
@@ -1418,6 +1488,10 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 				return false;
 			}
 		}
+		vector<PostgresFromName> from_names;
+		if (select.from_table && !PostgresFromNamesAreUnique(*select.from_table, from_names)) {
+			return false;
+		}
 		if (select.from_table && PostgresJoinTreeHasCoalescingJoin(*select.from_table)) {
 			for (auto &expr : select.select_list) {
 				if (expr->GetExpressionClass() == ExpressionClass::STAR &&
@@ -1472,6 +1546,11 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 		if (!update.set_info || !update.table || update.table->type != TableReferenceType::BASE_TABLE) {
 			return false;
 		}
+		vector<PostgresFromName> from_names;
+		if (!PostgresFromNamesAreUnique(*update.table, from_names) ||
+		    (update.from_table && !PostgresFromNamesAreUnique(*update.from_table, from_names))) {
+			return false;
+		}
 		// Postgres does not support ORDER BY / LIMIT in UPDATE statements
 		return node.modifiers.empty();
 	}
@@ -1482,6 +1561,15 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 		}
 		if (!del.table || del.table->type != TableReferenceType::BASE_TABLE) {
 			return false;
+		}
+		vector<PostgresFromName> from_names;
+		if (!PostgresFromNamesAreUnique(*del.table, from_names)) {
+			return false;
+		}
+		for (auto &using_clause : del.using_clauses) {
+			if (!PostgresFromNamesAreUnique(*using_clause, from_names)) {
+				return false;
+			}
 		}
 		return node.modifiers.empty();
 	}
@@ -1527,6 +1615,11 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 		}
 		if (!merge.target || merge.target->type != TableReferenceType::BASE_TABLE || !merge.source ||
 		    !node.modifiers.empty()) {
+			return false;
+		}
+		vector<PostgresFromName> from_names;
+		if (!PostgresFromNamesAreUnique(*merge.target, from_names) ||
+		    !PostgresFromNamesAreUnique(*merge.source, from_names)) {
 			return false;
 		}
 		if (!merge.returning_list.empty() && info.version < PostgresVersion(17, 0)) {
