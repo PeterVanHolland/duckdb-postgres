@@ -9,6 +9,7 @@
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "postgres_connection.hpp"
+#include "postgres_sql_writer.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
@@ -46,7 +47,8 @@ public:
 	}
 };
 
-string CreateUpdateTable(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index) {
+string CreateUpdateTable(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index,
+                         bool native_types) {
 	string result;
 	result = "CREATE LOCAL TEMPORARY TABLE " + PostgresUtils::QuotePostgresIdentifier(name);
 	result += "(";
@@ -55,7 +57,13 @@ string CreateUpdateTable(const string &name, PostgresTableEntry &table, const ve
 		auto &col = table.GetColumn(LogicalIndex(index[i].index));
 		result += PostgresUtils::WriteIdentifier(column_name);
 		result += " ";
-		result += PostgresUtils::TypeToString(col.GetType());
+		bool known;
+		auto native_type = PostgresNativeColumnType(table, col, known);
+		// a column that DuckDB reads as text or as an enum keeps its type, Postgres reads the text as for an INSERT
+		auto type_id = col.GetType().id();
+		bool keep_type = native_types && known && !native_type.empty() &&
+		                 (type_id == LogicalTypeId::VARCHAR || type_id == LogicalTypeId::ENUM);
+		result += keep_type ? native_type : PostgresUtils::TypeToString(col.GetType());
 		result += ", ";
 	}
 	result += "__page_id_string VARCHAR) ON COMMIT DROP;";
@@ -94,7 +102,9 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 	auto &connection = transaction.GetConnection();
 	// create a temporary table to stream the update data into
 	result->update_table_name = "update_data_" + UUID::ToString(UUID::GenerateRandomUUID());
-	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns));
+	// the introspection through information_schema does not give the name of every type
+	bool native_types = !PostgresUtils::UseInformationSchemaIntrospection(context);
+	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types));
 	// generate the final UPDATE sql
 	result->update_sql = GetUpdateSQL(result->update_table_name, postgres_table, columns);
 	// initialize the insertion chunk

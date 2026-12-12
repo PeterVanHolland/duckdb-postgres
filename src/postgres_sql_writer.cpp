@@ -646,8 +646,6 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 	}
 }
 
-static string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDefinition &column, bool &known);
-
 //! DuckDB reads some Postgres types as different types (e.g. JSONB or INET as VARCHAR, unconstrained NUMERIC as DOUBLE)
 //! - references to these columns are cast to the type DuckDB reads them as, so they behave the same
 static string PostgresColumnReadType(TableCatalogEntry &table, const ColumnDefinition &column) {
@@ -2950,10 +2948,7 @@ static string PostgresColumnAlias(const string &name, idx_t index) {
 	return name.substr(0, length) + suffix;
 }
 
-//! The Postgres type of a column, if DuckDB reads it with a type that does not correspond to its Postgres type
-//! (e.g. JSON columns read as VARCHAR, enums, composite types) - values assigned to these columns must be
-//! converted to the Postgres type. Returns an empty string for regular columns.
-static string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDefinition &column, bool &known) {
+string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDefinition &column, bool &known) {
 	auto &pg_table = table.Cast<PostgresTableEntry>();
 	auto index = column.Logical().index;
 	known = index < pg_table.postgres_type_names.size();

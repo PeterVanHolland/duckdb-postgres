@@ -45,6 +45,10 @@ class SubqueryExpression;
 class TableCatalogEntry;
 class WindowExpression;
 
+//! The Postgres type of a column that DuckDB reads as another type, such as JSON as VARCHAR, an enum or a composite
+//! type. Empty for other columns
+string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDefinition &column, bool &known);
+
 //! Thrown by the writer when a construct turns out not to be translatable once its types are known - the
 //! query is then executed locally instead
 class PostgresPushdownNotSupported : public std::exception {
