@@ -132,9 +132,14 @@ string PostgresTableSet::GetInitializeQueryInformationSchema(const string &schem
 }
 
 string PostgresTableSet::GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table) {
+	// a numeric column that fits a DECIMAL gets the type modifier that pg_attribute.atttypmod holds for it
 	string base_query = R"(
 SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, column_name AS attname,
-    data_type AS type_name, -1 AS type_modifier, 0 AS ndim, ordinal_position AS attnum,
+    data_type AS type_name,
+    CASE WHEN lower(data_type) = 'numeric' AND numeric_precision BETWEEN 1 AND 38
+              AND numeric_scale BETWEEN 0 AND numeric_precision
+         THEN numeric_precision * 65536 + numeric_scale + 4 ELSE -1 END AS type_modifier,
+    0 AS ndim, ordinal_position AS attnum,
     CASE WHEN is_nullable = 'NO' THEN 't' ELSE 'f' END AS notnull,
     NULL AS constraint_id, NULL AS constraint_type, NULL AS constraint_key,
     NULL AS type_schema, NULL AS column_comment, NULL AS table_comment,
