@@ -641,7 +641,9 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	}
 	sql += PostgresUtils::WriteIdentifier(info.new_column.Name().GetIdentifierName());
 	sql += " ";
-	sql += info.new_column.Type().ToString();
+	auto &type = info.new_column.Type();
+	// a type of the database is written with its schema, like a column of a CREATE TABLE
+	sql += PostgresUtils::IsUserType(type) ? PostgresUtils::TypeToString(type) : type.ToString();
 
 	if (info.new_column.HasDefaultValue()) {
 		const ParsedExpression &default_expr = info.new_column.DefaultValue();

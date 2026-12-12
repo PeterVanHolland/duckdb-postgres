@@ -1,0 +1,135 @@
+# name: test/sql/storage/attach_create_type_schema.test
+# description: CREATE TYPE in a schema that is not in the search path, and tables with columns of such a type
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS create_type_schema CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS create_type_user')
+
+foreach leftover create_type_pair create_type_mood "Create_Type_Mixed"
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS {leftover}')
+
+endloop
+
+statement ok
+CREATE SCHEMA s.create_type_schema
+
+statement ok
+CREATE TYPE s.create_type_schema.create_type_mood AS ENUM ('sad', 'happy')
+
+statement ok
+CREATE TYPE s.create_type_schema.create_type_pair AS STRUCT(a INTEGER, m s.create_type_schema.create_type_mood)
+
+statement ok
+CREATE TYPE s.create_type_schema."Create_Type_Mixed" AS ENUM ('x', 'y')
+
+# the types are in the schema of the statement
+query TT
+SELECT * FROM postgres_query('s', 'SELECT nspname, typname FROM pg_type JOIN pg_namespace n ON n.oid = typnamespace
+WHERE lower(typname) IN (''create_type_mood'', ''create_type_pair'', ''create_type_mixed'')
+ORDER BY typname COLLATE "C"')
+----
+create_type_schema	Create_Type_Mixed
+create_type_schema	create_type_mood
+create_type_schema	create_type_pair
+
+# a table with columns of these types, in the schema of the types and in another schema
+statement ok
+CREATE TABLE s.create_type_schema.inside (m s.create_type_schema.create_type_mood)
+
+statement ok
+CREATE TABLE s.public.create_type_user (id INTEGER, m s.create_type_schema.create_type_mood,
+p s.create_type_schema.create_type_pair, x s.create_type_schema."Create_Type_Mixed")
+
+statement ok
+INSERT INTO s.public.create_type_user VALUES (1, 'happy', {'a': 5, 'm': 'sad'}, 'y')
+
+statement ok
+ALTER TABLE s.public.create_type_user ADD COLUMN m2 s.create_type_schema.create_type_mood
+
+query ITTTT
+SELECT * FROM s.public.create_type_user
+----
+1	happy	{'a': 5, 'm': sad}	y	NULL
+
+# a type of the same name in the default schema is another type
+statement ok
+CREATE TYPE s.create_type_mood AS ENUM ('one', 'two')
+
+statement ok
+ALTER TABLE s.public.create_type_user ADD COLUMN m3 s.public.create_type_mood
+
+statement ok
+ALTER TABLE s.public.create_type_user ADD COLUMN ml s.create_type_schema.create_type_mood[]
+
+query TT
+SELECT * FROM postgres_query('s', 'SELECT attname, format_type(atttypid, NULL) FROM pg_attribute
+WHERE attrelid = ''public.create_type_user''::regclass AND attnum > 0 ORDER BY attnum')
+----
+id	integer
+m	create_type_schema.create_type_mood
+p	create_type_schema.create_type_pair
+x	create_type_schema."Create_Type_Mixed"
+m2	create_type_schema.create_type_mood
+m3	create_type_mood
+ml	create_type_schema.create_type_mood[]
+
+# the same after the types are loaded from Postgres
+statement ok
+CALL postgres_clear_cache()
+
+query TT
+SELECT schema_name, type_name FROM duckdb_types() WHERE database_name = 's'
+AND type_name IN ('Create_Type_Mixed', 'create_type_mood', 'create_type_pair') ORDER BY schema_name, type_name
+----
+create_type_schema	Create_Type_Mixed
+create_type_schema	create_type_mood
+create_type_schema	create_type_pair
+public	create_type_mood
+
+statement ok
+CREATE TABLE s.create_type_schema.loaded (m s.create_type_schema.create_type_mood, n s.public.create_type_mood,
+p s.create_type_schema.create_type_pair)
+
+statement ok
+INSERT INTO s.create_type_schema.loaded VALUES ('sad', 'two', {'a': 6, 'm': 'happy'})
+
+query TTT
+SELECT * FROM s.create_type_schema.loaded
+----
+sad	two	{'a': 6, 'm': happy}
+
+statement ok
+DROP TABLE s.public.create_type_user
+
+statement ok
+DROP TABLE s.create_type_schema.loaded
+
+statement ok
+DROP TABLE s.create_type_schema.inside
+
+statement ok
+DROP TYPE s.create_type_schema.create_type_pair
+
+statement ok
+DROP TYPE s.create_type_schema.create_type_mood
+
+statement ok
+DROP TYPE s.create_type_schema."Create_Type_Mixed"
+
+statement ok
+DROP TYPE s.public.create_type_mood
+
+statement ok
+DROP SCHEMA s.create_type_schema
