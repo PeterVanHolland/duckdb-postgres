@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include "postgres_oauth.hpp"
 #include "postgres_filter_pushdown.hpp"
@@ -111,16 +112,32 @@ void PostgresScanFunction::PrepareBind(PostgresVersion version, ClientContext &c
 	// resolve the protocol before any decision that depends on it (ctid scan, max threads)
 	// note that bind_data.use_text_protocol holds the value of the pg_use_text_protocol setting here
 	bind_data.instance_type = version.type_v;
-	if (pg_catalog &&
-	    pg_catalog->UseBinaryPlainQueryWithTextFallback(bind_data.query_mode, bind_data.use_text_protocol)) {
-		// Redshift does not support the binary COPY protocol, but plain query results in the binary format are
-		// faster to transfer than the text ones
-		bind_data.query_mode = PostgresQueryMode::PLAIN_QUERY_BINARY;
-		bind_data.use_text_protocol = false;
-		bind_data.text_protocol_fallback = true;
-	} else if (pg_catalog) {
-		// for an attached database the mode set at ATTACH time decides
-		bind_data.use_text_protocol = pg_catalog->UseTextProtocol(bind_data.query_mode, bind_data.use_text_protocol);
+	if (pg_catalog) {
+		// for an attached database the catalog decides. A COPY is used when the reader is neither in the text
+		// protocol nor in the PLAIN_QUERY_BINARY query mode (see PostgresInitInternal and PostgresBinaryReader)
+		switch (pg_catalog->GetReadProtocol(bind_data.query_mode, bind_data.use_text_protocol)) {
+		case PostgresReadProtocol::COPY_BINARY:
+		case PostgresReadProtocol::PLAIN_QUERY_BINARY:
+			bind_data.use_text_protocol = false;
+			break;
+		case PostgresReadProtocol::PLAIN_QUERY_BINARY_WITH_TEXT_FALLBACK:
+			bind_data.query_mode = PostgresQueryMode::PLAIN_QUERY_BINARY;
+			bind_data.use_text_protocol = false;
+			bind_data.text_protocol_fallback = true;
+			break;
+		case PostgresReadProtocol::PLAIN_QUERY_TEXT:
+			bind_data.use_text_protocol = true;
+			break;
+		case PostgresReadProtocol::COPY_BINARY_UNSUPPORTED:
+			if (!bind_data.command_only) {
+				throw BinderException("Redshift does not support the binary COPY protocol (requested with the "
+				                      "'COPY_BINARY' query mode or the USE_TEXT_PROTOCOL FALSE attach option), use "
+				                      "query mode 'PLAIN_QUERY_BINARY' or 'PLAIN_QUERY_TEXT'");
+			}
+			// a command is executed as a plain query and reads no result
+			bind_data.use_text_protocol = false;
+			break;
+		}
 	} else if (version.type_v == PostgresInstanceType::REDSHIFT) {
 		// no attached database (postgres_scan over a dsn) - Redshift does not support the binary COPY protocol
 		bind_data.use_text_protocol = true;
@@ -158,13 +175,8 @@ void PostgresScanFunction::PrepareBind(PostgresVersion version, ClientContext &c
 }
 
 PostgresBindData::PostgresBindData(ClientContext &context, const Identifier &catalog_name_p)
-    : catalog_name(catalog_name_p), query_mode(PostgresUtils::ExtractQueryMode(context)) {
-	Value text_protocol;
-	if (context.TryGetCurrentSetting("pg_use_text_protocol", text_protocol)) {
-		if (BooleanValue::Get(text_protocol)) {
-			use_text_protocol = true;
-		}
-	}
+    : catalog_name(catalog_name_p), query_mode(PostgresUtils::ExtractQueryMode(context)),
+      use_text_protocol(PostgresUtils::ExtractUseTextProtocol(context)) {
 }
 
 void PostgresBindData::SetTablePages(idx_t approx_num_pages) {
@@ -388,8 +400,13 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	pg_catalog = &attached_catalog.Get<PostgresCatalog>();
 
 	PostgresPoolConnection pinned_connection;
+	unique_lock<mutex> transaction_connection_lock;
 	if (bind_data.pinned_connection_id > 0) {
 		pinned_connection = pg_catalog->GetConnectionPool().UnpinConnection(bind_data.pinned_connection_id);
+	} else {
+		// the scans of a statement share the connection of the transaction, and DuckDB can initialize them in
+		// parallel (e.g. the scans in different recursive CTEs) - a materializing scan reads its whole COPY here
+		transaction_connection_lock = PostgresTransaction::Get(context, *pg_catalog).LockConnection();
 	}
 	result->SetConnectionSource(std::move(attached_catalog), bind_data.use_transaction, std::move(pinned_connection));
 	PostgresConnection &con = result->GetConnection(context);
@@ -435,7 +452,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		for (auto column_id : input.column_ids) {
 			types.push_back(column_id == COLUMN_IDENTIFIER_ROW_ID ? LogicalType::BIGINT : bind_data.types[column_id]);
 		}
-		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+		// the collection is allocated by the buffer manager: it is subject to the memory limit and can be spilled
+		// to disk
+		auto materialized = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), types);
 		DataChunk scan_chunk;
 		scan_chunk.Initialize(Allocator::Get(context), types);
 
@@ -444,6 +463,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		ColumnDataAppendState append_state;
 		materialized->InitializeAppend(append_state);
 		while (true) {
+			// the result is read in the initialization of the scan, the executor does not check for interrupts here
+			context.InterruptCheck();
 			scan_chunk.Reset();
 			lstate.ScanChunk(context, bind_data, *result, scan_chunk);
 			if (scan_chunk.size() == 0) {
@@ -552,8 +573,8 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
 PostgresGlobalState::~PostgresGlobalState() {
 	if (pinned_connection) {
 		try {
-			PostgresCatalog &catalog = attached_catalog.Get<PostgresCatalog>();
-			catalog.GetConnectionPool().PinConnection(std::move(pinned_connection));
+			// attached_catalog keeps the pool of the connection alive
+			pinned_connection.PinBack();
 		} catch (...) {
 			// suppress
 		}
@@ -590,7 +611,8 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		if (use_text_protocol) {
 			reader = make_uniq<PostgresTextReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		} else {
-			reader = make_uniq<PostgresBinaryReader>(GetConnection(), column_ids, bind_data, prepared_statement);
+			reader =
+			    make_uniq<PostgresBinaryReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		}
 	}
 	while (true) {

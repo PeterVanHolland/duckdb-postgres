@@ -60,12 +60,9 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 	if (context.TryGetCurrentSetting("pg_use_ctid_scan", ctid_scan_val) && !ctid_scan_val.IsNull()) {
 		use_ctid_scan = BooleanValue::Get(ctid_scan_val);
 	}
-	Value text_protocol_val;
-	bool text_protocol_setting = false;
-	if (context.TryGetCurrentSetting("pg_use_text_protocol", text_protocol_val) && !text_protocol_val.IsNull()) {
-		text_protocol_setting = BooleanValue::Get(text_protocol_val);
-	}
-	bool use_text_protocol = UseTextProtocol(PostgresUtils::ExtractQueryMode(context), text_protocol_setting);
+	auto read_protocol =
+	    GetReadProtocol(PostgresUtils::ExtractQueryMode(context), PostgresUtils::ExtractUseTextProtocol(context));
+	bool use_text_protocol = read_protocol == PostgresReadProtocol::PLAIN_QUERY_TEXT;
 	parallel_scans_supported = use_ctid_scan && !use_text_protocol && version.major_v >= 14;
 	PostgresPushdownInfo info;
 	info.version = version;
@@ -401,13 +398,39 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	return std::move(func_ref);
 }
 
+uint64_t PostgresCatalog::GetConnectSessionConnection(ClientContext &context) {
+	return connect_sessions->GetConnection(context, GetAttached(), [this](ClientContext &client) {
+		PostgresPoolConnection connection;
+		{
+			auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(client);
+			// like postgres_pin_connection, the session does not wait for a free slot in the pool
+			connection = connection_pool->ForceAcquire();
+		}
+		if (access_mode == AccessMode::READ_ONLY && version.type_v != PostgresInstanceType::REDSHIFT) {
+			// the statements of the session used to run in read-only transactions - keep the transactions of the
+			// session read-only (DISCARD ALL resets this when the connection is returned to the pool). Postgres 14+
+			// reports this setting to the client, so poolers in the transaction mode (PgBouncer) keep it for the
+			// session. The isolation level of the database is not applied to the session: the setting is not
+			// reported, so behind such a pooler it would be lost and leak into the sessions of other clients
+			connection.GetConnection().Execute(client, "SET default_transaction_read_only = on");
+		}
+		return connection;
+	});
+}
+
 unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, const string &sql) {
+	// the statements issued while CONNECT-ed run on the connection of the CONNECT session as written, outside of the
+	// transaction DuckDB runs them in - the client controls the transactions of the session
+	auto connection_id = GetConnectSessionConnection(context);
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::FromValue(Value(GetName())));
 	args.push_back(ConstantExpression::FromValue(Value(sql)));
 	args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
 	                                               make_uniq<ColumnRefExpression>("suppress_dml_output"),
 	                                               ConstantExpression::FromValue(Value::BOOLEAN(true))));
+	args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
+	                                               make_uniq<ColumnRefExpression>("connection"),
+	                                               ConstantExpression::FromValue(Value::UBIGINT(connection_id))));
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
 	return func_ref;
@@ -469,7 +492,9 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
       text_protocol_mode(text_protocol_mode), lazy_load(lazy_load_p), schemas(*this, schemas_to_load, lazy_load_p),
       connection_pool(make_shared_ptr<PostgresConnectionPool>(*this, ctx)),
       default_schema(schemas_to_load.size() > 0 ? Identifier(schemas_to_load[0]) : Identifier()),
-      secret_storage_table(std::move(secret_storage_table_p)), connect_display(std::move(connect_display_p)) {
+      secret_storage_table(std::move(secret_storage_table_p)), connect_display(std::move(connect_display_p)),
+      connect_sessions(std::make_shared<dbconnector::connect::ConnectSessions<PostgresConnection>>(
+          *connection_pool, "postgres_connect_session")) {
 	auto secret_entry = GetSecretEntry(ctx, secret_name);
 	this->rds_token_config = PostgresAws::ExtractTokenConfigFromSecret(ctx, secret_entry);
 	if (!rds_token_config.Enabled()) {
@@ -694,6 +719,26 @@ void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
 }
 
+void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {
+	lock_guard<mutex> l(staleness_snapshot_lock);
+	if (checked_at < staleness_snapshot_checked_at) {
+		return;
+	}
+	staleness_snapshot = snapshot;
+	staleness_snapshot_checked_at = checked_at;
+}
+
+bool PostgresCatalog::GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at) {
+	lock_guard<mutex> l(staleness_snapshot_lock);
+	if (staleness_snapshot.empty() || staleness_snapshot_checked_at <= query_number) {
+		// not read yet, or read before the statement has started
+		return false;
+	}
+	snapshot = staleness_snapshot;
+	checked_at = staleness_snapshot_checked_at;
+	return true;
+}
+
 void PostgresCatalog::RegisterSecretStorage() {
 	// SECRET_STORAGE_TABLE = '' is specified, in this case
 	// we don't even proble the DB
@@ -762,13 +807,36 @@ dbconnector::attached::AttachedCatalog PostgresCatalog::Lookup(ClientContext &ct
 	}
 	return attached_catalog;
 }
-//! Resolve whether scans against this database must use the text protocol instead of the binary COPY
-//! protocol. This is the single place where that decision is made for an attached database, so every
-//! scan path (table scans, postgres_query/CONNECT, ...) agrees.
-bool PostgresCatalog::UseBinaryPlainQueryWithTextFallback(PostgresQueryMode query_mode,
-                                                          bool use_text_protocol_setting) const {
-	return query_mode == PostgresQueryMode::AUTO && text_protocol_mode == PostgresTextProtocolMode::AUTO &&
-	       !use_text_protocol_setting && version.type_v == PostgresInstanceType::REDSHIFT;
+
+PostgresReadProtocol PostgresCatalog::GetReadProtocol(PostgresQueryMode query_mode,
+                                                      bool use_text_protocol_setting) const {
+	// Redshift does not support the binary COPY protocol, every other server (Postgres, Aurora/RDS) does
+	bool copy_supported = version.type_v != PostgresInstanceType::REDSHIFT;
+	auto copy_binary =
+	    copy_supported ? PostgresReadProtocol::COPY_BINARY : PostgresReadProtocol::COPY_BINARY_UNSUPPORTED;
+	switch (query_mode) {
+	case PostgresQueryMode::COPY_BINARY:
+		return copy_binary;
+	case PostgresQueryMode::PLAIN_QUERY_BINARY:
+		return PostgresReadProtocol::PLAIN_QUERY_BINARY;
+	case PostgresQueryMode::PLAIN_QUERY_TEXT:
+		return PostgresReadProtocol::PLAIN_QUERY_TEXT;
+	default:
+		// AUTO: the mode set at ATTACH time decides
+		switch (text_protocol_mode) {
+		case PostgresTextProtocolMode::TEXT:
+			return PostgresReadProtocol::PLAIN_QUERY_TEXT;
+		case PostgresTextProtocolMode::BINARY:
+			return copy_binary;
+		default:
+			if (use_text_protocol_setting) {
+				return PostgresReadProtocol::PLAIN_QUERY_TEXT;
+			}
+			// plain query results in the binary format are faster to transfer than the text ones
+			return copy_supported ? PostgresReadProtocol::COPY_BINARY
+			                      : PostgresReadProtocol::PLAIN_QUERY_BINARY_WITH_TEXT_FALLBACK;
+		}
+	}
 }
 
 bool PostgresCatalog::UseTextProtocol(PostgresQueryMode query_mode, bool use_text_protocol_setting) const {

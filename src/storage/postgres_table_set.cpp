@@ -26,22 +26,10 @@ PostgresTableSet::PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<Postg
     : PostgresInSchemaSet(schema, !table_result_p && entries_loaded), table_result(std::move(table_result_p)) {
 }
 
-string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const string &schema, const string &table,
-                                            bool case_insensitive) {
+string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const string &schema, const string &table) {
 	vector<string> vec;
 	vec.push_back(schema);
-	return GetInitializeQuery(version, vec, table, case_insensitive);
-}
-
-//! Compares the name column with the table name, folding the case for a case insensitive lookup
-static string TableNameCondition(const string &column, const string &table, bool case_insensitive) {
-	auto literal = PostgresUtils::WriteLiteral(table);
-	if (!case_insensitive) {
-		return column + "=" + literal;
-	}
-	// ASCII letters are folded like DuckDB folds names, whatever the locale of the server
-	const string fold = ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
-	return "translate(" + column + fold + "=translate(" + literal + fold;
+	return GetInitializeQuery(version, vec, table);
 }
 
 //! Expression returning 'g' for generated columns, 'd' for columns that have a default value (including SERIAL and
@@ -94,8 +82,8 @@ LEFT JOIN pg_description tbl_desc ON tbl_desc.objoid=pg_class.oid AND tbl_desc.o
 WHERE relkind = 'v' ${CONDITION})";
 }
 
-string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const vector<string> &schemas, const string &table,
-                                            bool case_insensitive) {
+string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
+                                            const string &table) {
 	string base_query = R"(
 SELECT pg_namespace.oid AS namespace_id, relname, relpages, attname,
     pg_type.typname type_name, atttypmod type_modifier, pg_attribute.attndims ndim,
@@ -129,7 +117,7 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
 		condition += "AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
 	}
 	if (!table.empty()) {
-		condition += "AND " + TableNameCondition("relname", table, case_insensitive);
+		condition += "AND relname=" + PostgresUtils::WriteLiteral(table);
 	}
 	base_query = StringUtil::Replace(base_query, "${COLUMN_DEFAULT}", GetColumnDefaultExpression(version));
 	base_query = StringUtil::Replace(
@@ -138,15 +126,13 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
-string PostgresTableSet::GetInitializeQueryInformationSchema(const string &schema, const string &table,
-                                                             bool case_insensitive) {
+string PostgresTableSet::GetInitializeQueryInformationSchema(const string &schema, const string &table) {
 	vector<string> vec;
 	vec.push_back(schema);
-	return GetInitializeQueryInformationSchema(vec, table, case_insensitive);
+	return GetInitializeQueryInformationSchema(vec, table);
 }
 
-string PostgresTableSet::GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table,
-                                                             bool case_insensitive) {
+string PostgresTableSet::GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table) {
 	string base_query = R"(
 SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, column_name AS attname,
     data_type AS type_name, -1 AS type_modifier, 0 AS ndim, ordinal_position AS attnum,
@@ -163,7 +149,7 @@ ORDER BY table_schema, table_name, ordinal_position;
 		condition += "AND table_schema IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
 	}
 	if (!table.empty()) {
-		condition += " AND " + TableNameCondition("table_name", table, case_insensitive);
+		condition += " AND table_name=" + PostgresUtils::WriteLiteral(table);
 	}
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
@@ -300,35 +286,62 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		                 : GetInitializeQuery(catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
 		                                      schema.name.GetIdentifierName());
 
-		auto result = transaction.Query(query);
+		auto result = RunLoadQuery(context, transaction, query);
 		auto rows = result->Count();
 
 		CreateEntries(transaction, *result, 0, rows);
 	}
 }
 
-string PostgresTableSet::GetInitializeQuery(PostgresTransaction &transaction, const string &table_name,
-                                            bool case_insensitive) {
-	if (PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext())) {
-		return GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), table_name, case_insensitive);
+unique_ptr<PostgresResult> PostgresTableSet::RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
+                                                          const string &query) {
+	if (StalenessMode(context) == PostgresStalenessMode::NONE) {
+		return transaction.Query(query);
 	}
-	return GetInitializeQuery(catalog.Cast<PostgresCatalog>().GetPostgresVersion(), schema.name.GetIdentifierName(),
-	                          table_name, case_insensitive);
+	// on the connection that reads the markers of the tables
+	auto results = transaction.ExecuteCatalogQueries(context, query);
+	if (results.size() != 1) {
+		throw InternalException("PostgresTableSet: expected one result for the query that loads tables");
+	}
+	return std::move(results[0]);
 }
 
-void PostgresTableSet::LoadEntriesByName(PostgresTransaction &transaction, const string &table_name) {
-	// the exact name is found through the index on the names, another spelling by comparing every name of the schema
-	auto result = transaction.Query(GetInitializeQuery(transaction, table_name, false));
-	if (result->Count() == 0) {
-		result = transaction.Query(GetInitializeQuery(transaction, table_name, true));
-	}
-	CreateEntries(transaction, *result, 0, result->Count());
+//! Folds the ASCII letters of a name like DuckDB folds names, whatever the locale of the server
+static string FoldName(const string &name) {
+	return "translate(" + name + ", 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')";
 }
 
-string PostgresTableSet::GetStalenessQuery(ClientContext &context) const {
+vector<string> PostgresTableSet::FindEntryNames(PostgresTransaction &transaction, const string &table_name) {
+	auto &context = *transaction.GetContext();
+	auto schema_name = PostgresUtils::WriteLiteral(schema.name.GetIdentifierName());
+	auto folded_name = FoldName(PostgresUtils::WriteLiteral(table_name));
+	string query;
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		query = "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = " + schema_name +
+		        " AND " + FoldName("table_name") + "=" + folded_name + " ORDER BY table_name;";
+	} else {
+		query = "SELECT relname FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN "
+		        "('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = " +
+		        schema_name + " AND " + FoldName("relname") + "=" + folded_name + " ORDER BY relname;";
+	}
+	auto result = RunLoadQuery(context, transaction, query);
+	vector<string> names;
+	for (idx_t row = 0; row < result->Count(); row++) {
+		names.push_back(result->GetString(row, 0));
+	}
+	return names;
+}
+
+PostgresStalenessMode PostgresTableSet::StalenessMode(ClientContext &context) const {
 	if (!PostgresUtils::StalenessQueryEnabled(context)) {
-		return string();
+		return PostgresStalenessMode::NONE;
 	}
+	// the rows of a custom query do not have to be tables
+	return PostgresUtils::GetCustomStalenessQuery(context).empty() ? PostgresStalenessMode::PER_ENTRY
+	                                                               : PostgresStalenessMode::WHOLE_SET;
+}
+
+string PostgresTableSet::GetStalenessQuery(ClientContext &context, const string &table_name) const {
 	auto custom_query = PostgresUtils::GetCustomStalenessQuery(context);
 	if (!custom_query.empty()) {
 		if (custom_query.find("${SCHEMA}") == string::npos) {
@@ -337,38 +350,87 @@ string PostgresTableSet::GetStalenessQuery(ClientContext &context) const {
 		return StringUtil::Replace(custom_query, "${SCHEMA}",
 		                           PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()));
 	}
+	// The revision marker of a table is made of the xmin of the catalog rows that the table entry is loaded from.
+	// pg_class alone is not enough: e.g. DROP COLUMN and RENAME COLUMN only update pg_attribute
 	string base_query = R"(
-SELECT pg_class.oid, relname, pg_class.xmin
+SELECT pg_class.oid, relname, pg_class.xmin::text
+    || ':' || COALESCE((SELECT string_agg(attnum::text || '.' || pg_attribute.xmin::text, ',' ORDER BY attnum)
+        FROM pg_attribute WHERE attrelid = pg_class.oid AND attnum > 0), '')
+    || ':' || COALESCE((SELECT string_agg(pg_constraint.oid::text || '.' || pg_constraint.xmin::text, ','
+        ORDER BY pg_constraint.oid) FROM pg_constraint WHERE conrelid = pg_class.oid AND contype IN ('p', 'u')), '')
+    || ':' || COALESCE((SELECT string_agg(objsubid::text || '.' || pg_description.xmin::text, ',' ORDER BY objsubid)
+        FROM pg_description WHERE objoid = pg_class.oid AND classoid = 'pg_class'::regclass), '')
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
-WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = ${SCHEMA}
+WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
 ORDER BY pg_class.oid;
 )";
+	string condition;
+	if (!table_name.empty()) {
+		condition = " AND relname = " + PostgresUtils::WriteLiteral(table_name);
+	}
+	base_query = StringUtil::Replace(base_query, "${CONDITION}", condition);
 	return StringUtil::Replace(base_query, "${SCHEMA}", PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()));
 }
 
+string PostgresTableSet::GetSnapshotQuery(ClientContext &context, PostgresVersion version) {
+	if (!PostgresUtils::StalenessQueryEnabled(context) || !PostgresUtils::GetCustomStalenessQuery(context).empty()) {
+		// a custom query can return something that changes without a transaction
+		return string();
+	}
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return string();
+	}
+	if (version >= PostgresVersion(13, 0)) {
+		return "SELECT pg_current_snapshot();\n";
+	}
+	return "SELECT txid_current_snapshot();\n";
+}
+
+string PostgresTableSet::GetSnapshotQuery(ClientContext &context) const {
+	return GetSnapshotQuery(context, catalog.Cast<PostgresCatalog>().GetPostgresVersion());
+}
+
+void PostgresTableSet::VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
+	// The tables were read together with the schemas, before the markers. They can only be used when nothing was
+	// committed in Postgres in between, or when that is not known (no snapshot - custom staleness query)
+	if (table_result && table_result->snapshot != check.snapshot) {
+		table_result.reset();
+	}
+}
+
 unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
-                                                             PostgresSchemaEntry &schema, const string &table_name) {
-	auto query = PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext())
-	                 ? GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), table_name)
-	                 : GetInitializeQuery(schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
-	                                      schema.name.GetIdentifierName(), table_name);
-	auto result = transaction.Query(query);
-	auto rows = result->Count();
+                                                             PostgresSchemaEntry &schema, const string &table_name,
+                                                             PostgresResult &result) {
+	auto rows = result.Count();
 	if (rows == 0) {
 		return nullptr;
 	}
 	auto table_info = make_uniq<PostgresTableInfo>(schema, table_name);
 	auto type_config = PostgresTypeConfig::FromContext(transaction.GetContext());
 	for (idx_t row = 0; row < rows; row++) {
-		AddColumnOrConstraint(&transaction, &schema, type_config, *result, row, *table_info);
+		AddColumnOrConstraint(&transaction, &schema, type_config, result, row, *table_info);
 	}
-	table_info->approx_num_pages = result->IsNull(0, 2) ? 0 : result->GetInt64(0, 2);
+	table_info->approx_num_pages = result.IsNull(0, 2) ? 0 : result.GetInt64(0, 2);
 	// Read table-level comment from 14
-	if (!result->IsNull(0, 14)) {
-		table_info->create_info->comment = Value(result->GetString(0, 14));
+	if (!result.IsNull(0, 14)) {
+		table_info->create_info->comment = Value(result.GetString(0, 14));
 	}
 	return table_info;
+}
+
+static string GetTableInfoQuery(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
+                                const string &table_name) {
+	return PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext())
+	           ? PostgresTableSet::GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), table_name)
+	           : PostgresTableSet::GetInitializeQuery(schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
+	                                                  schema.name.GetIdentifierName(), table_name);
+}
+
+unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
+                                                             PostgresSchemaEntry &schema, const string &table_name) {
+	auto result = transaction.Query(GetTableInfoQuery(transaction, schema, table_name));
+	return GetTableInfo(transaction, schema, table_name, *result);
 }
 
 unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &context, PostgresConnection &connection,
@@ -395,13 +457,37 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 }
 
 optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name) {
-	auto table_info = GetTableInfo(transaction, schema, table_name);
+	auto &context = *transaction.GetContext();
+	auto mode = StalenessMode(context);
+	auto query = GetTableInfoQuery(transaction, schema, table_name);
+	unique_ptr<PostgresTableInfo> table_info;
+	PostgresStalenessCheck check;
+	if (mode == PostgresStalenessMode::PER_ENTRY) {
+		// the marker of the table is read right before the table, in the same round trip
+		unique_ptr<PostgresResult> result;
+		check =
+		    RunStalenessCheck(context, transaction, table_name, /*use_transaction_connection=*/true, query, &result);
+		table_info = GetTableInfo(transaction, schema, table_name, *result);
+	} else {
+		auto result = RunLoadQuery(context, transaction, query);
+		table_info = GetTableInfo(transaction, schema, table_name, *result);
+	}
+	EraseEntry(table_name);
 	if (!table_info) {
+		if (check.signatures.find(table_name) != check.signatures.end()) {
+			// The table exists and cannot be loaded (it has no columns). Its marker is kept, so that the check of
+			// all the tables does not try to load it again until it changes
+			SetEntryLoaded(context, table_name, check);
+		}
 		return nullptr;
 	}
 	auto table_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, *table_info);
 	auto result = CreateEntry(transaction, std::move(table_entry));
-	RefreshStalenessSignature(transaction, /*use_transaction_connection=*/true);
+	SetEntryLoaded(context, table_name, check);
+	if (mode == PostgresStalenessMode::WHOLE_SET && !LoadsLazily()) {
+		// the table was created by this transaction, or by someone else: the marker of the set has changed
+		SetEntryModified(context, transaction, table_name, /*dropped=*/false);
+	}
 	return result;
 }
 
@@ -525,7 +611,7 @@ optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(PostgresTransaction &tr
 	transaction.Query(create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));
-	RefreshStalenessSignature(transaction, /*use_transaction_connection=*/true);
+	SetEntryModified(*transaction.GetContext(), transaction, result->name.GetIdentifierName(), /*dropped=*/false);
 	return result;
 }
 

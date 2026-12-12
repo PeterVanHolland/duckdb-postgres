@@ -18,12 +18,14 @@
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_connection_pool.hpp"
 #include "storage/postgres_optimizer.hpp"
+#include "storage/postgres_transaction.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "postgres_logging.hpp"
+#include "postgres_ducklake_stats.hpp"
 #include "postgres_hstore.hpp"
 #include "postgres_oauth.hpp"
 
@@ -49,6 +51,40 @@ public:
 		// clear caches and rebind
 		PostgresClearCacheFunction::ClearPostgresCaches(context);
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
+	}
+	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		if (!error || !IsStaleCatalogError(*error)) {
+			return;
+		}
+		// Postgres does not know a table or a column that the statement has used: a table was changed there since
+		// it was cached. The tables that the statement has looked up are removed from the cache, so that the next
+		// statement loads them again. This must not fail: the statement reports its own error
+		try {
+			if (!context.transaction.HasActiveTransaction()) {
+				return;
+			}
+			for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
+				if (db->GetCatalog().GetCatalogType() != "postgres") {
+					continue;
+				}
+				auto transaction = Transaction::TryGet(context, *db);
+				if (transaction) {
+					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
+				}
+			}
+		} catch (...) { // NOLINT
+		}
+	}
+
+private:
+	static bool IsStaleCatalogError(ErrorData &error) {
+		auto &extra_info = error.ExtraInfo();
+		auto entry = extra_info.find("sqlstate");
+		if (entry == extra_info.end()) {
+			return false;
+		}
+		// undefined_column, undefined_table
+		return entry->second == "42703" || entry->second == "42P01";
 	}
 };
 
@@ -150,6 +186,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(postgres_close_pinned_connection_function);
 
 	RegisterHstoreFunctions(loader);
+	RegisterDuckLakeStatsFunctions(loader);
 
 	// Register the new type
 	loader.RegisterSecretType(PostgresSecrets::CreateType());
@@ -189,7 +226,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false), PostgresClearCacheFunction::ClearCacheOnSetting);
 	config.AddExtensionOption(
 	    "pg_numeric_nan_as_null", "Read Postgres numeric NaN value as NULL instead of throwing an error",
-	    LogicalType::BOOLEAN, Value::BOOLEAN(true), PostgresClearCacheFunction::ClearCacheOnSetting);
+	    LogicalType::BOOLEAN, Value::BOOLEAN(false), PostgresClearCacheFunction::ClearCacheOnSetting);
 	config.AddExtensionOption(
 	    "pg_connection_cache",
 	    "Whether or not to use the connection pooling."
@@ -224,14 +261,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(
 	    "pg_staleness_query_enabled",
 	    "Whether or not the table catalog cache checks Postgres for external DDL changes before serving a "
-	    "cache hit. Defaults to the opposite of pg_use_information_schema_introspection when not explicitly set "
+	    "cache hit, once per statement. Defaults to the opposite of pg_use_information_schema_introspection when "
+	    "not explicitly set "
 	    "(off for pg protocol compatible databases that may not support the underlying query, on for Postgres).",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false), PostgresClearCacheFunction::ClearCacheOnSetting, SetScope::GLOBAL);
 	config.AddExtensionOption(
 	    "pg_staleness_query",
 	    "Custom query used in place of the default table staleness query when pg_staleness_query_enabled "
 	    "resolves to true. Must contain a ${SCHEMA} placeholder and return at least 3 columns "
-	    "(identity, name, revision marker). Empty (default) uses the built-in pg_class/xmin query.",
+	    "(identity, name, revision marker). All the tables of a schema are loaded again when the result of the "
+	    "query changes. Empty (default) uses the built-in query, that checks (and loads again) only the tables "
+	    "that a statement uses.",
 	    LogicalType::VARCHAR, Value(), PostgresClearCacheFunction::ClearCacheOnSetting, SetScope::GLOBAL);
 	config.AddExtensionOption("pg_statement_timeout_millis",
 	                          "Postgres statement timeout in milliseconds to set on scan connections",
@@ -294,6 +334,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          "an empty string disables the health check. " +
 	                              CreatePoolNote("health_check_query=SELECT 42"),
 	                          LogicalType::VARCHAR, default_pool_config.health_check_query, nullptr, SetScope::GLOBAL);
+	config.AddExtensionOption(
+	    "pg_pool_alive_bypass_window_millis",
+	    "Number of milliseconds after returning the connection to the pool, during which the connection is "
+	    "considered to be alive and the health check query ('pg_pool_health_check_query' option) is not run when the "
+	    "connection is taken from the pool. Only a check that does not need a round trip to the server is done "
+	    "instead, it detects the connections closed by the server, but not the network failures. Setting this option "
+	    "to 0 disables the bypass, so the health check query is run every time the connection is taken from the "
+	    "pool. " +
+	        CreatePoolNote("alive_bypass_window_millis=0"),
+	    LogicalType::UBIGINT, Value::UBIGINT(default_pool_config.alive_bypass_window_millis), nullptr,
+	    SetScope::GLOBAL);
 
 	OptimizerExtension postgres_optimizer;
 	postgres_optimizer.optimize_function = PostgresOptimizer::Optimize;

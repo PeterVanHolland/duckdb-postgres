@@ -67,61 +67,39 @@ void PostgresConnection::BeginCopyTo(ClientContext &context, PostgresCopyState &
 		auto result = pg_res.res;
 		if (!result || PQresultStatus(result) != PGRES_COPY_IN) {
 			auto error = PostgresUtils::GetErrorMessage(result, GetConn());
-			throw std::runtime_error("Failed to prepare COPY: " + string(error));
+			throw Exception(PostgresUtils::GetErrorInfo(result), ExceptionType::INVALID,
+			                "Failed to prepare COPY: " + string(error));
 		}
 	}
 	if (state.format == PostgresCopyFormat::BINARY) {
 		// binary copy requires a header
 		PostgresBinaryWriter writer(state);
 		writer.WriteHeader();
-		CopyData(writer);
+		CopyData(context, writer);
 	}
 }
 
-void PostgresConnection::CopyData(data_ptr_t buffer, idx_t size) {
-	lock_guard<mutex> guard(connection_lock);
-	int result;
-	do {
-		result = PQputCopyData(GetConn(), (const char *)buffer, int(size));
-	} while (result == 0);
-	if (result == -1) {
-		throw InternalException("Error during PQputCopyData: %s", PQerrorMessage(GetConn()));
-	}
+void PostgresConnection::CopyData(ClientContext &context, PostgresBinaryWriter &writer) {
+	CopyData(context, writer.stream.GetData(), writer.stream.GetPosition());
 }
 
-void PostgresConnection::CopyData(PostgresBinaryWriter &writer) {
-	CopyData(writer.stream.GetData(), writer.stream.GetPosition());
+void PostgresConnection::CopyData(ClientContext &context, PostgresTextWriter &writer) {
+	CopyData(context, writer.stream.GetData(), writer.stream.GetPosition());
 }
 
-void PostgresConnection::CopyData(PostgresTextWriter &writer) {
-	CopyData(writer.stream.GetData(), writer.stream.GetPosition());
-}
-
-void PostgresConnection::FinishCopyTo(PostgresCopyState &state) {
+void PostgresConnection::FinishCopyTo(ClientContext &context, PostgresCopyState &state) {
 	if (state.format == PostgresCopyFormat::BINARY) {
 		// binary copy requires a footer
 		PostgresBinaryWriter writer(state);
 		writer.WriteFooter();
-		CopyData(writer);
+		CopyData(context, writer);
 	} else if (state.format == PostgresCopyFormat::TEXT) {
 		// text copy requires a footer
 		PostgresTextWriter writer(state);
 		writer.WriteFooter();
-		CopyData(writer);
+		CopyData(context, writer);
 	}
-
-	lock_guard<mutex> guard(connection_lock);
-	auto result_code = PQputCopyEnd(GetConn(), nullptr);
-	if (result_code != 1) {
-		throw InternalException("Error during PQputCopyEnd: %s", PQerrorMessage(GetConn()));
-	}
-	// fetch the query result to check for errors
-	PostgresResult pg_res(PQgetResult(GetConn()));
-	auto result = pg_res.res;
-	if (!result || PQresultStatus(result) != PGRES_COMMAND_OK) {
-		auto error = PostgresUtils::GetErrorMessage(result, GetConn());
-		throw std::runtime_error("Failed to copy data: " + string(error));
-	}
+	FinishCopy(context);
 }
 
 bool NeedsQuotes(const string &to_quote, idx_t size) {
@@ -314,7 +292,7 @@ void PostgresConnection::CopyChunk(ClientContext &context, PostgresCopyState &st
 			}
 			writer.FinishRow();
 		}
-		CopyData(writer);
+		CopyData(context, writer);
 	} else if (state.format == PostgresCopyFormat::TEXT) {
 		// cast columns to varchar
 		if (varchar_chunk.ColumnCount() == 0) {
@@ -346,7 +324,7 @@ void PostgresConnection::CopyChunk(ClientContext &context, PostgresCopyState &st
 			}
 			writer.FinishRow();
 		}
-		CopyData(writer);
+		CopyData(context, writer);
 	}
 }
 

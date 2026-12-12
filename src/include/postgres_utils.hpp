@@ -23,6 +23,21 @@ class PostgresTransaction;
 
 enum class PostgresQueryMode { AUTO, COPY_BINARY, PLAIN_QUERY_BINARY, PLAIN_QUERY_TEXT };
 
+//! How a scan of an attached database reads its result, resolved by PostgresCatalog::GetReadProtocol
+enum class PostgresReadProtocol {
+	//! COPY (...) TO STDOUT (FORMAT "binary")
+	COPY_BINARY,
+	//! a plain query with results in the binary format
+	PLAIN_QUERY_BINARY,
+	//! a plain query with results in the binary format, scans that read a column that can only be read with the
+	//! text protocol use the text format (Redshift, which does not support the binary COPY protocol)
+	PLAIN_QUERY_BINARY_WITH_TEXT_FALLBACK,
+	//! a plain query with results in the text format
+	PLAIN_QUERY_TEXT,
+	//! the binary COPY protocol was requested, but the server does not support it (Redshift)
+	COPY_BINARY_UNSUPPORTED
+};
+
 struct PostgresTypeData {
 	int64_t type_modifier = 0;
 	string type_name;
@@ -35,7 +50,7 @@ struct PostgresTypeData {
 struct PostgresTypeConfig {
 	bool array_as_varchar = false;
 	bool numeric_as_varchar = false;
-	bool numeric_nan_as_null = true;
+	bool numeric_nan_as_null = false;
 
 	static PostgresTypeConfig FromContext(optional_ptr<ClientContext> context);
 };
@@ -90,6 +105,8 @@ public:
 	//! The error message of a failed result (or of the connection if there is no result) - without the excerpt
 	//! of the query that libpq adds for errors with a position, as the query can contain the values of filters
 	static string GetErrorMessage(PGresult *result, PGconn *conn);
+	//! The extra_info of the exception for a failed result - its SQLSTATE, if the server sent one
+	static unordered_map<string, string> GetErrorInfo(PGresult *result);
 
 	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
 	static bool StalenessQueryEnabled(ClientContext &context);
@@ -119,6 +136,8 @@ public:
 
 	static PostgresQueryMode ExtractQueryMode(ClientContext &ctx);
 	static PostgresQueryMode ExtractQueryMode(Value &value);
+	//! The value of the pg_use_text_protocol setting
+	static bool ExtractUseTextProtocol(ClientContext &ctx);
 	static PostgresCatalog &GetCatalogByName(ClientContext &context, const std::string &name);
 
 	static void DeduplicateColumns(vector<Identifier> &names);

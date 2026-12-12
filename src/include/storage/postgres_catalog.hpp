@@ -9,6 +9,7 @@
 #pragma once
 
 #include "dbconnector/attached.hpp"
+#include "dbconnector/connect.hpp"
 
 #include <memory>
 #include "duckdb/main/attached_database.hpp"
@@ -91,16 +92,21 @@ public:
 		return version;
 	}
 
+	//! How scans of this database read their results, given the query mode of the scan and the value of the
+	//! pg_use_text_protocol setting. This is the single place where that decision is made for an attached
+	//! database, so every scan path (table scans, postgres_query/CONNECT, ...) agrees.
+	PostgresReadProtocol GetReadProtocol(PostgresQueryMode query_mode, bool use_text_protocol_setting) const;
+	//! Whether writes to this database use plain INSERT statements with text values instead of the binary
+	//! COPY FROM protocol
 	bool UseTextProtocol(PostgresQueryMode query_mode, bool use_text_protocol_setting) const;
-	//! Whether scans should use plain queries with binary results, falling back to the text protocol for queries
-	//! that read columns that can only be read using the text protocol. Used for Redshift, which does not support
-	//! the binary COPY protocol.
-	bool UseBinaryPlainQueryWithTextFallback(PostgresQueryMode query_mode, bool use_text_protocol_setting) const;
 
 	//! Label all postgres scans in the sub-tree as requiring materialization
 	//! This is used for e.g. insert queries that have both (1) a scan from a postgres table, and (2) a sink into one
 	static void MaterializePostgresScans(PhysicalOperator &op);
 	static bool IsPostgresScan(const string &name);
+	//! Whether the sub-tree initializes scans of this database again while it runs - a recursive CTE initializes the
+	//! scans of every iteration, on its own thread, so they can use the connection of the transaction at any time
+	bool ReinitializesPostgresScans(const PhysicalOperator &op) const;
 
 	//! Whether or not this is an in-memory Postgres database
 	bool InMemory() override;
@@ -121,6 +127,12 @@ public:
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, const string &sql) override;
 	string GetConnectDisplay() override;
 
+	//! Returns the ID of the pinned connection that runs the statements the client issues while CONNECT-ed to this
+	//! database, pinning a connection first if there is none yet. All the statements of the CONNECT session run on
+	//! this connection, so that the transactions the client issues (BEGIN / COMMIT / ROLLBACK) and the Postgres
+	//! session state span them
+	uint64_t GetConnectSessionConnection(ClientContext &context);
+
 	PostgresConnectionPool &GetConnectionPool() {
 		return *connection_pool;
 	}
@@ -133,6 +145,12 @@ public:
 
 	void ClearCache();
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
+
+	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
+	//! PostgresStalenessCheck::checked_at of that check. Only the latest one is kept
+	void SetStalenessSnapshot(idx_t checked_at, const string &snapshot);
+	//! The snapshot that was read after the statement with this query number has started, if any
+	bool GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at);
 
 	//! Whether or not this catalog should search a specific type with the standard priority
 	CatalogLookupBehavior CatalogTypeLookupRule(CatalogType type) const override {
@@ -174,6 +192,13 @@ private:
 	SecretStorageTable secret_storage_table;
 	//! Overrides what the shell prompt displays for this catalog - see GetConnectDisplay
 	string connect_display;
+	//! The CONNECT sessions of the clients
+	std::shared_ptr<dbconnector::connect::ConnectSessions<PostgresConnection>> connect_sessions;
+
+	//! See SetStalenessSnapshot
+	mutex staleness_snapshot_lock;
+	string staleness_snapshot;
+	idx_t staleness_snapshot_checked_at = 0;
 
 	PostgresAwsRdsTokenConfig rds_token_config;
 	std::mutex rds_token_mutex;
