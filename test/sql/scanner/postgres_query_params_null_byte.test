@@ -1,0 +1,128 @@
+# name: test/sql/scanner/postgres_query_params_null_byte.test
+# description: A VARCHAR parameter with a NULL byte is refused or gets the replacement of the values that are written, it is not sent up to the byte
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS params_null_byte')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE params_null_byte(i INTEGER, v VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO params_null_byte VALUES (1, ''a''), (2, ''b''), (3, ''a_x''), (4, ''ax'')')
+
+# Postgres has no NULL bytes in text values, and a parameter in text format ends at the first one
+statement error
+FROM postgres_query('s', 'SELECT $1::TEXT, length($1::TEXT)', params=row('a' || chr(0) || 'x'))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+statement error
+FROM postgres_query('s', 'SELECT i FROM params_null_byte WHERE v = $1', params=row('a' || chr(0) || 'x'))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+statement error
+CALL postgres_execute('s', 'DELETE FROM params_null_byte WHERE v = $1', params=row('a' || chr(0) || 'x'))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+statement error
+FROM postgres_query('s', 'UPDATE params_null_byte SET v = $1 WHERE i = 2 RETURNING i', params=row('q' || chr(0) || 'z'))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+# a parameter after others, in a struct with names, and through a prepared statement of DuckDB
+statement error
+FROM postgres_query('s', 'SELECT $1::INTEGER, $2::TEXT', params={'n': 42, 't': chr(0)})
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+statement ok
+PREPARE p1 AS SELECT * FROM postgres_query('s', 'SELECT $1::TEXT, length($1::TEXT)', params=row(?::VARCHAR))
+
+statement error
+EXECUTE p1('a' || chr(0))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+query II
+EXECUTE p1('a')
+----
+a	1
+
+query II
+SELECT i, v FROM postgres_query('s', 'SELECT i, v FROM params_null_byte ORDER BY i')
+----
+1	a
+2	b
+3	a_x
+4	ax
+
+# with a replacement the parameter is the value that a write of it stores
+statement ok
+SET pg_null_byte_replacement = '_'
+
+query II
+FROM postgres_query('s', 'SELECT $1::TEXT, length($1::TEXT)', params=row('a' || chr(0) || 'x'))
+----
+a_x	3
+
+query II
+EXECUTE p1(chr(0) || 'a' || chr(0))
+----
+_a_	3
+
+statement ok
+INSERT INTO s.public.params_null_byte VALUES (5, 'c' || chr(0) || 'd')
+
+query I
+FROM postgres_query('s', 'SELECT i FROM params_null_byte WHERE v = $1', params=row('c' || chr(0) || 'd'))
+----
+5
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM params_null_byte WHERE v = $1', params=row('a' || chr(0) || 'x'))
+
+statement ok
+SET pg_null_byte_replacement = ''
+
+query II
+FROM postgres_query('s', 'SELECT $1::TEXT, length($1::TEXT)', params=row('a' || chr(0) || 'x'))
+----
+ax	2
+
+query II
+FROM postgres_query('s', 'UPDATE params_null_byte SET v = $2 WHERE v = $1 RETURNING i, v', params=row('a' || chr(0) || 'x', chr(0) || 'e' || chr(0)))
+----
+4	e
+
+# values without the byte and other types are as they were
+query IIII
+FROM postgres_query('s', 'SELECT $1::TEXT, $2::INTEGER, $3::TEXT, $4::TEXT', params=row('plain', 7, NULL, NULL::VARCHAR))
+----
+plain	7	NULL	NULL
+
+statement ok
+RESET pg_null_byte_replacement
+
+statement ok
+DEALLOCATE p1
+
+query II
+SELECT i, v FROM postgres_query('s', 'SELECT i, v FROM params_null_byte ORDER BY i')
+----
+1	a
+2	b
+4	e
+5	c_d
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE params_null_byte')
