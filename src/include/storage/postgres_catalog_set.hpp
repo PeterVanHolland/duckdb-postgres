@@ -73,6 +73,8 @@ public:
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	//! The cached entry with exactly this name, if there is one
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
@@ -109,8 +111,9 @@ protected:
 	void EraseEntry(const string &name);
 	//! Runs LoadEntries again at the next use, the cached entries stay
 	void SetNotLoaded();
-	//! Removes the cached entries that are not kept, their names can then mean entries in another case
-	void RetainEntries(const std::function<bool(CatalogEntry &)> &keep);
+	//! Removes the cached entries that are not kept and returns them, their names can then mean entries in
+	//! another case
+	vector<shared_ptr<CatalogEntry>> RetainEntries(const std::function<bool(CatalogEntry &)> &keep);
 	//! Stores the markers of an entry that was loaded right after `check` has read them
 	void SetEntryLoaded(ClientContext &context, const string &name, const PostgresStalenessCheck &check);
 	//! An entry was created or dropped in Postgres by this transaction: the markers that are stored for it (or for
@@ -183,19 +186,51 @@ private:
 	idx_t set_checked_at = 0;
 };
 
+//! The names that a transaction has changed in a set, with the cached entries from before the change (if any)
+typedef unordered_map<string, shared_ptr<CatalogEntry>> changed_entries_t;
+
 class PostgresInSchemaSet : public PostgresCatalogSet {
 public:
 	PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded);
 
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
+	//! Reads the entries from Postgres again at the next use, for the sets that can do that. The changes of a
+	//! transaction that did not commit are undone then
+	void ReloadAtNextUse(changed_entries_t changed = changed_entries_t());
+	//! Returns and removes the entry that is kept for the name, or returns the cached entry
+	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
+	//! The number of loads that have ended
+	idx_t LoadCount() const {
+		return loads_ended;
+	}
+	//! Whether a load has ended since the count was read, or is running
+	bool LoadedSince(idx_t count) const {
+		idx_t started = loads_started;
+		idx_t ended = loads_ended;
+		return ended != count || started != ended;
+	}
 
 protected:
 	//! The only entry of a query on names and oids that still exists and has the name in any case
 	bool GetOnlyCaseOfNames(PostgresTransaction &transaction, const string &names_query, const string &lookup_function,
 	                        const string &name, string &only_name);
+	//! Removes the cached entries that do not stay and undoes the changes of transactions that did not commit. A
+	//! reload with an older snapshot (not current) keeps these changes and what it removes for the next reload
+	void ReconcileEntries(PostgresTransaction &transaction, bool current,
+	                      const std::function<bool(CatalogEntry &)> &stays);
 
 protected:
 	PostgresSchemaEntry &schema;
+	//! Whether the result of the schema load is older than what the entries have to show
+	atomic<bool> reload {false};
+	atomic<idx_t> loads_started {0};
+	atomic<idx_t> loads_ended {0};
+
+private:
+	mutex changed_lock;
+	changed_entries_t changed_entries;
+	//! The names in changed_entries that a reload with an older snapshot has put there
+	unordered_set<string> removed_names;
 };
 
 struct PostgresResultSlice {

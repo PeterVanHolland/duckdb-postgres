@@ -123,6 +123,7 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
+	NoteChange(postgres_transaction, CatalogType::TYPE_ENTRY, info.GetTypeName().GetIdentifierName());
 	auto type_name = info.GetTypeName();
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		// CREATE OR REPLACE - drop any existing entries first (if any)
@@ -195,9 +196,7 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	auto entry_name = GetEntryName(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
-	if (info.type == CatalogType::INDEX_ENTRY) {
-		transaction.ReloadIndexesAtEnd(indexes);
-	}
+	NoteChange(transaction, info.type, entry_name);
 	GetCatalogSet(info.type).DropEntry(transaction, info);
 	if (info.type == CatalogType::TABLE_ENTRY) {
 		indexes.ReloadAtNextUse(context);
@@ -223,10 +222,16 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 }
 
 void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped) {
-	if (type == CatalogType::INDEX_ENTRY) {
-		PostgresTransaction::Get(context, catalog).ReloadIndexesAtEnd(indexes);
-	}
+	NoteChange(PostgresTransaction::Get(context, catalog), type, name);
 	GetCatalogSet(type).InvalidateEntry(name, dropped);
+}
+
+void PostgresSchemaEntry::NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name) {
+	if (type == CatalogType::INDEX_ENTRY) {
+		transaction.ReloadAtEnd(indexes, name);
+	} else if (type == CatalogType::TYPE_ENTRY) {
+		transaction.ReloadAtEnd(types, name);
+	}
 }
 
 void PostgresSchemaEntry::InvalidateTables() {

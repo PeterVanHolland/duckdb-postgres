@@ -66,6 +66,8 @@ private:
 	void AlterTable(PostgresTransaction &transaction, RemoveColumnInfo &info);
 
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &entry_name);
+	//! Notes the indexes or the types for the end of the transaction, before a statement changes one of them
+	void NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
 

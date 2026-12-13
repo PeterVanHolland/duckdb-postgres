@@ -34,14 +34,9 @@ ORDER BY pg_namespace.oid;
 }
 
 void PostgresIndexSet::ReloadAtNextUse(ClientContext &context) {
-	if (PostgresTransaction::Get(context, catalog).ReloadIndexesAtEnd(*this)) {
+	if (PostgresTransaction::Get(context, catalog).ReloadAtEnd(*this)) {
 		ReloadAtNextUse();
 	}
-}
-
-void PostgresIndexSet::ReloadAtNextUse() {
-	reload = true;
-	SetNotLoaded();
 }
 
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
@@ -51,17 +46,21 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 	if (reload || !index_result) {
 		// a transaction with an older snapshot does not see the change of the tables
 		bool current;
-		shared_ptr<PostgresResult> indexes =
+		auto results =
 		    transaction.QueryCatalog(context, GetInitializeQuery({schema.name.GetIdentifierName()}), current);
+		if (results.size() != 1) {
+			throw InternalException("PostgresIndexSet: expected one result for the query that loads indexes");
+		}
+		shared_ptr<PostgresResult> indexes = std::move(results[0]);
 		if (!current) {
-			transaction.ReloadIndexesAtEnd(*this);
+			transaction.ReloadAtEnd(*this);
 		}
 		// the cached indexes that Postgres still has stay as they are, on a renamed table as they were defined
 		unordered_map<string, string> index_tables;
 		for (idx_t row = 0; row < indexes->Count(); row++) {
 			index_tables[indexes->GetString(row, 2)] = indexes->GetString(row, 1);
 		}
-		RetainEntries([&](CatalogEntry &entry) {
+		auto stays = [&](CatalogEntry &entry) {
 			const auto &index_name = entry.name.GetIdentifierName();
 			auto index_table = index_tables.find(index_name);
 			if (index_table == index_tables.end()) {
@@ -74,7 +73,8 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 			}
 			retained.insert(index_name);
 			return true;
-		});
+		};
+		ReconcileEntries(transaction, current, stays);
 		auto count = indexes->Count();
 		index_result = make_uniq<PostgresResultSlice>(std::move(indexes), 0, count);
 		reload = false;
@@ -146,8 +146,8 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 
 optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
                                                          TableCatalogEntry &table) {
+	transaction.ReloadAtEnd(*this, info.GetIndexName().GetIdentifierName());
 	transaction.Query(PGGetCreateIndexSQL(info, table));
-	transaction.ReloadIndexesAtEnd(*this);
 	auto index_entry =
 	    make_shared_ptr<PostgresIndexEntry>(schema.ParentCatalog(), schema, info, table.name.GetIdentifierName());
 	return CreateEntry(transaction, std::move(index_entry));

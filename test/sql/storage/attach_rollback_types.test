@@ -1,0 +1,665 @@
+# name: test/sql/storage/attach_rollback_types.test
+# description: The types of a schema are read again after a transaction that created or dropped one did not commit
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS uses_rb_type, deferred_rb_type, reads_rb_type')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rb_type_mood, rb_type_new, rb_type_pair, rb_type_late, rb_type_exact,
+rb_type_empty, rb_type_twin, "RB_TYPE_TWIN"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE reads_rb_type (i INTEGER)')
+
+statement ok
+CREATE TYPE s.rb_type_mood AS ENUM ('a', 'b')
+
+# a DROP TYPE that is rolled back
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.rb_type_mood
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok
+CREATE TABLE s.uses_rb_type (m s.rb_type_mood)
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+# a type that is replaced right after the rollback is the new one
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.rb_type_mood
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('c')
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'rb_type_mood'
+----
+[c]
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('a', 'b')
+
+# a replacement that is committed later is not undone, also when its transaction read the types with its own view
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('d')
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.uses_rb_type (i INTEGER)
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('e')
+
+statement ok
+COMMIT
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'rb_type_mood'
+----
+[e]
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('a', 'b')
+
+# the same for a DROP that is not pushed down
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.public.rb_type_mood
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+# a CREATE TYPE that is rolled back
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('x')
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('y')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE typname = ''rb_type_new''')
+----
+1
+
+statement ok
+DROP TYPE s.rb_type_new
+
+# a type that is replaced in a transaction that is rolled back has its labels again
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('c')
+
+statement ok
+ROLLBACK
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'rb_type_mood'
+----
+[a, b]
+
+# a composite type that is replaced by one with other field types has its fields again
+statement ok
+CREATE TYPE s.rb_type_pair AS STRUCT(a INTEGER, b VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_pair AS STRUCT(a VARCHAR, b VARCHAR)
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE s.uses_rb_type (p s.rb_type_pair)
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'uses_rb_type'
+----
+STRUCT(a INTEGER, b VARCHAR)
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+# a composite type that is dropped is back with the types of its fields
+statement ok
+CREATE TYPE s.rb_type_exact AS STRUCT(amount DECIMAL(10,2))
+
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.rb_type_exact
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE s.uses_rb_type (c s.rb_type_exact)
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'uses_rb_type'
+----
+STRUCT(amount DECIMAL(10,2))
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+DROP TYPE s.rb_type_exact
+
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.rb_type_pair
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+rb_type_pair
+
+statement ok
+CREATE TABLE s.uses_rb_type (p s.rb_type_pair)
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+# a type of the session that the transaction did not change stays as it was created
+statement ok
+CREATE TYPE s.rb_type_exact AS STRUCT(amount DECIMAL(10,2))
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE s.uses_rb_type (c s.rb_type_exact)
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'uses_rb_type'
+----
+STRUCT(amount DECIMAL(10,2))
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+DROP TYPE s.rb_type_exact
+
+# a type without labels stays
+statement ok
+CREATE TYPE s.rb_type_empty AS ENUM ()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT type_name, labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'rb_type_empty'
+----
+rb_type_empty	[]
+
+statement ok
+DROP TYPE s.rb_type_empty
+
+# a commit that fails
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE deferred_rb_type (i INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.deferred_rb_type VALUES (1), (1)
+
+statement ok
+DROP TYPE s.rb_type_mood
+
+statement error
+COMMIT
+----
+duplicate key
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+rb_type_pair
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE deferred_rb_type')
+
+# a type that a transaction has dropped is not back after its commit when another connection has read the types
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE s.rb_type_pair
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+rb_type_pair
+
+statement ok con1
+COMMIT
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+# a type that a transaction drops and creates again is the new one, also when another connection read the old one
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE s.rb_type_mood
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok con1
+CREATE TYPE s.rb_type_mood AS ENUM ('m')
+
+statement ok con1
+COMMIT
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'rb_type_mood'
+----
+[m]
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_mood AS ENUM ('a', 'b')
+
+# a transaction with an older snapshot reads the types as they are now
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.reads_rb_type
+----
+0
+
+statement ok
+CREATE TYPE s.rb_type_late AS ENUM ('l')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query T con1
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_late
+rb_type_mood
+
+statement ok con1
+COMMIT
+
+# a transaction that has written reads them with its snapshot, they are read again after it
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.uses_rb_type (i INTEGER)
+
+statement ok
+DROP TYPE s.rb_type_late
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query T con1
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_late
+rb_type_mood
+
+statement ok con1
+COMMIT
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+# a load that does not see the catalog as it is now leaves the type from before the transaction for the next one
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.uses_rb_type (i INTEGER)
+
+statement ok
+CREATE TYPE s.rb_type_exact AS STRUCT(amount DECIMAL(10,2))
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_exact AS STRUCT(amount VARCHAR)
+
+statement ok
+ROLLBACK
+
+query T con1
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+CREATE TABLE s.uses_rb_type (c s.rb_type_exact)
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'uses_rb_type'
+----
+STRUCT(amount DECIMAL(10,2))
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+DROP TYPE s.rb_type_exact
+
+# a load that does not see a type of another connection yet does not take its definition away
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.uses_rb_type (i INTEGER)
+
+statement ok
+CREATE TYPE s.rb_type_exact AS STRUCT(amount DECIMAL(10,2))
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query T con1
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+CREATE TABLE s.uses_rb_type (c s.rb_type_exact)
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'uses_rb_type'
+----
+STRUCT(amount DECIMAL(10,2))
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+DROP TYPE s.rb_type_exact
+
+# nor when the transaction that created the type commits after that load
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.uses_rb_type (i INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_exact AS STRUCT(amount DECIMAL(10,2))
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok con2
+ROLLBACK
+
+query T con1
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+statement ok
+COMMIT
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+CREATE TABLE s.uses_rb_type (c s.rb_type_exact)
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'uses_rb_type'
+----
+STRUCT(amount DECIMAL(10,2))
+
+statement ok
+DROP TABLE s.uses_rb_type
+
+statement ok
+DROP TYPE s.rb_type_exact
+
+# a CREATE TYPE that is rolled back before the types were loaded
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'rb_type%' ORDER BY 1
+----
+rb_type_mood
+
+# a name that was dropped keeps its meaning when the types are read again
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rb_type_twin AS ENUM (''t'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE "RB_TYPE_TWIN" AS ENUM (''T'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP TYPE s.rb_type_twin
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('z')
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TYPE IF EXISTS s.rb_type_twin
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE typname = ''RB_TYPE_TWIN''')
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE "RB_TYPE_TWIN"')
+
+statement ok
+DETACH s
+
+# with the information schema the types are not read, also not after a rollback
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.rb_type_new AS ENUM ('q')
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'rb_type_mood'
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP TYPE s.rb_type_mood
+
+statement ok
+DROP TABLE s.reads_rb_type
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE typname ILIKE ''rb_type%''')
+----
+0

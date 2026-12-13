@@ -261,6 +261,253 @@ CREATE TABLE s.drop_idx_table (i INTEGER)
 statement ok
 CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
 
+# an index that a rolled back transaction has dropped has its definition
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_other (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	true	[i]
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+statement ok
+CREATE INDEX drop_idx_unique ON s.drop_idx_other (i)
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	true	[i]
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+# an index that went with its table in a transaction that read the indexes and rolled back has its definition
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_table (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	true	[i]
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+# an index that a transaction creates, drops and rolls back does not come back with a later index of its name
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_other (i)
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.drop_idx_gone (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_unique ON s.drop_idx_other (i)
+
+statement ok
+COMMIT
+
+query TTT
+SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	false	[i]
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+statement ok
+DROP TABLE s.drop_idx_gone
+
+# an index that a transaction creates in place of one that went with its table stays the new one
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_table (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_unique ON s.drop_idx_table (i)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+statement ok
+ALTER TABLE s.drop_idx_table ADD COLUMN j INTEGER
+
+query TT
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	false
+
+statement ok
+COMMIT
+
+query TT
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	false
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+# an index that is dropped, created again with another definition and goes with its table is the first one after a
+# rollback
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_index
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, table_name, is_unique FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_index'
+----
+drop_idx_index	drop_idx_table	false
+
+# an index that is created again on another table after its first table was dropped is the second one after the commit
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.drop_idx_gone (i INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_gone (i)
+
+statement ok
+DROP TABLE s.drop_idx_gone
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+
+statement ok
+CREATE INDEX drop_idx_unique ON s.drop_idx_other (i)
+
+statement ok
+COMMIT
+
+query TTT
+SELECT index_name, table_name, is_unique FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	drop_idx_other	false
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+# an index from before the transaction follows a table that has another name now
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_index
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE drop_idx_table RENAME TO drop_idx_renamed')
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_idx_index'
+----
+drop_idx_index	drop_idx_renamed
+
+statement ok
+ALTER TABLE s.drop_idx_renamed RENAME TO drop_idx_table
+
+# an index that a rolled back transaction has dropped and created again is the first one
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_index
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_index ON s.drop_idx_other (i)
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, table_name, is_unique FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_index'
+----
+drop_idx_index	drop_idx_table	false
+
 # an index that a transaction has dropped is not back after its commit when another connection has read the indexes
 statement ok con1
 BEGIN

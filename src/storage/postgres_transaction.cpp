@@ -21,7 +21,7 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
 
 PostgresTransaction::~PostgresTransaction() {
 	// a commit that has failed is a rollback
-	ReloadIndexes(false);
+	ReloadSets(false);
 }
 
 optional_ptr<ClientContext> PostgresTransaction::GetContext() {
@@ -46,10 +46,10 @@ void PostgresTransaction::Commit() {
 			                           "queries was cancelled when the query was interrupted");
 		}
 	}
-	ReloadIndexes(true);
+	ReloadSets(true);
 }
 void PostgresTransaction::Rollback() {
-	ReloadIndexes(false);
+	ReloadSets(false);
 	auto &con = GetConnectionRaw();
 	// nothing that still runs on the connection is needed (the query has failed or was interrupted in the middle of
 	// a result or of a COPY), do not wait for it to complete
@@ -211,35 +211,46 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 
-unique_ptr<PostgresResult> PostgresTransaction::QueryCatalog(ClientContext &context, const string &query,
-                                                             bool &current) {
+vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
+                                                                     bool &current) {
 	current = SeesCurrentCatalog();
 	PostgresPoolConnection pool_connection;
 	if (current || HasWritten(context) || !postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
-		return Query(query);
+		return ExecuteQueries(context, queries);
 	}
 	current = true;
-	return pool_connection.GetConnection().Query(context, query);
+	auto begin = GetBeginTransactionQuery(PostgresIsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+	return pool_connection.GetConnection().ExecuteQueries(context, begin + ";\n" + queries + "COMMIT;\n");
 }
 
-bool PostgresTransaction::ReloadIndexesAtEnd(PostgresIndexSet &indexes) {
+bool PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name) {
 	if (PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
 		return false;
 	}
+	shared_ptr<CatalogEntry> before;
+	if (!changed_name.empty()) {
+		before = set.GetEntryFromBefore(changed_name);
+	}
 	lock_guard<mutex> l(referenced_entries_lock);
-	reload_indexes.emplace(indexes, indexes.LoadCount());
+	auto &noted = reload_sets.emplace(set, NotedSet {set.LoadCount(), {}}).first->second;
+	if (!changed_name.empty()) {
+		// the entry from before the first change of the transaction
+		noted.changed.emplace(changed_name, std::move(before));
+	}
 	return true;
 }
 
-void PostgresTransaction::ReloadIndexes(bool committed) {
-	for (auto &entry : reload_indexes) {
-		auto &indexes = entry.first.get();
-		// what was committed is what the cache has, unless someone has loaded the indexes with another view since
-		if (!committed || indexes.LoadedSince(entry.second)) {
-			indexes.ReloadAtNextUse();
+void PostgresTransaction::ReloadSets(bool committed) {
+	for (auto &entry : reload_sets) {
+		auto &set = entry.first.get();
+		if (!committed) {
+			set.ReloadAtNextUse(std::move(entry.second.changed));
+		} else if (set.LoadedSince(entry.second.load_count)) {
+			// what was committed is what the cache has, unless someone has loaded the set with another view since
+			set.ReloadAtNextUse();
 		}
 	}
-	reload_indexes.clear();
+	reload_sets.clear();
 }
 
 bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,

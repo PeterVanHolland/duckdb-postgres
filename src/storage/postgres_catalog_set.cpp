@@ -584,12 +584,19 @@ void PostgresCatalogSet::EraseEntry(const string &name) {
 	entry_staleness.erase(name);
 }
 
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	auto entry = entries.find(name);
+	return entry == entries.end() ? nullptr : entry->second;
+}
+
 void PostgresCatalogSet::SetNotLoaded() {
 	lock_guard<mutex> load_guard(load_lock);
 	is_loaded = false;
 }
 
-void PostgresCatalogSet::RetainEntries(const std::function<bool(CatalogEntry &)> &keep) {
+vector<shared_ptr<CatalogEntry>> PostgresCatalogSet::RetainEntries(const std::function<bool(CatalogEntry &)> &keep) {
+	vector<shared_ptr<CatalogEntry>> removed;
 	lock_guard<mutex> l(entry_lock);
 	for (auto entry = entries.begin(); entry != entries.end();) {
 		if (keep(*entry->second)) {
@@ -601,12 +608,14 @@ void PostgresCatalogSet::RetainEntries(const std::function<bool(CatalogEntry &)>
 			entry_map.erase(name_entry);
 		}
 		entry_staleness.erase(entry->first);
+		removed.push_back(std::move(entry->second));
 		entry = entries.erase(entry);
 	}
 	// a name that was freed can mean one of the entries that stay
 	for (auto &entry : entries) {
 		entry_map.insert(make_pair(entry.first, entry.first));
 	}
+	return removed;
 }
 
 void PostgresCatalogSet::SetEntryLoaded(ClientContext &context, const string &name,
@@ -734,6 +743,63 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
     : PostgresCatalogSet(schema.ParentCatalog(), is_loaded), schema(schema) {
+}
+
+void PostgresInSchemaSet::ReloadAtNextUse(changed_entries_t changed) {
+	{
+		lock_guard<mutex> l(changed_lock);
+		for (auto &entry : changed) {
+			// the entry from before a transaction comes before what a reload has removed since
+			if (removed_names.erase(entry.first) > 0) {
+				changed_entries.erase(entry.first);
+			}
+			changed_entries.insert(entry);
+		}
+	}
+	reload = true;
+	SetNotLoaded();
+}
+
+shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &name) {
+	{
+		lock_guard<mutex> l(changed_lock);
+		auto kept = changed_entries.find(name);
+		if (kept != changed_entries.end()) {
+			// the change of the transaction comes after what was kept for the name
+			auto entry = std::move(kept->second);
+			changed_entries.erase(kept);
+			removed_names.erase(name);
+			return entry;
+		}
+	}
+	return GetCachedEntry(name);
+}
+
+void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, bool current,
+                                           const std::function<bool(CatalogEntry &)> &stays) {
+	// held to the end, a change of a name by another connection comes before or after all of this
+	lock_guard<mutex> l(changed_lock);
+	auto changed = changed_entries;
+	if (current) {
+		changed_entries.clear();
+		removed_names.clear();
+	}
+	auto removed = RetainEntries([&](CatalogEntry &entry) {
+		return changed.find(entry.name.GetIdentifierName()) == changed.end() && stays(entry);
+	});
+	if (!current) {
+		for (auto &entry : removed) {
+			if (changed_entries.emplace(entry->name.GetIdentifierName(), entry).second) {
+				removed_names.insert(entry->name.GetIdentifierName());
+			}
+		}
+	}
+	// the entries from before a transaction that did not commit
+	for (auto &entry : changed) {
+		if (entry.second && stays(*entry.second)) {
+			CreateEntry(transaction, entry.second);
+		}
+	}
 }
 
 bool PostgresInSchemaSet::GetOnlyCaseOfNames(PostgresTransaction &transaction, const string &names_query,
