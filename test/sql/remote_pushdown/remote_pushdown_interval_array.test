@@ -1,0 +1,178 @@
+# name: test/sql/remote_pushdown/remote_pushdown_interval_array.test
+# description: A text assigned to an array of intervals with fields by a pushed statement is read with the fields, as a row of COPY is
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the values of the domain columns are read as text: one style of intervals for every connection
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c intervalstyle=postgres''' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_interval_array')
+
+foreach domain_name rp_minute_array_nested rp_minute_array rp_interval_array_no_fields rp_required
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS {domain_name}')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_minute_array AS INTERVAL MINUTE[]')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_minute_array_nested AS rp_minute_array')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_interval_array_no_fields AS INTERVAL[]')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_required AS INTEGER NOT NULL')
+
+# the table has a dropped column, a column whose name has both kinds of quotes, and a column of a domain that takes
+# no NULL
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_interval_array (id INTEGER PRIMARY KEY, v TEXT, gone INTEGER,
+d rp_minute_array, n rp_minute_array_nested, f rp_interval_array_no_fields, a INTERVAL MINUTE[],
+"Hour''s ""to"" second" INTERVAL HOUR TO SECOND(2)[], r rp_required)')
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE rp_interval_array DROP COLUMN gone')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_interval_array (id, v, r) VALUES (1, ''{1}'', 1), (2, ''{1}'', 2), (3, ''{{1,2},{3,4}}'', 3), (4, NULL, 4), (5, ''{}'', 5), (6, ''[0:1]={1:02,NULL}'', 6), (7, ''{1}'', 7), (8, ''{1}'', 8), (9, ''{1}'', 9)')
+
+# A literal and a cast read the elements of such an array without the fields: 1 would be one second and no minute
+# would be stored. The input function of the type reads them with the fields, through a record with one column of
+# the type
+query II
+EXPLAIN UPDATE s.rp_interval_array SET d = '{1}' WHERE id = 1
+----
+physical_plan	<REGEX>:.*SET "d" = \(SELECT "c" FROM "pg_catalog"\."json_to_record"\("pg_catalog"\."json_build_object"\('c', CAST\('\{1\}' AS "pg_catalog"\."text"\)\)\) AS "r"\("c" "public"\."rp_minute_array"\)\).*
+
+statement ok
+UPDATE s.rp_interval_array SET d = '{1}', n = '{1}' WHERE id = 1
+
+query II
+EXPLAIN UPDATE s.rp_interval_array SET d = v WHERE id = 2
+----
+physical_plan	<REGEX>:.*SET "d" = \(SELECT "c" FROM "pg_catalog"\."json_to_record"\("pg_catalog"\."json_build_object"\('c', CAST\("v" AS "pg_catalog"\."text"\)\)\) AS "r"\("c" "public"\."rp_minute_array"\)\).*
+
+statement ok
+UPDATE s.rp_interval_array SET d = v, n = v WHERE id BETWEEN 2 AND 6
+
+# the dimensions, the lower bounds, NULL and the empty array are kept
+query ITT
+SELECT id, d, n FROM s.rp_interval_array WHERE id BETWEEN 1 AND 6 ORDER BY id
+----
+1	{00:01:00}	{00:01:00}
+2	{00:01:00}	{00:01:00}
+3	{{00:01:00,00:02:00},{00:03:00,00:04:00}}	{{00:01:00,00:02:00},{00:03:00,00:04:00}}
+4	NULL	NULL
+5	{}	{}
+6	[0:1]={01:02:00,NULL}	[0:1]={01:02:00,NULL}
+
+# a value of another column of such a type is read from its text
+statement ok
+UPDATE s.rp_interval_array SET d = n WHERE id = 3
+
+query T
+SELECT d FROM s.rp_interval_array WHERE id = 3
+----
+{{00:01:00,00:02:00},{00:03:00,00:04:00}}
+
+# the same for an INSERT that is sent as a whole, with values and with a query
+statement ok
+INSERT INTO s.rp_interval_array (id, v, d, r) VALUES (11, '{1}', '{1}', 11)
+
+statement ok
+INSERT INTO s.rp_interval_array (id, v, d, n, r) SELECT id + 10, v, v, v, id + 10 FROM s.rp_interval_array WHERE id = 2
+
+query ITT
+SELECT id, d, n FROM s.rp_interval_array WHERE id IN (11, 12) ORDER BY id
+----
+11	{00:01:00}	NULL
+12	{00:01:00}	{00:01:00}
+
+# a text that is no array of intervals is refused by Postgres
+statement error
+UPDATE s.rp_interval_array SET d = '{apples}' WHERE id = 7
+----
+invalid input syntax for type interval
+
+# an array of intervals without fields is cast as before
+query II
+EXPLAIN UPDATE s.rp_interval_array SET f = v WHERE id = 2
+----
+physical_plan	<REGEX>:.*SET "f" = CAST\("v" AS "public"."rp_interval_array_no_fields"\).*
+
+statement ok
+UPDATE s.rp_interval_array SET f = v WHERE id = 2
+
+query T
+SELECT f FROM s.rp_interval_array WHERE id = 2
+----
+{00:00:01}
+
+# an INSERT that is not sent as a whole copies the row, which reads the text the same way
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c intervalstyle=postgres''' AS s_local (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+INSERT INTO s_local.rp_interval_array (id, v, d, r) SELECT id + 20, v, v, id + 20 FROM s_local.rp_interval_array WHERE id = 2
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+query T
+SELECT d FROM s.rp_interval_array WHERE id = 22
+----
+{00:01:00}
+
+# arrays that are read as text: the array columns themselves, whose type is written with its fields and precision
+statement ok
+SET pg_array_as_varchar = true
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c intervalstyle=postgres''' AS s_text (TYPE POSTGRES, SCHEMA 'public')
+
+query II
+EXPLAIN UPDATE s_text.rp_interval_array SET a = v WHERE id = 8
+----
+physical_plan	<REGEX>:.*AS "r"\("c" "pg_catalog"\."interval"\(2048\)\[\]\)\).*
+
+query II
+EXPLAIN UPDATE s_text.rp_interval_array SET "Hour's ""to"" second" = v WHERE id = 8
+----
+physical_plan	<REGEX>:.*AS "r"\("c" "pg_catalog"\."interval"\(7168, 2\)\[\]\)\).*
+
+statement ok
+UPDATE s_text.rp_interval_array SET a = v, "Hour's ""to"" second" = '{1:2.345, 7}' WHERE id = 8
+
+statement ok
+UPDATE s_text.rp_interval_array SET a = '{1}' WHERE id = 9
+
+query ITT
+SELECT id, a, "Hour's ""to"" second" FROM s_text.rp_interval_array WHERE id IN (8, 9) ORDER BY id
+----
+8	{00:01:00}	{00:01:02.35,00:00:07}
+9	{00:01:00}	NULL
+
+statement ok
+RESET pg_array_as_varchar
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_interval_array')
+
+foreach domain_name rp_minute_array_nested rp_minute_array rp_interval_array_no_fields rp_required
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN {domain_name}')
+
+endloop

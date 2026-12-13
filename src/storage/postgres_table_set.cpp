@@ -197,15 +197,30 @@ static bool CastCutsToLength(const string &type_schema, const string &type_name)
 	return type_schema == "pg_catalog" && STRING_TYPES.count(element_type) > 0;
 }
 
-//! The type modifier of a domain over an interval with fields, -1 for every other type. Such an interval reads a
-//! number without a unit as its last field, which a cast of a text to the domain does not do
-static int64_t IntervalFieldsModifier(const string &type_schema, const string &type_name, int64_t type_modifier) {
+//! Whether the type is an interval (or an array of intervals) whose modifier has fields. Such an interval reads a
+//! number without a unit as its last field
+static bool IsIntervalWithFields(const string &type_schema, const string &type_name, int64_t type_modifier,
+                                 bool array) {
 	static constexpr int64_t INTERVAL_FULL_RANGE = 0x7FFF;
-	if (type_schema != "pg_catalog" || type_name != "interval" || type_modifier < 0 ||
-	    ((type_modifier >> 16) & INTERVAL_FULL_RANGE) == INTERVAL_FULL_RANGE) {
-		return -1;
+	return type_schema == "pg_catalog" && type_name == (array ? "_interval" : "interval") && type_modifier >= 0 &&
+	       ((type_modifier >> 16) & INTERVAL_FULL_RANGE) != INTERVAL_FULL_RANGE;
+}
+
+//! The type modifier of a domain over an interval with fields, -1 for every other type. A cast of a text to the
+//! domain does not read the text with the fields
+static int64_t IntervalFieldsModifier(const string &type_schema, const string &type_name, int64_t type_modifier) {
+	return IsIntervalWithFields(type_schema, type_name, type_modifier, false) ? type_modifier : -1;
+}
+
+//! The array of intervals of a type modifier, in the syntax that takes the fields and the precision as numbers
+static string IntervalArrayTypeName(int64_t type_modifier) {
+	static constexpr int64_t INTERVAL_FULL_PRECISION = 0xFFFF;
+	auto modifiers = to_string((type_modifier >> 16) & 0x7FFF);
+	auto precision = type_modifier & INTERVAL_FULL_PRECISION;
+	if (precision != INTERVAL_FULL_PRECISION) {
+		modifiers += ", " + to_string(precision);
 	}
-	return type_modifier;
+	return "\"pg_catalog\".\"interval\"(" + modifiers + ")[]";
 }
 
 void PostgresTableSet::AddColumn(optional_ptr<PostgresTransaction> transaction,
@@ -243,11 +258,22 @@ void PostgresTableSet::AddColumn(optional_ptr<PostgresTransaction> transaction,
 	}
 	table_info.postgres_assignment_type_names.push_back(std::move(assignment_type_name));
 	int64_t interval_modifier = -1;
+	string interval_array_type;
+	if (!result.IsNull(row, column_index + 2) &&
+	    IsIntervalWithFields(type_info.type_schema, type_info.type_name, type_info.type_modifier, true)) {
+		interval_array_type = IntervalArrayTypeName(type_info.type_modifier);
+	}
 	if (!result.IsNull(row, 17) && !result.IsNull(row, 18)) {
 		interval_modifier =
 		    IntervalFieldsModifier(result.GetString(row, 16), result.GetString(row, 17), result.GetInt64(row, 18));
+		if (IsIntervalWithFields(result.GetString(row, 16), result.GetString(row, 17), result.GetInt64(row, 18),
+		                         true)) {
+			// the input function of the domain reads a text with the modifier of its base type
+			interval_array_type = table_info.postgres_type_names.back();
+		}
 	}
 	table_info.postgres_interval_modifiers.push_back(interval_modifier);
+	table_info.postgres_interval_array_types.push_back(std::move(interval_array_type));
 	auto column_default = PostgresColumnDefault::NONE;
 	if (!result.IsNull(row, 15)) {
 		column_default =
