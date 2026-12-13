@@ -129,6 +129,9 @@ public:
 	//! this connection, so that the transactions the client issues (BEGIN / COMMIT / ROLLBACK) and the Postgres
 	//! session state span them
 	uint64_t GetConnectSessionConnection(ClientContext &context);
+	//! Pins a connection for postgres_pin_connection, it is closed with the database at the latest
+	uint64_t PinConnection();
+	void ClosePinnedConnection(uint64_t connection_id);
 
 	PostgresConnectionPool &GetConnectionPool() {
 		return *connection_pool;
@@ -185,6 +188,9 @@ private:
 	string remote_time_zone;
 	PostgresSchemaSet schemas;
 	shared_ptr<PostgresConnectionPool> connection_pool;
+	//! The connections that PinConnection has pinned and that are still open
+	mutex pinned_connections_lock;
+	unordered_set<uint64_t> pinned_connections;
 	Identifier default_schema;
 	SecretStorageTable secret_storage_table;
 	//! Overrides what the shell prompt displays for this catalog - see GetConnectDisplay

@@ -612,7 +612,30 @@ string PostgresCatalog::GetConnectionString() {
 	return std::string(connection_string.data(), connection_string.length());
 }
 
-PostgresCatalog::~PostgresCatalog() = default;
+PostgresCatalog::~PostgresCatalog() {
+	// a pinned connection keeps its pool alive, and nobody can close it once the database is gone
+	for (auto connection_id : pinned_connections) {
+		try {
+			// closed, not returned to the pool or to the cache of the thread
+			connection_pool->UnpinConnection(connection_id).Invalidate();
+		} catch (...) {
+			// suppress
+		}
+	}
+}
+
+uint64_t PostgresCatalog::PinConnection() {
+	auto connection = connection_pool->ForceAcquire();
+	lock_guard<mutex> guard(pinned_connections_lock);
+	pinned_connections.insert(connection.Id());
+	return connection_pool->PinConnection(std::move(connection));
+}
+
+void PostgresCatalog::ClosePinnedConnection(uint64_t connection_id) {
+	connection_pool->UnpinConnection(connection_id);
+	lock_guard<mutex> guard(pinned_connections_lock);
+	pinned_connections.erase(connection_id);
+}
 
 void PostgresCatalog::Initialize(bool load_builtin) {
 	(void)load_builtin;
