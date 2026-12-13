@@ -384,10 +384,6 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	named_parameter("prepare", Value::BOOLEAN(false));
 	// let DuckDB check that the transaction can write to the database
 	named_parameter("modifies_database", Value::BOOLEAN(true));
-	// remove the catalog entries that are modified by the statement from the cache
-	for (auto &invalidation : query.invalidations) {
-		InvalidateCacheEntry(context, invalidation);
-	}
 	if (query.changed_rows) {
 		named_parameter("return_changed_rows", Value::BOOLEAN(true));
 	} else {
@@ -395,6 +391,13 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	}
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
+	if (!query.invalidations.empty()) {
+		// the catalog entries that the statement modifies leave the cache once it has run
+		func_ref->external_dependency = make_shared_ptr<ExternalDependency>();
+		func_ref->external_dependency->AddDependency(
+		    PostgresCacheInvalidations::NAME,
+		    make_shared_ptr<PostgresCacheInvalidations>(std::move(query.invalidations)));
+	}
 	return std::move(func_ref);
 }
 
