@@ -769,6 +769,7 @@ void PostgresCatalog::RegisterSecretStorage() {
 
 	// At this point we are sure that table exists, lets register a secret storage
 	// that will read/write this table
+	registered_secret_table = secret_storage_table.name;
 	auto &secret_manager = SecretManager::Get(GetAttached().GetDatabase());
 	auto secret_storage_name = "postgres_" + attached_database_name;
 
@@ -776,13 +777,12 @@ void PostgresCatalog::RegisterSecretStorage() {
 	// to be improved in secret manager.
 	for (;;) {
 		try {
-			auto secret_storage = make_uniq<PostgresSecretStorage>(secret_storage_name, attached_database_name,
-			                                                       secret_storage_table.name);
+			auto secret_storage = make_uniq<PostgresSecretStorage>(secret_storage_name, attached_database_name);
 			secret_manager.LoadSecretStorage(std::move(secret_storage));
 		} catch (const InvalidConfigurationException &e) {
 			string error = e.what();
 			if (error.find("already registered") != std::string::npos) {
-				// Storage already exists - this is fine, reuse the existing one
+				// The storage exists already, it reads the table of the database that has the name now
 				return;
 			}
 			if (error.find("tie break score collides") != std::string::npos) {
