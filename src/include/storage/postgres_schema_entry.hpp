@@ -52,6 +52,8 @@ public:
 
 	//! Remove an entry from the cache - after it was modified by a statement that was executed in Postgres
 	void InvalidateEntry(CatalogType type, const string &name, bool dropped);
+	//! The name in Postgres of the entry that a DROP statement means by a name
+	string GetEntryName(ClientContext &context, CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
 

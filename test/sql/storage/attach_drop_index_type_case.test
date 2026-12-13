@@ -1,0 +1,494 @@
+# name: test/sql/storage/attach_drop_index_type_case.test
+# description: DROP INDEX and DROP TYPE by a name in another case send the name that the index or type has in Postgres
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS case_drop_other CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_drop_table, "Case_Named_Type", "Case_Named_Index"')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Case_Named_Sequence"')
+
+statement ok
+CALL postgres_execute('s', 'DROP SEQUENCE IF EXISTS case_named_sequence, "Case_Replaced_Index"')
+
+foreach leftover "Case_Drop_Type" "Case_Drop_Type3" "Case_Twin_Type" "CASE_TWIN_TYPE" case_exact_type
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS {leftover}')
+
+endloop
+
+foreach leftover "Case_Exact_Type" case_named_type "Case_Drop_Domain" "CASE_LATE_TYPE" "Case_Late_Type" "Case_Own_Type"
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS {leftover}')
+
+endloop
+
+foreach leftover "Case_Third_Type" "CASE_THIRD_TYPE"
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS {leftover}')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS case_drop_domain')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_drop_table (a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA case_drop_other')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_drop_other.case_drop_table (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Drop_Index" ON case_drop_table (a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "CASE_DROP_INDEX" ON case_drop_other.case_drop_table (a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Other_Index" ON case_drop_other.case_drop_table (b)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "CASE_OTHER_LATE" ON case_drop_other.case_drop_table (a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Other_Inside" ON case_drop_other.case_drop_table (a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Third_Index" ON case_drop_table (d)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Pool_Index" ON case_drop_table (e)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Replaced_Index" ON case_drop_table (a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE "Case_Third_Type" AS ENUM (''a'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Drop_Index3" ON case_drop_table (b)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Twin_Index" ON case_drop_table (c)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "CASE_TWIN_INDEX" ON case_drop_table (c)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX case_exact_index ON case_drop_table (d)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Exact_Index" ON case_drop_table (d)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX case_named_index ON case_drop_table (e)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "CASE_LATE_INDEX" ON case_drop_table (a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Case_Inside_Index" ON case_drop_table (b)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE "CASE_LATE_TYPE" AS ENUM (''a'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Case_Named_Index" (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Case_Named_Type" (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Case_Named_Sequence" (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE case_named_sequence')
+
+foreach type_name "Case_Drop_Type" case_drop_other."CASE_DROP_TYPE" "Case_Drop_Type3" "Case_Twin_Type"
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE {type_name} AS ENUM (''a'')')
+
+endloop
+
+foreach type_name "CASE_TWIN_TYPE" "Case_Exact_Type" case_exact_type case_named_type "Case_Drop_Domain"
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE {type_name} AS ENUM (''a'')')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN case_drop_domain AS INTEGER')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the one index and the one type that the schema has for the name
+statement ok
+DROP INDEX s.case_drop_index
+
+statement ok
+DROP TYPE s.case_drop_type
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'public'
+AND index_name ILIKE 'case_drop_index'
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND schema_name = 'public'
+AND type_name ILIKE 'case_drop_type'
+----
+0
+
+# the index and the type of the other schema are still there
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(schemaname, '','') FROM pg_indexes
+WHERE lower(indexname) = ''case_drop_index''), (SELECT string_agg(nspname, '','') FROM pg_type
+JOIN pg_namespace ON typnamespace = pg_namespace.oid WHERE lower(typname) = ''case_drop_type'')')
+----
+case_drop_other	case_drop_other
+
+statement ok
+DROP INDEX IF EXISTS s.case_drop_index
+
+statement ok
+DROP TYPE IF EXISTS s.case_drop_type
+
+# a name with a schema
+statement ok
+USE s
+
+statement ok
+DROP INDEX case_drop_other.case_other_index
+
+statement ok
+DROP TYPE case_drop_other.case_drop_type
+
+statement ok
+USE memory
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes
+WHERE lower(indexname) = ''case_other_index''), (SELECT count(*) FROM pg_type
+WHERE lower(typname) = ''case_drop_type'')')
+----
+0	0
+
+# a statement that is not pushed down
+statement ok
+DROP INDEX s.public.case_drop_index3
+
+statement ok
+DROP TYPE s.public.case_drop_type3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes
+WHERE lower(indexname) = ''case_drop_index3''), (SELECT count(*) FROM pg_type
+WHERE lower(typname) = ''case_drop_type3'')')
+----
+0	0
+
+# two entries have the name in another case, the name is sent as written
+statement error
+DROP INDEX s.public.case_twin_index
+----
+does not exist
+
+statement error
+DROP TYPE s.public.case_twin_type
+----
+does not exist
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes
+WHERE lower(indexname) = ''case_twin_index''), (SELECT count(*) FROM pg_type
+WHERE lower(typname) = ''case_twin_type'')')
+----
+2	2
+
+# once the transaction has dropped one of the two, the name means the other one
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s."Case_Twin_Index"
+
+statement ok
+DROP TYPE s."Case_Twin_Type"
+
+statement ok
+DROP INDEX s.case_twin_index
+
+statement ok
+DROP TYPE s.case_twin_type
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes
+WHERE lower(indexname) = ''case_twin_index''), (SELECT count(*) FROM pg_type
+WHERE lower(typname) = ''case_twin_type'')')
+----
+0	0
+
+# an entry with the exact name is the one that is dropped
+statement ok
+DROP INDEX s.case_exact_index
+
+statement ok
+DROP TYPE s.case_exact_type
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(indexname, '','') FROM pg_indexes
+WHERE lower(indexname) = ''case_exact_index''), (SELECT string_agg(typname, '','') FROM pg_type
+WHERE lower(typname) = ''case_exact_type'')')
+----
+Case_Exact_Index	Case_Exact_Type
+
+# the name that was dropped does not reach the entry in the other case
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+statement error
+DROP TYPE s.case_exact_type
+----
+does not exist
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(indexname, '','') FROM pg_indexes
+WHERE lower(indexname) = ''case_exact_index''), (SELECT string_agg(typname, '','') FROM pg_type
+WHERE lower(typname) = ''case_exact_type'')')
+----
+Case_Exact_Index	Case_Exact_Type
+
+statement ok
+CALL postgres_clear_cache()
+
+# a table with the name in another case does not give its name to the statement
+statement ok
+DROP INDEX s.case_named_index
+
+statement ok
+DROP TYPE s.case_named_type
+
+statement ok
+DROP SEQUENCE IF EXISTS s.case_named_sequence
+
+query III
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes
+WHERE indexname = ''case_named_index''), (SELECT count(*) FROM pg_type WHERE typname = ''case_named_type''),
+(SELECT count(*) FROM pg_class WHERE relname = ''case_named_sequence'')')
+----
+0	0	0
+
+# another connection creates the exact names after the transaction has taken its snapshot
+statement ok
+ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.case_drop_table
+----
+0
+
+statement ok
+CALL postgres_execute('other', 'CREATE TYPE "Case_Late_Type" AS ENUM (''b'')', use_transaction := false)
+
+statement ok
+CALL postgres_execute('other', 'CREATE INDEX "Case_Late_Index" ON case_drop_table (c)', use_transaction := false)
+
+statement ok
+DROP TYPE s."Case_Late_Type"
+
+statement ok
+DROP INDEX s."Case_Late_Index"
+
+statement ok
+CALL postgres_execute('other', 'CREATE INDEX "Case_Other_Late" ON case_drop_other.case_drop_table (b)',
+use_transaction := false)
+
+statement ok
+DROP INDEX s.case_drop_other."Case_Other_Late"
+
+statement ok
+DROP INDEX s.case_drop_other.case_other_inside
+
+# the transaction still finds the one entry of a name, also an entry of its own
+statement ok
+DROP INDEX s.case_inside_index
+
+statement ok
+CREATE TYPE s."Case_Own_Type" AS ENUM ('a')
+
+statement ok
+DROP TYPE s.case_own_type
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(schemaname || ''.'' || indexname, '',''
+ORDER BY schemaname) FROM pg_indexes
+WHERE lower(indexname) IN (''case_late_index'', ''case_inside_index'', ''case_other_late'', ''case_other_inside'')),
+(SELECT string_agg(typname, '','') FROM pg_type WHERE lower(typname) IN (''case_late_type'', ''case_own_type''))')
+----
+case_drop_other.CASE_OTHER_LATE,public.CASE_LATE_INDEX	CASE_LATE_TYPE
+
+# another connection creates a second name in another case, the name is sent as written
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.case_drop_table
+----
+0
+
+statement ok
+CALL postgres_execute('other', 'CREATE TYPE "CASE_THIRD_TYPE" AS ENUM (''b'')', use_transaction := false)
+
+statement error
+DROP TYPE s.case_third_type
+----
+does not exist
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.case_drop_table
+----
+0
+
+statement ok
+CALL postgres_execute('other', 'CREATE INDEX "CASE_THIRD_INDEX" ON case_drop_table (d)', use_transaction := false)
+
+statement error
+DROP INDEX s.case_third_index
+----
+does not exist
+
+statement ok
+ROLLBACK
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes
+WHERE lower(indexname) = ''case_third_index''), (SELECT count(*) FROM pg_type
+WHERE lower(typname) = ''case_third_type'')')
+----
+2	2
+
+# another connection replaces the index by a sequence with its name, the statement finds no index
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s."Case_Named_Type"
+----
+0
+
+statement ok
+CALL postgres_execute('other', 'DROP INDEX "Case_Replaced_Index"', use_transaction := false)
+
+statement ok
+CALL postgres_execute('other', 'CREATE SEQUENCE "Case_Replaced_Index"', use_transaction := false)
+
+statement ok
+DROP INDEX IF EXISTS s.case_replaced_index
+
+statement ok
+COMMIT
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_class WHERE relname = ''Case_Replaced_Index''')
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP SEQUENCE "Case_Replaced_Index"')
+
+statement ok
+DETACH other
+
+# without a free connection for the catalog as it is now the name is sent as written
+statement ok
+SET pg_pool_max_connections = 1
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS single (TYPE POSTGRES)
+
+statement ok
+RESET pg_pool_max_connections
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM single.case_drop_table
+----
+0
+
+statement error
+DROP INDEX single.case_pool_index
+----
+does not exist
+
+statement ok
+ROLLBACK
+
+statement ok
+DETACH single
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''Case_Pool_Index''')
+----
+1
+
+# a type that is not loaded has the exact name, it is the one that Postgres drops
+statement ok
+DROP TYPE s.case_drop_domain
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT string_agg(typname, '','') FROM pg_type
+WHERE lower(typname) = ''case_drop_domain''')
+----
+Case_Drop_Domain
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA case_drop_other CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE case_drop_table, "Case_Named_Type", "Case_Named_Index", "Case_Named_Sequence"')
+
+foreach leftover "Case_Exact_Type" "Case_Drop_Domain" "CASE_LATE_TYPE" "Case_Third_Type" "CASE_THIRD_TYPE"
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE {leftover}')
+
+endloop

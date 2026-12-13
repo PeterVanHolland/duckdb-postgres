@@ -186,6 +186,11 @@ public:
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
 
 protected:
+	//! The only entry of a query on names and oids that still exists and has the name in any case
+	bool GetOnlyCaseOfNames(PostgresTransaction &transaction, const string &names_query, const string &lookup_function,
+	                        const string &name, string &only_name);
+
+protected:
 	PostgresSchemaEntry &schema;
 };
 

@@ -187,13 +187,17 @@ void PostgresSchemaEntry::Scan(CatalogType type, const std::function<void(Catalo
 }
 
 void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
-	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
-	auto &catalog_set = GetCatalogSet(info.type);
 	// the statement finds its entry without regard to case, Postgres needs the name of the entry
-	auto entry_name =
-	    catalog_set.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
+	auto entry_name = GetEntryName(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
-	catalog_set.DropEntry(postgres_transaction, info);
+	GetCatalogSet(info.type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+}
+
+string PostgresSchemaEntry::GetEntryName(ClientContext &context, CatalogType type, const string &name) {
+	if (!CatalogTypeIsSupported(type)) {
+		return name;
+	}
+	return GetCatalogSet(type).GetEntryName(context, PostgresTransaction::Get(context, catalog), name);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction transaction,

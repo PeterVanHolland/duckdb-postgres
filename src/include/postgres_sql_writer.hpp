@@ -161,7 +161,7 @@ private:
 	string WriteAlter(const AlterInfo &info, PostgresWriterResult &result);
 	string WriteQualifiedTableName(const QualifiedName &name);
 	//! The Postgres schema and name of an entry
-	pair<string, string> ResolveEntryName(const QualifiedName &name);
+	pair<string, string> ResolveEntryName(const QualifiedName &name, CatalogType type = CatalogType::TABLE_ENTRY);
 	string WriteSelectNode(const SelectNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);

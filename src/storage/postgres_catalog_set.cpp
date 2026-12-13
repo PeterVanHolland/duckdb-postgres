@@ -711,6 +711,40 @@ PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_lo
     : PostgresCatalogSet(schema.ParentCatalog(), is_loaded), schema(schema) {
 }
 
+bool PostgresInSchemaSet::GetOnlyCaseOfNames(PostgresTransaction &transaction, const string &names_query,
+                                             const string &lookup_function, const string &name, string &only_name) {
+	vector<unique_ptr<PostgresResult>> views;
+	if (!transaction.QueryCatalogViews(*transaction.GetContext(), names_query, views)) {
+		return false;
+	}
+	if (views.size() == 1) {
+		return GetOnlyCaseInResult(*views[0], 0, name, only_name);
+	}
+	auto version = catalog.Cast<PostgresCatalog>().GetPostgresVersion();
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return false;
+	}
+	string candidates;
+	for (auto &view : views) {
+		for (idx_t row = 0; row < view->Count(); row++) {
+			auto candidate = view->GetString(row, 0);
+			if (StringUtil::CIEquals(candidate, name)) {
+				candidates += (candidates.empty() ? "(" : ", (") + PostgresUtils::WriteLiteral(candidate) + ", " +
+				              to_string(view->GetInt64(row, 1)) + "::oid)";
+			}
+		}
+	}
+	if (candidates.empty()) {
+		return false;
+	}
+	// a statement of the transaction finds an entry of either view when the lookup function finds it
+	auto result = transaction.Query("SELECT DISTINCT candidate FROM (VALUES " + candidates +
+	                                ") AS candidates (candidate, id) WHERE " + lookup_function + "(quote_ident(" +
+	                                PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()) +
+	                                ") || '.' || quote_ident(candidate))::oid = id");
+	return GetOnlyCaseInResult(*result, 0, name, only_name);
+}
+
 optional_ptr<CatalogEntry> PostgresInSchemaSet::CreateEntry(PostgresTransaction &transaction,
                                                             shared_ptr<CatalogEntry> entry) {
 	entry->internal = schema.internal;

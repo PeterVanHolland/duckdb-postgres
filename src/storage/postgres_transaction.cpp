@@ -206,6 +206,24 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 
+bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,
+                                            vector<unique_ptr<PostgresResult>> &views) {
+	bool sees_current_catalog = SeesCurrentCatalog();
+	views.push_back(Query(query));
+	if (sees_current_catalog) {
+		return true;
+	}
+	// others can have committed since the snapshot was taken, the pool is not waited for
+	PostgresPoolConnection pool_connection;
+	if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+		return false;
+	}
+	for (auto &view : pool_connection.GetConnection().ExecuteQueries(context, query)) {
+		views.push_back(std::move(view));
+	}
+	return true;
+}
+
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {
 	auto &ref = *entry;
 	lock_guard<mutex> l(referenced_entries_lock);
