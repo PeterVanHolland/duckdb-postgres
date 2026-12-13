@@ -124,7 +124,7 @@ SELECT * FROM s.rp_view_types_star ORDER BY i
 # the two parts of a recursive CTE need one type in Postgres, a constant inside the query of the view stays a number
 statement ok
 CREATE VIEW s.rp_view_types_recursive AS WITH RECURSIVE r(n) AS (SELECT CAST(1 AS SMALLINT)
-UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r
+UNION ALL SELECT n + 1 FROM r WHERE n <> 3) SELECT n FROM r
 
 query I
 SELECT n FROM s.rp_view_types_recursive ORDER BY n
