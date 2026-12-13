@@ -1,0 +1,303 @@
+# name: test/sql/remote_pushdown/remote_pushdown_typed_constants.test
+# description: An integer constant that is wider than its number keeps its type in a statement that is pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_typed_const_view, rp_typed_const_nested')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_typed_const, rp_typed_const_dml, rp_typed_const_created')
+
+statement ok
+CREATE TABLE s.rp_typed_const (i INTEGER, sm SMALLINT, b BIGINT, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_typed_const VALUES (2147483647, 32767, 9223372036854775807, 'abcdef')
+
+# Postgres reads the number 1 as an integer, the sum is computed as DuckDB computes it
+query I
+SELECT CAST(1 AS BIGINT) + i AS z FROM s.rp_typed_const
+----
+2147483648
+
+query II
+EXPLAIN SELECT CAST(1 AS BIGINT) + i AS z FROM s.rp_typed_const
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(CAST\(1 AS BIGINT\) \+ "i"\) AS "z".*
+
+query IIII
+SELECT i + CAST(1 AS BIGINT), CAST(2 AS BIGINT) * i, i - CAST(-1 AS BIGINT), (i % CAST(7 AS BIGINT)) + i
+FROM s.rp_typed_const
+----
+2147483648	4294967294	2147483648	2147483648
+
+# Postgres holds an UINTEGER as a BIGINT
+query I
+SELECT CAST(1 AS UINTEGER) + i FROM s.rp_typed_const
+----
+2147483648
+
+query II
+EXPLAIN SELECT CAST(1 AS UINTEGER) + i FROM s.rp_typed_const
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(CAST\(1 AS BIGINT\) \+ "i"\).*
+
+# the types above BIGINT stay numbers, Postgres has no bitwise operators for the NUMERIC that would hold them
+query II
+EXPLAIN SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UBIGINT) + sm, (i - CAST(1 AS HUGEINT)) & i FROM s.rp_typed_const
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "sm"\).*\(1 \+ "sm"\).*\(CAST\(\("i" - 1\) AS BIGINT\) & "i"\).*
+
+query IIII
+SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UBIGINT) + sm, (i - CAST(1 AS HUGEINT)) & i, (i - CAST(1 AS BIGINT)) & i
+FROM s.rp_typed_const
+----
+32768	32768	2147483646	2147483646
+
+# a constant that DuckDB folds, and a negative constant
+query III
+SELECT length('abc') + i, CAST(-5 AS BIGINT) - i, CAST(2147483647 AS BIGINT) + 1 + i FROM s.rp_typed_const
+----
+2147483650	-2147483652	4294967295
+
+# the expressions that take the type of their branches
+query IIII
+SELECT CASE WHEN i > 0 THEN CAST(1 AS BIGINT) ELSE i END + i, CASE WHEN i < 0 THEN i ELSE CAST(1 AS BIGINT) END + i,
+coalesce(CAST(1 AS BIGINT), i) + i, greatest(i, CAST(1 AS BIGINT)) + least(CAST(5 AS BIGINT), i)
+FROM s.rp_typed_const
+----
+2147483648	2147483648	2147483648	2147483652
+
+query II
+SELECT (CAST(1 AS BIGINT) & i) + i, xor(i, CAST(1 AS BIGINT)) + i FROM s.rp_typed_const
+----
+2147483648	4294967293
+
+# Postgres sums BIGINT values as a NUMERIC, a bitwise operator takes the sum as a BIGINT
+query III
+SELECT sum(i - CAST(1 AS BIGINT)) & 1, sum(b - 9223372036854775800) & 3, ~sum(sm) FROM s.rp_typed_const
+----
+0	3	-32768
+
+query II
+EXPLAIN SELECT sum(i - CAST(1 AS BIGINT)) & 1, sm & 1 FROM s.rp_typed_const GROUP BY sm
+----
+physical_plan	<REGEX>:(?s).*\(CAST\(sum\(\("i" - CAST\(1 AS BIGINT\)\)\) AS BIGINT\) & 1\).*\("sm" & 1\).*
+
+# a constant in the select list of a subquery, of a CTE and of a set operation, and in a VALUES list
+query I
+SELECT t.x + i FROM s.rp_typed_const, (SELECT CAST(1 AS BIGINT) AS x) t
+----
+2147483648
+
+query I
+WITH c AS (SELECT CAST(1 AS BIGINT) AS x) SELECT x + i FROM s.rp_typed_const, c
+----
+2147483648
+
+query I
+SELECT x + i FROM s.rp_typed_const, (SELECT CAST(1 AS BIGINT) AS x UNION ALL SELECT CAST(2 AS BIGINT)) u ORDER BY ALL
+----
+2147483648
+2147483649
+
+query I
+SELECT (SELECT CAST(1 AS BIGINT)) + i FROM s.rp_typed_const
+----
+2147483648
+
+query IT
+SELECT v.x + i, v.y FROM s.rp_typed_const, (VALUES (CAST(1 AS BIGINT), 'a'), (2, 'b')) v(x, y) ORDER BY ALL
+----
+2147483648	a
+2147483649	b
+
+# filters, groups, orders and aggregates
+query I
+SELECT i FROM s.rp_typed_const WHERE i + CAST(1 AS BIGINT) > 2147483647
+----
+2147483647
+
+query III
+SELECT i + CAST(1 AS BIGINT) AS z, sum(i + CAST(1 AS BIGINT)), max(CAST(1 AS BIGINT) + i) FROM s.rp_typed_const
+GROUP BY i + CAST(1 AS BIGINT) ORDER BY i + CAST(1 AS BIGINT)
+----
+2147483648	2147483648	2147483648
+
+query I
+SELECT DISTINCT CAST(1 AS BIGINT) + i FROM s.rp_typed_const
+----
+2147483648
+
+# a literal stays a number, also the one literal that is a BIGINT and fits an INTEGER
+query II
+EXPLAIN SELECT -2147483648 + sm, 1 + i FROM s.rp_typed_const
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(\(-2147483648\) \+ "sm"\).*\(1 \+ "i"\).*
+
+# a number that Postgres reads as the type of the constant, a narrower constant and a function argument are
+# written as before
+query II
+EXPLAIN SELECT CAST(3000000000 AS BIGINT) + i, CAST(5 AS INTEGER) + sm, CAST(1 AS SMALLINT) + sm,
+substr(vc, CAST(2 AS BIGINT)), lag(i, CAST(1 AS BIGINT)) OVER (ORDER BY i) FROM s.rp_typed_const
+ORDER BY i LIMIT CAST(1 AS BIGINT)
+----
+physical_plan	<REGEX>:(?s).*\(3000000000 \+ "i"\).*\(5 \+ "sm"\).*\(1 \+ "sm"\).*substr\("vc", 2\).*lag\("i", 1\).*
+
+query ITI
+SELECT CAST(3000000000 AS BIGINT) + i, substr(vc, CAST(2 AS BIGINT)), lag(i, CAST(1 AS BIGINT)) OVER (ORDER BY i)
+FROM s.rp_typed_const ORDER BY i LIMIT CAST(1 AS BIGINT)
+----
+5147483647	bcdef	NULL
+
+# Postgres wants the two terms of a recursive CTE to have the same types, a statement with one is written as before
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i FROM s.rp_typed_const, c WHERE n < 2)
+SELECT count(*), max(n) FROM c
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT 1 AS .*UNION ALL.*
+
+query II
+WITH RECURSIVE c(n) AS (SELECT CAST(1 AS BIGINT) UNION ALL SELECT i FROM s.rp_typed_const, c WHERE n < 2)
+SELECT count(*), max(n) FROM c
+----
+2	2147483647
+
+query I
+WITH RECURSIVE c(n) AS (SELECT CAST(1 AS BIGINT) + 0 UNION ALL SELECT n + CAST(1 AS BIGINT) FROM c WHERE n < 3)
+SELECT sum(n) + max(sm) FROM c, s.rp_typed_const
+----
+32773
+
+# also when the constant is in another CTE or the recursive CTE is in a subquery
+query II
+WITH RECURSIVE p AS (SELECT CAST(1 AS BIGINT) AS step), c(n) AS (SELECT i - 2147483640 FROM s.rp_typed_const
+UNION ALL SELECT n + step FROM c, p WHERE n < 10) SELECT count(*), max(n) FROM c
+----
+4	10
+
+query II
+WITH p AS (SELECT CAST(1 AS BIGINT) AS step) SELECT * FROM (WITH RECURSIVE c(n) AS (SELECT i - 2147483640
+FROM s.rp_typed_const UNION ALL SELECT n + step FROM c, p WHERE n < 10) SELECT count(*), max(n) FROM c) q
+----
+4	10
+
+query I
+SELECT (WITH RECURSIVE c(n) AS (SELECT i - 2147483640 UNION ALL SELECT n + step FROM c WHERE n < 10)
+SELECT max(n) FROM c) FROM s.rp_typed_const, (SELECT CAST(1 AS BIGINT) AS step) p
+----
+10
+
+# the recursive CTE can be in a subquery, in a CTE, in a set operation, in an expression or in an INSERT
+query II
+EXPLAIN SELECT i - CAST(1 AS BIGINT) FROM s.rp_typed_const, (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL
+SELECT n + 1 FROM c WHERE n < 3) SELECT max(n) AS m FROM c) r
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("i" - 1\) AS.*
+
+query II
+EXPLAIN WITH o AS (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT max(n) AS m
+FROM c) SELECT i - CAST(1 AS BIGINT) FROM s.rp_typed_const, o
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("i" - 1\) AS.*
+
+query II
+EXPLAIN SELECT i - CAST(1 AS BIGINT) FROM s.rp_typed_const UNION ALL (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL
+SELECT n + 1 FROM c WHERE n < 3) SELECT max(n) FROM c)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("i" - 1\) AS.*
+
+query II
+EXPLAIN SELECT i - CAST(1 AS BIGINT), (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3)
+SELECT max(n) FROM c) FROM s.rp_typed_const
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("i" - 1\) AS.*
+
+query II
+EXPLAIN INSERT INTO s.rp_typed_const (b) WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3)
+SELECT max(n) - CAST(1 AS BIGINT) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(max\("n"\) - 1\).*
+
+# the statements that write
+statement ok
+CREATE TABLE s.rp_typed_const_dml (b BIGINT, i INTEGER)
+
+statement ok
+INSERT INTO s.rp_typed_const_dml SELECT CAST(1 AS BIGINT) + i, i FROM s.rp_typed_const
+
+statement ok
+UPDATE s.rp_typed_const_dml SET b = i + CAST(2 AS BIGINT) WHERE i + CAST(1 AS BIGINT) > 0
+
+query II
+SELECT * FROM s.rp_typed_const_dml
+----
+2147483649	2147483647
+
+statement ok
+DELETE FROM s.rp_typed_const_dml WHERE i + CAST(1 AS BIGINT) = 2147483648
+
+query I
+SELECT count(*) FROM s.rp_typed_const_dml
+----
+0
+
+statement ok
+CREATE TABLE s.rp_typed_const_created AS SELECT CAST(1 AS BIGINT) + i AS z FROM s.rp_typed_const
+
+query I
+SELECT * FROM s.rp_typed_const_created
+----
+2147483648
+
+# a view computes with the type of the constant, also for a constant in a subquery
+statement ok
+CREATE VIEW s.rp_typed_const_view AS SELECT CAST(1 AS BIGINT) + i AS z FROM s.rp_typed_const
+
+statement ok
+CREATE VIEW s.rp_typed_const_nested AS SELECT x FROM (SELECT CAST(1 AS BIGINT) AS x) t
+
+query TT
+SELECT * FROM postgres_query('s', 'SELECT c.relname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname IN (''rp_typed_const_view'', ''rp_typed_const_nested'')
+AND a.attnum > 0 ORDER BY 1')
+----
+rp_typed_const_nested	bigint
+rp_typed_const_view	bigint
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.rp_typed_const_view)
+----
+z	BIGINT
+
+query I
+SELECT * FROM s.rp_typed_const_view
+----
+2147483648
+
+query I
+SELECT * FROM s.rp_typed_const_nested
+----
+1
+
+statement ok
+DROP VIEW s.rp_typed_const_view
+
+statement ok
+DROP VIEW s.rp_typed_const_nested
+
+statement ok
+DROP TABLE s.rp_typed_const_created
+
+statement ok
+DROP TABLE s.rp_typed_const_dml
+
+statement ok
+DROP TABLE s.rp_typed_const
