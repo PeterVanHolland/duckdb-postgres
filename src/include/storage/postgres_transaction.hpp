@@ -54,8 +54,7 @@ public:
 	//! transaction
 	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current);
 	//! Notes a set that the transaction has changed (with the name of the entry) or read with its own view, it is
-	//! loaded again after the transaction. False for indexes and types with the information schema, they are not
-	//! read then
+	//! loaded again after the transaction. False for types with the information schema, they are not read then
 	bool ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name = string());
 	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
 	void ReloadAfterOlderSnapshot(PostgresInSchemaSet &set);

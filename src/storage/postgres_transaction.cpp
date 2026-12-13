@@ -224,8 +224,8 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 }
 
 bool PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name) {
-	// the tables are the entries that this mode can read again
-	if (!set.SupportReload() && PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
+	// the types are not read in this mode
+	if (!set.ReloadsWithInformationSchema() && PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
 		return false;
 	}
 	shared_ptr<CatalogEntry> before;

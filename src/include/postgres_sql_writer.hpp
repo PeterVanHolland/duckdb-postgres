@@ -72,6 +72,8 @@ struct PostgresCacheInvalidation {
 	bool indexes = false;
 	//! Postgres also drops what depends on the entry, in any schema
 	bool cascade = false;
+	//! The name that the statement gives the table, its indexes go with it
+	string renamed_to;
 };
 
 //! The cache invalidations of a statement, attached to the call that executes it

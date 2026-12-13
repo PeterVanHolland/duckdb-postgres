@@ -33,8 +33,49 @@ ORDER BY pg_namespace.oid;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
+void PostgresIndexSet::TableChanged(ClientContext &context, const string &table_name, const string &new_name) {
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		ReloadAtNextUse(context);
+		return;
+	}
+	auto &transaction = PostgresTransaction::Get(context, catalog);
+	auto of_table = [&](CatalogEntry &entry) {
+		return entry.Cast<PostgresIndexEntry>().table_name == table_name;
+	};
+	vector<string> index_names;
+	Scan(context, transaction, [&](CatalogEntry &entry) {
+		if (of_table(entry)) {
+			index_names.push_back(entry.name.GetIdentifierName());
+		}
+	});
+	for (auto &index_name : index_names) {
+		// the entry comes back when the transaction does not commit
+		transaction.ReloadAtEnd(*this, index_name);
+	}
+	auto removed = RetainEntries([&](CatalogEntry &entry) { return !of_table(entry); });
+	if (new_name.empty()) {
+		return;
+	}
+	for (auto &entry : removed) {
+		auto info = entry->Cast<PostgresIndexEntry>().GetInfo();
+		CreateIndexEntry(transaction, info->Cast<CreateIndexInfo>(), new_name);
+	}
+}
+
+optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
+                                                              const string &table_name) {
+	return CreateEntry(transaction, make_shared_ptr<PostgresIndexEntry>(catalog, schema, info, table_name));
+}
+
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	loads_started++;
+	if (reload && PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// nothing is read in this mode, the indexes from before a transaction that did not commit come back
+		ReconcileEntries(transaction, true, [](CatalogEntry &) { return true; });
+		reload = false;
+		loads_ended = loads_started.load();
+		return;
+	}
 	unordered_set<string> retained;
 	unordered_map<string, unique_ptr<CreateInfo>> renamed;
 	if (reload || !index_result) {
@@ -84,13 +125,10 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		info.constraint_type = IndexConstraintType::NONE;
 		info.SetQualifiedName(
 		    QualifiedName(info.GetQualifiedName().Catalog(), schema.name, info.GetQualifiedName().Name()));
-		info.table = Identifier(table_name);
 		info.SetIndexName(Identifier(index_name));
 		auto renamed_index = renamed.find(index_name);
 		auto &index_info = renamed_index == renamed.end() ? info : renamed_index->second->Cast<CreateIndexInfo>();
-		index_info.table = info.table;
-		auto index_entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, index_info, table_name);
-		CreateEntry(transaction, std::move(index_entry));
+		CreateIndexEntry(transaction, index_info, table_name);
 	}
 	index_result.reset();
 	loads_ended = loads_started.load();
@@ -142,9 +180,7 @@ optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(PostgresTransaction &tr
                                                          TableCatalogEntry &table) {
 	transaction.ReloadAtEnd(*this, info.GetIndexName().GetIdentifierName());
 	transaction.Query(PGGetCreateIndexSQL(info, table));
-	auto index_entry =
-	    make_shared_ptr<PostgresIndexEntry>(schema.ParentCatalog(), schema, info, table.name.GetIdentifierName());
-	return CreateEntry(transaction, std::move(index_entry));
+	return CreateIndexEntry(transaction, info, table.name.GetIdentifierName());
 }
 
 } // namespace duckdb

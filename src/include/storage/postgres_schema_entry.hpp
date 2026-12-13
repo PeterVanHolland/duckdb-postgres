@@ -58,8 +58,8 @@ public:
 	void InvalidateTables();
 	//! Loads the tables, types and indexes again at the next use, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
-	//! Loads the indexes again at the next use, after a statement that can drop or rename indexes
-	void ReloadIndexes(ClientContext &context);
+	//! Updates the indexes after a statement that can drop or rename indexes
+	void ReloadIndexes(ClientContext &context, const string &table_name, const string &new_name);
 
 private:
 	void AlterTable(PostgresTransaction &transaction, RenameTableInfo &info);

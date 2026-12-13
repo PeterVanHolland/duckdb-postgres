@@ -53,7 +53,7 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 	// a CREATE statement replaces the entry of its own name only
 	GetCatalogSet(catalog_type).DropEntry(PostgresTransaction::Get(context, catalog), info);
 	if (catalog_type == CatalogType::TABLE_ENTRY) {
-		indexes.ReloadAtNextUse(context);
+		indexes.TableChanged(context, entry_name);
 	}
 }
 
@@ -164,8 +164,15 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &alter = info.Cast<AlterTableInfo>();
+	string table_name, new_name;
+	if (alter.alter_table_type == AlterTableType::RENAME_TABLE) {
+		auto table = tables.GetEntry(transaction.GetContext(), postgres_transaction,
+		                             alter.GetQualifiedName().Name().GetIdentifierName());
+		table_name = table ? table->name.GetIdentifierName() : string();
+		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
+	}
 	tables.AlterTable(transaction.GetContext(), postgres_transaction, alter);
-	indexes.ReloadAtNextUse(transaction.GetContext());
+	indexes.TableChanged(transaction.GetContext(), table_name, new_name);
 }
 
 bool CatalogTypeIsSupported(CatalogType type) {
@@ -200,7 +207,7 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	NoteChange(transaction, info.type, entry_name);
 	GetCatalogSet(info.type).DropEntry(transaction, info);
 	if (info.type == CatalogType::TABLE_ENTRY) {
-		indexes.ReloadAtNextUse(context);
+		indexes.TableChanged(context, entry_name);
 	}
 	if (info.cascade) {
 		ParentCatalog().Cast<PostgresCatalog>().InvalidateDependents(context);
@@ -252,8 +259,8 @@ void PostgresSchemaEntry::InvalidateDependents(ClientContext &context) {
 	}
 }
 
-void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
-	indexes.ReloadAtNextUse(context);
+void PostgresSchemaEntry::ReloadIndexes(ClientContext &context, const string &table_name, const string &new_name) {
+	indexes.TableChanged(context, table_name, new_name);
 }
 
 PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {

@@ -3881,9 +3881,14 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 	// like a regular ALTER TABLE, all tables of the schema are reloaded (e.g. because of renamed tables)
 	PostgresCacheInvalidation invalidation;
 	invalidation.type = CatalogType::TABLE_ENTRY;
-	invalidation.schema = ResolveEntryName(alter_info.GetQualifiedName()).first;
+	auto entry_name = ResolveEntryName(alter_info.GetQualifiedName());
+	invalidation.schema = entry_name.first;
 	invalidation.all_tables = true;
 	invalidation.indexes = true;
+	if (alter_info.alter_table_type == AlterTableType::RENAME_TABLE) {
+		invalidation.name = entry_name.second;
+		invalidation.renamed_to = alter_info.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
+	}
 	write_result.invalidations.push_back(std::move(invalidation));
 	auto table = LookupTable(alter_info.GetQualifiedName());
 	auto column_name = [&](const Identifier &name) {

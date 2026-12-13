@@ -211,6 +211,10 @@ public:
 	void ReloadAtNextUse(ClientContext &context);
 	//! Returns and removes the entry that is kept for the name, or returns the cached entry
 	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
+	//! Whether the set follows the end of a transaction when the information schema is used
+	virtual bool ReloadsWithInformationSchema() const {
+		return SupportReload();
+	}
 	//! The number of loads that have ended
 	idx_t LoadCount() const {
 		return loads_ended;

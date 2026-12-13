@@ -733,7 +733,7 @@ void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCach
 		postgres_schema.InvalidateEntry(context, invalidation.type, invalidation.name, invalidation.dropped);
 	}
 	if (invalidation.indexes) {
-		postgres_schema.ReloadIndexes(context);
+		postgres_schema.ReloadIndexes(context, invalidation.name, invalidation.renamed_to);
 	}
 }
 

@@ -27,9 +27,16 @@ public:
 	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table);
 	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
+	//! Updates the cached indexes after a statement that changed a table
+	void TableChanged(ClientContext &context, const string &table_name, const string &new_name = string());
+	bool ReloadsWithInformationSchema() const override {
+		return true;
+	}
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
+	                                            const string &table_name);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
