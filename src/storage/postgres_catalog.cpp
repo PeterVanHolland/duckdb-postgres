@@ -714,7 +714,10 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
 	} else {
-		postgres_schema.InvalidateEntry(invalidation.type, invalidation.name, invalidation.dropped);
+		postgres_schema.InvalidateEntry(context, invalidation.type, invalidation.name, invalidation.dropped);
+	}
+	if (invalidation.indexes) {
+		postgres_schema.ReloadIndexes(context);
 	}
 }
 

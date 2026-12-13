@@ -584,6 +584,31 @@ void PostgresCatalogSet::EraseEntry(const string &name) {
 	entry_staleness.erase(name);
 }
 
+void PostgresCatalogSet::SetNotLoaded() {
+	lock_guard<mutex> load_guard(load_lock);
+	is_loaded = false;
+}
+
+void PostgresCatalogSet::RetainEntries(const std::function<bool(CatalogEntry &)> &keep) {
+	lock_guard<mutex> l(entry_lock);
+	for (auto entry = entries.begin(); entry != entries.end();) {
+		if (keep(*entry->second)) {
+			entry++;
+			continue;
+		}
+		auto name_entry = entry_map.find(entry->first);
+		if (name_entry != entry_map.end() && name_entry->second == entry->first) {
+			entry_map.erase(name_entry);
+		}
+		entry_staleness.erase(entry->first);
+		entry = entries.erase(entry);
+	}
+	// a name that was freed can mean one of the entries that stay
+	for (auto &entry : entries) {
+		entry_map.insert(make_pair(entry.first, entry.first));
+	}
+}
+
 void PostgresCatalogSet::SetEntryLoaded(ClientContext &context, const string &name,
                                         const PostgresStalenessCheck &check) {
 	lock_guard<mutex> l(entry_lock);

@@ -107,6 +107,10 @@ protected:
 	                                         unique_ptr<PostgresResult> *extra_result = nullptr);
 	//! Remove an entry from the cache before it is loaded again
 	void EraseEntry(const string &name);
+	//! Runs LoadEntries again at the next use, the cached entries stay
+	void SetNotLoaded();
+	//! Removes the cached entries that are not kept, their names can then mean entries in another case
+	void RetainEntries(const std::function<bool(CatalogEntry &)> &keep);
 	//! Stores the markers of an entry that was loaded right after `check` has read them
 	void SetEntryLoaded(ClientContext &context, const string &name, const PostgresStalenessCheck &check);
 	//! An entry was created or dropped in Postgres by this transaction: the markers that are stored for it (or for

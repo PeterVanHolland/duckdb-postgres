@@ -51,6 +51,9 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
 	// a CREATE statement replaces the entry of its own name only
 	GetCatalogSet(catalog_type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+	if (catalog_type == CatalogType::TABLE_ENTRY) {
+		indexes.ReloadAtNextUse(context);
+	}
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
@@ -160,6 +163,7 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &alter = info.Cast<AlterTableInfo>();
 	tables.AlterTable(transaction.GetContext(), postgres_transaction, alter);
+	indexes.ReloadAtNextUse(transaction.GetContext());
 }
 
 bool CatalogTypeIsSupported(CatalogType type) {
@@ -190,7 +194,14 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	// the statement finds its entry without regard to case, Postgres needs the name of the entry
 	auto entry_name = GetEntryName(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
-	GetCatalogSet(info.type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+	auto &transaction = PostgresTransaction::Get(context, catalog);
+	if (info.type == CatalogType::INDEX_ENTRY) {
+		transaction.ReloadIndexesAtEnd(indexes);
+	}
+	GetCatalogSet(info.type).DropEntry(transaction, info);
+	if (info.type == CatalogType::TABLE_ENTRY) {
+		indexes.ReloadAtNextUse(context);
+	}
 }
 
 string PostgresSchemaEntry::GetEntryName(ClientContext &context, CatalogType type, const string &name) {
@@ -211,12 +222,19 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 	    .GetEntry(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
 }
 
-void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name, bool dropped) {
+void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped) {
+	if (type == CatalogType::INDEX_ENTRY) {
+		PostgresTransaction::Get(context, catalog).ReloadIndexesAtEnd(indexes);
+	}
 	GetCatalogSet(type).InvalidateEntry(name, dropped);
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
 	tables.ClearEntries();
+}
+
+void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
+	indexes.ReloadAtNextUse(context);
 }
 
 PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {

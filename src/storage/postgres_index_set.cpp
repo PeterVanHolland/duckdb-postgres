@@ -33,24 +33,73 @@ ORDER BY pg_namespace.oid;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
+void PostgresIndexSet::ReloadAtNextUse(ClientContext &context) {
+	if (PostgresTransaction::Get(context, catalog).ReloadIndexesAtEnd(*this)) {
+		ReloadAtNextUse();
+	}
+}
+
+void PostgresIndexSet::ReloadAtNextUse() {
+	reload = true;
+	SetNotLoaded();
+}
+
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
-	if (!index_result) {
-		throw InternalException("PostgresIndexSet::LoadEntries called without an index result defined");
+	loads_started++;
+	unordered_set<string> retained;
+	unordered_map<string, unique_ptr<CreateInfo>> renamed;
+	if (reload || !index_result) {
+		// a transaction with an older snapshot does not see the change of the tables
+		bool current;
+		shared_ptr<PostgresResult> indexes =
+		    transaction.QueryCatalog(context, GetInitializeQuery({schema.name.GetIdentifierName()}), current);
+		if (!current) {
+			transaction.ReloadIndexesAtEnd(*this);
+		}
+		// the cached indexes that Postgres still has stay as they are, on a renamed table as they were defined
+		unordered_map<string, string> index_tables;
+		for (idx_t row = 0; row < indexes->Count(); row++) {
+			index_tables[indexes->GetString(row, 2)] = indexes->GetString(row, 1);
+		}
+		RetainEntries([&](CatalogEntry &entry) {
+			const auto &index_name = entry.name.GetIdentifierName();
+			auto index_table = index_tables.find(index_name);
+			if (index_table == index_tables.end()) {
+				return false;
+			}
+			auto &index = entry.Cast<PostgresIndexEntry>();
+			if (index_table->second != index.table_name) {
+				renamed[index_name] = index.GetInfo();
+				return false;
+			}
+			retained.insert(index_name);
+			return true;
+		});
+		auto count = indexes->Count();
+		index_result = make_uniq<PostgresResultSlice>(std::move(indexes), 0, count);
+		reload = false;
 	}
 	auto &result = index_result->GetResult();
 	for (idx_t row = index_result->start; row < index_result->end; row++) {
 		auto table_name = result.GetString(row, 1);
 		auto index_name = result.GetString(row, 2);
+		if (retained.find(index_name) != retained.end()) {
+			continue;
+		}
 		CreateIndexInfo info;
 		info.constraint_type = IndexConstraintType::NONE;
 		info.SetQualifiedName(
 		    QualifiedName(info.GetQualifiedName().Catalog(), schema.name, info.GetQualifiedName().Name()));
 		info.table = Identifier(table_name);
 		info.SetIndexName(Identifier(index_name));
-		auto index_entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, info, table_name);
+		auto renamed_index = renamed.find(index_name);
+		auto &index_info = renamed_index == renamed.end() ? info : renamed_index->second->Cast<CreateIndexInfo>();
+		index_info.table = info.table;
+		auto index_entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, index_info, table_name);
 		CreateEntry(transaction, std::move(index_entry));
 	}
 	index_result.reset();
+	loads_ended = loads_started.load();
 }
 
 bool PostgresIndexSet::GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) {
@@ -98,6 +147,7 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
                                                          TableCatalogEntry &table) {
 	transaction.Query(PGGetCreateIndexSQL(info, table));
+	transaction.ReloadIndexesAtEnd(*this);
 	auto index_entry =
 	    make_shared_ptr<PostgresIndexEntry>(schema.ParentCatalog(), schema, info, table.name.GetIdentifierName());
 	return CreateEntry(transaction, std::move(index_entry));

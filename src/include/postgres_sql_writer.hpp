@@ -68,6 +68,8 @@ struct PostgresCacheInvalidation {
 	bool all_tables = false;
 	//! The statement drops the entry
 	bool dropped = false;
+	//! The statement can drop or rename indexes of the schema
+	bool indexes = false;
 };
 
 //! The result of serializing a query or statement for Postgres

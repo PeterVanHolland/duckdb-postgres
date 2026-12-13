@@ -1,0 +1,643 @@
+# name: test/sql/storage/attach_drop_table_indexes.test
+# description: A table that is dropped or replaced takes its indexes out of the catalog
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_idx_table, drop_idx_other, drop_idx_renamed, drop_idx_gone,
+deferred_drop_idx')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_idx_table (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX drop_idx_index ON drop_idx_table (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_idx_other (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX drop_idx_other_index ON drop_idx_other (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the indexes of the schema are not loaded yet when the table is dropped
+statement ok
+DROP TABLE s.drop_idx_table
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# a DROP that is pushed down, with the indexes loaded
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# a DROP that is not pushed down
+statement ok
+DROP TABLE s.public.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# a table that is replaced
+statement ok
+CREATE OR REPLACE TABLE s.drop_idx_table (i INTEGER)
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# a table that is replaced by a statement that is pushed down
+statement ok
+CREATE OR REPLACE TABLE s.drop_idx_table AS SELECT 1 AS i
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# a table that exists already keeps its index
+statement ok
+CREATE TABLE IF NOT EXISTS s.drop_idx_table AS SELECT 2 AS i
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+# a DROP that is only explained or that is rolled back keeps the index
+statement ok
+EXPLAIN DROP TABLE s.drop_idx_table
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+statement ok
+ROLLBACK
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+# a transaction sees its own change
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+statement ok
+COMMIT
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+# the index is back after a rollback that follows a read of the indexes
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+ROLLBACK
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+# and after a commit that fails
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE deferred_drop_idx (i INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.deferred_drop_idx VALUES (1), (1)
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement error
+COMMIT
+----
+duplicate key
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE deferred_drop_idx')
+
+# a read of another connection before the commit does not keep the index
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+statement ok con1
+COMMIT
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# nor does a read with the snapshot of a transaction that has written
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.drop_idx_gone (i INTEGER)
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T con1
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+statement ok con1
+COMMIT
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok
+DROP TABLE s.drop_idx_gone
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# an index that a transaction has dropped is not back after its commit when another connection has read the indexes
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP INDEX s.drop_idx_other_index
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok con1
+COMMIT
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+statement ok
+CREATE INDEX drop_idx_other_index ON s.drop_idx_other (i)
+
+# an index that a rolled back transaction has created is not listed
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX drop_idx_new ON s.drop_idx_other (i)
+
+statement ok
+ROLLBACK
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+# an index that a rolled back transaction has dropped is listed, also for a DROP that is not pushed down
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_index
+
+statement ok
+ROLLBACK
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.public.drop_idx_other_index
+
+statement ok
+ROLLBACK
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+# a transaction with an older snapshot does not bring the index of a dropped table back
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.drop_idx_other
+----
+0
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T con1
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_other_index
+
+statement ok con1
+COMMIT
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# without a free connection the indexes are read on the connection of the transaction
+statement ok
+SET pg_pool_max_connections = 1
+
+statement ok
+SET pg_pool_acquire_mode = 'wait'
+
+statement ok
+SET pg_pool_wait_timeout_millis = 100
+
+statement ok
+SET pg_staleness_query_enabled = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS single (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM single.drop_idx_other
+----
+0
+
+statement ok
+DROP TABLE IF EXISTS single.drop_idx_none
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 'single' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+drop_idx_other_index
+
+statement ok
+COMMIT
+
+statement ok
+DETACH single
+
+statement ok
+RESET pg_pool_max_connections
+
+statement ok
+RESET pg_pool_acquire_mode
+
+statement ok
+RESET pg_pool_wait_timeout_millis
+
+statement ok
+RESET pg_staleness_query_enabled
+
+# the index follows a table that is renamed
+statement ok
+ALTER TABLE s.drop_idx_table RENAME TO drop_idx_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%'
+ORDER BY 1
+----
+drop_idx_index	drop_idx_renamed
+drop_idx_other_index	drop_idx_other
+
+# the same with the name of the schema
+statement ok
+ALTER TABLE s.public.drop_idx_renamed RENAME TO drop_idx_table
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%'
+ORDER BY 1
+----
+drop_idx_index	drop_idx_table
+drop_idx_other_index	drop_idx_other
+
+# the index of a renamed table keeps its definition
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_table (i)
+
+statement ok
+ALTER TABLE s.drop_idx_table RENAME TO drop_idx_renamed
+
+query TTTT
+SELECT index_name, table_name, is_unique, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+drop_idx_unique	drop_idx_renamed	true	[i]
+
+query T
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_idx_unique'
+----
+CREATE UNIQUE INDEX drop_idx_unique ON public.drop_idx_renamed(i);
+
+statement ok
+ALTER TABLE s.drop_idx_renamed RENAME TO drop_idx_table
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+# an index of another table stays as it was created
+statement ok
+CREATE UNIQUE INDEX drop_idx_unique ON s.drop_idx_other (i)
+
+statement ok
+CREATE TABLE s.drop_idx_gone (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_case ON s.drop_idx_gone (i)
+
+statement ok
+DROP TABLE s.drop_idx_gone
+
+query TTT
+SELECT index_name, is_unique, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name IN ('drop_idx_unique', 'drop_idx_case')
+----
+drop_idx_unique	true	[i]
+
+statement ok
+DROP INDEX s.drop_idx_unique
+
+# the name of an index that went with its table means the index in another case
+statement ok
+CREATE INDEX "DROP_IDX_CASE" ON s.drop_idx_other (i)
+
+statement ok
+DROP INDEX s.drop_idx_case
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname ILIKE ''drop_idx_case''')
+----
+0
+
+# also when the index in another case was loaded with it
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_idx_gone (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX drop_idx_case ON drop_idx_gone (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "DROP_IDX_CASE" ON drop_idx_other (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'drop_idx_case'
+----
+2
+
+statement ok
+DROP TABLE s.drop_idx_gone
+
+statement ok
+DROP INDEX s.drop_idx_case
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname ILIKE ''drop_idx_case''')
+----
+0
+
+# a name that was dropped keeps its meaning when the indexes are loaded again
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX drop_idx_twin ON drop_idx_other (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "DROP_IDX_TWIN" ON drop_idx_other (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP INDEX s.drop_idx_twin
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+statement ok
+DROP INDEX IF EXISTS s.drop_idx_twin
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''DROP_IDX_TWIN''')
+----
+1
+
+statement ok
+DETACH s
+
+# a table that is renamed by a statement that is not pushed down
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%'
+----
+drop_idx_other_index	drop_idx_other
+
+statement ok
+ALTER TABLE s.drop_idx_other RENAME TO drop_idx_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%'
+----
+drop_idx_other_index	drop_idx_renamed
+
+statement ok
+ALTER TABLE s.drop_idx_renamed RENAME TO drop_idx_other
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# with the information schema the indexes are not read, the index of the session stays known
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.drop_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX drop_idx_index ON s.drop_idx_other (i)
+
+statement ok
+DROP TABLE s.drop_idx_table
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
+----
+drop_idx_index
+
+# nor after a CREATE INDEX that is rolled back
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX drop_idx_mode ON s.drop_idx_other (i)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_idx_other_index'
+----
+0
+
+statement ok
+DROP INDEX s.drop_idx_index
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP TABLE s.drop_idx_other
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'drop_idx%'
+----
+0
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname ILIKE ''drop_idx%''')
+----
+0

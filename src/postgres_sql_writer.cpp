@@ -3681,7 +3681,8 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	}
 	// the tables of the schema are reloaded - so that the table is also visible when scanning the schema
 	result.invalidations.push_back({CatalogType::TABLE_ENTRY, create_table->schema.name.GetIdentifierName(),
-	                                bound_info.GetTableName().GetIdentifierName(), true});
+	                                bound_info.GetTableName().GetIdentifierName(), true, false,
+	                                info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT});
 	// generate the same CREATE TABLE statement as a regular CREATE TABLE
 	bound_info.on_conflict = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT
 	                             ? OnCreateConflict::IGNORE_ON_CONFLICT
@@ -3821,6 +3822,7 @@ string PostgresSQLWriter::WriteDrop(const DropInfo &info, PostgresWriterResult &
 	PostgresCacheInvalidation invalidation;
 	invalidation.type = info.type;
 	invalidation.dropped = true;
+	invalidation.indexes = info.type == CatalogType::TABLE_ENTRY;
 	string drop_name;
 	if (info.type == CatalogType::SCHEMA_ENTRY) {
 		invalidation.name = info.GetQualifiedName().Name().GetIdentifierName();
@@ -3880,6 +3882,7 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 	invalidation.type = CatalogType::TABLE_ENTRY;
 	invalidation.schema = ResolveEntryName(alter_info.GetQualifiedName()).first;
 	invalidation.all_tables = true;
+	invalidation.indexes = true;
 	write_result.invalidations.push_back(std::move(invalidation));
 	auto table = LookupTable(alter_info.GetQualifiedName());
 	auto column_name = [&](const Identifier &name) {
