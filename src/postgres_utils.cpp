@@ -166,14 +166,6 @@ LogicalType PostgresUtils::UserType(const LogicalType &type, const string &schem
 	return type.WithAlias(type_name).WithExtensionInfo(std::move(extension_info));
 }
 
-bool PostgresUtils::IsUserType(const LogicalType &type) {
-	if (type.id() == LogicalTypeId::LIST) {
-		return IsUserType(ListType::GetChildType(type));
-	}
-	auto extension_info = type.GetExtensionInfo();
-	return extension_info && extension_info->properties.find(USER_TYPE_SCHEMA) != extension_info->properties.end();
-}
-
 LogicalType PostgresUtils::RemoveAlias(const LogicalType &type) {
 	if (!type.HasAlias()) {
 		return type;

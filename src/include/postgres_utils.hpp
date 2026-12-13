@@ -127,8 +127,6 @@ public:
 	static LogicalType RemoveAlias(const LogicalType &type);
 	//! The type of a type entry, which carries its name and the schema it is in
 	static LogicalType UserType(const LogicalType &type, const string &schema_name, const string &type_name);
-	//! Whether the type, or the element type of a list, is the type of a type entry
-	static bool IsUserType(const LogicalType &type);
 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
 	static string QuotePostgresIdentifier(const string &text);
 

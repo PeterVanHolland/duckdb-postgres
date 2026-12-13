@@ -94,7 +94,7 @@ col_bool	BOOLEAN
 col_smallint	SMALLINT
 col_integer	INTEGER
 col_bigint	BIGINT
-col_float	DOUBLE
+col_float	FLOAT
 col_varchar	VARCHAR
 col_date	DATE
 col_time	TIME
