@@ -108,6 +108,8 @@ public:
 	//! Whether or not this is an in-memory Postgres database
 	bool InMemory() override;
 	string GetDBPath() override;
+	//! ATTACH OR REPLACE keeps the attached database only for a statement that names its secret and its schemas
+	bool HasConflictingAttachOptions(const string &path, const AttachOptions &options) override;
 
 	bool Supports(RemoteCapability capability) const override {
 		if (!remote_pushdown_enabled) {
@@ -202,6 +204,8 @@ private:
 	std::string rds_token;
 	std::chrono::steady_clock::time_point rds_token_last_refreshed;
 	std::string connection_string;
+	//! The name of the SECRET option, empty without the option
+	string secret_name;
 };
 
 } // namespace duckdb

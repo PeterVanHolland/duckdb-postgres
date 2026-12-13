@@ -26,6 +26,11 @@ public:
 	static string GetInitializeQuery(const vector<string> &schemas);
 	static string GetInitializeQueryInformationSchema(const vector<string> &schemas);
 
+	//! The schemas of the SCHEMA option, empty when all schemas are loaded
+	const vector<string> &GetSchemasToLoad() const {
+		return schemas_to_load;
+	}
+
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
