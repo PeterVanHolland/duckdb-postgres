@@ -274,7 +274,7 @@ DROP TABLE s."Explained_Again"
 statement ok
 DROP TABLE s."EXPLAINED_AGAIN"
 
-# the other table waits for a reload after an explained DROP
+# the other table waits for a reload after a DROP that is rolled back
 statement ok
 CREATE TABLE s."Waiting_Twin" (x INTEGER)
 
@@ -285,7 +285,13 @@ statement ok
 INSERT INTO s."WAITING_TWIN" VALUES (2)
 
 statement ok
-EXPLAIN DROP TABLE s."WAITING_TWIN"
+BEGIN
+
+statement ok
+DROP TABLE s."WAITING_TWIN"
+
+statement ok
+ROLLBACK
 
 statement ok
 DROP TABLE s."Waiting_Twin"
@@ -309,7 +315,13 @@ statement ok
 CREATE TABLE s."pending_Twin" (x INTEGER)
 
 statement ok
-EXPLAIN DROP TABLE s."PENDING_TWIN"
+BEGIN
+
+statement ok
+DROP TABLE s."PENDING_TWIN"
+
+statement ok
+ROLLBACK
 
 statement ok
 DROP TABLE s.public."Pending_Twin"
@@ -904,7 +916,7 @@ CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Outside_Twin", "OUTSIDE_TWIN
 statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
-# an explained DROP, then a rolled back transaction that drops the table with postgres_execute
+# a DROP that is rolled back, then a rolled back transaction that drops the table with postgres_execute
 statement ok
 CREATE TABLE s."Outside_Twin" (x INTEGER)
 
@@ -923,7 +935,13 @@ SELECT x FROM s.outside_twin
 1
 
 statement ok
-EXPLAIN DROP TABLE s."Outside_Twin"
+BEGIN
+
+statement ok
+DROP TABLE s."Outside_Twin"
+
+statement ok
+ROLLBACK
 
 statement ok
 BEGIN

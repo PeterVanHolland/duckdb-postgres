@@ -74,6 +74,16 @@ struct PostgresCacheInvalidation {
 	bool cascade = false;
 };
 
+//! The cache invalidations of a statement, attached to the call that executes it
+struct PostgresCacheInvalidations : public DependencyItem {
+	static constexpr const char *NAME = "postgres_cache_invalidations";
+
+	explicit PostgresCacheInvalidations(vector<PostgresCacheInvalidation> entries_p) : entries(std::move(entries_p)) {
+	}
+
+	vector<PostgresCacheInvalidation> entries;
+};
+
 //! The result of serializing a query or statement for Postgres
 struct PostgresWriterResult {
 	//! Statements executed before the main statement (e.g. setting the session time zone)
