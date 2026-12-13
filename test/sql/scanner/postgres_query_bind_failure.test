@@ -1,0 +1,68 @@
+# name: test/sql/scanner/postgres_query_bind_failure.test
+# description: A postgres_query whose bind fails after its statement was prepared closes the statement
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a version() in front of pg_catalog makes the server look like Redshift, whose bind refuses the binary COPY
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS bind_failure_redshift CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA bind_failure_redshift')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION bind_failure_redshift.version() RETURNS text LANGUAGE sql AS
+$$SELECT ''PostgreSQL 8.0.2 on i686-pc-linux-gnu, compiled by GCC gcc (GCC) 3.4.2 20041017 (Red Hat 3.4.2-6.fc3),
+Redshift 1.0.12103''::text$$')
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c search_path=bind_failure_redshift,pg_catalog,public''' AS redshift
+(TYPE POSTGRES)
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('redshift')
+
+# the statement of the count itself
+query I
+FROM postgres_query('redshift', 'SELECT count(*) FROM pg_prepared_statements', connection=getvariable('conn'),
+query_mode='PLAIN_QUERY_TEXT')
+----
+1
+
+statement error
+FROM postgres_query('redshift', 'SELECT 1 AS bind_failure', query_mode='COPY_BINARY', connection=getvariable('conn'))
+----
+Redshift does not support the binary COPY protocol
+
+statement error
+FROM postgres_query('redshift', 'SELECT 2 AS bind_failure', query_mode='COPY_BINARY', connection=getvariable('conn'))
+----
+Redshift does not support the binary COPY protocol
+
+query I
+FROM postgres_query('redshift', 'SELECT count(*) FROM pg_prepared_statements', connection=getvariable('conn'),
+query_mode='PLAIN_QUERY_TEXT')
+----
+1
+
+query I
+FROM postgres_query('redshift', 'SELECT 3 AS x', query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+3
+
+statement ok
+SELECT postgres_close_pinned_connection('redshift', getvariable('conn'))
+
+statement ok
+DETACH redshift
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA bind_failure_redshift CASCADE')
