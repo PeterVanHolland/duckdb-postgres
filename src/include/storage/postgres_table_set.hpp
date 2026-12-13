@@ -37,6 +37,9 @@ public:
 	bool GetOnlyCase(PostgresTransaction &transaction, const string &table_name, string &only_name) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
+	//! The tables are read again as a whole, with what is known about their names
+	void ReloadAtNextUse(changed_entries_t changed = changed_entries_t()) override;
+	using PostgresInSchemaSet::ReloadAtNextUse;
 
 	static string GetInitializeQuery(PostgresVersion version, const string &schema, const string &table = string());
 	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
@@ -49,6 +52,12 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void ClearPreloadedEntries() override {
+		table_result.reset();
+	}
+	bool PreloadedEntriesEmpty() const override {
+		return table_result && table_result->start == table_result->end;
+	}
 	bool SupportReload() const override {
 		return true;
 	}

@@ -56,6 +56,8 @@ public:
 	string GetEntryName(ClientContext &context, CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
+	//! Loads the tables, types and indexes again at the next use, after a statement with CASCADE
+	void InvalidateDependents(ClientContext &context);
 	//! Loads the indexes again at the next use, after a statement that can drop or rename indexes
 	void ReloadIndexes(ClientContext &context);
 

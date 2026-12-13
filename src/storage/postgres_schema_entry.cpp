@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "storage/postgres_catalog.hpp"
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -201,6 +202,9 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	if (info.type == CatalogType::TABLE_ENTRY) {
 		indexes.ReloadAtNextUse(context);
 	}
+	if (info.cascade) {
+		ParentCatalog().Cast<PostgresCatalog>().InvalidateDependents(context);
+	}
 }
 
 string PostgresSchemaEntry::GetEntryName(ClientContext &context, CatalogType type, const string &name) {
@@ -236,6 +240,16 @@ void PostgresSchemaEntry::NoteChange(PostgresTransaction &transaction, CatalogTy
 
 void PostgresSchemaEntry::InvalidateTables() {
 	tables.ClearEntries();
+}
+
+void PostgresSchemaEntry::InvalidateDependents(ClientContext &context) {
+	vector<reference<PostgresInSchemaSet>> sets {tables, types, indexes};
+	for (auto &set : sets) {
+		// a set without entries has nothing that Postgres can have dropped
+		if (!set.get().IsEmpty()) {
+			set.get().ReloadAtNextUse(context);
+		}
+	}
 }
 
 void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {

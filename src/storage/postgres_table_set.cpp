@@ -275,7 +275,12 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 	}
 }
 
+void PostgresTableSet::ReloadAtNextUse(changed_entries_t changed) {
+	ClearEntries(/*keep_names=*/true);
+}
+
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
+	loads_started++;
 	if (table_result) {
 		CreateEntries(transaction, table_result->GetResult(), table_result->start, table_result->end);
 		table_result.reset();
@@ -287,9 +292,11 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 
 		auto result = RunLoadQuery(context, transaction, query);
 		auto rows = result->Count();
+		transaction.ReloadAfterOlderSnapshot(*this);
 
 		CreateEntries(transaction, *result, 0, rows);
 	}
+	loads_ended = loads_started.load();
 }
 
 unique_ptr<PostgresResult> PostgresTableSet::RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,

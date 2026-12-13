@@ -33,12 +33,6 @@ ORDER BY pg_namespace.oid;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
-void PostgresIndexSet::ReloadAtNextUse(ClientContext &context) {
-	if (PostgresTransaction::Get(context, catalog).ReloadAtEnd(*this)) {
-		ReloadAtNextUse();
-	}
-}
-
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	loads_started++;
 	unordered_set<string> retained;

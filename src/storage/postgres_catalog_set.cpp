@@ -723,15 +723,24 @@ bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	return InvalidateEntryLocked(entry_name);
 }
 
-void PostgresCatalogSet::ClearEntries() {
+void PostgresCatalogSet::ClearEntries(bool keep_names) {
 	lock_guard<mutex> load_guard(load_lock);
-	ClearEntriesLocked();
+	ClearPreloadedEntries();
+	ClearEntriesLocked(keep_names);
 }
 
-void PostgresCatalogSet::ClearEntriesLocked() {
+bool PostgresCatalogSet::IsEmpty() {
+	lock_guard<mutex> load_guard(load_lock);
 	lock_guard<mutex> entry_guard(entry_lock);
-	entry_map.clear();
-	dropped_entries.clear();
+	return entries.empty() && (is_loaded || PreloadedEntriesEmpty());
+}
+
+void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
+	lock_guard<mutex> entry_guard(entry_lock);
+	if (!keep_names) {
+		entry_map.clear();
+		dropped_entries.clear();
+	}
 	entries.clear();
 	invalidated_entries.clear();
 	entry_staleness.clear();
@@ -743,6 +752,12 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
     : PostgresCatalogSet(schema.ParentCatalog(), is_loaded), schema(schema) {
+}
+
+void PostgresInSchemaSet::ReloadAtNextUse(ClientContext &context) {
+	if (PostgresTransaction::Get(context, catalog).ReloadAtEnd(*this)) {
+		ReloadAtNextUse();
+	}
 }
 
 void PostgresInSchemaSet::ReloadAtNextUse(changed_entries_t changed) {

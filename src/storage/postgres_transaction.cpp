@@ -224,7 +224,8 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 }
 
 bool PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name) {
-	if (PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
+	// the tables are the entries that this mode can read again
+	if (!set.SupportReload() && PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
 		return false;
 	}
 	shared_ptr<CatalogEntry> before;
@@ -238,6 +239,13 @@ bool PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &ch
 		noted.changed.emplace(changed_name, std::move(before));
 	}
 	return true;
+}
+
+void PostgresTransaction::ReloadAfterOlderSnapshot(PostgresInSchemaSet &set) {
+	if (!SeesCurrentCatalog()) {
+		// an older snapshot still has what was dropped since
+		ReloadAtEnd(set);
+	}
 }
 
 void PostgresTransaction::ReloadSets(bool committed) {

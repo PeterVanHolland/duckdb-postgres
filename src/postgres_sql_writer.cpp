@@ -3834,8 +3834,9 @@ string PostgresSQLWriter::WriteDrop(const DropInfo &info, PostgresWriterResult &
 		drop_name =
 		    PostgresUtils::WriteIdentifier(entry_name.first) + "." + PostgresUtils::WriteIdentifier(entry_name.second);
 	}
-	if (info.type != CatalogType::SEQUENCE_ENTRY) {
-		// sequences are not cached
+	invalidation.cascade = info.cascade;
+	if (info.type != CatalogType::SEQUENCE_ENTRY || info.cascade) {
+		// sequences are not cached, what a CASCADE drops with one can be
 		write_result.invalidations.push_back(std::move(invalidation));
 	}
 	string result = "DROP ";
@@ -3927,6 +3928,7 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 		}
 		result += column_name(remove_info.removed_column);
 		if (remove_info.cascade) {
+			write_result.invalidations.back().cascade = true;
 			result += " CASCADE";
 		}
 		return result;

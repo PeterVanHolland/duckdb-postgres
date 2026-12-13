@@ -650,7 +650,10 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto schema_name =
 	    schemas.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetName(Identifier(schema_name));
-	return schemas.DropEntry(postgres_transaction, info);
+	schemas.DropEntry(postgres_transaction, info);
+	if (info.cascade) {
+		InvalidateDependents(context);
+	}
 }
 
 void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
@@ -701,6 +704,16 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
+	if (invalidation.type != CatalogType::SEQUENCE_ENTRY) {
+		InvalidateEntry(context, invalidation);
+	}
+	if (invalidation.cascade) {
+		// the entry first, its name is found among the cached entries
+		InvalidateDependents(context);
+	}
+}
+
+void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
 	auto &transaction = PostgresTransaction::Get(context, *this);
 	if (invalidation.type == CatalogType::SCHEMA_ENTRY) {
 		schemas.InvalidateEntry(invalidation.name, invalidation.dropped);
@@ -723,6 +736,15 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 
 void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
+}
+
+void PostgresCatalog::InvalidateDependents(ClientContext &context) {
+	// not while the schemas are scanned, a load of a set can look up a schema
+	vector<reference<PostgresSchemaEntry>> entries;
+	ScanSchemas(context, [&](SchemaCatalogEntry &schema) { entries.push_back(schema.Cast<PostgresSchemaEntry>()); });
+	for (auto &schema : entries) {
+		schema.get().InvalidateDependents(context);
+	}
 }
 
 void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {

@@ -58,7 +58,10 @@ public:
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
-	void ClearEntries();
+	//! keep_names preserves the names in other cases and the dropped names
+	void ClearEntries(bool keep_names = false);
+	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
+	bool IsEmpty();
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached. dropped is set for a statement that drops the entry in Postgres
 	bool InvalidateEntry(const string &name, bool dropped = false);
@@ -77,6 +80,13 @@ public:
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 
 protected:
+	//! Drops the entries that were read from Postgres and are not cached yet, called with load_lock held
+	virtual void ClearPreloadedEntries() {
+	}
+	//! Whether the set holds a result that was read with the schemas and has no rows, called with load_lock held
+	virtual bool PreloadedEntriesEmpty() const {
+		return false;
+	}
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
 	//! The one name in a column of names that is equal to the name when case is ignored
 	static bool GetOnlyCaseInResult(PostgresResult &result, idx_t name_column, const string &name, string &only_name);
@@ -134,7 +144,7 @@ private:
 	//! Runs LoadEntries, must be called with load_lock held
 	void LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction);
 	//! Must be called with load_lock held
-	void ClearEntriesLocked();
+	void ClearEntriesLocked(bool keep_names = false);
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be
@@ -196,7 +206,9 @@ public:
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
 	//! Reads the entries from Postgres again at the next use, for the sets that can do that. The changes of a
 	//! transaction that did not commit are undone then
-	void ReloadAtNextUse(changed_entries_t changed = changed_entries_t());
+	virtual void ReloadAtNextUse(changed_entries_t changed = changed_entries_t());
+	//! Reads the entries again at the next use and at the first use after the transaction
+	void ReloadAtNextUse(ClientContext &context);
 	//! Returns and removes the entry that is kept for the name, or returns the cached entry
 	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
 	//! The number of loads that have ended

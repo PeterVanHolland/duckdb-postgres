@@ -27,9 +27,6 @@ public:
 	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table);
 	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
-	//! Loads the indexes again at the next use and after the transaction, a statement has changed the tables
-	void ReloadAtNextUse(ClientContext &context);
-	using PostgresInSchemaSet::ReloadAtNextUse;
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
