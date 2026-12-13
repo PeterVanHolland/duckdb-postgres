@@ -227,6 +227,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	});
 
 	PostgresConnection &con = *con_ptr;
+	PostgresPreparedStatement::CloseAbandoned(context, con);
 
 	if (!ExtractFlag(input, "prepare", true)) {
 		if (param_values.size() > 0) {
@@ -261,8 +262,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		PGresult *prepared_res_ptr;
 		if (con.PrepareAndDescribeUnnamed(context, sql, prepared_res_ptr, describe_prepared)) {
 			PostgresResult describe_owner(describe_prepared);
-			prepared = make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, string(), sql,
-			                                                prepared_res_ptr);
+			prepared = make_uniq<PostgresPreparedStatement>(con, pool_connection_id, string(), sql, prepared_res_ptr);
 			describe_owner.res = nullptr;
 		}
 	}
@@ -272,8 +272,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 			Printer::Print("PREPARE " + stmt_name + ": " + sql + "\n");
 		}
 		PGresult *prepared_res_ptr = con.Prepare(context, stmt_name, sql);
-		prepared =
-		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepared_res_ptr);
+		prepared = make_uniq<PostgresPreparedStatement>(con, pool_connection_id, stmt_name, sql, prepared_res_ptr);
 		// use describe_prepared
 		describe_prepared = con.DescribePrepared(context, prepared->GetName());
 	}
