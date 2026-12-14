@@ -86,11 +86,14 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 //===--------------------------------------------------------------------===//
 // Local binding
 //===--------------------------------------------------------------------===//
-//! The callback for the base tables of a query, and whether the query has a recursive CTE or an UHUGEINT constant
+//! The callback for the base tables of a query, whether the query has an UHUGEINT constant, and its recursive CTEs
 struct PostgresTableEnumeration {
 	const std::function<void(BaseTableRef &ref)> &callback;
-	bool has_recursive_cte = false;
 	bool has_uhugeint_constant = false;
+	identifier_set_t table_names;
+	vector<reference<const CommonTableExpressionMap>> cte_scopes;
+	//! The recursive CTEs, each with the CTEs that its terms can read
+	vector<pair<reference<RecursiveCTENode>, vector<reference<const CommonTableExpressionMap>>>> recursive_ctes;
 };
 
 static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t &outer_ctes,
@@ -123,6 +126,7 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 			// a reference to a CTE that is visible at this position
 			return;
 		}
+		enumeration.table_names.insert(name.Name());
 		enumeration.callback(base);
 		return;
 	}
@@ -158,6 +162,7 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t &outer_ctes,
                                         PostgresTableEnumeration &enumeration) {
 	identifier_set_t ctes = outer_ctes;
+	enumeration.cte_scopes.push_back(node.cte_map);
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second->query_node) {
 			auto cte_ctes = ctes;
@@ -215,7 +220,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 		break;
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &recursive = node.Cast<RecursiveCTENode>();
-		enumeration.has_recursive_cte = true;
+		enumeration.recursive_ctes.emplace_back(recursive, enumeration.cte_scopes);
 		PostgresEnumerateTablesNode(*recursive.left, ctes, enumeration);
 		PostgresEnumerateTablesNode(*recursive.right, ctes, enumeration);
 		break;
@@ -288,6 +293,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 		throw NotImplementedException("PostgresSQLWriter: query node type not supported for table enumeration");
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, expr_callback);
+	enumeration.cte_scopes.pop_back();
 }
 
 void PostgresSQLWriter::EnumerateTables(QueryNode &node, const std::function<void(BaseTableRef &ref)> &callback) {
@@ -752,11 +758,19 @@ string PostgresSQLWriter::WriteIdentifier(const Identifier &identifier) {
 
 void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 	CollectNames(node);
-	// Postgres wants the terms of a recursive CTE to have the same types
 	PostgresTableEnumeration enumeration {[](BaseTableRef &) {
 	}};
 	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
-	typed_constants = !enumeration.has_recursive_cte;
+	for (auto &entry : enumeration.recursive_ctes) {
+		// the type probe takes the scopes from the last to the first, a CTE can read the ones of the scopes around it
+		cte_scopes.assign(entry.second.rbegin(), entry.second.rend());
+		typed_constants = typed_constants && CollectTermTypes(entry.first.get(), enumeration.table_names);
+	}
+	cte_scopes.clear();
+	if (!typed_constants) {
+		// a CTE whose terms are written as they are can read the others, so nothing gets another type
+		term_types.clear();
+	}
 	uhugeint_constants = typed_constants && enumeration.has_uhugeint_constant;
 }
 
@@ -3216,6 +3230,71 @@ string PostgresSQLWriter::WriteAssignmentCast(const string &expr_str, const Logi
 	return WriteCast(expr_str, source_type, target_type);
 }
 
+//! Whether the results of a term of a recursive CTE can be cast one by one
+static bool PostgresIsPlainTerm(const QueryNode &term) {
+	if (term.type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = term.Cast<SelectNode>();
+	if (!select.cte_map.map.empty()) {
+		// the type probe would put these CTEs in front of the ones around the term
+		return false;
+	}
+	// a GROUP BY can name a result by its position, and an ORDER BY would order the cast values
+	return select.modifiers.empty() && select.groups.grouping_sets.empty() &&
+	       PostgresFirstStar(select.select_list) == select.select_list.size();
+}
+
+bool PostgresSQLWriter::CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names) {
+	if (!PostgresIsPlainTerm(*node.left) || !PostgresIsPlainTerm(*node.right)) {
+		return false;
+	}
+	// the type probe reads all CTEs in one scope, where a name means one CTE or one table
+	auto names = table_names;
+	for (auto &scope : cte_scopes) {
+		for (auto &cte : scope.get().map) {
+			if (!names.insert(cte.first).second) {
+				return false;
+			}
+		}
+	}
+	// DuckDB gives the CTE the types of its first term and casts the other term, Postgres wants equal types
+	auto types = InferQueryTypes(*node.left);
+	auto source_types = InferQueryTypes(*node.right);
+	auto count = node.left->Cast<SelectNode>().select_list.size();
+	if (types.size() != count || source_types.size() != count) {
+		// e.g. a term with a column of an outer query has no types of its own
+		return false;
+	}
+	try {
+		for (auto &type : types) {
+			// e.g. an unsigned number, a HUGEINT and a list have no type of their own to cast to
+			WriteType(type);
+		}
+	} catch (PostgresPushdownNotSupported &) {
+		return false;
+	}
+	term_types[node.left.get()] = {types, types};
+	term_types[node.right.get()] = {std::move(source_types), std::move(types)};
+	return true;
+}
+
+string PostgresSQLWriter::WriteTermCast(const string &expr_str, const LogicalType &source_type,
+                                        const LogicalType &type) {
+	if (source_type == type) {
+		// Postgres can give a number another type than DuckDB does
+		return PostgresIsNumericType(type) ? "CAST(" + expr_str + " AS " + WriteType(type) + ")" : expr_str;
+	}
+	try {
+		// an average of integers is a NUMERIC in Postgres, which rounds it another way than a DOUBLE
+		bool is_double = source_type.id() == LogicalTypeId::DOUBLE;
+		return WriteCast(is_double ? PostgresFloat8(expr_str) : expr_str, source_type, type);
+	} catch (PostgresPushdownNotSupported &) {
+		// Postgres decides, as it does for a term that is not cast
+		return expr_str;
+	}
+}
+
 string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpression>> &returning_list) {
 	if (returning_list.empty()) {
 		return string();
@@ -4216,6 +4295,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	}
 	// a NUMERIC result without a cast is read as a DOUBLE
 	PostgresFlagScope value_scope(typed_values, cast_results);
+	auto term_entry = term_types.find(&node);
+	optional_ptr<const PostgresTermTypes> term = term_entry == term_types.end() ? nullptr : &term_entry->second;
 	for (idx_t i = 0; i < node.select_list.size(); i++) {
 		if (i > 0) {
 			result += ", ";
@@ -4233,7 +4314,9 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			// the column of a subquery has the type of its constant
 			integer_constant = typed_constants && PostgresIsBigintConstant(select_expr);
 		}
-		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
+		if (term) {
+			result += WriteTermCast(expr_str, term->source_types[i], term->target_types[i]);
+		} else if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
 		} else if (use_result_types) {
 			result += WriteResultCast(expr_str, i, integer_constant);

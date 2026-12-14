@@ -106,12 +106,12 @@ ORDER BY sum(length(vc) + 1) + 9007199254740992
 ----
 9007199254740999
 
-# a statement with a recursive CTE is written as before
+# also in a statement with a recursive CTE
 query II
 EXPLAIN WITH RECURSIVE c(n) AS (SELECT 1 FROM s.rp_int_func UNION ALL SELECT n + 1 FROM c WHERE n < 3)
 SELECT max(n) + max(length(vc)) FROM c, s.rp_int_func
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*\(max\("n"\) \+ max\(length\("vc"\)\)\).*
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(max\("n"\) \+ max\(CAST\(length\("vc"\) AS BIGINT\)\)\).*
 
 statement ok
 DROP TABLE s.rp_int_func

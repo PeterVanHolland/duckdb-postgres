@@ -82,6 +82,12 @@ struct PostgresWriterResult {
 	vector<PostgresCacheInvalidation> invalidations;
 };
 
+//! The types that a term of a recursive CTE is cast from and to
+struct PostgresTermTypes {
+	vector<LogicalType> source_types;
+	vector<LogicalType> target_types;
+};
+
 //! Serializes a parsed query tree into Postgres SQL.
 //! This mirrors the structure of the DuckDB ToString() methods, with Postgres-specific differences
 //! applied during serialization:
@@ -130,6 +136,9 @@ private:
 	void CollectStatement(QueryNode &node);
 	string WriteResultCast(const string &expr, idx_t column_index, bool integer_constant = false);
 	string WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant = false);
+	//! Collect the types of the terms of a recursive CTE, false when the terms cannot be cast
+	bool CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names);
+	string WriteTermCast(const string &expr_str, const LogicalType &source_type, const LogicalType &type);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
@@ -257,7 +266,9 @@ private:
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! Whether the result is the columns of a view, which have the types that Postgres infers
 	bool view_result = false;
-	//! Whether a BIGINT constant keeps its type, not in a statement with a recursive CTE
+	//! The terms of the recursive CTEs whose results are cast
+	unordered_map<const QueryNode *, PostgresTermTypes> term_types;
+	//! Whether a BIGINT constant keeps its type, not beside a recursive CTE whose terms are written as they are
 	bool typed_constants = true;
 	//! Whether the statement has a typed UHUGEINT constant
 	bool uhugeint_constants = false;

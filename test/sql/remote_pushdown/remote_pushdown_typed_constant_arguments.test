@@ -377,7 +377,7 @@ FROM s.rp_typed_arg
 ----
 2147483648	4294967294	9223372036854775808
 
-# a statement with a recursive CTE is written as before, Postgres wants both terms to have one type
+# the terms of a recursive CTE are cast to the type of the first term, a constant keeps its type there
 query I
 WITH RECURSIVE c(n) AS (SELECT 1 FROM s.rp_typed_arg UNION ALL SELECT n + CAST(1 AS UHUGEINT) FROM c WHERE n < 5)
 SELECT max(n) FROM c
@@ -388,7 +388,7 @@ query II
 EXPLAIN WITH RECURSIVE c(n) AS (SELECT 1 FROM s.rp_typed_arg UNION ALL
 SELECT n + CAST(1 AS UHUGEINT) FROM c WHERE n < 5) SELECT max(n) FROM c
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT \("n" \+ 1\) AS .*
+physical_plan	<REGEX>:(?s).*CAST\("n" AS DOUBLE PRECISION\) \+ CAST\(1 AS DOUBLE PRECISION\)\) AS DOUBLE.*INTEGER\) AS.*
 
 statement ok
 CREATE VIEW s.rp_typed_arg_view AS
