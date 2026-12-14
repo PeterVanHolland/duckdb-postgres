@@ -1,4 +1,5 @@
 #include "storage/postgres_schema_entry.hpp"
+#include "postgres_sql_writer.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -164,15 +165,28 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &alter = info.Cast<AlterTableInfo>();
+	auto &context = transaction.GetContext();
+	auto alter_type = alter.alter_table_type;
+	bool renames_column = alter_type == AlterTableType::RENAME_COLUMN;
+	bool changes_columns = alter_type == AlterTableType::REMOVE_COLUMN || renames_column;
 	string table_name, new_name;
-	if (alter.alter_table_type == AlterTableType::RENAME_TABLE) {
-		auto table = tables.GetEntry(transaction.GetContext(), postgres_transaction,
-		                             alter.GetQualifiedName().Name().GetIdentifierName());
+	vector<string> columns_before;
+	if (alter_type == AlterTableType::RENAME_TABLE || changes_columns) {
+		auto table =
+		    tables.GetEntry(context, postgres_transaction, alter.GetQualifiedName().Name().GetIdentifierName());
 		table_name = table ? table->name.GetIdentifierName() : string();
-		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
+		if (changes_columns) {
+			columns_before = indexes.GetIndexedColumns(context, table_name);
+		} else {
+			new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
+		}
 	}
-	tables.AlterTable(transaction.GetContext(), postgres_transaction, alter);
-	indexes.TableChanged(transaction.GetContext(), table_name, new_name);
+	tables.AlterTable(context, postgres_transaction, alter);
+	if (changes_columns) {
+		indexes.ColumnsChanged(context, table_name, columns_before, renames_column);
+	} else {
+		indexes.TableChanged(context, table_name, new_name);
+	}
 }
 
 bool CatalogTypeIsSupported(CatalogType type) {
@@ -259,8 +273,16 @@ void PostgresSchemaEntry::InvalidateDependents(ClientContext &context) {
 	}
 }
 
-void PostgresSchemaEntry::ReloadIndexes(ClientContext &context, const string &table_name, const string &new_name) {
-	indexes.TableChanged(context, table_name, new_name);
+void PostgresSchemaEntry::NoteIndexedColumns(ClientContext &context, PostgresCacheInvalidation &invalidation) {
+	invalidation.columns = indexes.GetIndexedColumns(context, invalidation.name);
+}
+
+void PostgresSchemaEntry::ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
+	if (invalidation.drops_columns || invalidation.renames_column) {
+		indexes.ColumnsChanged(context, invalidation.name, invalidation.columns, invalidation.renames_column);
+	} else {
+		indexes.TableChanged(context, invalidation.name, invalidation.renamed_to);
+	}
 }
 
 PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {

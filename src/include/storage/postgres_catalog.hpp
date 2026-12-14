@@ -143,6 +143,8 @@ public:
 	void ClearCache();
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
+	//! Notes what the cache needs from before the statement of an invalidation runs
+	void PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 

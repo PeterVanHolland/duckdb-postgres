@@ -430,12 +430,17 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// fire it — and hand back a rowcount result through the materialized-collection
 		// fast path (PostgresScan returns gstate.collection directly, and GetLocalState short-circuits
 		// when a collection is present, so no postgres scan connection is opened).
+		vector<PostgresCacheInvalidation> invalidations;
+		if (bind_data.invalidations) {
+			invalidations = bind_data.invalidations->entries;
+		}
+		for (auto &invalidation : invalidations) {
+			pg_catalog->PrepareInvalidation(context, invalidation);
+		}
 		unique_ptr<PostgresResult> pg_res = con.Query(context, bind_data.sql, bind_data.params);
 		HandleCatalogCache(context, bind_data);
-		if (bind_data.invalidations) {
-			for (auto &invalidation : bind_data.invalidations->entries) {
-				pg_catalog->InvalidateCacheEntry(context, invalidation);
-			}
+		for (auto &invalidation : invalidations) {
+			pg_catalog->InvalidateCacheEntry(context, invalidation);
 		}
 		vector<LogicalType> rowcount_types {LogicalType::BIGINT};
 		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), rowcount_types);

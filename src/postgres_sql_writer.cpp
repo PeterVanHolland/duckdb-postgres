@@ -3908,6 +3908,8 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 		       PostgresUtils::WriteIdentifier(alter_info.Cast<RenameTableInfo>().new_table_name.GetIdentifierName());
 	case AlterTableType::RENAME_COLUMN: {
 		auto &rename_info = alter_info.Cast<RenameColumnInfo>();
+		write_result.invalidations.back().name = entry_name.second;
+		write_result.invalidations.back().renames_column = true;
 		return result + " RENAME COLUMN " + column_name(rename_info.old_name) + " TO " +
 		       PostgresUtils::WriteIdentifier(rename_info.new_name.GetIdentifierName());
 	}
@@ -3927,6 +3929,8 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 	}
 	case AlterTableType::REMOVE_COLUMN: {
 		auto &remove_info = alter_info.Cast<RemoveColumnInfo>();
+		write_result.invalidations.back().name = entry_name.second;
+		write_result.invalidations.back().drops_columns = true;
 		result += " DROP COLUMN ";
 		if (remove_info.if_column_exists) {
 			result += "IF EXISTS ";

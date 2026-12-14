@@ -74,6 +74,11 @@ struct PostgresCacheInvalidation {
 	bool cascade = false;
 	//! The name that the statement gives the table, its indexes go with it
 	string renamed_to;
+	//! The statement drops columns of the table or renames one, the indexes that use them follow
+	bool drops_columns = false;
+	bool renames_column = false;
+	//! The columns of the table before the statement, read when the cache has indexes of the table
+	vector<string> columns;
 };
 
 //! The cache invalidations of a statement, attached to the call that executes it

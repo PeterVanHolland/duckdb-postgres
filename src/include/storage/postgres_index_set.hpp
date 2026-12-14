@@ -17,6 +17,8 @@ namespace duckdb {
 class PostgresSchemaEntry;
 class TableCatalogEntry;
 
+enum class PostgresIndexChange : uint8_t { NONE, CHANGED, DROPPED };
+
 class PostgresIndexSet : public PostgresInSchemaSet {
 public:
 	PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result = nullptr);
@@ -29,6 +31,11 @@ public:
 	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
 	//! Updates the cached indexes after a statement that changed a table
 	void TableChanged(ClientContext &context, const string &table_name, const string &new_name = string());
+	//! The columns of a table that has cached indexes, for a statement that drops or renames a column
+	vector<string> GetIndexedColumns(ClientContext &context, const string &table_name);
+	//! Updates the cached indexes of a table that had these columns before the statement
+	void ColumnsChanged(ClientContext &context, const string &table_name, const vector<string> &columns_before,
+	                    bool renamed);
 	bool ReloadsWithInformationSchema() const override {
 		return true;
 	}
@@ -36,7 +43,12 @@ public:
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
-	                                            const string &table_name);
+	                                            const string &table_name,
+	                                            const vector<string> &column_names = vector<string>());
+	vector<string> GetColumns(PostgresTransaction &transaction, const string &table_name);
+	//! Replaces the changed indexes of a table, a rollback brings the old ones back
+	void ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
+	                   const std::function<PostgresIndexChange(vector<string> &)> &change);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;

@@ -706,6 +706,16 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	return size;
 }
 
+void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation) {
+	if (!invalidation.drops_columns && !invalidation.renames_column) {
+		return;
+	}
+	auto schema = schemas.GetEntry(context, PostgresTransaction::Get(context, *this), invalidation.schema);
+	if (schema) {
+		schema->Cast<PostgresSchemaEntry>().NoteIndexedColumns(context, invalidation);
+	}
+}
+
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
 	if (invalidation.type != CatalogType::SEQUENCE_ENTRY) {
 		InvalidateEntry(context, invalidation);
@@ -733,7 +743,7 @@ void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCach
 		postgres_schema.InvalidateEntry(context, invalidation.type, invalidation.name, invalidation.dropped);
 	}
 	if (invalidation.indexes) {
-		postgres_schema.ReloadIndexes(context, invalidation.name, invalidation.renamed_to);
+		postgres_schema.ReloadIndexes(context, invalidation);
 	}
 }
 

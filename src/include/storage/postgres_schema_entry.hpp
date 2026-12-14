@@ -19,6 +19,7 @@
 
 namespace duckdb {
 class PostgresTransaction;
+struct PostgresCacheInvalidation;
 
 class PostgresSchemaEntry : public SchemaCatalogEntry {
 public:
@@ -58,8 +59,10 @@ public:
 	void InvalidateTables();
 	//! Loads the tables, types and indexes again at the next use, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
+	//! Notes the columns of a table with cached indexes before a statement that drops or renames a column
+	void NoteIndexedColumns(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	//! Updates the indexes after a statement that can drop or rename indexes
-	void ReloadIndexes(ClientContext &context, const string &table_name, const string &new_name);
+	void ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 
 private:
 	void AlterTable(PostgresTransaction &transaction, RenameTableInfo &info);
