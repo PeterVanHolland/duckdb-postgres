@@ -554,3 +554,77 @@ DETACH s
 
 statement ok
 RESET pg_use_information_schema_introspection
+
+# a column with a view in both schemas, the statement is not pushed down
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.drop_cascade_other
+
+statement ok
+CREATE TABLE s.drop_cascade_base (i INTEGER, j INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_view AS SELECT j FROM drop_cascade_base')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT j FROM public.drop_cascade_base')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+0
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+drop_cascade_other	drop_cascade_far
+public	drop_cascade_base
+public	drop_cascade_view
+
+statement error
+ALTER TABLE s.drop_cascade_base DROP COLUMN j
+----
+other objects depend on it
+
+statement ok
+ALTER TABLE s.drop_cascade_base DROP COLUMN j CASCADE
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.drop_cascade_base)
+----
+i
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+----
+public	drop_cascade_base
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+# a column that is gone already
+statement ok
+ALTER TABLE s.drop_cascade_base DROP COLUMN IF EXISTS j CASCADE
+
+statement ok
+DROP TABLE s.drop_cascade_base
+
+statement ok
+DROP SCHEMA s.drop_cascade_other
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_enable_remote_pushdown

@@ -689,7 +689,13 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	}
 	string column_name = GetAlterTableColumnName(info.removed_column.GetIdentifierName(), entry);
 	sql += PostgresUtils::WriteIdentifier(column_name);
-	transaction.Query(sql);
+	if (!info.cascade) {
+		transaction.Query(sql);
+		return;
+	}
+	transaction.Query(sql + " CASCADE");
+	// Postgres drops what depends on the column with it, in any schema
+	catalog.Cast<PostgresCatalog>().InvalidateDependents(context);
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &alter) {
