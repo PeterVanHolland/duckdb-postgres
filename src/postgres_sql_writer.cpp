@@ -841,8 +841,32 @@ static bool PostgresIsAboveBigint(const LogicalType &type) {
 	       type.id() == LogicalTypeId::UHUGEINT;
 }
 
+//! Whether a call returns an INTEGER in Postgres where DuckDB returns a BIGINT
+static bool PostgresIsIntegerResultFunction(const ParsedExpression &expr) {
+	static const case_insensitive_set_t FUNCTIONS = {"length", "len",     "char_length",  "character_length",
+	                                                 "strlen", "instr",   "octet_length", "bit_length",
+	                                                 "strpos", "position"};
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::WINDOW:
+		return expr.Cast<WindowExpression>().FunctionName().GetIdentifierName() == "ntile";
+	case ExpressionClass::FUNCTION:
+		return FUNCTIONS.count(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()) > 0;
+	case ExpressionClass::CAST: {
+		// a cast to the type that DuckDB has already is not written
+		auto &cast = expr.Cast<CastExpression>();
+		return PostgresCapabilities::ResolveType(cast.TargetType()).id() == LogicalTypeId::BIGINT &&
+		       PostgresIsIntegerResultFunction(cast.Child());
+	}
+	default:
+		return expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION;
+	}
+}
+
 string PostgresSQLWriter::TypedConstantType(const ParsedExpression &expr,
                                             optional_ptr<const ParsedExpression> operation) {
+	if (typed_constants && typed_values && PostgresIsIntegerResultFunction(expr)) {
+		return "BIGINT";
+	}
 	Value value;
 	if (!typed_constants || !PostgresTryGetCastConstant(expr, value)) {
 		return string();
@@ -2040,6 +2064,10 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 	bool typed_arguments = name == "greatest" || name == "least";
 	// ntile has no value, and the sum of a typed value is a NUMERIC that needs a result cast
 	bool typed_value = aggregate && name != "ntile" && typed_values;
+	if (distinct && !order_by.empty()) {
+		// Postgres wants the ORDER BY of a DISTINCT aggregate written like its argument
+		typed_value = false;
+	}
 	// a constant above BIGINT follows the type of GREATEST and LEAST, an aggregate takes it in its own type
 	optional_ptr<const ParsedExpression> operation;
 	if (typed_arguments) {

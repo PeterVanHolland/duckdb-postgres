@@ -1,0 +1,117 @@
+# name: test/sql/remote_pushdown/remote_pushdown_integer_function_results.test
+# description: A function that returns an INTEGER in Postgres and a BIGINT in DuckDB keeps DuckDB's type
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_int_func')
+
+statement ok
+CREATE TABLE s.rp_int_func (i INTEGER, vc VARCHAR, bl BLOB, arr INTEGER[])
+
+statement ok
+INSERT INTO s.rp_int_func VALUES (2147483647, 'abcdef', CAST('abc' AS BLOB), [1, 2, 3])
+
+# DuckDB adds the BIGINT of length and an INTEGER as BIGINT values, the length of Postgres is an INTEGER
+query III
+SELECT length(vc) + i, strpos(vc, 'c') + i, strlen(vc) + i FROM s.rp_int_func
+----
+2147483653	2147483650	2147483653
+
+query II
+EXPLAIN SELECT length(vc) + i, strpos(vc, 'c') + i, strlen(vc) + i FROM s.rp_int_func
+----
+physical_plan	<REGEX>:(?s).*\(CAST\(length\("vc"\) AS BIGINT\) \+ "i"\).*\(CAST\(strpos\("vc", 'c'\) AS BIGINT\) \+.*
+
+query IIIIII
+SELECT len(vc) + i, char_length(vc) + i, character_length(vc) + i, instr(vc, 'c') + i, position('c' IN vc) + i,
+bit_length(vc) + i
+FROM s.rp_int_func
+----
+2147483653	2147483653	2147483653	2147483650	2147483650	2147483695
+
+query III
+SELECT i * length(vc), i - (0 - length(vc)), (length(vc) & 7) + i FROM s.rp_int_func
+----
+12884901882	2147483653	2147483653
+
+# a cast to the BIGINT that DuckDB has already is not written, the call keeps the type there as well
+query II
+SELECT CAST(length(vc) AS BIGINT) + i, strpos(vc, 'c')::BIGINT * i FROM s.rp_int_func
+----
+2147483653	6442450941
+
+# a cast to another type is written as it is, DuckDB and Postgres both refuse the sum of two INTEGER values
+statement error
+SELECT CAST(length(vc) AS INTEGER) + i FROM s.rp_int_func
+----
+out of range
+
+query II
+EXPLAIN SELECT CAST(length(vc) AS INTEGER) + i FROM s.rp_int_func
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(CAST\(length\("vc"\) AS INTEGER\) \+ "i"\).*
+
+# the length of a BLOB and of a list
+query III
+SELECT octet_length(bl) + i, len(arr) + i, length(arr) + i FROM s.rp_int_func
+----
+2147483650	2147483650	2147483650
+
+query III
+SELECT ntile(1) OVER () + i, (grouping(i) + i) + 1, (grouping_id(i) + i) + 1 FROM s.rp_int_func GROUP BY i
+----
+2147483648	2147483648	2147483648
+
+# the branches of CASE, COALESCE, GREATEST and LEAST, and the value of an aggregate
+query IIII
+SELECT coalesce(length(vc), i) + i, CASE WHEN i > 0 THEN strpos(vc, 'c') ELSE i END + i,
+greatest(length(vc), i) + i, least(strlen(vc), i) + i
+FROM s.rp_int_func
+----
+2147483653	2147483650	4294967294	2147483653
+
+query II
+SELECT max(length(vc)) + max(i), first_value(strpos(vc, 'c')) OVER () + i FROM s.rp_int_func GROUP BY vc, i
+----
+2147483653	2147483650
+
+# Postgres wants the ORDER BY of a DISTINCT aggregate written like its argument
+query I
+SELECT array_agg(DISTINCT length(vc) ORDER BY length(vc)) FROM s.rp_int_func
+----
+[6]
+
+# a comparison and a result need no cast, an index on the function stays usable
+query II
+EXPLAIN SELECT length(vc), strpos(vc, 'c') FROM s.rp_int_func WHERE length(vc) = 6 ORDER BY strlen(vc)
+----
+physical_plan	<REGEX>:(?s).*SELECT length\("vc"\) AS .*strpos\("vc", 'c'\) AS .*\(length\("vc"\) = 6\).*BY octet_len.*
+
+query II
+SELECT length(vc), strpos(vc, 'c') FROM s.rp_int_func WHERE length(vc) = 6 ORDER BY strlen(vc)
+----
+6	3
+
+# Postgres sums BIGINT values as a NUMERIC, a SELECT without result casts is written as before
+query I
+SELECT DISTINCT sum(length(vc) + 1) + 9007199254740992 FROM s.rp_int_func
+ORDER BY sum(length(vc) + 1) + 9007199254740992
+----
+9007199254740999
+
+# a statement with a recursive CTE is written as before
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT 1 FROM s.rp_int_func UNION ALL SELECT n + 1 FROM c WHERE n < 3)
+SELECT max(n) + max(length(vc)) FROM c, s.rp_int_func
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(max\("n"\) \+ max\(length\("vc"\)\)\).*
+
+statement ok
+DROP TABLE s.rp_int_func

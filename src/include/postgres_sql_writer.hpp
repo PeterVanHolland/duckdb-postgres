@@ -193,7 +193,8 @@ private:
 	string WriteTableAlias(const TableRef &ref);
 
 	string WriteExpression(const ParsedExpression &expr);
-	//! The Postgres type that an integer constant keeps, one above BIGINT follows the type of the operation
+	//! The Postgres type that an integer constant or a call with an INTEGER result in Postgres keeps, a constant
+	//! above BIGINT follows the type of the operation
 	string TypedConstantType(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
 	//! Write an operand whose integer constant keeps its type
 	string WriteTypedExpression(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
