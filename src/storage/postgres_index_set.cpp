@@ -18,14 +18,19 @@ PostgresIndexSet::PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<Postg
     : PostgresInSchemaSet(schema, !index_result_p), index_result(std::move(index_result_p)) {
 }
 
-string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas) {
+string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas, const string &table_condition) {
 	string base_query = R"(
 SELECT pg_namespace.oid, tablename, indexname
 FROM pg_indexes
 JOIN pg_namespace ON (schemaname=nspname)
-${CONDITION}
+${TABLES}${CONDITION}
 ORDER BY pg_namespace.oid;
 )";
+	string tables;
+	if (!table_condition.empty()) {
+		tables = "JOIN pg_class ON relnamespace = pg_namespace.oid AND relname = tablename" + table_condition + "\n";
+	}
+	base_query = StringUtil::Replace(base_query, "${TABLES}", tables);
 	string condition;
 	if (schemas.size() > 0) {
 		condition += "WHERE pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
@@ -40,8 +45,10 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 	if (reload || !index_result) {
 		// a transaction with an older snapshot does not see the change of the tables
 		bool current;
-		auto results =
-		    transaction.QueryCatalog(context, GetInitializeQuery({schema.name.GetIdentifierName()}), current);
+		// the indexes of a table whose name is gone are left out
+		auto query = GetInitializeQuery({schema.name.GetIdentifierName()},
+		                                PostgresTableSet::GetCurrentNameCondition(transaction, schema));
+		auto results = transaction.QueryCatalog(context, query, current);
 		if (results.size() != 1) {
 			throw InternalException("PostgresIndexSet: expected one result for the query that loads indexes");
 		}

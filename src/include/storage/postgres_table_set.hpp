@@ -33,6 +33,9 @@ public:
 	                                                  const string &table_name);
 	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresConnection &connection,
 	                                                  const string &schema_name, const string &table_name);
+	//! The condition that the relation of a pg_class row still has its name, for the queries of a transaction that
+	//! reads the catalog with its snapshot. Empty if Postgres is not asked for it
+	static string GetCurrentNameCondition(PostgresTransaction &transaction, PostgresSchemaEntry &schema);
 	optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &table_name) override;
 	bool GetOnlyCase(PostgresTransaction &transaction, const string &table_name, string &only_name) override;
 
@@ -42,6 +45,9 @@ public:
 	using PostgresInSchemaSet::ReloadAtNextUse;
 
 	static string GetInitializeQuery(PostgresVersion version, const string &schema, const string &table = string());
+	//! The query with a further condition on pg_class and pg_namespace
+	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas, const string &table,
+	                                 const string &table_condition);
 	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
 	                                 const string &table = string());
 	static string GetInitializeQueryInformationSchema(const string &schema = string(), const string &table = string());

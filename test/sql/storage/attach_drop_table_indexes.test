@@ -228,7 +228,7 @@ CREATE TABLE s.drop_idx_table (i INTEGER)
 statement ok
 CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
 
-# nor does a read with the snapshot of a transaction that has written
+# nor does a read with the snapshot of a transaction that has written, which leaves out the index of the table
 statement ok con1
 BEGIN
 
@@ -241,7 +241,6 @@ DROP TABLE s.drop_idx_table
 query T con1
 SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx%' ORDER BY 1
 ----
-drop_idx_index
 drop_idx_other_index
 
 statement ok con1
@@ -260,6 +259,34 @@ CREATE TABLE s.drop_idx_table (i INTEGER)
 
 statement ok
 CREATE INDEX drop_idx_index ON s.drop_idx_table (i)
+
+# the index of a table without columns stays known in such a read, the table is not loaded and is not gone
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_idx_empty ()')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX drop_idx_empty_index ON drop_idx_empty ((1))')
+
+statement ok
+CREATE TABLE s.drop_idx_trigger (i INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.drop_idx_gone (i INTEGER)
+
+statement ok
+DROP TABLE s.drop_idx_trigger
+
+statement ok con1
+DROP INDEX s.public.drop_idx_empty_index
+
+statement ok con1
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE drop_idx_empty')
 
 # an index that a rolled back transaction has dropped has its definition
 statement ok

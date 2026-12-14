@@ -22,7 +22,8 @@ public:
 	PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result = nullptr);
 
 public:
-	static string GetInitializeQuery(const vector<string> &schemas);
+	//! table_condition is a condition on the pg_class and pg_namespace rows of the table of an index
+	static string GetInitializeQuery(const vector<string> &schemas, const string &table_condition = string());
 
 	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table);
