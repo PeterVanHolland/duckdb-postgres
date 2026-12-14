@@ -147,7 +147,8 @@ private:
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
-	string WriteOrderedExpression(const ParsedExpression &expr, bool typed = false);
+	string WriteOrderedExpression(const ParsedExpression &expr, bool typed = false,
+	                              optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteStringOperand(const ParsedExpression &expr);
 	string WriteCast(const ParsedExpression &child, const LogicalType &target_type);
 	string WriteCast(const string &child_str, const LogicalType &source_type, const LogicalType &target_type);
@@ -185,20 +186,24 @@ private:
 	string WriteResultModifiers(const QueryNode &node,
 	                            optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
 	//! "node" - the query whose result is ordered, nullptr for the ORDER BY of a window / aggregate
-	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
+	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr,
+	                      bool skip_constants = false);
 
 	string WriteTableRef(const TableRef &ref, bool lateral = false);
 	string WriteTableAlias(const TableRef &ref);
 
 	string WriteExpression(const ParsedExpression &expr);
-	//! Write an operand, a BIGINT constant keeps its type where Postgres reads its number as an INTEGER
-	string WriteTypedExpression(const ParsedExpression &expr);
+	//! The Postgres type that an integer constant keeps, one above BIGINT follows the type of the operation
+	string TypedConstantType(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
+	//! Write an operand whose integer constant keeps its type
+	string WriteTypedExpression(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ",
-	                           bool typed = false);
+	                           bool typed = false, optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteArgumentList(const vector<FunctionArgument> &arguments, bool typed = false);
 	string WriteFunction(const FunctionExpression &func);
+	//! Write a call, function is the expression of a scalar function or an aggregate and null for a window function
 	string WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children, bool distinct,
-	                         const string &order_by);
+	                         const string &order_by, optional_ptr<const FunctionExpression> function = nullptr);
 	string WriteAggregate(const FunctionExpression &func, const string &name);
 	bool TryWriteSpecialFunction(const string &name, const vector<FunctionArgument> &children, string &result);
 	string WriteDatePart(const string &part, const ParsedExpression &arg);
@@ -253,6 +258,10 @@ private:
 	bool view_result = false;
 	//! Whether a BIGINT constant keeps its type, not in a statement with a recursive CTE
 	bool typed_constants = true;
+	//! Whether the statement has a typed UHUGEINT constant
+	bool uhugeint_constants = false;
+	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
+	bool typed_values = true;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)

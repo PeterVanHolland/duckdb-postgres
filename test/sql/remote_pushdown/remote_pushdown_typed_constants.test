@@ -49,11 +49,16 @@ EXPLAIN SELECT CAST(1 AS UINTEGER) + i FROM s.rp_typed_const
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*\(CAST\(1 AS BIGINT\) \+ "i"\).*
 
-# the types above BIGINT stay numbers, Postgres has no bitwise operators for the NUMERIC that would hold them
+# a type above BIGINT is a NUMERIC in Postgres, which has no bitwise operators
 query II
-EXPLAIN SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UBIGINT) + sm, (i - CAST(1 AS HUGEINT)) & i FROM s.rp_typed_const
+EXPLAIN SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UBIGINT) + sm FROM s.rp_typed_const
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "sm"\).*\(1 \+ "sm"\).*\(CAST\(\("i" - 1\) AS BIGINT\) & "i"\).*
+physical_plan	<REGEX>:(?s).*\(CAST\(1 AS NUMERIC\(38,0\)\) \+ "sm"\).*\(CAST\(1 AS NUMERIC\(38,0\)\) \+ "sm"\).*
+
+query II
+EXPLAIN SELECT (i - CAST(1 AS HUGEINT)) & i FROM s.rp_typed_const
+----
+physical_plan	<REGEX>:(?s).*\(CAST\(\("i" - CAST\(1 AS NUMERIC\(38,0\)\)\) AS BIGINT\) & "i"\).*
 
 query IIII
 SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UBIGINT) + sm, (i - CAST(1 AS HUGEINT)) & i, (i - CAST(1 AS BIGINT)) & i
