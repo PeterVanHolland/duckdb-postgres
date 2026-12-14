@@ -67,11 +67,30 @@ PostgresSQLWriter::PostgresSQLWriter(ClientContext &context, PostgresCatalog &ca
     : context(context), catalog(catalog) {
 }
 
+//! Whether DuckDB computes the results of a query for every row that the query returns
+static bool PostgresIsComputedQuery(const QueryNode &node) {
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		// Postgres takes a text in a SELECT of a set operation in the type of the other SELECTs
+		return false;
+	}
+	for (auto &modifier : node.modifiers) {
+		// Postgres can compute rows that a LIMIT or an OFFSET cuts off, the ORDER BY of a DISTINCT repeats its results
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			return false;
+		}
+	}
+	// the keys of a GROUP BY repeat the results as well
+	return node.Cast<SelectNode>().groups.grouping_sets.empty();
+}
+
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
                                                    optional_ptr<const vector<LogicalType>> result_types) {
 	PostgresSQLWriter writer(context, catalog);
 	writer.CollectStatement(node);
 	writer.CollectResultNodes(node);
+	if (PostgresIsComputedQuery(node)) {
+		writer.computed_node = &node;
+	}
 	writer.result_types = result_types;
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
@@ -86,10 +105,12 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 //===--------------------------------------------------------------------===//
 // Local binding
 //===--------------------------------------------------------------------===//
-//! The callback for the base tables of a query, whether the query has an UHUGEINT constant, and its recursive CTEs
+//! The callback for the base tables of a query, its recursive CTEs, and whether the query has an UHUGEINT constant
+//! or a cast to SMALLINT
 struct PostgresTableEnumeration {
 	const std::function<void(BaseTableRef &ref)> &callback;
 	bool has_uhugeint_constant = false;
+	bool has_smallint_cast = false;
 	identifier_set_t table_names;
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
 	//! The recursive CTEs, each with the CTEs that its terms can read
@@ -108,6 +129,10 @@ static void PostgresEnumerateTablesExpr(ParsedExpression &expr, const identifier
 	if (expr.GetExpressionClass() == ExpressionClass::CAST && PostgresCapabilities::TryGetConstantValue(expr, value) &&
 	    value.type().id() == LogicalTypeId::UHUGEINT) {
 		enumeration.has_uhugeint_constant = true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto type = PostgresCapabilities::ResolveType(expr.Cast<CastExpression>().TargetType());
+		enumeration.has_smallint_cast = enumeration.has_smallint_cast || type.id() == LogicalTypeId::SMALLINT;
 	}
 	ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](ParsedExpression &child) { PostgresEnumerateTablesExpr(child, ctes, enumeration); });
@@ -697,6 +722,7 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 			// operations on the column depend on the time zone
 			requires_time_zone = true;
 		}
+		smallint_values = smallint_values || column.Type().id() == LogicalTypeId::SMALLINT;
 		auto read_type = PostgresColumnReadType(table, column);
 		auto entry = column_read_types.find(name);
 		if (entry == column_read_types.end()) {
@@ -772,6 +798,7 @@ void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 		term_types.clear();
 	}
 	uhugeint_constants = typed_constants && enumeration.has_uhugeint_constant;
+	smallint_values = typed_constants && (smallint_values || enumeration.has_smallint_cast);
 }
 
 void PostgresSQLWriter::CollectResultNodes(const QueryNode &node) {
@@ -876,10 +903,94 @@ static bool PostgresIsIntegerResultFunction(const ParsedExpression &expr) {
 	}
 }
 
+//! Whether an expression is a constant that DuckDB folded, which has the name of its expression
+static bool PostgresIsFoldedConstant(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CONSTANT && !expr.GetAlias().empty();
+}
+
+//! Whether an expression is an integer number that DuckDB takes as a SMALLINT beside a SMALLINT
+static bool PostgresIsSmallNumber(const ParsedExpression &expr) {
+	Value value;
+	if (PostgresIsFoldedConstant(expr) || !PostgresCapabilities::TryGetConstantValue(expr, value)) {
+		return false;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		// a constant of a type below INTEGER, a wider one makes the operation wider
+		return value.type().id() == LogicalTypeId::SMALLINT || value.type().id() == LogicalTypeId::TINYINT ||
+		       value.type().id() == LogicalTypeId::UTINYINT;
+	}
+	// a literal follows the other operand when it fits
+	return value.type().IsIntegral() && value.DefaultTryCastAs(LogicalType::SMALLINT);
+}
+
+//! Whether an expression is a text that Postgres refuses as a SMALLINT
+static bool PostgresIsWideText(const ParsedExpression &expr) {
+	Value value;
+	return PostgresCapabilities::TryGetConstantValue(expr, value) && value.type().id() == LogicalTypeId::VARCHAR &&
+	       !value.DefaultTryCastAs(LogicalType::SMALLINT);
+}
+
+//! Whether a CASE or a COALESCE has such a text, which Postgres converts when it reads the statement
+static bool PostgresHasWideText(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CASE) {
+		auto &case_expr = expr.Cast<CaseExpression>();
+		for (auto &check : case_expr.CaseChecks()) {
+			if (PostgresIsWideText(*check.then_expr)) {
+				return true;
+			}
+		}
+		return PostgresIsWideText(case_expr.Else());
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : expr.Cast<OperatorExpression>().GetChildren()) {
+			if (PostgresIsWideText(*child)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::IsSmallint(const ParsedExpression &expr) {
+	auto entry = smallint_cache.find(&expr);
+	if (entry != smallint_cache.end()) {
+		return entry->second;
+	}
+	auto result = IsSmallintInternal(expr);
+	smallint_cache[&expr] = result;
+	return result;
+}
+
+bool PostgresSQLWriter::IsSmallintInternal(const ParsedExpression &expr) {
+	static const case_insensitive_set_t OPERATOR_NAMES = {"+", "-", "*", "%"};
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &children = func.GetArguments();
+		if (children.size() == 2 && OPERATOR_NAMES.count(func.FunctionName().GetIdentifierName()) > 0) {
+			for (idx_t i = 0; i < children.size(); i++) {
+				auto &operand = children[i].GetExpression();
+				auto &other = children[1 - i].GetExpression();
+				if (PostgresIsFoldedConstant(operand)) {
+					return false;
+				}
+				if (PostgresIsSmallNumber(operand)) {
+					// the type of the other operand decides, without a bind for every operation of a chain
+					return IsSmallint(other);
+				}
+			}
+		}
+	}
+	return InferType(expr).id() == LogicalTypeId::SMALLINT;
+}
+
 string PostgresSQLWriter::TypedConstantType(const ParsedExpression &expr,
                                             optional_ptr<const ParsedExpression> operation) {
 	if (typed_constants && typed_values && PostgresIsIntegerResultFunction(expr)) {
 		return "BIGINT";
+	}
+	if (smallint_numbers && operation && PostgresIsSmallNumber(expr) && IsSmallint(*operation)) {
+		// DuckDB computes with the number as a SMALLINT beside a SMALLINT, Postgres reads it as an INTEGER
+		return "SMALLINT";
 	}
 	Value value;
 	if (!typed_constants || !PostgresTryGetCastConstant(expr, value)) {
@@ -1611,8 +1722,16 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "gcd" || name == "lcm" || name == "greatest_common_divisor" || name == "least_common_multiple") {
 		require_types(is_integer);
+		vector<string> arguments;
+		for (auto &child : children) {
+			// Postgres has no gcd and no lcm for two SMALLINT values, it takes a SMALLINT beside an INTEGER as one
+			auto type = InferType(child.GetExpression());
+			auto argument = WriteTypedExpression(child.GetExpression());
+			bool is_smallint = type.id() == LogicalTypeId::SMALLINT;
+			arguments.push_back(is_smallint ? WriteCast(argument, type, LogicalType::INTEGER) : argument);
+		}
 		result = string(name == "gcd" || name == "greatest_common_divisor" ? "gcd(" : "lcm(") +
-		         WriteArgumentList(children, true) + ")";
+		         StringUtil::Join(arguments, ", ") + ")";
 		return true;
 	}
 	if (name == "xor" || name == "&" || name == "|" || name == "~") {
@@ -1841,14 +1960,13 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 	return result;
 }
 
-string PostgresSQLWriter::WriteArgumentList(const vector<FunctionArgument> &arguments, bool typed) {
+string PostgresSQLWriter::WriteArgumentList(const vector<FunctionArgument> &arguments) {
 	string result;
 	for (auto &argument : arguments) {
 		if (!result.empty()) {
 			result += ", ";
 		}
-		auto &expr = argument.GetExpression();
-		result += typed ? WriteTypedExpression(expr) : WriteExpression(expr);
+		result += WriteExpression(argument.GetExpression());
 	}
 	return result;
 }
@@ -2106,6 +2224,8 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 }
 
 string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const string &name) {
+	// DuckDB can compute an aggregate without its argument, a sum over x + 1 is the sum over x plus the count
+	PostgresFlagScope number_scope(smallint_numbers, false);
 	auto &children = func.GetArguments();
 	vector<string> filters;
 	if (func.Filter()) {
@@ -2322,6 +2442,7 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 }
 
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
+	PostgresFlagScope number_scope(smallint_numbers, false);
 	string result = WriteFunctionCall(window.FunctionName().GetIdentifierName(), window.GetArguments(),
 	                                  window.Distinct(), string());
 	if (window.Filter()) {
@@ -2576,6 +2697,9 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 }
 
 string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
+	// DuckDB can move a number to the other side of a comparison, it does not compute the operation then
+	bool compared = expr.GetExpressionClass() == ExpressionClass::COMPARISON;
+	PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && !compared && !PostgresHasWideText(expr));
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
@@ -4302,6 +4426,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += ", ";
 		}
 		auto &select_expr = *node.select_list[i];
+		PostgresFlagScope number_scope(smallint_numbers, smallint_values && computed_node.get() == &node);
 		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
 		bool integer_constant;
@@ -4426,6 +4551,7 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 }
 
 string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
+	PostgresFlagScope number_scope(smallint_numbers, false);
 	query_depth++;
 	bool has_ctes = !node.cte_map.map.empty();
 	if (has_ctes) {

@@ -139,6 +139,9 @@ private:
 	//! Collect the types of the terms of a recursive CTE, false when the terms cannot be cast
 	bool CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names);
 	string WriteTermCast(const string &expr_str, const LogicalType &source_type, const LogicalType &type);
+	//! Whether DuckDB binds an expression as a SMALLINT
+	bool IsSmallint(const ParsedExpression &expr);
+	bool IsSmallintInternal(const ParsedExpression &expr);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
@@ -209,7 +212,7 @@ private:
 	string WriteTypedExpression(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ",
 	                           bool typed = false, optional_ptr<const ParsedExpression> operation = nullptr);
-	string WriteArgumentList(const vector<FunctionArgument> &arguments, bool typed = false);
+	string WriteArgumentList(const vector<FunctionArgument> &arguments);
 	string WriteFunction(const FunctionExpression &func);
 	//! Write a call, function is the expression of a scalar function or an aggregate and null for a window function
 	string WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children, bool distinct,
@@ -263,6 +266,8 @@ private:
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
+	//! The query of the statement when DuckDB computes its results for every row that it returns
+	optional_ptr<const QueryNode> computed_node;
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! Whether the result is the columns of a view, which have the types that Postgres infers
 	bool view_result = false;
@@ -272,6 +277,11 @@ private:
 	bool typed_constants = true;
 	//! Whether the statement has a typed UHUGEINT constant
 	bool uhugeint_constants = false;
+	//! Whether the statement has a SMALLINT column or a cast to SMALLINT
+	bool smallint_values = false;
+	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
+	bool smallint_numbers = false;
+	unordered_map<const ParsedExpression *, bool> smallint_cache;
 	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
 	bool typed_values = true;
 	//! The nesting depth of the query node that is being written
