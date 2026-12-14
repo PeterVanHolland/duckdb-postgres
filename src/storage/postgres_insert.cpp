@@ -274,6 +274,21 @@ SinkResultType PostgresInsert::SinkCopy(ClientContext &context, DataChunk &chunk
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
+static void PostgresCastTimestampTZ(ClientContext &context, const Vector &input, Vector &result, idx_t count) {
+	// the UTC time with its offset: without one, Postgres reads the time in the time zone of its session
+	Vector timestamp_vector(LogicalType::TIMESTAMP);
+	timestamp_vector.Reinterpret(input);
+	VectorOperations::Cast(context, timestamp_vector, result, count);
+	auto timestamp_data = FlatVector::GetData<timestamp_t>(timestamp_vector);
+	auto result_data = FlatVector::GetDataMutable<string_t>(result);
+	for (idx_t r = 0; r < count; r++) {
+		if (FlatVector::IsNull(result, r) || !Value::IsFinite(timestamp_data[r])) {
+			continue;
+		}
+		result_data[r] = StringVector::AddString(result, result_data[r].GetString() + "+00");
+	}
+}
+
 static void PostgresCastBlob(const Vector &input, Vector &result, idx_t count) {
 	static constexpr const char *HEX_TABLE = "0123456789ABCDEF";
 	auto input_data = FlatVector::GetData<string_t>(input);
@@ -334,12 +349,9 @@ SinkResultType PostgresInsert::SinkPlain(ClientContext &context, DataChunk &chun
 		case LogicalTypeId::BLOB:
 			PostgresCastBlob(chunk.data[c], gstate.varchar_chunk.data[c], chunk.size());
 			break;
-		case LogicalTypeId::TIMESTAMP_TZ: {
-			Vector timestamp_vector(LogicalType::TIMESTAMP);
-			timestamp_vector.Reinterpret(chunk.data[c]);
-			VectorOperations::Cast(context, timestamp_vector, gstate.varchar_chunk.data[c], chunk.size());
+		case LogicalTypeId::TIMESTAMP_TZ:
+			PostgresCastTimestampTZ(context, chunk.data[c], gstate.varchar_chunk.data[c], chunk.size());
 			break;
-		}
 		default:
 			VectorOperations::Cast(context, chunk.data[c], gstate.varchar_chunk.data[c], chunk.size());
 			break;
