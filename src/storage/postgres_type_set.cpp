@@ -88,7 +88,7 @@ void PostgresTypeSet::InitializeEnums(PostgresTransaction &transaction, Postgres
 string PostgresTypeSet::GetInitializeCompositesQuery(const vector<string> &schemas) {
 	string base_query = R"(
 SELECT n.oid, t.typrelid AS id, t.typname as type, pg_attribute.attname, sub_type.typname,
-       sub_type_ns.nspname AS sub_type_schema
+       sub_type_ns.nspname AS sub_type_schema, pg_attribute.atttypid
 FROM pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_class ON pg_class.oid = t.typrelid
@@ -127,6 +127,7 @@ void PostgresTypeSet::CreateCompositeType(PostgresTransaction &transaction, Post
 		child_types.push_back(
 		    make_pair(Identifier(type_name),
 		              PostgresUtils::TypeToLogicalType(&transaction, &schema, type_config, type_data, child_type)));
+		child_type.oid = result.GetInt64(row, 6);
 		postgres_type.children.push_back(std::move(child_type));
 	}
 	info.type = LogicalType::STRUCT(std::move(child_types)).WithAlias(info.GetTypeName().GetIdentifierName());
