@@ -112,7 +112,9 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 
 	auto full_query = schema_query + tables_query + enum_types_query + composite_types_query + index_query;
 
-	auto results = transaction.ExecuteQueries(context, full_query);
+	bool current;
+	// the information schema shows what the role of the connection may see
+	auto results = transaction.QueryCatalog(context, full_query, current, false);
 	auto result = std::move(results[0]);
 	results.erase(results.begin());
 	auto rows = result->Count();
@@ -128,6 +130,10 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 		info.internal = PostgresSchemaEntry::SchemaIsInternal(schema_name);
 		auto schema = make_shared_ptr<PostgresSchemaEntry>(catalog, info, std::move(tables[row]), std::move(enums[row]),
 		                                                   std::move(composite_types[row]), std::move(indexes[row]));
+		if (!current) {
+			// the older snapshot of the transaction still has what was dropped since, and not what is new
+			schema->ReloadContents(context);
+		}
 		CreateEntry(transaction, std::move(schema));
 	}
 }
@@ -152,7 +158,8 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	auto full_query =
 	    snapshot_query + schema_query + tables_query + enum_types_query + composite_types_query + index_query;
 
-	auto results = transaction.ExecuteQueries(context, full_query);
+	bool current;
+	auto results = transaction.QueryCatalog(context, full_query, current);
 	string snapshot;
 	if (!snapshot_query.empty()) {
 		snapshot = results[0]->GetString(0, 0);
@@ -178,6 +185,10 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 		info.internal = PostgresSchemaEntry::SchemaIsInternal(schema_name);
 		auto schema = make_shared_ptr<PostgresSchemaEntry>(catalog, info, std::move(tables[row]), std::move(enums[row]),
 		                                                   std::move(composite_types[row]), std::move(indexes[row]));
+		if (!current) {
+			// the older snapshot of the transaction still has what was dropped since, and not what is new
+			schema->ReloadContents(context);
+		}
 		CreateEntry(transaction, std::move(schema));
 	}
 }

@@ -37,6 +37,13 @@ bool PostgresSchemaEntry::SchemaIsInternal(const string &name) {
 	return false;
 }
 
+void PostgresSchemaEntry::ReloadContents(ClientContext &context) {
+	vector<reference<PostgresInSchemaSet>> sets {tables, types, indexes};
+	for (auto &set : sets) {
+		set.get().ReloadAtNextUse(context);
+	}
+}
+
 PostgresTransaction &GetPostgresTransaction(CatalogTransaction transaction) {
 	if (!transaction.transaction) {
 		throw InternalException("No transaction!?");
