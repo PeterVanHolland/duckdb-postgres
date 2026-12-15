@@ -492,8 +492,9 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		auto entry_count = ReadInteger<uint32_t>();
 		if (entry_count != child_entries.size()) {
-			throw InternalException("Mismatch in entry count: expected %d but got %d", child_entries.size(),
-			                        entry_count);
+			PostgresUtils::ThrowCompositeMismatch(
+			    StringUtil::Format("Postgres binary reader - expected %llu field(s) for a value of type %s, got %u",
+			                       child_entries.size(), type.ToString(), entry_count));
 		}
 		for (idx_t c = 0; c < entry_count; c++) {
 			auto &child = child_entries[c];

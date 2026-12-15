@@ -58,6 +58,20 @@ SELECT * FROM read_postgres_binary('{TEST_DIR}/count_mismatch.bin', columns={a: 
 ----
 expected 1 field(s) per row, got 2
 
+# --- struct field count mismatch: a struct of two fields read as a struct of one field ---
+statement ok
+COPY (SELECT {'a': 1, 'b': 2} AS s) TO '{TEST_DIR}/struct_mismatch.bin' (FORMAT postgres_binary);
+
+query I
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_mismatch.bin', columns={s: 'STRUCT(a INTEGER, b INTEGER)'});
+----
+{'a': 1, 'b': 2}
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_mismatch.bin', columns={s: 'STRUCT(a INTEGER)'});
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 2
+
 # --- array header too short: a scalar column read as a list ---
 statement error
 SELECT * FROM read_postgres_binary('{TEST_DIR}/count_mismatch.bin', columns={a: 'INTEGER[]', b: 'INTEGER'});
