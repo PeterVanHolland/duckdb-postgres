@@ -3563,6 +3563,13 @@ static bool PostgresIsNullOrDefault(const ParsedExpression &expr) {
 	return PostgresCapabilities::TryGetConstantValue(expr, value) && value.IsNull();
 }
 
+//! A reference to a table by its schema and name, the scope of expressions that read its columns
+static unique_ptr<TableRef> PostgresTargetTableRef(TableCatalogEntry &table) {
+	auto target_ref = make_uniq<BaseTableRef>();
+	target_ref->SetQualifiedName(QualifiedName(Identifier(), table.ParentSchema().name, table.name));
+	return std::move(target_ref);
+}
+
 string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 	auto table_ptr = LookupTable(node.qualified_name);
 	if (!table_ptr) {
@@ -3695,13 +3702,16 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 			          PostgresUtils::WriteIdentifier("insert_values") + "(" + aliases + ")";
 		}
 	}
+	auto target_binding = node.table_ref ? node.table_ref->alias : Identifier();
 	if (node.on_conflict_info) {
-		auto target_binding = node.table_ref ? node.table_ref->alias : Identifier();
 		result +=
 		    WriteOnConflict(*node.on_conflict_info, table, target_binding, target_columns, values_list.get(), columns);
 	}
+	// node.table_ref is absent without ON CONFLICT, so the scope of the RETURNING list is built from the table
+	auto target_table = PostgresTargetTableRef(table);
+	target_table->alias = target_binding;
 	table_scopes.emplace_back();
-	table_scopes.back().push_back(node.table_ref);
+	table_scopes.back().push_back(target_table);
 	result += WriteReturningList(node.returning_list);
 	table_scopes.pop_back();
 	return result;
@@ -3815,12 +3825,9 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 		return result + " DO UPDATE SET " + set_clause;
 	}
 	// DO UPDATE - the SET expressions can reference the target table and the excluded values
-	auto target_ref = make_uniq<BaseTableRef>();
-	target_ref->SetQualifiedName(QualifiedName(Identifier(), table.ParentSchema().name, table.name));
-	auto excluded_ref = target_ref->Copy();
-	excluded_ref->alias = Identifier("excluded");
-	unique_ptr<TableRef> excluded_table = std::move(excluded_ref);
-	unique_ptr<TableRef> target_table = std::move(target_ref);
+	auto target_table = PostgresTargetTableRef(table);
+	auto excluded_table = target_table->Copy();
+	excluded_table->alias = Identifier("excluded");
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(target_table);
 	table_scopes.back().push_back(excluded_table);
