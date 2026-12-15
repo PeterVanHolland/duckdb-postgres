@@ -579,6 +579,18 @@ LogicalType PostgresUtils::ToPostgresType(const LogicalType &input) {
 	}
 }
 
+bool PostgresUtils::ContainsCastToVarchar(const PostgresType &type) {
+	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		return true;
+	}
+	for (auto &child : type.children) {
+		if (ContainsCastToVarchar(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 PostgresType PostgresUtils::CreateEmptyPostgresType(const LogicalType &type) {
 	PostgresType result;
 	switch (type.id()) {

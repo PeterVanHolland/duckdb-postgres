@@ -328,6 +328,19 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		                                               make_uniq<ColumnRefExpression>("return_changed_rows"),
 		                                               ConstantExpression::FromValue(Value::BOOLEAN(true))));
 	}
+	child_list_t<Value> result_types;
+	bool nested = false;
+	for (idx_t i = 0; i < bound.types.size(); i++) {
+		// a type that cannot be written is not cast below either
+		auto type = TypeExpression::CanRepresent(bound.types[i]) ? bound.types[i] : LogicalType::VARCHAR;
+		nested = nested || type.IsNested();
+		result_types.emplace_back("c" + to_string(i), Value(type));
+	}
+	if (nested) {
+		args.push_back(make_uniq<ComparisonExpression>(
+		    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("result_types"),
+		    ConstantExpression::FromValue(Value::STRUCT(std::move(result_types)))));
+	}
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
 	func_ref->alias = Identifier("postgres_query");
