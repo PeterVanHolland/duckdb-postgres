@@ -62,6 +62,8 @@ public:
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached
 	bool InvalidateEntry(const string &name);
+	//! InvalidateEntry for the cached entries that match, after a load that is running
+	void InvalidateEntries(const std::function<bool(CatalogEntry &)> &match);
 	virtual bool SupportReload() const {
 		return false;
 	}

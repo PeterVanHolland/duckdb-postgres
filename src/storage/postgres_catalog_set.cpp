@@ -584,6 +584,21 @@ bool PostgresCatalogSet::InvalidateEntry(const string &name) {
 	return InvalidateEntryLocked(entry_name);
 }
 
+void PostgresCatalogSet::InvalidateEntries(const std::function<bool(CatalogEntry &)> &match) {
+	// a load that is running adds its entries first
+	lock_guard<mutex> load_guard(load_lock);
+	lock_guard<mutex> l(entry_lock);
+	vector<string> names;
+	for (auto &entry : entries) {
+		if (match(*entry.second)) {
+			names.push_back(entry.first);
+		}
+	}
+	for (auto &name : names) {
+		InvalidateEntryLocked(name);
+	}
+}
+
 void PostgresCatalogSet::ClearEntries() {
 	lock_guard<mutex> load_guard(load_lock);
 	ClearEntriesLocked();

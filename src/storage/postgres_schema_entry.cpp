@@ -3,6 +3,8 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
+#include "storage/postgres_catalog.hpp"
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -61,7 +63,9 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction t
 		// CREATE OR REPLACE - drop any existing entries first (if any)
 		TryDropEntry(transaction.GetContext(), CatalogType::TABLE_ENTRY, table_name);
 	}
-	return tables.CreateTable(postgres_transaction, info);
+	auto table = tables.CreateTable(postgres_transaction, info);
+	InvalidateRowType(CatalogType::TABLE_ENTRY, table_name);
+	return table;
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateFunction(CatalogTransaction transaction,
@@ -114,7 +118,9 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	postgres_transaction.Query(PGGetCreateViewSQL(*this, info));
-	return tables.ReloadEntry(postgres_transaction, info.GetViewName().GetIdentifierName());
+	auto view = tables.ReloadEntry(postgres_transaction, info.GetViewName().GetIdentifierName());
+	InvalidateRowType(CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
+	return view;
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
@@ -159,6 +165,7 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &alter = info.Cast<AlterTableInfo>();
 	tables.AlterTable(transaction.GetContext(), postgres_transaction, alter);
+	catalog.Cast<PostgresCatalog>().InvalidateRowTypes(transaction.GetContext());
 }
 
 bool CatalogTypeIsSupported(CatalogType type) {
@@ -179,6 +186,10 @@ void PostgresSchemaEntry::Scan(ClientContext &context, CatalogType type,
 		return;
 	}
 	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
+	if (type == CatalogType::TYPE_ENTRY) {
+		types.ScanTypes(context, postgres_transaction, callback);
+		return;
+	}
 	GetCatalogSet(type).Scan(context, postgres_transaction, callback);
 }
 void PostgresSchemaEntry::Scan(CatalogType type, const std::function<void(CatalogEntry &)> &callback) {
@@ -189,6 +200,7 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, info.GetQualifiedName().Name()));
 	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
 	GetCatalogSet(info.type).DropEntry(postgres_transaction, info);
+	InvalidateRowType(info.type, info.GetQualifiedName().Name().GetIdentifierName());
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction transaction,
@@ -198,12 +210,31 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 		return nullptr;
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
+	if (catalog_type == CatalogType::TYPE_ENTRY) {
+		return types.GetType(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
+	}
 	return GetCatalogSet(catalog_type)
 	    .GetEntry(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
 }
 
 void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name) {
 	GetCatalogSet(type).InvalidateEntry(name);
+	InvalidateRowType(type, name);
+}
+
+void PostgresSchemaEntry::InvalidateRowType(CatalogType type, const string &name) {
+	if (type == CatalogType::TABLE_ENTRY || type == CatalogType::VIEW_ENTRY) {
+		types.InvalidateTypes([&](CatalogEntry &entry) { return entry.name.GetIdentifierName() == name; });
+	}
+}
+
+void PostgresSchemaEntry::InvalidateCompositeTypes() {
+	types.InvalidateTypes(
+	    [](CatalogEntry &entry) { return entry.Cast<TypeCatalogEntry>().user_type.id() == LogicalTypeId::STRUCT; });
+}
+
+void PostgresSchemaEntry::InvalidateCompositeHolders() {
+	tables.InvalidateCompositeHolders();
 }
 
 void PostgresSchemaEntry::InvalidateTables() {

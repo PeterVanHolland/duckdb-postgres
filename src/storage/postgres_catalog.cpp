@@ -710,8 +710,27 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	auto &postgres_schema = schema->Cast<PostgresSchemaEntry>();
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
+		postgres_schema.InvalidateRowType(invalidation.type, invalidation.name);
 	} else {
 		postgres_schema.InvalidateEntry(invalidation.type, invalidation.name);
+	}
+	if (invalidation.altered) {
+		InvalidateRowTypes(context);
+	}
+}
+
+void PostgresCatalog::InvalidateRowTypes(ClientContext &context) {
+	auto cached_schemas = GetSchemas(context);
+	{
+		// the altered table can have descendants in any schema, and no type is looked up between two schemas
+		lock_guard<std::recursive_mutex> l(types_lock);
+		for (auto &schema : cached_schemas) {
+			schema.get().Cast<PostgresSchemaEntry>().InvalidateCompositeTypes();
+		}
+	}
+	// the lock of the types is released before a load of tables is waited for
+	for (auto &schema : cached_schemas) {
+		schema.get().Cast<PostgresSchemaEntry>().InvalidateCompositeHolders();
 	}
 }
 

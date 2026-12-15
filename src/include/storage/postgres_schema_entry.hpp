@@ -54,6 +54,11 @@ public:
 	void InvalidateEntry(CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
+	//! The table or view was created or dropped
+	void InvalidateRowType(CatalogType type, const string &name);
+	//! A table was altered, any composite type and any struct column can hold the fields of its row type
+	void InvalidateCompositeTypes();
+	void InvalidateCompositeHolders();
 
 private:
 	void AlterTable(PostgresTransaction &transaction, RenameTableInfo &info);

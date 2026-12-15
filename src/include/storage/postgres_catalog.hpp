@@ -142,6 +142,16 @@ public:
 
 	void ClearCache();
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
+	//! A table was altered, the row types of every schema and the entries that hold their fields are read again
+	void InvalidateRowTypes(ClientContext &context);
+	//! Held while the types of a schema are looked up, listed or read from Postgres, and while a table statement
+	//! removes them from the cache
+	std::recursive_mutex &GetTypesLock() {
+		return types_lock;
+	}
+	PostgresTypeLoad &GetTypeLoad() {
+		return type_load;
+	}
 
 	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
 	//! PostgresStalenessCheck::checked_at of that check. Only the latest one is kept
@@ -184,6 +194,8 @@ private:
 	//! The Postgres session time zone at attach time
 	string remote_time_zone;
 	PostgresSchemaSet schemas;
+	std::recursive_mutex types_lock;
+	PostgresTypeLoad type_load;
 	shared_ptr<PostgresConnectionPool> connection_pool;
 	Identifier default_schema;
 	SecretStorageTable secret_storage_table;

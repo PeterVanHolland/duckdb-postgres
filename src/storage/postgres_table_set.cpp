@@ -1,3 +1,4 @@
+#include "duckdb/common/type_visitor.hpp"
 #include "storage/postgres_table_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -22,7 +23,7 @@
 namespace duckdb {
 
 PostgresTableSet::PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> table_result_p)
-    : PostgresInSchemaSet(schema, !table_result_p), table_result(std::move(table_result_p)) {
+    : PostgresInSchemaSet(schema, !table_result_p), table_result(std::move(table_result_p)), reload(false) {
 }
 
 string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const string &schema, const string &table) {
@@ -275,7 +276,23 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 	}
 }
 
+void PostgresTableSet::InvalidateCompositeHolders() {
+	// the columns of the schema load can name a type that the table statement has renamed
+	reload = true;
+	InvalidateEntries([](CatalogEntry &entry) {
+		for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			if (TypeVisitor::Contains(column.Type(), LogicalTypeId::STRUCT)) {
+				return true;
+			}
+		}
+		return false;
+	});
+}
+
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
+	if (reload.exchange(false)) {
+		table_result.reset();
+	}
 	if (table_result) {
 		CreateEntries(transaction, table_result->GetResult(), table_result->start, table_result->end);
 		table_result.reset();
