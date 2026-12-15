@@ -1,0 +1,90 @@
+# name: test/sql/storage/attach_types_nested_text_cast.test
+# description: Test arrays that hold a type that is read through a cast to VARCHAR below their first dimension
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS nested_cast')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS nested_cast_c')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_c AS (a INT, ip INET)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nested_cast (ia INET[][], na NUMERIC[][], ca nested_cast_c[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nested_cast VALUES (''{{10.0.0.1},{NULL}}'', ''{{100,1.5}}'')')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE nested_cast SET ca = ARRAY[ROW(1, ''10.0.0.1'')]::nested_cast_c[]')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+# the cast to an array type reaches the elements of every dimension
+query T
+SELECT ia FROM s.nested_cast
+----
+[[10.0.0.1/32], [NULL]]
+
+endloop
+
+# a binary scan cannot cast a field of a composite
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement error
+SELECT ca FROM s.nested_cast
+----
+cast to varchar not implemented for composite column "ca"
+
+endloop
+
+# the text reader reads the field
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query T
+SELECT ca FROM s.nested_cast
+----
+[{'a': 1, 'ip': 10.0.0.1}]
+
+statement ok
+RESET pg_query_mode
+
+# a NUMERIC that is read as VARCHAR
+statement ok
+SET pg_numeric_as_varchar = true
+
+query TT
+SELECT na, typeof(na) FROM s.nested_cast
+----
+[[100, 1.5]]	VARCHAR[][]
+
+statement ok
+RESET pg_numeric_as_varchar
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE nested_cast')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE nested_cast_c')
