@@ -8,6 +8,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -409,6 +410,37 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identi
 	return nullptr;
 }
 
+optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindColumnTable(const ColumnRefExpression &colref) {
+	if (table_scopes.empty()) {
+		return nullptr;
+	}
+	auto &names = colref.ColumnNames();
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	optional_ptr<TableCatalogEntry> found;
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() == 1 && table->ColumnExists(names[0])) {
+			found = table;
+			matches++;
+		} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
+			return table;
+		}
+	}
+	return names.size() == 1 && only_base_tables && matches == 1 ? found : nullptr;
+}
+
 LogicalType PostgresSQLWriter::InferType(const ParsedExpression &expr) {
 	auto result = InferTypeInternal(expr);
 	if (result.id() == LogicalTypeId::TIMESTAMP_TZ || result.id() == LogicalTypeId::TIME_TZ) {
@@ -423,37 +455,16 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && !table_scopes.empty()) {
 		// fast path: a column of one of the base tables in scope
-		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto &names = colref.ColumnNames();
 		if (names.size() == 1 && on_conflict_target && query_depth == on_conflict_depth &&
 		    on_conflict_target->ColumnExists(names[0])) {
 			// unqualified columns in ON CONFLICT DO UPDATE refer to the existing row
 			return on_conflict_target->GetColumn(names[0]).Type();
 		}
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes.back()) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (names.size() == 1 && table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
-			} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
-				return table->GetColumn(names[1]).Type();
-			}
-		}
-		if (names.size() == 1 && only_base_tables && matches == 1) {
-			return found->GetColumn(names[0]).Type();
+		auto table = FindColumnTable(colref);
+		if (table) {
+			return table->GetColumn(names.back()).Type();
 		}
 	}
 	interval_t interval;
@@ -951,6 +962,64 @@ static bool PostgresHasWideText(const ParsedExpression &expr) {
 	return false;
 }
 
+//! A sum or a product with its nested operations of the same kind
+struct PostgresOperationChain {
+	vector<const ParsedExpression *> operations;
+	idx_t operand_count = 0;
+	idx_t constant_count = 0;
+	//! The position of the last constant among the operands
+	idx_t last_constant = 0;
+};
+
+static void PostgresCollectChain(const ParsedExpression &expr, const string &name, PostgresOperationChain &chain) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		auto &children = func.GetArguments();
+		if (children.size() == 2 && func.FunctionName().GetIdentifierName() == name) {
+			chain.operations.push_back(&expr);
+			for (auto &child : children) {
+				PostgresCollectChain(child.GetExpression(), name, chain);
+			}
+			return;
+		}
+	}
+	Value value;
+	if (PostgresCapabilities::TryGetConstantValue(expr, value)) {
+		chain.constant_count++;
+		chain.last_constant = chain.operand_count;
+	}
+	chain.operand_count++;
+}
+
+void PostgresSQLWriter::CollectReorderedOperations(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || reordered_operations.count(&expr) > 0) {
+		return;
+	}
+	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+	if (name != "+" && name != "*") {
+		return;
+	}
+	PostgresOperationChain chain;
+	PostgresCollectChain(expr, name, chain);
+	bool reordered;
+	if (name == "+") {
+		// DuckDB adds the numbers of a sum first, unless they are its first operands
+		reordered = chain.constant_count > 1 && chain.last_constant != chain.constant_count - 1;
+	} else {
+		// DuckDB multiplies the numbers of a product first and moves a single number behind the other operands
+		bool is_last = chain.constant_count == 1 && chain.last_constant == chain.operand_count - 1;
+		reordered = chain.constant_count > 0 && chain.operand_count > 2 && !is_last;
+	}
+	// DuckDB casts the result of a SMALLINT operation for a wider one, the wider one starts a sum of its own
+	if (reordered && !IsSmallint(expr)) {
+		return;
+	}
+	reordered = reordered && !Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER);
+	for (auto &operation : chain.operations) {
+		reordered_operations[operation] = reordered ? &expr : nullptr;
+	}
+}
+
 bool PostgresSQLWriter::IsSmallint(const ParsedExpression &expr) {
 	auto entry = smallint_cache.find(&expr);
 	if (entry != smallint_cache.end()) {
@@ -961,12 +1030,35 @@ bool PostgresSQLWriter::IsSmallint(const ParsedExpression &expr) {
 	return result;
 }
 
-bool PostgresSQLWriter::IsSmallintInternal(const ParsedExpression &expr) {
+static bool PostgresIsArithmeticOperator(const FunctionExpression &func) {
 	static const case_insensitive_set_t OPERATOR_NAMES = {"+", "-", "*", "%"};
+	return OPERATOR_NAMES.count(func.FunctionName().GetIdentifierName()) > 0;
+}
+
+bool PostgresSQLWriter::IsNullWithColumn(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return FindColumnTable(expr.Cast<ColumnRefExpression>());
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		return IsNullWithColumn(expr.Cast<CastExpression>().Child());
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION ||
+	    !PostgresIsArithmeticOperator(expr.Cast<FunctionExpression>())) {
+		return false;
+	}
+	for (auto &child : expr.Cast<FunctionExpression>().GetArguments()) {
+		if (IsNullWithColumn(child.GetExpression())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::IsSmallintInternal(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto &children = func.GetArguments();
-		if (children.size() == 2 && OPERATOR_NAMES.count(func.FunctionName().GetIdentifierName()) > 0) {
+		if (children.size() == 2 && PostgresIsArithmeticOperator(func)) {
 			for (idx_t i = 0; i < children.size(); i++) {
 				auto &operand = children[i].GetExpression();
 				auto &other = children[1 - i].GetExpression();
@@ -990,7 +1082,10 @@ string PostgresSQLWriter::TypedConstantType(const ParsedExpression &expr,
 	}
 	if (smallint_numbers && operation && PostgresIsSmallNumber(expr) && IsSmallint(*operation)) {
 		// DuckDB computes with the number as a SMALLINT beside a SMALLINT, Postgres reads it as an INTEGER
-		return "SMALLINT";
+		auto entry = reordered_operations.find(operation.get());
+		if (entry == reordered_operations.end() || !entry->second) {
+			return "SMALLINT";
+		}
 	}
 	Value value;
 	if (!typed_constants || !PostgresTryGetCastConstant(expr, value)) {
@@ -2349,7 +2444,7 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 					}
 				}
 			}
-			if (name == "+" || name == "-" || name == "*" || name == "%") {
+			if (PostgresIsArithmeticOperator(func)) {
 				if (uhugeint_constants && typed_values && InferType(func).id() == LogicalTypeId::DOUBLE) {
 					// DuckDB computes with an UHUGEINT and a signed integer as DOUBLE values
 					if (name == "%") {
@@ -2699,7 +2794,19 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	// DuckDB can move a number to the other side of a comparison, it does not compute the operation then
 	bool compared = expr.GetExpressionClass() == ExpressionClass::COMPARISON;
-	PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && !compared && !PostgresHasWideText(expr));
+	bool null_test = expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
+	                 expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
+	bool computed = smallint_numbers && !compared;
+	if (computed && null_test) {
+		// nor does it compute the operand of an IS NULL that its statistics find never NULL, without a column of a
+		// table
+		computed = IsNullWithColumn(*expr.Cast<OperatorExpression>().GetChildren()[0]) ||
+		           Optimizer::OptimizerDisabled(context, OptimizerType::STATISTICS_PROPAGATION);
+	}
+	PostgresFlagScope number_scope(smallint_numbers, computed && !PostgresHasWideText(expr));
+	if (smallint_numbers) {
+		CollectReorderedOperations(expr);
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
@@ -2718,7 +2825,13 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		if (PostgresCapabilities::TryGetIntervalLiteral(expr, interval)) {
 			return WriteConstant(Value::INTERVAL(interval));
 		}
-		return WriteFunction(expr.Cast<FunctionExpression>());
+		auto result = WriteFunction(expr.Cast<FunctionExpression>());
+		auto entry = reordered_operations.find(&expr);
+		if (entry == reordered_operations.end() || entry->second != &expr) {
+			return result;
+		}
+		// without the types of its numbers Postgres computes an INTEGER, the operations around it take a SMALLINT
+		return "CAST(" + result + " AS SMALLINT)";
 	}
 	case ExpressionClass::WINDOW:
 		return WriteWindow(expr.Cast<WindowExpression>());

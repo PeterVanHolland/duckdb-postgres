@@ -144,6 +144,10 @@ private:
 	//! Whether DuckDB binds an expression as a SMALLINT
 	bool IsSmallint(const ParsedExpression &expr);
 	bool IsSmallintInternal(const ParsedExpression &expr);
+	//! Mark the sums and products that DuckDB computes in another order
+	void CollectReorderedOperations(const ParsedExpression &expr);
+	//! Whether the operations of an expression make it NULL when a column of a table is NULL
+	bool IsNullWithColumn(const ParsedExpression &expr);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
@@ -154,6 +158,8 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
+	//! The table of the current scope that a column reference reads, if the reference names one
+	optional_ptr<TableCatalogEntry> FindColumnTable(const ColumnRefExpression &colref);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
@@ -285,6 +291,8 @@ private:
 	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
 	bool smallint_numbers = false;
 	unordered_map<const ParsedExpression *, bool> smallint_cache;
+	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
+	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;
 	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
 	bool typed_values = true;
 	//! The nesting depth of the query node that is being written
