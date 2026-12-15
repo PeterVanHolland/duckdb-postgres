@@ -1,0 +1,126 @@
+# name: test/sql/remote_pushdown/remote_pushdown_record_result.test
+# description: A query that returns the row of a subquery or CTE is executed locally, Postgres sends such a row as text that DuckDB cannot cast to the struct
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_record AS SELECT * FROM (VALUES (1, 'x', 'y'), (2, NULL, 'y'), (3, 'NULL', 'y'), (4, 'say "hi"', 'y'), (5, 'it''s', 'y'), (NULL, 'z', 'y')) t(id, b, d)
+
+# the row of a subquery
+query T
+SELECT t FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id
+----
+{'id': 1, 'b': x, 'd': y}
+{'id': 2, 'b': NULL, 'd': y}
+{'id': 3, 'b': 'NULL', 'd': y}
+{'id': 4, 'b': 'say "hi"', 'd': y}
+{'id': 5, 'b': 'it\'s', 'd': y}
+{'id': NULL, 'b': z, 'd': y}
+
+query II
+EXPLAIN SELECT t FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id
+----
+physical_plan	<!REGEX>:.*Postgres Query.*
+
+# the row of a CTE
+query T
+WITH t AS (SELECT id, b, d FROM s.rp_record) SELECT t FROM t ORDER BY id
+----
+{'id': 1, 'b': x, 'd': y}
+{'id': 2, 'b': NULL, 'd': y}
+{'id': 3, 'b': 'NULL', 'd': y}
+{'id': 4, 'b': 'say "hi"', 'd': y}
+{'id': 5, 'b': 'it\'s', 'd': y}
+{'id': NULL, 'b': z, 'd': y}
+
+# the row beside a column, and as the result of a scalar subquery
+query TT
+SELECT t.d, t FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id LIMIT 2
+----
+y	{'id': 1, 'b': x, 'd': y}
+y	{'id': 2, 'b': NULL, 'd': y}
+
+query TI
+SELECT (SELECT t FROM (SELECT id, b, d FROM s.rp_record WHERE id = 2) t), count(*) FROM s.rp_record
+----
+{'id': 2, 'b': NULL, 'd': y}	6
+
+# the row inside an expression, a window function and a set operation
+query T
+SELECT CASE WHEN id > 1 THEN t END FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id LIMIT 3
+----
+NULL
+{'id': 2, 'b': NULL, 'd': y}
+{'id': 3, 'b': 'NULL', 'd': y}
+
+query IT
+SELECT id, lag(t) OVER (ORDER BY id) FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id LIMIT 3
+----
+1	NULL
+2	{'id': 1, 'b': x, 'd': y}
+3	{'id': 2, 'b': NULL, 'd': y}
+
+query T rowsort
+SELECT t FROM (SELECT id, b, d FROM s.rp_record WHERE id = 2) t UNION ALL SELECT t FROM (SELECT id, b, d FROM s.rp_record WHERE id = 5) t
+----
+{'id': 2, 'b': NULL, 'd': y}
+{'id': 5, 'b': 'it\'s', 'd': y}
+
+# an attachment that reads with the text protocol
+statement ok
+ATTACH 'dbname=postgresscanner' AS s_text (TYPE POSTGRES, SCHEMA 'public', USE_TEXT_PROTOCOL TRUE)
+
+query T
+SELECT t FROM (SELECT id, b, d FROM s_text.rp_record) t WHERE id BETWEEN 2 AND 4 ORDER BY id
+----
+{'id': 2, 'b': NULL, 'd': y}
+{'id': 3, 'b': 'NULL', 'd': y}
+{'id': 4, 'b': 'say "hi"', 'd': y}
+
+# the rows are stored as they are read
+statement ok
+CREATE TABLE rp_record_copy AS SELECT t FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id
+
+query T
+SELECT t FROM rp_record_copy WHERE t.id BETWEEN 2 AND 3 ORDER BY t.id
+----
+{'id': 2, 'b': NULL, 'd': y}
+{'id': 3, 'b': 'NULL', 'd': y}
+
+# a query without such a row is still pushed down
+query II
+EXPLAIN SELECT id, b FROM (SELECT id, b, d FROM s.rp_record) t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the row of a table has a type of its own and is still pushed down
+query II
+EXPLAIN SELECT rp_record FROM s.rp_record ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a statement that Postgres does not accept keeps its error
+statement ok
+CREATE OR REPLACE TABLE s.rp_record_gone AS SELECT 1 AS id
+
+query T
+SELECT rp_record_gone FROM s.rp_record_gone ORDER BY id
+----
+{'id': 1}
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_record_gone')
+
+statement error
+SELECT rp_record_gone FROM s.rp_record_gone ORDER BY id
+----
+relation "public.rp_record_gone" does not exist
+
+statement ok
+DROP TABLE s.rp_record

@@ -783,6 +783,9 @@ bool PostgresConnection::PrepareAndDescribeUnnamed(ClientContext &context, const
                                                    PGresult *&describe_result) {
 	prepare_result = nullptr;
 	describe_result = nullptr;
+	if (DebugPrintQueries()) {
+		Printer::Print("PREPARE <unnamed>: " + sql + "\n");
+	}
 	lock_guard<mutex> guard(connection_lock);
 	PrepareForCommand(context);
 	PGconn *conn = GetConn();
