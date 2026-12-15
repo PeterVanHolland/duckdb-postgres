@@ -3429,8 +3429,8 @@ string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpre
 			cast_results = false;
 		}
 	}
-	// a list with a star gets no casts, and the types of an INSERT cannot be inferred here
-	PostgresFlagScope value_scope(typed_values, false);
+	// a NUMERIC result without a cast is read as a DOUBLE
+	PostgresFlagScope value_scope(typed_values, cast_results);
 	string result = " RETURNING ";
 	for (idx_t i = 0; i < returning_list.size(); i++) {
 		if (i > 0) {
