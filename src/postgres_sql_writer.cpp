@@ -54,6 +54,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
@@ -75,13 +76,19 @@ static bool PostgresIsComputedQuery(const QueryNode &node) {
 		return false;
 	}
 	for (auto &modifier : node.modifiers) {
-		// Postgres can compute rows that a LIMIT or an OFFSET cuts off, the ORDER BY of a DISTINCT repeats its results
-		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+		// Postgres can compute rows that a LIMIT or an OFFSET cuts off
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER &&
+		    modifier->type != ResultModifierType::DISTINCT_MODIFIER) {
 			return false;
 		}
 	}
-	// the keys of a GROUP BY repeat the results as well
-	return node.Cast<SelectNode>().groups.grouping_sets.empty();
+	return true;
+}
+
+//! Whether the aggregates of a query read the same rows in DuckDB and in Postgres
+static bool PostgresComputesAggregates(const QueryNode &node) {
+	// DuckDB and Postgres differ in the rows that a HAVING takes away before the aggregation
+	return PostgresIsComputedQuery(node) && !node.Cast<SelectNode>().having;
 }
 
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
@@ -89,6 +96,9 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 	PostgresSQLWriter writer(context, catalog);
 	writer.CollectStatement(node);
 	writer.CollectResultNodes(node);
+	if (PostgresComputesAggregates(node)) {
+		writer.aggregate_node = &node;
+	}
 	if (PostgresIsComputedQuery(node)) {
 		writer.computed_node = &node;
 	}
@@ -475,7 +485,19 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	if (entry != type_cache.end()) {
 		return entry->second;
 	}
-	// bind a probe query that evaluates the expression over the FROM clause of the enclosing SELECT
+	LogicalType result = LogicalType::INVALID;
+	BoundStatement bound;
+	if (TryBindProbe(expr, bound) && bound.types.size() == 1) {
+		result = bound.types[0];
+	}
+	if (result.id() == LogicalTypeId::INVALID && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		result = InferOuterColumnType(expr.Cast<ColumnRefExpression>());
+	}
+	type_cache[&expr] = result;
+	return result;
+}
+
+bool PostgresSQLWriter::TryBindProbe(const ParsedExpression &expr, BoundStatement &bound) {
 	auto probe = make_uniq<SelectNode>();
 	probe->select_list.push_back(expr.Copy());
 	if (!table_scopes.empty()) {
@@ -501,21 +523,32 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 		}
 	}
 	QualifyTables(*probe, catalog.GetName());
-	LogicalType result = LogicalType::INVALID;
 	try {
 		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*probe);
-		if (bound.types.size() == 1) {
-			result = bound.types[0];
-		}
+		bound = binder->Bind(*probe);
 	} catch (std::exception &) {
 		// e.g. a correlated column reference or a reference to a select-list alias
+		return false;
 	}
-	if (result.id() == LogicalTypeId::INVALID && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-		result = InferOuterColumnType(expr.Cast<ColumnRefExpression>());
+	return true;
+}
+
+bool PostgresSQLWriter::IsOrderedAggregate(const FunctionExpression &func) {
+	BoundStatement bound;
+	if (!TryBindProbe(func, bound)) {
+		return false;
 	}
-	type_cache[&expr] = result;
-	return result;
+	// the aggregation of the probe is the first one below the CTEs of the query
+	reference<LogicalOperator> op = *bound.plan;
+	while (op.get().type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		if (op.get().children.empty()) {
+			return false;
+		}
+		bool is_cte = op.get().type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE;
+		op = *op.get().children[is_cte ? 1 : 0];
+	}
+	auto &aggregate = op.get().expressions[0]->Cast<BoundAggregateExpression>();
+	return aggregate.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
 }
 
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
@@ -1054,6 +1087,11 @@ bool PostgresSQLWriter::IsNullWithColumn(const ParsedExpression &expr) {
 	return false;
 }
 
+bool PostgresSQLWriter::IsComputedForNull(const ParsedExpression &expr) {
+	// its statistics find an expression that is never NULL, without a column of a table
+	return IsNullWithColumn(expr) || Optimizer::OptimizerDisabled(context, OptimizerType::STATISTICS_PROPAGATION);
+}
+
 bool PostgresSQLWriter::IsSmallintInternal(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 		auto &func = expr.Cast<FunctionExpression>();
@@ -1075,12 +1113,16 @@ bool PostgresSQLWriter::IsSmallintInternal(const ParsedExpression &expr) {
 	return InferType(expr).id() == LogicalTypeId::SMALLINT;
 }
 
+bool PostgresSQLWriter::IsSmallintNumber(const ParsedExpression &expr, const ParsedExpression &typed_expr) {
+	return smallint_numbers && PostgresIsSmallNumber(expr) && IsSmallint(typed_expr);
+}
+
 string PostgresSQLWriter::TypedConstantType(const ParsedExpression &expr,
                                             optional_ptr<const ParsedExpression> operation) {
 	if (typed_constants && typed_values && PostgresIsIntegerResultFunction(expr)) {
 		return "BIGINT";
 	}
-	if (smallint_numbers && operation && PostgresIsSmallNumber(expr) && IsSmallint(*operation)) {
+	if (operation && IsSmallintNumber(expr, *operation)) {
 		// DuckDB computes with the number as a SMALLINT beside a SMALLINT, Postgres reads it as an INTEGER
 		auto entry = reordered_operations.find(operation.get());
 		if (entry == reordered_operations.end() || !entry->second) {
@@ -1836,11 +1878,17 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 			bool numeric = InferType(arg(i)).id() == LogicalTypeId::HUGEINT;
 			return numeric ? "CAST(" + WriteExpression(arg(i)) + " AS BIGINT)" : WriteTypedExpression(arg(i));
 		};
+		auto binary_operand = [&](idx_t i) {
+			if (IsSmallintNumber(arg(i), arg(1 - i))) {
+				return "CAST(" + WriteExpression(arg(i)) + " AS SMALLINT)";
+			}
+			return operand(i);
+		};
 		if (children.size() == 1) {
 			result = "(~" + operand(0) + ")";
 		} else {
 			auto op = name == "xor" ? string("#") : name;
-			result = "(" + operand(0) + " " + op + " " + operand(1) + ")";
+			result = "(" + binary_operand(0) + " " + op + " " + binary_operand(1) + ")";
 		}
 		return true;
 	}
@@ -2319,15 +2367,30 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 }
 
 string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const string &name) {
-	// DuckDB can compute an aggregate without its argument, a sum over x + 1 is the sum over x plus the count
-	PostgresFlagScope number_scope(smallint_numbers, false);
 	auto &children = func.GetArguments();
+	bool has_order = func.OrderBy() && !func.OrderBy()->orders.empty();
+	// DuckDB drops the ORDER BY of an aggregate that takes its rows in any order
+	bool ordered = aggregate_numbers && has_order && (func.Distinct() || IsOrderedAggregate(func));
+	bool grouped = aggregate_numbers && !aggregate_node->Cast<SelectNode>().groups.group_expressions.empty();
+	// DuckDB computes a plain sum or avg without GROUP BY keys from the sum of an operand and the count
+	bool plain = !func.Distinct() && !func.Filter() && !grouped && !ordered;
+	bool rewritten = plain && (name == "sum" || name == "avg") &&
+	                 !Optimizer::OptimizerDisabled(context, OptimizerType::AGGREGATE_FUNCTION_REWRITER);
+	// DuckDB counts the rows for an argument that is never NULL
+	bool counted = name == "avg" ? rewritten : name == "count" && !func.Distinct();
 	vector<string> filters;
 	if (func.Filter()) {
+		// DuckDB computes the filter for every row
+		PostgresFlagScope filter_scope(smallint_numbers, aggregate_numbers);
 		filters.push_back(WriteExpression(*func.Filter()));
 	}
+	bool computed = aggregate_numbers && (name != "sum" || !rewritten);
+	if (computed && counted && !children.empty()) {
+		computed = IsComputedForNull(children[0].GetExpression());
+	}
+	PostgresFlagScope number_scope(smallint_numbers, computed);
 	string order_by;
-	if (func.OrderBy() && !func.OrderBy()->orders.empty()) {
+	if (has_order) {
 		if (func.Distinct() && !catalog.HasBinaryCollation()) {
 			// the ORDER BY expressions of a DISTINCT aggregate must appear in its arguments - the collation of
 			// string keys cannot be pinned
@@ -2337,6 +2400,7 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 				}
 			}
 		}
+		PostgresFlagScope order_scope(smallint_numbers, smallint_numbers && ordered);
 		// the ORDER BY expressions of a DISTINCT aggregate must appear in its arguments, a constant orders nothing
 		auto order_list = WriteOrderList(func.OrderBy()->orders, nullptr, func.Distinct());
 		if (!order_list.empty()) {
@@ -2537,9 +2601,15 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 }
 
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
-	PostgresFlagScope number_scope(smallint_numbers, false);
-	string result = WriteFunctionCall(window.FunctionName().GetIdentifierName(), window.GetArguments(),
-	                                  window.Distinct(), string());
+	auto &name = window.FunctionName().GetIdentifierName();
+	string result;
+	{
+		// DuckDB counts the rows of a frame as well when the argument is never NULL
+		bool counted = StringUtil::Lower(name) == "count" && !window.GetArguments().empty();
+		bool computed = smallint_numbers && (!counted || IsComputedForNull(window.GetArguments()[0].GetExpression()));
+		PostgresFlagScope number_scope(smallint_numbers, computed);
+		result = WriteFunctionCall(name, window.GetArguments(), window.Distinct(), string());
+	}
 	if (window.Filter()) {
 		result += " FILTER (WHERE " + WriteExpression(*window.Filter()) + ")";
 	}
@@ -2798,12 +2868,13 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	                 expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL;
 	bool computed = smallint_numbers && !compared;
 	if (computed && null_test) {
-		// nor does it compute the operand of an IS NULL that its statistics find never NULL, without a column of a
-		// table
-		computed = IsNullWithColumn(*expr.Cast<OperatorExpression>().GetChildren()[0]) ||
-		           Optimizer::OptimizerDisabled(context, OptimizerType::STATISTICS_PROPAGATION);
+		// nor does it compute the operand of an IS NULL that is never NULL
+		computed = IsComputedForNull(*expr.Cast<OperatorExpression>().GetChildren()[0]);
 	}
-	PostgresFlagScope number_scope(smallint_numbers, computed && !PostgresHasWideText(expr));
+	// Postgres reads a text of a CASE or a COALESCE in the type of its other values, also of an aggregate
+	bool has_text = wide_text || ((smallint_numbers || aggregate_numbers) && PostgresHasWideText(expr));
+	PostgresFlagScope text_scope(wide_text, has_text);
+	PostgresFlagScope number_scope(smallint_numbers, computed && !has_text);
 	if (smallint_numbers) {
 		CollectReorderedOperations(expr);
 	}
@@ -3267,6 +3338,10 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		auto order_type = config.ResolveOrder(context, order.type);
 		auto null_order = config.ResolveNullOrder(context, order_type, order.null_order);
 		auto &expr = *order.expression;
+		// DuckDB computes the first key, and does not compute the aggregate of a dropped key either
+		bool kept = !node || !dropped_keys || &order == &orders[0];
+		PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
+		PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
 		Value constant;
 		if (skip_constants && PostgresCapabilities::TryGetConstantValue(expr, constant)) {
 			continue;
@@ -4487,7 +4562,32 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 	return result;
 }
 
+static bool PostgresHasConstant(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		return true;
+	}
+	bool result = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || PostgresHasConstant(child); });
+	return result;
+}
+
+//! Whether the keys of a GROUP BY hold no number, whose type would change the key that a result repeats
+static bool PostgresHasPlainKeys(const SelectNode &node) {
+	for (auto &key : node.groups.group_expressions) {
+		PostgresOrderedColumn column;
+		// a position and an alias stand for a result, a star hides which one
+		bool is_result = PostgresTryGetOrderedColumn(*key, node.select_list, column);
+		if (is_result ? !column.entry || PostgresHasConstant(*column.entry) : PostgresHasConstant(*key)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
+	PostgresFlagScope aggregate_scope(aggregate_numbers, smallint_values && aggregate_node.get() == &node);
+	bool computed = smallint_values && computed_node.get() == &node && PostgresHasPlainKeys(node);
 	string result = WriteCTEMap(node.cte_map);
 	table_scopes.emplace_back();
 	if (node.from_table) {
@@ -4502,6 +4602,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += "DISTINCT ";
 			if (!distinct_modifier.distinct_on_targets.empty()) {
 				result += "ON (";
+				// DuckDB computes the targets for every row
+				PostgresFlagScope number_scope(smallint_numbers, computed);
 				for (idx_t i = 0; i < distinct_modifier.distinct_on_targets.size(); i++) {
 					// the targets must match the leading ORDER BY keys - including their collation
 					auto &target = *distinct_modifier.distinct_on_targets[i];
@@ -4563,7 +4665,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += ", ";
 		}
 		auto &select_expr = *node.select_list[i];
-		PostgresFlagScope number_scope(smallint_numbers, smallint_values && computed_node.get() == &node);
+		PostgresFlagScope number_scope(smallint_numbers, computed);
 		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
 		bool integer_constant;
@@ -4648,7 +4750,19 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.qualify || node.sample) {
 		throw InternalException("PostgresSQLWriter: QUALIFY / SAMPLE should have been blocked by SupportsPushdown");
 	}
-	result += WriteResultModifiers(node, &node.select_list);
+	{
+		vector<reference<const BaseTableRef>> tables;
+		bool only_tables = true;
+		if (node.from_table) {
+			CollectScopeTables(*node.from_table, tables, only_tables);
+		}
+		// DuckDB drops a key of the ORDER BY behind the keys of a GROUP BY or a DISTINCT, also those of a subquery
+		bool unique_rows = !node.groups.grouping_sets.empty() || !only_tables;
+		// the keys of a DISTINCT are among its results
+		PostgresFlagScope key_scope(dropped_keys, unique_rows && !has_distinct);
+		PostgresFlagScope number_scope(smallint_numbers, computed);
+		result += WriteResultModifiers(node, &node.select_list);
+	}
 	table_scopes.pop_back();
 	return result;
 }

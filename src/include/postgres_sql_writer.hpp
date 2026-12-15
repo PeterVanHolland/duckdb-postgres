@@ -21,6 +21,7 @@
 namespace duckdb {
 class BaseTableRef;
 class AlterInfo;
+struct BoundStatement;
 class ColumnDefinition;
 class CreateStatement;
 struct CreateViewInfo;
@@ -148,9 +149,17 @@ private:
 	void CollectReorderedOperations(const ParsedExpression &expr);
 	//! Whether the operations of an expression make it NULL when a column of a table is NULL
 	bool IsNullWithColumn(const ParsedExpression &expr);
+	//! Whether DuckDB has to compute an expression to find out whether it is NULL
+	bool IsComputedForNull(const ParsedExpression &expr);
+	//! Whether a number takes the SMALLINT type of another expression
+	bool IsSmallintNumber(const ParsedExpression &expr, const ParsedExpression &typed_expr);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
+	//! Bind a probe query that evaluates an expression over the FROM clause of the enclosing SELECT
+	bool TryBindProbe(const ParsedExpression &expr, BoundStatement &bound);
+	//! Whether DuckDB keeps the ORDER BY of an aggregate, as its result depends on the order of its rows
+	bool IsOrderedAggregate(const FunctionExpression &func);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
@@ -277,6 +286,8 @@ private:
 	unordered_set<const QueryNode *> result_nodes;
 	//! The query of the statement when DuckDB computes its results for every row that it returns
 	optional_ptr<const QueryNode> computed_node;
+	//! The query whose aggregates read the same rows in DuckDB and in Postgres
+	optional_ptr<const QueryNode> aggregate_node;
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! Whether the result is the columns of a view, which have the types that Postgres infers
 	bool view_result = false;
@@ -290,6 +301,12 @@ private:
 	bool smallint_values = false;
 	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
 	bool smallint_numbers = false;
+	//! Whether a number takes the type of a SMALLINT beside it in the arguments of an aggregate
+	bool aggregate_numbers = false;
+	//! Whether the expression is in a CASE or a COALESCE with a text outside the SMALLINT range
+	bool wide_text = false;
+	//! Whether DuckDB can drop the keys of an ORDER BY behind its first key
+	bool dropped_keys = false;
 	unordered_map<const ParsedExpression *, bool> smallint_cache;
 	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
 	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;
