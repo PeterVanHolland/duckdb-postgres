@@ -3237,6 +3237,21 @@ string PostgresSQLWriter::WriteResultModifiers(const QueryNode &node,
 //===--------------------------------------------------------------------===//
 // DML
 //===--------------------------------------------------------------------===//
+static string PostgresQueryColumn(idx_t index) {
+	return PostgresUtils::WriteIdentifier("c" + to_string(index));
+}
+
+//! Reads the results of a query under the names of PostgresQueryColumn
+static string PostgresSelectFromQuery(const string &select_list, const string &query_str, const string &alias,
+                                      idx_t column_count) {
+	string columns;
+	for (idx_t i = 0; i < column_count; i++) {
+		columns += (i > 0 ? ", " : "") + PostgresQueryColumn(i);
+	}
+	return "SELECT " + select_list + " FROM (" + query_str + ") AS " + PostgresUtils::WriteIdentifier(alias) + "(" +
+	       columns + ")";
+}
+
 //! Postgres truncates identifiers to 63 bytes - longer names are made unique instead
 static string PostgresColumnAlias(const string &name, idx_t index) {
 	static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
@@ -3354,23 +3369,24 @@ string PostgresSQLWriter::WriteAssignmentCast(const string &expr_str, const Logi
 	return WriteCast(expr_str, source_type, target_type);
 }
 
-//! Whether the results of a term of a recursive CTE can be cast one by one
+//! Whether the select list of a term of a recursive CTE can cast its results
 static bool PostgresIsPlainTerm(const QueryNode &term) {
 	if (term.type != QueryNodeType::SELECT_NODE) {
 		return false;
 	}
 	auto &select = term.Cast<SelectNode>();
-	if (!select.cte_map.map.empty()) {
-		// the type probe would put these CTEs in front of the ones around the term
-		return false;
-	}
-	// a GROUP BY can name a result by its position, and an ORDER BY would order the cast values
+	// a GROUP BY can name a result by its position, and a DISTINCT or an ORDER BY would read the cast values
 	return select.modifiers.empty() && select.groups.grouping_sets.empty() &&
 	       PostgresFirstStar(select.select_list) == select.select_list.size();
 }
 
 bool PostgresSQLWriter::CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names) {
-	if (!PostgresIsPlainTerm(*node.left) || !PostgresIsPlainTerm(*node.right)) {
+	if (!PostgresIsPlainTerm(*node.right)) {
+		// in a select around the other term Postgres would no longer read a text in the type of the first term
+		return false;
+	}
+	if (!node.left->cte_map.map.empty() || !node.right->cte_map.map.empty()) {
+		// the type probe would put these CTEs in front of the ones around the term
 		return false;
 	}
 	// the type probe reads all CTEs in one scope, where a name means one CTE or one table
@@ -3385,21 +3401,29 @@ bool PostgresSQLWriter::CollectTermTypes(const RecursiveCTENode &node, const ide
 	// DuckDB gives the CTE the types of its first term and casts the other term, Postgres wants equal types
 	auto types = InferQueryTypes(*node.left);
 	auto source_types = InferQueryTypes(*node.right);
-	auto count = node.left->Cast<SelectNode>().select_list.size();
-	if (types.size() != count || source_types.size() != count) {
+	if (types.empty() || source_types.size() != types.size()) {
 		// e.g. a term with a column of an outer query has no types of its own
 		return false;
 	}
+	bool wrapped = !PostgresIsPlainTerm(*node.left);
+	if (wrapped && node.aliases.size() != types.size()) {
+		// the CTE takes the names that its column list leaves out from the first term, the select around it has none
+		return false;
+	}
 	try {
-		for (auto &type : types) {
+		for (idx_t i = 0; i < types.size(); i++) {
 			// e.g. an unsigned number, a HUGEINT and a list have no type of their own to cast to
-			WriteType(type);
+			WriteType(types[i]);
+			if (wrapped && source_types[i] != types[i] && !PostgresIsNumericType(types[i])) {
+				// Postgres reads a text beside a number in a set operation as a number, no cast to a text fits it
+				return false;
+			}
 		}
 	} catch (PostgresPushdownNotSupported &) {
 		return false;
 	}
-	term_types[node.left.get()] = {types, types};
-	term_types[node.right.get()] = {std::move(source_types), std::move(types)};
+	term_types[node.left.get()] = {types, types, wrapped};
+	term_types[node.right.get()] = {std::move(source_types), std::move(types), false};
 	return true;
 }
 
@@ -3692,14 +3716,11 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 		} else {
 			// DuckDB casts the inserted values to the column types - Postgres would apply assignment casts
 			string select_list;
-			string aliases;
 			for (idx_t i = 0; i < columns.size(); i++) {
-				auto name = PostgresUtils::WriteIdentifier("c" + to_string(i));
+				auto name = PostgresQueryColumn(i);
 				select_list += (i > 0 ? ", " : "") + WriteAssignmentCast(name, source_types[i], table, columns[i]);
-				aliases += (i > 0 ? ", " : "") + name;
 			}
-			result += " SELECT " + select_list + " FROM (" + select_str + ") AS " +
-			          PostgresUtils::WriteIdentifier("insert_values") + "(" + aliases + ")";
+			result += " " + PostgresSelectFromQuery(select_list, select_str, "insert_values", columns.size());
 		}
 	}
 	auto target_binding = node.table_ref ? node.table_ref->alias : Identifier();
@@ -4080,7 +4101,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	idx_t index = 0;
 	for (auto &column : bound_info.columns.Logical()) {
 		auto name = PostgresUtils::WriteIdentifier(column.Name().GetIdentifierName());
-		auto alias = PostgresUtils::WriteIdentifier("c" + to_string(index));
+		auto alias = PostgresQueryColumn(index);
 		columns += (index > 0 ? ", " : "") + name;
 		// the column types are converted to types that are supported by Postgres (e.g. HUGEINT -> DOUBLE)
 		auto &source_type = source_types[index];
@@ -4097,12 +4118,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	if (!requires_casts) {
 		result.sql += query_str;
 	} else {
-		string aliases;
-		for (idx_t i = 0; i < index; i++) {
-			aliases += (i > 0 ? ", " : "") + PostgresUtils::WriteIdentifier("c" + to_string(i));
-		}
-		result.sql += "SELECT " + select_list + " FROM (" + query_str + ") AS " +
-		              PostgresUtils::WriteIdentifier("insert_values") + "(" + aliases + ")";
+		result.sql += PostgresSelectFromQuery(select_list, query_str, "insert_values", index);
 	}
 	result.changed_rows = true;
 }
@@ -4427,7 +4443,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	// a NUMERIC result without a cast is read as a DOUBLE
 	PostgresFlagScope value_scope(typed_values, cast_results);
 	auto term_entry = term_types.find(&node);
-	optional_ptr<const PostgresTermTypes> term = term_entry == term_types.end() ? nullptr : &term_entry->second;
+	bool cast_term = term_entry != term_types.end() && !term_entry->second.wrapped;
+	optional_ptr<const PostgresTermTypes> term = cast_term ? &term_entry->second : nullptr;
 	for (idx_t i = 0; i < node.select_list.size(); i++) {
 		if (i > 0) {
 			result += ", ";
@@ -4548,9 +4565,24 @@ string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 	return result;
 }
 
+string PostgresSQLWriter::WriteFirstTerm(const QueryNode &term) {
+	auto term_str = WriteQueryNode(term);
+	auto entry = term_types.find(&term);
+	if (entry == term_types.end() || !entry->second.wrapped) {
+		return term_str;
+	}
+	// DuckDB casts the results of a term behind its DISTINCT, GROUP BY, ORDER BY and LIMIT
+	auto &types = entry->second.target_types;
+	string select_list;
+	for (idx_t i = 0; i < types.size(); i++) {
+		select_list += (i > 0 ? ", " : "") + WriteTermCast(PostgresQueryColumn(i), types[i], types[i]);
+	}
+	return PostgresSelectFromQuery(select_list, term_str, "term_values", types.size());
+}
+
 string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 	string result = WriteCTEMap(node.cte_map);
-	result += "(" + WriteQueryNode(*node.left) + ")";
+	result += "(" + WriteFirstTerm(*node.left) + ")";
 	result += node.union_all ? " UNION ALL " : " UNION ";
 	result += "(" + WriteQueryNode(*node.right) + ")";
 	result += WriteResultModifiers(node);

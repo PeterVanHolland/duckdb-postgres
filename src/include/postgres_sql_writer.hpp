@@ -86,6 +86,8 @@ struct PostgresWriterResult {
 struct PostgresTermTypes {
 	vector<LogicalType> source_types;
 	vector<LogicalType> target_types;
+	//! Whether a select around the term casts its results
+	bool wrapped;
 };
 
 //! Serializes a parsed query tree into Postgres SQL.
@@ -178,6 +180,7 @@ private:
 	string WriteSelectNode(const SelectNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
+	string WriteFirstTerm(const QueryNode &term);
 	string WriteUpdateNode(const UpdateQueryNode &node);
 	string WriteDeleteNode(const DeleteQueryNode &node);
 	string WriteInsertNode(const InsertQueryNode &node);
