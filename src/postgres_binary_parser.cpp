@@ -297,6 +297,9 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 				value_len--;
 			}
 		}
+		if (type.id() == LogicalTypeId::VARCHAR && value_len > 0) {
+			PostgresUtils::CheckText(str, NumericCast<idx_t>(value_len));
+		}
 		FlatVector::GetDataMutable<string_t>(out_vec)[output_offset] =
 		    StringVector::AddStringOrBlob(out_vec, str, value_len);
 		break;
