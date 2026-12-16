@@ -2203,6 +2203,7 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 
 string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 	auto &children = op.GetChildren();
+	ConvertTextResults(op);
 	switch (op.GetExpressionType()) {
 	case ExpressionType::OPERATOR_IS_NULL:
 		return "(" + WriteExpression(*children[0]) + " IS NULL)";
@@ -2241,6 +2242,7 @@ string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 }
 
 string PostgresSQLWriter::WriteCase(const CaseExpression &case_expr) {
+	ConvertTextResults(case_expr);
 	string result = "CASE";
 	for (auto &check : case_expr.CaseChecks()) {
 		result += " WHEN " + WriteExpression(*check.when_expr);
@@ -2249,6 +2251,62 @@ string PostgresSQLWriter::WriteCase(const CaseExpression &case_expr) {
 	result += " ELSE " + WriteExpression(case_expr.Else());
 	result += " END";
 	return result;
+}
+
+void PostgresSQLWriter::ConvertTextResults(const ParsedExpression &expr) {
+	vector<reference<const ConstantExpression>> texts;
+	for (auto &result : PostgresCapabilities::ResultExpressions(expr)) {
+		if (result.get().GetExpressionClass() != ExpressionClass::CONSTANT) {
+			continue;
+		}
+		auto &constant = result.get().Cast<ConstantExpression>();
+		if (constant.GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR) {
+			texts.push_back(constant);
+		}
+	}
+	if (texts.empty()) {
+		return;
+	}
+	auto type = InferResultType(expr);
+	if (type.id() == LogicalTypeId::INVALID) {
+		// the texts stay as they are written
+		return;
+	}
+	for (auto &text : texts) {
+		auto value = text.get().GetLiteral().ToValue().TryCastAs(context, type);
+		if (value && PostgresCapabilities::SupportsValue(*value)) {
+			text_results[&text.get()] = WriteTextResult(*value);
+		} else if (can_execute_locally) {
+			// DuckDB converts the text for a row that takes it
+			throw PostgresPushdownNotSupported("text result that cannot be sent as a value of the other results' type");
+		}
+	}
+}
+
+string PostgresSQLWriter::WriteTextResult(const Value &value) {
+	auto constant = WriteConstant(value);
+	switch (value.type().id()) {
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+		// Postgres reads a number without a cast as an INTEGER, a BIGINT or a NUMERIC by its size
+		return "CAST(" + constant + " AS " + WriteType(value.type()) + ")";
+	default:
+		return constant;
+	}
+}
+
+LogicalType PostgresSQLWriter::InferResultType(const ParsedExpression &expr) {
+	auto type = InferType(expr);
+	if (type.id() != LogicalTypeId::INVALID || expr.GetExpressionClass() != ExpressionClass::CASE) {
+		return type;
+	}
+	// a condition that cannot be bound on its own, e.g. with an aggregate, does not decide the type
+	result_probes.push_back(expr.Copy());
+	for (auto &check : result_probes.back()->Cast<CaseExpression>().CaseChecksMutable()) {
+		check.when_expr = ConstantExpression::FromValue(Value::BOOLEAN(true));
+	}
+	return InferType(*result_probes.back());
 }
 
 static string PostgresComparisonOperator(ExpressionType type) {
@@ -2407,6 +2465,9 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
+		if (text_results.find(&expr) != text_results.end()) {
+			return text_results[&expr];
+		}
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
 	case ExpressionClass::COLUMN_REF:
 		return WriteColumnRef(expr.Cast<ColumnRefExpression>());
@@ -3596,6 +3657,7 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 PostgresWriterResult PostgresSQLWriter::WriteStatement(ClientContext &context, PostgresCatalog &catalog,
                                                        SQLStatement &statement) {
 	PostgresSQLWriter writer(context, catalog);
+	writer.can_execute_locally = false;
 	PostgresWriterResult result;
 	switch (statement.type) {
 	case StatementType::CREATE_STATEMENT: {

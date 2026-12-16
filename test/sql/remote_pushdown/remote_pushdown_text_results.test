@@ -1,0 +1,374 @@
+# name: test/sql/remote_pushdown/remote_pushdown_text_results.test
+# description: A text among the results of a CASE or COALESCE is converted as DuckDB converts it
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_text_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_results')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_conflict')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_copy')
+
+statement ok
+CREATE TABLE s.rp_text_results (id INTEGER, sm SMALLINT, i INTEGER, dc DECIMAL(10,2), d DATE, b BOOLEAN, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_text_results VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL),
+    (2, 32767, 5, 2.25, DATE '2020-02-02', true, 'v')
+
+# a text that is no SMALLINT fails only for a row that takes it
+query I
+SELECT coalesce(sm, '40000') FROM s.rp_text_results WHERE id = 2
+----
+32767
+
+query I
+SELECT CASE WHEN i > 0 THEN sm ELSE '40000' END FROM s.rp_text_results WHERE id = 2
+----
+32767
+
+query I
+SELECT coalesce(sm, 'abc') FROM s.rp_text_results WHERE id = 2
+----
+32767
+
+query I
+SELECT coalesce(sm, 1, '40000') FROM s.rp_text_results WHERE id = 2
+----
+32767
+
+query I
+SELECT CASE WHEN id = 1 THEN 'abc' ELSE i END FROM s.rp_text_results WHERE id = 2
+----
+5
+
+statement error
+SELECT coalesce(sm, '40000') FROM s.rp_text_results WHERE id = 1
+----
+Could not convert string '40000' to INT16
+
+statement error
+SELECT CAST(CASE WHEN i > 99 THEN sm - 1 ELSE '40000' END AS INTEGER) FROM s.rp_text_results WHERE id = 2
+----
+Could not convert string '40000' to INT16
+
+query I
+SELECT id FROM s.rp_text_results WHERE CASE WHEN id = 2 THEN sm ELSE '40000' END > 5 AND id = 2
+----
+2
+
+# such a statement is executed by DuckDB
+query II
+EXPLAIN SELECT coalesce(sm, '40000') FROM s.rp_text_results WHERE id = 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+# a text that DuckDB converts is sent as the value that DuckDB converts it to
+query II
+EXPLAIN SELECT coalesce(sm, '5') FROM s.rp_text_results
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\("sm", CAST\(5 AS SMALLINT\)\).*
+
+query I
+SELECT coalesce(sm, '5') FROM s.rp_text_results ORDER BY id
+----
+5
+32767
+
+query I
+SELECT coalesce(i, '5.7') FROM s.rp_text_results WHERE id = 1
+----
+6
+
+query II
+EXPLAIN SELECT CASE WHEN id = 2 THEN i ELSE '1e3' END FROM s.rp_text_results
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*THEN "i" ELSE CAST\(1000 AS INTEGER\) END.*
+
+query I
+SELECT CASE WHEN id = 2 THEN i ELSE '1e3' END FROM s.rp_text_results ORDER BY id
+----
+1000
+5
+
+query I
+SELECT CASE WHEN id = 1 THEN '7' ELSE i END FROM s.rp_text_results ORDER BY id
+----
+7
+5
+
+# with the scale of the DECIMAL
+query I
+SELECT coalesce(dc, '1.005') * 100 FROM s.rp_text_results WHERE id = 1
+----
+101.00
+
+query I
+SELECT coalesce(d, '2024-1-5') FROM s.rp_text_results ORDER BY id
+----
+2024-01-05
+2020-02-02
+
+query I
+SELECT coalesce(b, 'yes') FROM s.rp_text_results WHERE id = 1
+----
+true
+
+# Postgres has no integer type of the size of a sum, that number is sent without a cast
+query II
+EXPLAIN SELECT coalesce(sum(i), '0.7'), coalesce(count(i), '7.2') FROM s.rp_text_results WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\(sum\("i"\), 1\).*COALESCE\(count\("i"\), CAST\(7 AS BIGINT\)\).*
+
+query II
+SELECT coalesce(sum(i), '0.7'), coalesce(count(i), '7.2') FROM s.rp_text_results WHERE id = 1
+----
+1	0
+
+# a text that only Postgres reads as a date or a boolean fails like in DuckDB
+query I
+SELECT coalesce(d, 'today') FROM s.rp_text_results WHERE id = 2
+----
+2020-02-02
+
+statement error
+SELECT coalesce(d, 'today') FROM s.rp_text_results WHERE id = 1
+----
+invalid date field format
+
+statement error
+SELECT coalesce(b, 'on') FROM s.rp_text_results WHERE id = 1
+----
+Could not convert string 'on' to BOOL
+
+# a value that cannot be written for Postgres is left to DuckDB
+query II
+EXPLAIN SELECT coalesce(d, '300000-01-01') FROM s.rp_text_results WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query I
+SELECT coalesce(d, '300000-01-01') FROM s.rp_text_results WHERE id = 1
+----
+300000-01-01
+
+# a text beside a text is sent as it is
+query II
+EXPLAIN SELECT coalesce(vc, 'x'), CASE WHEN id = 1 THEN 'y' ELSE vc END FROM s.rp_text_results
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\("vc", 'x'\).*THEN 'y' ELSE "vc" END.*
+
+query TT
+SELECT coalesce(vc, 'x'), CASE WHEN id = 1 THEN 'y' ELSE vc END FROM s.rp_text_results ORDER BY id
+----
+x	y
+v	v
+
+# a number among the results is sent as it is written
+query II
+EXPLAIN SELECT coalesce(i, 5), coalesce(sm, 1, '2') FROM s.rp_text_results
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\("i", 5\).*COALESCE\("sm", 1, CAST\(2 AS SMALLINT\)\).*
+
+# a CASE with a condition that cannot be bound on its own has the type of its results
+query II
+EXPLAIN SELECT (SELECT CASE WHEN t.id = 1 THEN 'a' ELSE 'b' END) FROM s.rp_text_results t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*THEN 'a' ELSE 'b' END.*
+
+query II
+EXPLAIN SELECT CASE WHEN count(*) > 5 THEN vc ELSE 'few' END FROM s.rp_text_results GROUP BY vc
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*THEN "vc" ELSE 'few' END.*
+
+query II
+EXPLAIN SELECT CASE WHEN count(*) > 5 THEN sm WHEN count(*) > 3 THEN i ELSE '7.2' END FROM s.rp_text_results
+    GROUP BY sm, i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*THEN "sm" WHEN.*THEN "i" ELSE CAST\(7 AS INTEGER\) END.*
+
+query I
+SELECT CASE WHEN count(*) > 5 THEN sm WHEN count(*) > 3 THEN i ELSE '7.2' END FROM s.rp_text_results GROUP BY sm, i
+----
+7
+7
+
+# with the columns that a list of aliases names
+statement error
+SELECT CASE WHEN count(*) > 5 THEN i ELSE '40000' END FROM s.rp_text_results AS t(id, i, sm) WHERE id = 1 GROUP BY i
+----
+Could not convert string '40000' to INT16
+
+# an expression with a result that cannot be bound on its own stays as it is written
+query II
+EXPLAIN SELECT (SELECT coalesce(t.vc, 'x')) FROM s.rp_text_results t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\("t"\."vc", 'x'\).*
+
+statement ok
+CREATE TABLE s.rp_text_conflict (id INTEGER PRIMARY KEY, b BOOLEAN, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_text_conflict VALUES (1, true, 'a')
+
+query I
+INSERT INTO s.rp_text_conflict VALUES (1, false, 'b') ON CONFLICT (id) DO UPDATE SET vc = excluded.vc
+    WHERE coalesce(b, 'false') RETURNING id
+----
+1
+
+query IIT
+SELECT id, b, vc FROM s.rp_text_conflict
+----
+1	true	b
+
+statement ok
+DROP TABLE s.rp_text_conflict
+
+# the query of a view is converted in the same way
+statement ok
+CREATE VIEW s.rp_text_view AS SELECT id, coalesce(i, '5.7') AS y, coalesce(dc, '1.005') * 100 AS z,
+    coalesce(vc, 'x') AS v, instr(vc, 'v') AS p FROM s.rp_text_results
+
+query IIIII
+SELECT id, y, z, v, p FROM s.rp_text_view ORDER BY id
+----
+1	6	101.00	x	NULL
+2	5	225.00	v	1
+
+statement ok
+DROP VIEW s.rp_text_view
+
+statement ok
+CREATE VIEW s.rp_text_view AS SELECT coalesce(sum(i), '0.7') AS total FROM s.rp_text_results WHERE id = 1
+
+query I
+SELECT total FROM s.rp_text_view
+----
+1
+
+statement ok
+DROP VIEW s.rp_text_view
+
+# DuckDB cannot execute the query of a view itself, a text that it cannot convert is sent as it is written
+statement error
+CREATE VIEW s.rp_text_view AS SELECT coalesce(sm, '40000') AS z FROM s.rp_text_results
+----
+value "40000" is out of range for type smallint
+
+# a CREATE TABLE AS with texts and NULLs alone as results stays one statement
+query II
+EXPLAIN CREATE TABLE s.rp_text_copy AS SELECT CASE WHEN id = 1 THEN 'a' END AS z FROM s.rp_text_results
+----
+physical_plan	<REGEX>:(?s).*INSERT INTO.*THEN 'a' ELSE NULL END.*
+
+# DuckDB executes a CREATE TABLE AS with a text beside a result of another kind itself
+query II
+EXPLAIN CREATE TABLE s.rp_text_copy AS SELECT coalesce(vc, 'x') AS z FROM s.rp_text_results
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+statement ok
+CREATE TABLE s.rp_text_copy AS SELECT CASE WHEN id = 1 THEN 'a' ELSE CAST(NULL AS INTEGER) END AS z
+    FROM s.rp_text_results WHERE id = 2
+
+query I
+SELECT z FROM s.rp_text_copy
+----
+NULL
+
+statement ok
+DROP TABLE s.rp_text_copy
+
+statement ok
+CREATE TABLE s.rp_text_copy AS SELECT id, coalesce(sm, '40000') AS z, coalesce(i, '5.7') AS y FROM s.rp_text_results
+    WHERE id = 2
+
+query III
+SELECT id, z, y FROM s.rp_text_copy
+----
+2	32767	5
+
+statement ok
+DROP TABLE s.rp_text_copy
+
+statement ok
+CREATE TABLE s.rp_text_copy AS SELECT CASE WHEN id = 1 THEN 'abc' ELSE i END AS z FROM s.rp_text_results WHERE id = 2
+
+statement ok
+DROP TABLE s.rp_text_copy
+
+statement ok
+CREATE TABLE s.rp_text_copy AS SELECT CASE WHEN id = 2 THEN sm ELSE '40000' END AS z FROM s.rp_text_results
+    WHERE id = 2
+
+query I
+SELECT z FROM s.rp_text_copy
+----
+32767
+
+statement ok
+DROP TABLE s.rp_text_copy
+
+# DuckDB itself returns these rows
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+SELECT coalesce(sm, '40000') FROM s.rp_text_results WHERE id = 2
+----
+32767
+
+statement error
+SELECT coalesce(sm, '40000') FROM s.rp_text_results WHERE id = 1
+----
+Could not convert string '40000' to INT16
+
+statement error
+SELECT CAST(CASE WHEN i > 99 THEN sm - 1 ELSE '40000' END AS INTEGER) FROM s.rp_text_results WHERE id = 2
+----
+Could not convert string '40000' to INT16
+
+query I
+SELECT coalesce(i, '5.7') FROM s.rp_text_results WHERE id = 1
+----
+6
+
+query I
+SELECT CASE WHEN id = 2 THEN i ELSE '1e3' END FROM s.rp_text_results ORDER BY id
+----
+1000
+5
+
+query I
+SELECT coalesce(dc, '1.005') * 100 FROM s.rp_text_results WHERE id = 1
+----
+101.00
+
+statement error
+SELECT coalesce(d, 'today') FROM s.rp_text_results WHERE id = 1
+----
+invalid date field format
+
+statement error
+SELECT coalesce(b, 'on') FROM s.rp_text_results WHERE id = 1
+----
+Could not convert string 'on' to BOOL
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP TABLE s.rp_text_results
