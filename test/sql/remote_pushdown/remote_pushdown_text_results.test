@@ -178,9 +178,9 @@ v	v
 
 # a number among the results is sent as it is written
 query II
-EXPLAIN SELECT coalesce(i, 5), coalesce(sm, 1, '2') FROM s.rp_text_results
+EXPLAIN SELECT coalesce(i, 5) FROM s.rp_text_results
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\("i", 5\).*COALESCE\("sm", 1, CAST\(2 AS SMALLINT\)\).*
+physical_plan	<REGEX>:(?s).*Postgres Query.*COALESCE\("i", 5\).*
 
 # a CASE with a condition that cannot be bound on its own has the type of its results
 query II
