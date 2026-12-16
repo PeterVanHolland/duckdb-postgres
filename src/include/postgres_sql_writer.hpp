@@ -202,6 +202,10 @@ private:
 	string WriteDivision(const ParsedExpression &left, const ParsedExpression &right);
 	bool HasDefaultDivisionSemantics();
 	string WriteFrameOffset(const WindowExpression &window, const ParsedExpression &offset, const string &mode);
+	bool IsTableColumn(const ParsedExpression &expr);
+	bool HasOnlyTableColumns(const ParsedExpression &expr);
+	void CheckWindowDefault(const string &function_name, const ParsedExpression &value,
+	                        const ParsedExpression &default_value);
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
@@ -238,6 +242,8 @@ private:
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone
 	bool requires_time_zone = false;
+	//! Whether a column of the statement has another name than in its table (a list of column aliases, a duplicate)
+	bool has_renamed_columns = false;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the

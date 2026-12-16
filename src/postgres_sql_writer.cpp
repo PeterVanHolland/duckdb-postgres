@@ -629,6 +629,9 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 	for (auto &alias : ref.column_name_alias) {
 		AddQueryName(alias);
 	}
+	if (ref.type == TableReferenceType::BASE_TABLE && !ref.column_name_alias.empty()) {
+		has_renamed_columns = true;
+	}
 	if (ref.type == TableReferenceType::TABLE_FUNCTION && !ref.alias.empty() && ref.column_name_alias.empty() &&
 	    ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
 		// DuckDB names the column of an aliased table function after the function and the alias, Postgres only
@@ -691,6 +694,7 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 			// DuckDB renames columns whose names only differ in case (e.g. "ID" and "id" -> "ID" and "id:1")
 			identifier_spelling[name] = pg_table.postgres_names[index];
 			catalog_columns.insert(name);
+			has_renamed_columns = true;
 			continue;
 		}
 		AddCatalogColumnName(name);
@@ -2151,9 +2155,220 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 	return WriteConstant(*cast_value);
 }
 
+//! Types of two categories have no common type in Postgres, 0 stands for a type without a statement here
+static uint8_t PostgresWindowDefaultCategory(const LogicalType &type) {
+	if (type.IsNumeric()) {
+		return 1;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		return 2;
+	case LogicalTypeId::BOOLEAN:
+		return 3;
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return 4;
+	case LogicalTypeId::TIME:
+		return 5;
+	case LogicalTypeId::INTERVAL:
+		return 6;
+	case LogicalTypeId::UUID:
+		return 7;
+	default:
+		return 0;
+	}
+}
+
+//! Whether the expression is a column of a base table of the enclosing SELECT, which has the same type in Postgres
+bool PostgresSQLWriter::IsTableColumn(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF || table_scopes.empty()) {
+		return false;
+	}
+	auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+	if (names.empty() || names.size() > 2) {
+		return false;
+	}
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			return false;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() == 1 || names[0] == binding) {
+			matches += table->ColumnExists(names.back()) ? 1 : 0;
+		}
+	}
+	// a subquery or a CTE beside the tables can hide a table of that name
+	return only_base_tables && matches == 1;
+}
+
+//! Whether every column of the expression is a column of a base table of the enclosing SELECT
+bool PostgresSQLWriter::HasOnlyTableColumns(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return IsTableColumn(expr);
+	}
+	bool result = true;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result && HasOnlyTableColumns(child); });
+	return result;
+}
+
+//! DuckDB casts the default of lead and lag to the type of the value, Postgres returns the common type of both.
+//! The call is pushed down when Postgres keeps the type of the value and gives the default the value of that cast
+void PostgresSQLWriter::CheckWindowDefault(const string &function_name, const ParsedExpression &value,
+                                           const ParsedExpression &default_value) {
+	Value constant;
+	bool is_constant = PostgresCapabilities::TryGetConstantValue(default_value, constant);
+	bool is_null = is_constant && constant.IsNull();
+	if (is_null && constant.type().id() == LogicalTypeId::SQLNULL) {
+		return;
+	}
+	auto unsupported = PostgresPushdownNotSupported("unsupported default of " + function_name);
+	// a list of column aliases, a name that DuckDB changed and the alias of a table function can give the name of a
+	// column to another one, and a query inside the value finds a column of an outer query by its name
+	if (has_renamed_columns || !table_function_aliases.empty() || value.HasSubquery()) {
+		throw unsupported;
+	}
+	// the writer knows the type in Postgres of a constant that it writes and of a column of a base table
+	interval_t interval;
+	bool is_literal = is_constant || PostgresCapabilities::TryGetIntervalLiteral(default_value, interval);
+	if (!HasOnlyTableColumns(value) || (!is_literal && !IsTableColumn(default_value))) {
+		throw unsupported;
+	}
+	if (!is_literal) {
+		// a column that is read through a cast has another type there: Postgres raises an error for an unconstrained
+		// NUMERIC beyond the range of the DOUBLE it is read as
+		auto &name = default_value.Cast<ColumnRefExpression>().ColumnNames().back().GetIdentifierName();
+		auto entry = column_read_types.find(name);
+		if (entry != column_read_types.end() && !entry->second.empty()) {
+			throw unsupported;
+		}
+	}
+	// the types are only compared here, a time zone is not needed for them
+	auto default_type = is_constant ? constant.type() : InferTypeInternal(default_value);
+	auto value_type = InferTypeInternal(value);
+	if (value_type.id() == LogicalTypeId::INVALID) {
+		throw unsupported;
+	}
+	bool has_cast = is_constant && !is_null;
+	bool is_string = has_cast && default_type.id() == LogicalTypeId::VARCHAR;
+	if (!value_type.IsNumeric() || !(default_type.IsNumeric() || is_string)) {
+		auto value_category = PostgresWindowDefaultCategory(value_type);
+		auto default_category = PostgresWindowDefaultCategory(default_type);
+		if (value_type.id() == LogicalTypeId::VARCHAR) {
+			// a CHAR of Postgres ignores the spaces at the end of a string and a NAME cuts a long one: a column can
+			// have such a value, a literal is checked
+			if (!is_string) {
+				throw unsupported;
+			}
+			auto &text = StringValue::Get(constant);
+			if ((!text.empty() && text.back() == ' ') || text.size() > 63) {
+				throw unsupported;
+			}
+			return;
+		}
+		if (is_string && value_category != 0) {
+			// Postgres reads a string by its own rules: it is sent when it is the text that DuckDB writes for the value
+			auto cast_result = constant.TryCastAs(context, value_type);
+			if (!cast_result || cast_result->ToString() != constant.ToString() ||
+			    !PostgresCapabilities::SupportsValue(*cast_result)) {
+				throw unsupported;
+			}
+			return;
+		}
+		// Postgres would turn the value into the type of the default
+		bool wider_default =
+		    default_type != value_type &&
+		    (value_type.id() == LogicalTypeId::DATE || value_type.id() == LogicalTypeId::TIMESTAMP) &&
+		    (default_type.id() == LogicalTypeId::TIMESTAMP || default_type.id() == LogicalTypeId::TIMESTAMP_TZ);
+		if (wider_default || (value_category != default_category && value_category != 0 && default_category != 0)) {
+			throw unsupported;
+		}
+		// Postgres casts a default of the category of the value to the type of the value
+		return;
+	}
+	bool from_integer = PostgresIsIntegerType(default_type);
+	Value cast_constant;
+	if (has_cast) {
+		// DuckDB evaluates the cast of a constant, and raises the error of a constant it cannot cast
+		auto cast_result = constant.TryCastAs(context, value_type);
+		if (!cast_result) {
+			throw unsupported;
+		}
+		cast_constant = std::move(*cast_result);
+	}
+	bool to_decimal = value_type.id() == LogicalTypeId::DECIMAL;
+	if (value.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		// the type that an expression has in Postgres is not known to the writer: an average is a NUMERIC there, a
+		// division of REAL values a DOUBLE. A NULL of an integer type and an integer that a REAL holds are the same
+		// in every type of number
+		bool any_number = is_null && from_integer;
+		if (has_cast && from_integer) {
+			auto real = constant.TryCastAs(context, LogicalType::FLOAT);
+			if (real) {
+				auto back = real->TryCastAs(context, default_type);
+				any_number = back && Value::NotDistinctFrom(*back, constant);
+			}
+		}
+		// Postgres keeps the scale of each NUMERIC, an integer beside a DECIMAL would have none
+		if (!any_number || (to_decimal && has_cast)) {
+			throw unsupported;
+		}
+		return;
+	}
+	if (default_type == value_type) {
+		return;
+	}
+	if (is_string) {
+		// Postgres reads a string by its own rules: it is sent when it is the text that DuckDB writes for the value
+		if (cast_constant.ToString() != constant.ToString()) {
+			throw unsupported;
+		}
+		return;
+	}
+	bool from_float = default_type.id() == LogicalTypeId::FLOAT || default_type.id() == LogicalTypeId::DOUBLE;
+	// whether Postgres casts the default to the type of the value like DuckDB
+	bool widened;
+	if (to_decimal) {
+		// Postgres keeps the scale of each NUMERIC: a default with the scale of the value is sent, and a column
+		// only when DuckDB does not have to check its range. A NULL has no scale
+		bool same_scale = default_type.id() == LogicalTypeId::DECIMAL &&
+		                  DecimalType::GetScale(default_type) == DecimalType::GetScale(value_type);
+		bool fits = same_scale && DecimalType::GetWidth(default_type) <= DecimalType::GetWidth(value_type);
+		widened = is_null ? !from_float : same_scale && (is_constant || fits);
+	} else if (PostgresIsIntegerType(value_type)) {
+		// DuckDB narrows a wider integer and raises an error when it does not fit, a constant is known to fit
+		bool fits = value_type.IsSigned() && default_type.IsSigned() &&
+		            GetTypeIdSize(default_type.InternalType()) <= GetTypeIdSize(value_type.InternalType());
+		widened = from_integer && (is_constant || fits);
+	} else {
+		// a DOUBLE holds every number, a REAL would become a DOUBLE beside one. Postgres does not cast an OID to
+		// them, and raises an error for an integer beyond the range of REAL, which DuckDB rounds to infinity
+		bool finite = !has_cast || from_float || Value::DoubleIsFinite(cast_constant.GetValue<double>());
+		widened = (value_type.id() == LogicalTypeId::DOUBLE || !from_float) && finite &&
+		          (is_constant || !default_type.IsUnsigned());
+	}
+	if (!widened) {
+		throw unsupported;
+	}
+}
+
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
-	string result = WriteFunctionCall(window.FunctionName().GetIdentifierName(), window.GetArguments(),
-	                                  window.Distinct(), string());
+	auto &function_name = window.FunctionName().GetIdentifierName();
+	auto &arguments = window.GetArguments();
+	if (arguments.size() == 3 && (function_name == "lead" || function_name == "lag")) {
+		CheckWindowDefault(function_name, arguments[0].GetExpression(), arguments[2].GetExpression());
+	}
+	string result = WriteFunctionCall(function_name, arguments, window.Distinct(), string());
 	if (window.Filter()) {
 		result += " FILTER (WHERE " + WriteExpression(*window.Filter()) + ")";
 	}
