@@ -1,0 +1,190 @@
+# name: test/sql/storage/attach_filter_pushdown_json.test
+# description: A filter on a JSON column that the scan sends to Postgres compares the text that DuckDB reads
+# group: [storage]
+
+require json
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# statements are not sent to Postgres as a whole, so that the filters of the scan are tested
+statement ok
+SET pg_enable_remote_pushdown=false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_json_docs')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS public.filter_json_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_json_pair AS (a INTEGER, j JSON)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_json_docs(id INTEGER, j JSON, c public.filter_json_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_json_docs VALUES (1, ''{"a": 1}'', ROW(1, ''1'')),
+    (2, ''1'', ROW(2, ''2'')), (3, NULL, NULL)')
+
+# Postgres compares no JSON values, the column is compared as the text that DuckDB reads
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j = '1' ORDER BY id
+----
+2
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_json_docs WHERE j = '1'
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j <> '1' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j > '0' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j IN ('1', '2') ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j LIKE '1%' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j BETWEEN '0' AND '2' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j IS DISTINCT FROM '1' ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j IS NOT DISTINCT FROM '1' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j IS NULL ORDER BY id
+----
+3
+
+# a JSON value is the text that was stored
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j = '{"a": 1}' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j = '{"a":1}' ORDER BY id
+----
+
+# a filter on a composite with a JSON field stays with DuckDB
+query I
+SELECT id FROM s.public.filter_json_docs WHERE c.j = '2' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE c.a = 2 ORDER BY id
+----
+2
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_json_docs WHERE c.j = '2'
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+# a table that is created through DuckDB, in its transaction and afterwards
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_json_made')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.public.filter_json_made (id INTEGER, j JSON)
+
+statement ok
+INSERT INTO s.public.filter_json_made VALUES (1, '{"a": 1}'), (2, '1')
+
+query I
+SELECT id FROM s.public.filter_json_made WHERE j = '1' ORDER BY id
+----
+2
+
+statement ok
+COMMIT
+
+query I
+SELECT id FROM s.public.filter_json_made WHERE j = '{"a": 1}' ORDER BY id
+----
+1
+
+statement ok
+DROP TABLE s.public.filter_json_made
+
+# a composite with a JSON field that is created through DuckDB
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.filter_json_made_pair AS STRUCT(a INTEGER, j JSON)
+
+statement ok
+CREATE TABLE s.filter_json_made_pairs (id INTEGER, c s.filter_json_made_pair)
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO filter_json_made_pairs VALUES (1, ROW(1, ''1'')), (2, ROW(2, ''2''))')
+
+query I
+SELECT id FROM s.filter_json_made_pairs WHERE c.j = '2' ORDER BY id
+----
+2
+
+statement ok
+ROLLBACK
+
+# DuckDB itself returns these rows
+statement ok
+SET pg_enable_filter_pushdown=false
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j = '1' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE j IS DISTINCT FROM '1' ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM s.public.filter_json_docs WHERE c.j = '2' ORDER BY id
+----
+2
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_json_docs')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE public.filter_json_pair')

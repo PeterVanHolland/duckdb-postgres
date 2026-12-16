@@ -3,6 +3,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_type_oids.hpp"
 
 #include "dbconnector/table_scan/filter_pushdown.hpp"
 #include "dbconnector/table_scan/filter_util.hpp"
@@ -36,6 +37,9 @@ CreatePostgresConfig(PostgresInstanceType instance_type = PostgresInstanceType::
 
 //! The type of the value that DuckDB gets when the scan converts a column, empty when it is read as it is stored
 static string GetReadType(const PostgresType &type) {
+	if (type.oid == JSONOID) {
+		return "TEXT";
+	}
 	switch (type.info) {
 	case PostgresTypeAnnotation::NUMERIC_AS_DOUBLE:
 		return "DOUBLE PRECISION";
@@ -48,8 +52,16 @@ static string GetReadType(const PostgresType &type) {
 	}
 }
 
+//! Whether NULL checks can omit the cast
+static bool NullCheckAsStored(const PostgresType &type) {
+	return type.info == PostgresTypeAnnotation::NUMERIC_AS_DOUBLE || type.oid == JSONOID;
+}
+
 //! Whether Postgres can compare the fields of a STRUCT column as DuckDB reads them
 static bool HasFieldsAsRead(const PostgresType &type) {
+	if (!GetReadType(type).empty()) {
+		return false;
+	}
 	// a CHAR(n) field is compared as a column of that type is
 	if (type.info != PostgresTypeAnnotation::STANDARD && type.info != PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
 		return false;
@@ -119,7 +131,8 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, column, expr);
 			auto read_type = column_id < postgres_types.size() ? GetReadType(postgres_types[column_id]) : string();
 			// a number is NULL with and without the cast to DOUBLE PRECISION, which fails outside of the range
-			bool only_checks_null = read_type == "DOUBLE PRECISION" && OnlyChecksNull(filter_text, column);
+			bool only_checks_null = !read_type.empty() && NullCheckAsStored(postgres_types[column_id]) &&
+			                        OnlyChecksNull(filter_text, column);
 			if (!read_type.empty() && !only_checks_null) {
 				// the filter compares the values that DuckDB reads
 				column = "CAST(" + column + " AS " + read_type + ")";
