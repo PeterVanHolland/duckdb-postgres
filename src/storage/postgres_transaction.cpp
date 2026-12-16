@@ -254,13 +254,21 @@ void PostgresTransaction::ReloadAfterOlderSnapshot(PostgresInSchemaSet &set) {
 	}
 }
 
+void PostgresTransaction::ReloadAfterOlderRead(PostgresInSchemaSet &set) {
+	if (SeesCurrentCatalog() || !ReloadAtEnd(set)) {
+		return;
+	}
+	lock_guard<mutex> l(referenced_entries_lock);
+	reload_sets.at(set).older_read = true;
+}
+
 void PostgresTransaction::ReloadSets(bool committed) {
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
 		if (!committed) {
 			set.ReloadAtNextUse(std::move(entry.second.changed));
-		} else if (set.LoadedSince(entry.second.load_count)) {
-			// what was committed is what the cache has, unless someone has loaded the set with another view since
+		} else if (entry.second.older_read || set.LoadedSince(entry.second.load_count)) {
+			// what was committed is what the cache has, unless the set or an entry of it was read with another view
 			set.ReloadAtNextUse();
 		}
 	}

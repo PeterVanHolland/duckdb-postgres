@@ -431,9 +431,11 @@ string PostgresTableSet::GetCurrentNameCondition(PostgresTransaction &transactio
 	       name + ") ELSE pg_class.oid::regclass::text = " + name + " END";
 }
 
-static string GetReloadQuery(PostgresTransaction &transaction, PostgresSchemaEntry &schema, const string &table_name) {
+static string GetReloadQuery(PostgresTransaction &transaction, PostgresSchemaEntry &schema, const string &table_name,
+                             bool &checks_name) {
 	auto condition = PostgresTableSet::GetCurrentNameCondition(transaction, schema);
-	if (condition.empty()) {
+	checks_name = !condition.empty();
+	if (!checks_name) {
 		return GetTableInfoQuery(transaction, schema, table_name);
 	}
 	auto version = schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion();
@@ -472,7 +474,8 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name) {
 	auto &context = *transaction.GetContext();
 	auto mode = StalenessMode(context);
-	auto query = GetReloadQuery(transaction, schema, table_name);
+	bool checks_name;
+	auto query = GetReloadQuery(transaction, schema, table_name, checks_name);
 	unique_ptr<PostgresTableInfo> table_info;
 	PostgresStalenessCheck check;
 	if (mode == PostgresStalenessMode::PER_ENTRY) {
@@ -484,6 +487,10 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 	} else {
 		auto result = RunLoadQuery(context, transaction, query);
 		table_info = GetTableInfo(transaction, schema, table_name, *result);
+		if (table_info && !checks_name) {
+			// an older snapshot still has a table that was dropped since
+			transaction.ReloadAfterOlderRead(*this);
+		}
 	}
 	EraseEntry(table_name);
 	if (!table_info) {

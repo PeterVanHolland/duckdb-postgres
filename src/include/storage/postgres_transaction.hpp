@@ -60,6 +60,9 @@ public:
 	bool ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name = string());
 	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
 	void ReloadAfterOlderSnapshot(PostgresInSchemaSet &set);
+	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
+	//! statement, the set is loaded again after the transaction, also after a commit
+	void ReloadAfterOlderRead(PostgresInSchemaSet &set);
 	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
 	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
@@ -116,6 +119,8 @@ private:
 	struct NotedSet {
 		idx_t load_count;
 		unordered_map<string, shared_ptr<CatalogEntry>> changed;
+		//! Whether an entry of the set was read alone with an older snapshot
+		bool older_read = false;
 	};
 	//! Protected by referenced_entries_lock
 	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
@@ -139,7 +144,8 @@ private:
 	bool HasWritten(ClientContext &context);
 
 	string GetBeginTransactionQuery();
-	//! Marks the noted sets for a reload, after a commit only the ones that were loaded in between
+	//! Marks the noted sets for a reload, after a commit only the ones that were loaded in between or have
+	//! older_read
 	void ReloadSets(bool committed);
 };
 
