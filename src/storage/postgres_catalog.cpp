@@ -653,8 +653,13 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto schema_name =
 	    schemas.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetName(Identifier(schema_name));
+	vector<PostgresIndexedColumns> columns_before;
+	if (info.cascade) {
+		columns_before = GetIndexedColumns(context);
+	}
 	schemas.DropEntry(postgres_transaction, info);
 	if (info.cascade) {
+		IndexedColumnsChanged(context, columns_before, false);
 		InvalidateDependents(context);
 	}
 }
@@ -706,13 +711,79 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	return size;
 }
 
-void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation) {
-	if (!invalidation.drops_columns && !invalidation.renames_column) {
-		return;
+vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext &context) {
+	vector<PostgresIndexedColumns> result;
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the indexes are read from Postgres again
+		return result;
 	}
-	auto schema = schemas.GetEntry(context, PostgresTransaction::Get(context, *this), invalidation.schema);
-	if (schema) {
-		schema->Cast<PostgresSchemaEntry>().NoteIndexedColumns(context, invalidation);
+	for (auto &schema : GetSchemaEntries(context)) {
+		schema.get().GetIndexedTables(context, result);
+	}
+	ReadIndexedColumns(context, result);
+	return result;
+}
+
+void PostgresCatalog::ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables) {
+	// a query with very many conditions can exceed the stack depth of Postgres
+	static constexpr idx_t TABLES_PER_QUERY = 50;
+	for (idx_t start = 0; start < tables.size(); start += TABLES_PER_QUERY) {
+		// the server tells which tables a row belongs to. It can cut a long name, two cached names can be one table
+		string table_indexes;
+		string condition;
+		for (idx_t i = start; i < MinValue<idx_t>(start + TABLES_PER_QUERY, tables.size()); i++) {
+			auto &table = tables[i];
+			table.exists = false;
+			table.columns.clear();
+			auto is_table = "table_schema = " + PostgresUtils::WriteLiteral(table.schema) +
+			                " AND table_name = " + PostgresUtils::WriteLiteral(table.table);
+			table_indexes += i == start ? "" : " || ";
+			table_indexes += "CASE WHEN " + is_table + " THEN '" + to_string(i) + ",' ELSE '' END";
+			condition += (i == start ? "(" : " OR (") + is_table + ")";
+		}
+		// a row for every table that Postgres has, and one for each of its columns
+		auto query = "SELECT " + table_indexes +
+		             " AS table_indexes, NULL AS column_name, 0 AS ordinal_position "
+		             "FROM information_schema.tables WHERE " +
+		             condition + " UNION ALL SELECT " + table_indexes +
+		             ", column_name, ordinal_position FROM information_schema.columns WHERE " + condition +
+		             " ORDER BY ordinal_position";
+		auto result = PostgresTransaction::Get(context, *this).Query(query);
+		for (idx_t row = 0; row < result->Count(); row++) {
+			for (auto &table_index : StringUtil::Split(result->GetString(row, 0), ',')) {
+				auto &table = tables[std::stoull(table_index)];
+				table.exists = true;
+				if (!result->IsNull(row, 1)) {
+					table.columns.push_back(result->GetString(row, 1));
+				}
+			}
+		}
+	}
+}
+
+void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
+                                            const vector<PostgresIndexedColumns> &columns_before, bool renamed) {
+	auto columns_after = columns_before;
+	ReadIndexedColumns(context, columns_after);
+	for (idx_t i = 0; i < columns_before.size(); i++) {
+		auto &before = columns_before[i];
+		auto &after = columns_after[i];
+		if (!before.exists || (after.exists && after.columns == before.columns)) {
+			continue;
+		}
+		// a schema that the statement dropped took its indexes with it
+		auto schema = schemas.GetCachedEntry(before.schema);
+		if (schema) {
+			schema->Cast<PostgresSchemaEntry>().IndexedColumnsChanged(context, before, after, renamed);
+		}
+	}
+}
+
+void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation) {
+	// a table that is dropped, replaced or changed in its columns
+	bool changes_table = invalidation.indexes && !invalidation.name.empty() && invalidation.renamed_to.empty();
+	if (changes_table || invalidation.cascade) {
+		invalidation.indexed_columns = GetIndexedColumns(context);
 	}
 }
 
@@ -720,6 +791,7 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	if (invalidation.type != CatalogType::SEQUENCE_ENTRY) {
 		InvalidateEntry(context, invalidation);
 	}
+	IndexedColumnsChanged(context, invalidation.indexed_columns, invalidation.renames_column);
 	if (invalidation.cascade) {
 		// the entry first, its name is found among the cached entries
 		InvalidateDependents(context);
@@ -751,11 +823,14 @@ void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
 }
 
-void PostgresCatalog::InvalidateDependents(ClientContext &context) {
-	// not while the schemas are scanned, a load of a set can look up a schema
+vector<reference<PostgresSchemaEntry>> PostgresCatalog::GetSchemaEntries(ClientContext &context) {
 	vector<reference<PostgresSchemaEntry>> entries;
 	ScanSchemas(context, [&](SchemaCatalogEntry &schema) { entries.push_back(schema.Cast<PostgresSchemaEntry>()); });
-	for (auto &schema : entries) {
+	return entries;
+}
+
+void PostgresCatalog::InvalidateDependents(ClientContext &context) {
+	for (auto &schema : GetSchemaEntries(context)) {
 		schema.get().InvalidateDependents(context);
 	}
 }

@@ -20,6 +20,7 @@
 namespace duckdb {
 class PostgresTransaction;
 struct PostgresCacheInvalidation;
+struct PostgresIndexedColumns;
 
 class PostgresSchemaEntry : public SchemaCatalogEntry {
 public:
@@ -59,10 +60,11 @@ public:
 	void InvalidateTables();
 	//! Loads the tables, types and indexes again at the next use, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
-	//! Notes the columns of a table with cached indexes before a statement that drops or renames a column
-	void NoteIndexedColumns(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	//! Updates the indexes after a statement that can drop or rename indexes
 	void ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation);
+	void GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result);
+	void IndexedColumnsChanged(ClientContext &context, const PostgresIndexedColumns &before,
+	                           const PostgresIndexedColumns &after, bool renamed);
 
 private:
 	void AlterTable(PostgresTransaction &transaction, RenameTableInfo &info);
@@ -71,6 +73,8 @@ private:
 	void AlterTable(PostgresTransaction &transaction, RemoveColumnInfo &info);
 
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &entry_name);
+	//! Drops the entry in Postgres, the cached indexes follow what goes with it
+	void DropWithIndexes(ClientContext &context, DropInfo &info, const string &entry_name);
 	//! Notes the indexes or the types for the end of the transaction, before a statement changes one of them
 	void NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name);
 

@@ -59,6 +59,14 @@ private:
 	string reason;
 };
 
+//! A table with cached indexes as Postgres has it before or after a statement
+struct PostgresIndexedColumns {
+	string schema;
+	string table;
+	bool exists = false;
+	vector<string> columns;
+};
+
 //! A catalog entry that is modified by a statement, and has to be removed from the cache
 struct PostgresCacheInvalidation {
 	CatalogType type;
@@ -77,8 +85,8 @@ struct PostgresCacheInvalidation {
 	//! The statement drops columns of the table or renames one, the indexes that use them follow
 	bool drops_columns = false;
 	bool renames_column = false;
-	//! The columns of the table before the statement, read when the cache has indexes of the table
-	vector<string> columns;
+	//! The tables with cached indexes before the statement, when it can drop or rename what they have
+	vector<PostgresIndexedColumns> indexed_columns;
 };
 
 //! The cache invalidations of a statement, attached to the call that executes it

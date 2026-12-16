@@ -7,6 +7,7 @@
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 
+#include "postgres_sql_writer.hpp"
 #include "postgres_utils.hpp"
 #include "storage/postgres_index_entry.hpp"
 #include "storage/postgres_schema_entry.hpp"
@@ -39,35 +40,32 @@ void PostgresIndexSet::TableChanged(ClientContext &context, const string &table_
 	ChangeIndexes(context, table_name, new_name, [&](vector<string> &) { return change; });
 }
 
-vector<string> PostgresIndexSet::GetColumns(PostgresTransaction &transaction, const string &table_name) {
-	auto schema_name = schema.name.GetIdentifierName();
-	auto result = transaction.Query(PostgresTableSet::GetInitializeQueryInformationSchema(schema_name, table_name));
-	const idx_t column_name_index = 3;
-	vector<string> columns;
-	for (idx_t row = 0; row < result->Count(); row++) {
-		columns.push_back(result->GetString(row, column_name_index));
+void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result) {
+	set<string> table_names;
+	Scan(context, PostgresTransaction::Get(context, catalog),
+	     [&](CatalogEntry &entry) { table_names.insert(entry.Cast<PostgresIndexEntry>().table_name); });
+	for (auto &table_name : table_names) {
+		PostgresIndexedColumns table;
+		table.schema = schema.name.GetIdentifierName();
+		table.table = table_name;
+		result.push_back(std::move(table));
 	}
-	return columns;
 }
 
-vector<string> PostgresIndexSet::GetIndexedColumns(ClientContext &context, const string &table_name) {
-	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
-		return vector<string>();
+bool PostgresIndexSet::ReloadFromPostgres(ClientContext &context) {
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return false;
 	}
-	auto &transaction = PostgresTransaction::Get(context, catalog);
-	bool has_indexes = false;
-	Scan(context, transaction, [&](CatalogEntry &entry) {
-		has_indexes = has_indexes || entry.Cast<PostgresIndexEntry>().table_name == table_name;
-	});
-	return has_indexes ? GetColumns(transaction, table_name) : vector<string>();
+	ReloadAtNextUse(context);
+	return true;
 }
 
 void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &table_name,
-                                      const vector<string> &columns_before, bool renamed) {
+                                      const vector<string> &columns_before, const vector<string> &columns_after,
+                                      bool renamed) {
 	// the names that the columns have after the statement, none for a column that is gone
 	unordered_map<string, string> new_names;
 	if (!columns_before.empty()) {
-		auto columns_after = GetColumns(PostgresTransaction::Get(context, catalog), table_name);
 		unordered_set<string> before(columns_before.begin(), columns_before.end());
 		unordered_set<string> after(columns_after.begin(), columns_after.end());
 		vector<string> gone, added;
@@ -108,8 +106,7 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 
 void PostgresIndexSet::ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
                                      const std::function<PostgresIndexChange(vector<string> &)> &change) {
-	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
-		ReloadAtNextUse(context);
+	if (ReloadFromPostgres(context)) {
 		return;
 	}
 	auto &transaction = PostgresTransaction::Get(context, catalog);

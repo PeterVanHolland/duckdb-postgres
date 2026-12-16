@@ -421,6 +421,14 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		prepared_statement->Destroy(con);
 	}
 
+	vector<PostgresCacheInvalidation> invalidations;
+	if (bind_data.command_only && bind_data.invalidations) {
+		invalidations = bind_data.invalidations->entries;
+	}
+	// before the preliminary queries, one of them drops the table that the statement replaces
+	for (auto &invalidation : invalidations) {
+		pg_catalog->PrepareInvalidation(context, invalidation);
+	}
 	for (const string &query : bind_data.preliminary_queries) {
 		con.Execute(context, query);
 	}
@@ -430,13 +438,6 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// fire it — and hand back a rowcount result through the materialized-collection
 		// fast path (PostgresScan returns gstate.collection directly, and GetLocalState short-circuits
 		// when a collection is present, so no postgres scan connection is opened).
-		vector<PostgresCacheInvalidation> invalidations;
-		if (bind_data.invalidations) {
-			invalidations = bind_data.invalidations->entries;
-		}
-		for (auto &invalidation : invalidations) {
-			pg_catalog->PrepareInvalidation(context, invalidation);
-		}
 		unique_ptr<PostgresResult> pg_res = con.Query(context, bind_data.sql, bind_data.params);
 		HandleCatalogCache(context, bind_data);
 		for (auto &invalidation : invalidations) {

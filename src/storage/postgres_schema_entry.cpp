@@ -52,10 +52,21 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 	info.cascade = false;
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
 	// a CREATE statement replaces the entry of its own name only
-	GetCatalogSet(catalog_type).DropEntry(PostgresTransaction::Get(context, catalog), info);
-	if (catalog_type == CatalogType::TABLE_ENTRY) {
+	DropWithIndexes(context, info, entry_name);
+}
+
+void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info, const string &entry_name) {
+	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+	bool drops_table = info.type == CatalogType::TABLE_ENTRY;
+	vector<PostgresIndexedColumns> columns_before;
+	if (drops_table || info.cascade) {
+		columns_before = postgres_catalog.GetIndexedColumns(context);
+	}
+	GetCatalogSet(info.type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+	if (drops_table) {
 		indexes.TableChanged(context, entry_name);
 	}
+	postgres_catalog.IndexedColumnsChanged(context, columns_before, false);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
@@ -170,20 +181,20 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	bool renames_column = alter_type == AlterTableType::RENAME_COLUMN;
 	bool changes_columns = alter_type == AlterTableType::REMOVE_COLUMN || renames_column;
 	string table_name, new_name;
-	vector<string> columns_before;
-	if (alter_type == AlterTableType::RENAME_TABLE || changes_columns) {
+	vector<PostgresIndexedColumns> columns_before;
+	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+	if (alter_type == AlterTableType::RENAME_TABLE) {
 		auto table =
 		    tables.GetEntry(context, postgres_transaction, alter.GetQualifiedName().Name().GetIdentifierName());
 		table_name = table ? table->name.GetIdentifierName() : string();
-		if (changes_columns) {
-			columns_before = indexes.GetIndexedColumns(context, table_name);
-		} else {
-			new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
-		}
+		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
+	} else if (changes_columns) {
+		columns_before = postgres_catalog.GetIndexedColumns(context);
 	}
 	tables.AlterTable(context, postgres_transaction, alter);
 	if (changes_columns) {
-		indexes.ColumnsChanged(context, table_name, columns_before, renames_column);
+		indexes.ReloadFromPostgres(context);
+		postgres_catalog.IndexedColumnsChanged(context, columns_before, renames_column);
 	} else {
 		indexes.TableChanged(context, table_name, new_name);
 	}
@@ -219,10 +230,7 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	NoteChange(transaction, info.type, entry_name);
-	GetCatalogSet(info.type).DropEntry(transaction, info);
-	if (info.type == CatalogType::TABLE_ENTRY) {
-		indexes.TableChanged(context, entry_name);
-	}
+	DropWithIndexes(context, info, entry_name);
 	if (info.cascade) {
 		ParentCatalog().Cast<PostgresCatalog>().InvalidateDependents(context);
 	}
@@ -273,13 +281,22 @@ void PostgresSchemaEntry::InvalidateDependents(ClientContext &context) {
 	}
 }
 
-void PostgresSchemaEntry::NoteIndexedColumns(ClientContext &context, PostgresCacheInvalidation &invalidation) {
-	invalidation.columns = indexes.GetIndexedColumns(context, invalidation.name);
+void PostgresSchemaEntry::GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result) {
+	indexes.GetIndexedTables(context, result);
+}
+
+void PostgresSchemaEntry::IndexedColumnsChanged(ClientContext &context, const PostgresIndexedColumns &before,
+                                                const PostgresIndexedColumns &after, bool renamed) {
+	if (after.exists) {
+		indexes.ColumnsChanged(context, before.table, before.columns, after.columns, renamed);
+	} else {
+		indexes.TableChanged(context, before.table);
+	}
 }
 
 void PostgresSchemaEntry::ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
 	if (invalidation.drops_columns || invalidation.renames_column) {
-		indexes.ColumnsChanged(context, invalidation.name, invalidation.columns, invalidation.renames_column);
+		indexes.ReloadFromPostgres(context);
 	} else {
 		indexes.TableChanged(context, invalidation.name, invalidation.renamed_to);
 	}

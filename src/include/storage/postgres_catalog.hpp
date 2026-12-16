@@ -33,6 +33,7 @@ namespace duckdb {
 class PostgresCatalog;
 class PostgresSchemaEntry;
 struct PostgresCacheInvalidation;
+struct PostgresIndexedColumns;
 
 class PostgresCatalog : public Catalog {
 public:
@@ -143,6 +144,11 @@ public:
 	void ClearCache();
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
+	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
+	//! renames. Partitions and children follow their table, a CASCADE reaches columns of other tables
+	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context);
+	void IndexedColumnsChanged(ClientContext &context, const vector<PostgresIndexedColumns> &columns_before,
+	                           bool renamed);
 	//! Notes what the cache needs from before the statement of an invalidation runs
 	void PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
@@ -175,6 +181,10 @@ private:
 	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
 	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
+	//! Reads from the information schema whether Postgres has the tables, and their columns
+	void ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables);
+	//! The schemas as a list, a load of one of their sets must not run inside a scan of the schemas
+	vector<reference<PostgresSchemaEntry>> GetSchemaEntries(ClientContext &context);
 
 	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
 	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);

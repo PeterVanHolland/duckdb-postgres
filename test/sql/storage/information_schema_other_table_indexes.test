@@ -1,0 +1,576 @@
+# name: test/sql/storage/information_schema_other_table_indexes.test
+# description: With the information schema the cached indexes follow columns that a statement on another object drops
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS info_dep_schema, info_dep_case, "INFO_DEP_CASE" CASCADE')
+
+statement ok
+CALL postgres_execute('ext',
+    'DROP SCHEMA IF EXISTS info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_t, info_dep_t2, info_dep_t3, info_dep_other CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_parent, info_dep_same, info_dep_inh CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_ref, info_dep_key, info_dep_rep CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS info_dep_row CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+
+loop i 0 51
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_many_{i}')
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS info_dep_mood CASCADE')
+
+# the indexes are not read from Postgres in this mode, the cache has the ones that the session created
+statement ok
+SET pg_use_information_schema_introspection = true
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+# two schemas whose names differ in case
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA info_dep_case')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "INFO_DEP_CASE"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE info_dep_case.info_dep_c (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "INFO_DEP_CASE".info_dep_c (i INTEGER)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TYPE s.info_dep_mood AS ENUM ('a', 'b')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_t (i INTEGER, m info_dep_mood)')
+
+statement ok
+CREATE INDEX info_dep_t_m ON s.info_dep_t (m)
+
+statement ok
+CREATE INDEX info_dep_t_i ON s.info_dep_t (i)
+
+# a table that keeps its columns
+statement ok
+CREATE TABLE s.info_dep_other (i INTEGER, j INTEGER)
+
+statement ok
+CREATE INDEX info_dep_other_j ON s.info_dep_other (j)
+
+# more tables with an index than one query reads
+loop i 0 51
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_many_{i} (i INTEGER, m info_dep_mood)')
+
+statement ok
+CREATE INDEX info_dep_many_{i}_m ON s.info_dep_many_{i} (m)
+
+endloop
+
+# a DROP TYPE that fails keeps the index
+statement error
+DROP TYPE s.info_dep_mood
+----
+info_dep_mood
+
+# a DROP TYPE that is only explained keeps it as well
+statement ok
+EXPLAIN DROP TYPE s.info_dep_mood CASCADE
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name !~ 'many' ORDER BY 1
+----
+info_dep_other_j	info_dep_other
+info_dep_t_i	info_dep_t
+info_dep_t_m	info_dep_t
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'many'
+----
+51
+
+# a type that is dropped with CASCADE takes the columns of its type with it, and their indexes
+statement ok
+DROP TYPE s.info_dep_mood CASCADE
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_t_i	info_dep_t
+
+# as in Postgres
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE indexname LIKE ''info_dep_%'' ORDER BY 1')
+----
+info_dep_other_j
+info_dep_t_i
+
+# the name of such an index is free again
+statement ok
+CREATE INDEX info_dep_t_m ON s.info_dep_t (i)
+
+statement ok
+DROP TABLE s.info_dep_t
+
+loop i 0 51
+
+statement ok
+DROP TABLE s.info_dep_many_{i}
+
+endloop
+
+# a column that is dropped from a partitioned table goes from its partitions
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_parent (i INTEGER, j INTEGER, k INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_part PARTITION OF info_dep_parent FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE INDEX info_dep_part_i ON s.info_dep_part (i)
+
+statement ok
+CREATE INDEX info_dep_part_j ON s.info_dep_part (j)
+
+statement ok
+CREATE INDEX info_dep_part_k ON s.info_dep_part (k)
+
+# an index that uses no column
+statement ok
+CREATE INDEX info_dep_part_one ON s.info_dep_part ((abs(1)))
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.info_dep_parent DROP COLUMN j
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_part_i	info_dep_part
+info_dep_part_k	info_dep_part
+info_dep_part_one	info_dep_part
+
+# a rollback brings the column back with its index
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_part_i	info_dep_part
+info_dep_part_j	info_dep_part
+info_dep_part_k	info_dep_part
+info_dep_part_one	info_dep_part
+
+statement ok
+ALTER TABLE s.info_dep_parent DROP COLUMN j
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_part_i	info_dep_part
+info_dep_part_k	info_dep_part
+info_dep_part_one	info_dep_part
+
+# a column that is renamed in a partitioned table is renamed in its partitions, the index follows it
+statement ok
+ALTER TABLE s.info_dep_parent RENAME COLUMN k TO l
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_part_i	info_dep_part
+info_dep_part_k	info_dep_part
+info_dep_part_one	info_dep_part
+
+statement ok
+ALTER TABLE s.info_dep_parent DROP COLUMN l
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_part_i	info_dep_part
+info_dep_part_one	info_dep_part
+
+# the partitions are dropped with their table
+statement ok
+DROP TABLE s.info_dep_parent
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE indexname LIKE ''info_dep_%'' ORDER BY 1')
+----
+info_dep_other_j
+
+# a table that is replaced loses its partitions as well
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_rep (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_rep_part PARTITION OF info_dep_rep FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE INDEX info_dep_rep_part_j ON s.info_dep_rep_part (j)
+
+statement ok
+CREATE OR REPLACE TABLE s.info_dep_rep (i INTEGER)
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+
+statement ok
+DROP TABLE s.info_dep_rep
+
+# also when it is replaced by the result of a query
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_rep (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_rep_part PARTITION OF info_dep_rep FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE INDEX info_dep_rep_part_j ON s.info_dep_rep_part (j)
+
+statement ok
+CREATE OR REPLACE TABLE s.info_dep_rep AS SELECT 1 AS i
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+
+statement ok
+DROP TABLE s.info_dep_rep
+
+# a table that inherits a column of a table of its own name in another schema
+statement ok
+CREATE SCHEMA s.info_dep_schema
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_same (i INTEGER, j INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_schema.info_dep_same (k INTEGER) INHERITS (public.info_dep_same)')
+
+statement ok
+CREATE INDEX info_dep_same_j ON s.info_dep_schema.info_dep_same (j)
+
+statement ok
+CREATE INDEX info_dep_same_k ON s.info_dep_schema.info_dep_same (k)
+
+statement ok
+ALTER TABLE s.public.info_dep_same DROP COLUMN j
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	public	info_dep_other
+info_dep_same_k	info_dep_schema	info_dep_same
+
+# a table that is dropped with CASCADE takes the tables that inherit from it with it
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.public.info_dep_same CASCADE
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	public	info_dep_other
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	public	info_dep_other
+info_dep_same_k	info_dep_schema	info_dep_same
+
+statement ok
+DROP TABLE s.public.info_dep_same CASCADE
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	public	info_dep_other
+
+# a schema that is dropped with CASCADE takes the columns of its types with it, in every schema, and the tables
+# that inherit from its tables
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE info_dep_schema.info_dep_mood AS ENUM (''a'', ''b'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_t2 (i INTEGER, m info_dep_schema.info_dep_mood)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_schema.info_dep_t3 (i INTEGER)')
+
+statement ok
+CREATE INDEX info_dep_t2_m ON s.info_dep_t2 (m)
+
+statement ok
+CREATE INDEX info_dep_t2_i ON s.info_dep_t2 (i)
+
+statement ok
+CREATE INDEX info_dep_t3_i ON s.info_dep_schema.info_dep_t3 (i)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_heir (k INTEGER) INHERITS (info_dep_schema.info_dep_t3)')
+
+statement ok
+CREATE INDEX info_dep_heir_k ON s.info_dep_heir (k)
+
+statement ok
+DROP SCHEMA s.info_dep_schema CASCADE
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	public	info_dep_other
+info_dep_t2_i	public	info_dep_t2
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE indexname LIKE ''info_dep_%'' ORDER BY 1')
+----
+info_dep_other_j
+info_dep_t2_i
+
+# a table that is left without columns
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_inh (j INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_inh_child () INHERITS (info_dep_inh)')
+
+statement ok
+CREATE INDEX info_dep_inh_child_j ON s.info_dep_inh_child (j)
+
+statement ok
+CREATE INDEX info_dep_inh_child_one ON s.info_dep_inh_child ((abs(1)))
+
+statement ok
+ALTER TABLE s.info_dep_inh DROP COLUMN j
+
+# the table is still there with the index that uses no column
+statement ok
+DROP INDEX s.info_dep_inh_child_one
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_t2_i	info_dep_t2
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE info_dep_inh CASCADE')
+
+# a schema whose name differs in case from the one that is dropped keeps the indexes of its tables
+statement ok
+CREATE INDEX info_dep_c_lower ON s.info_dep_case.info_dep_c (i)
+
+statement ok
+CREATE INDEX info_dep_c_upper ON s."INFO_DEP_CASE".info_dep_c (i)
+
+statement ok
+DROP SCHEMA s."INFO_DEP_CASE" CASCADE
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_c_lower	info_dep_case	info_dep_c
+info_dep_other_j	public	info_dep_other
+info_dep_t2_i	public	info_dep_t2
+
+statement ok
+DROP SCHEMA s.info_dep_case CASCADE
+
+# a transaction with a role that does not see the tables keeps their indexes
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+DROP SCHEMA IF EXISTS s.info_dep_none CASCADE
+
+statement ok
+COMMIT
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_t2_i	info_dep_t2
+
+# Postgres cuts a table name of more than 63 bytes, the cache has the name of the statement
+statement ok
+CREATE TABLE s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (i INTEGER, j INTEGER, k INTEGER)
+
+statement ok
+CREATE INDEX info_dep_long_i ON s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (i)
+
+statement ok
+CREATE INDEX info_dep_long_j ON s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (j)
+
+# and for an index that is created with the name that Postgres has also that name
+statement ok
+CREATE INDEX info_dep_long_k ON s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa (k)
+
+statement ok
+ALTER TABLE s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa DROP COLUMN j
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'long' ORDER BY 1
+----
+info_dep_long_i
+info_dep_long_k
+
+statement ok
+ALTER TABLE s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa DROP COLUMN k
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'info_dep_long%'
+----
+info_dep_long_i
+
+statement ok
+DROP TABLE s.info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+# a schema name of more than 63 bytes
+statement ok
+CREATE SCHEMA s.info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+statement ok
+CREATE TABLE s.info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.info_dep_l (i INTEGER, j INTEGER)
+
+statement ok
+CREATE INDEX info_dep_l_j ON s.info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.info_dep_l (j)
+
+statement ok
+ALTER TABLE s.info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.info_dep_l DROP COLUMN j
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'dep_l_j'
+----
+0
+
+statement ok
+DROP SCHEMA s.info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb CASCADE
+
+# a table of a composite type is dropped with its type
+statement ok
+CREATE TYPE s.info_dep_row AS STRUCT(i INTEGER, j INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_typed OF info_dep_row')
+
+statement ok
+CREATE INDEX info_dep_typed_i ON s.info_dep_typed (i)
+
+statement ok
+DROP TYPE s.info_dep_row CASCADE
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'info_dep_typed_i'
+----
+0
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_dep_typed_i''')
+----
+0
+
+# a CASCADE that drops no column keeps the indexes
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_key (i INTEGER PRIMARY KEY)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_ref (i INTEGER REFERENCES info_dep_key, j INTEGER)')
+
+statement ok
+CREATE INDEX info_dep_ref_i ON s.info_dep_ref (i)
+
+statement ok
+DROP TABLE s.info_dep_key CASCADE
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	info_dep_other
+info_dep_ref_i	info_dep_ref
+info_dep_t2_i	info_dep_t2
+
+statement ok
+DROP TABLE s.info_dep_ref
+
+statement ok
+DROP TABLE s.info_dep_t2
+
+statement ok
+DROP TABLE s.info_dep_other
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+DETACH ext
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+RESET pg_use_information_schema_introspection
