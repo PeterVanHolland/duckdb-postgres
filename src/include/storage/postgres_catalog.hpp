@@ -145,8 +145,9 @@ public:
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
 	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
-	//! renames. Partitions and children follow their table, a CASCADE reaches columns of other tables
-	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context);
+	//! renames. Partitions and children follow their table, a CASCADE reaches columns of other tables. Without the
+	//! information schema only a RENAME COLUMN needs them, for the definitions of the indexes
+	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context, bool renames_column = false);
 	void IndexedColumnsChanged(ClientContext &context, const vector<PostgresIndexedColumns> &columns_before,
 	                           bool renamed);
 	//! Notes what the cache needs from before the statement of an invalidation runs

@@ -711,10 +711,10 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	return size;
 }
 
-vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext &context) {
+vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext &context, bool renames_column) {
 	vector<PostgresIndexedColumns> result;
-	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
-		// the indexes are read from Postgres again
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context) && !renames_column) {
+		// the indexes are read from Postgres again, the definitions that the session gave them are not
 		return result;
 	}
 	for (auto &schema : GetSchemaEntries(context)) {
@@ -783,7 +783,7 @@ void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheI
 	// a table that is dropped, replaced or changed in its columns
 	bool changes_table = invalidation.indexes && !invalidation.name.empty() && invalidation.renamed_to.empty();
 	if (changes_table || invalidation.cascade) {
-		invalidation.indexed_columns = GetIndexedColumns(context);
+		invalidation.indexed_columns = GetIndexedColumns(context, invalidation.renames_column);
 	}
 }
 

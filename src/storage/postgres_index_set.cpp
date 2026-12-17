@@ -36,14 +36,31 @@ ORDER BY pg_namespace.oid;
 }
 
 void PostgresIndexSet::TableChanged(ClientContext &context, const string &table_name, const string &new_name) {
+	if (ReloadFromPostgres(context)) {
+		return;
+	}
 	auto change = new_name.empty() ? PostgresIndexChange::DROPPED : PostgresIndexChange::CHANGED;
-	ChangeIndexes(context, table_name, new_name, [&](vector<string> &) { return change; });
+	ChangeIndexes(context, table_name, new_name, [&](CreateIndexInfo &, vector<string> &) { return change; });
+}
+
+//! The names that DuckDB gives columns of Postgres, the second of two that differ only in case gets another one
+static vector<string> GetDuckDBColumnNames(const vector<string> &postgres_names) {
+	ColumnList columns(/*allow_duplicate_names=*/true);
+	for (auto &name : postgres_names) {
+		columns.AddColumn(ColumnDefinition(Identifier(name), LogicalType::BOOLEAN));
+	}
+	return columns.GetColumnNames();
 }
 
 void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result) {
 	set<string> table_names;
-	Scan(context, PostgresTransaction::Get(context, catalog),
-	     [&](CatalogEntry &entry) { table_names.insert(entry.Cast<PostgresIndexEntry>().table_name); });
+	Scan(context, PostgresTransaction::Get(context, catalog), [&](CatalogEntry &entry) {
+		auto &index = entry.Cast<PostgresIndexEntry>();
+		// an index that was read from Postgres has no definition and follows nothing
+		if (!index.parsed_expressions.empty()) {
+			table_names.insert(index.table_name);
+		}
+	});
 	for (auto &table_name : table_names) {
 		PostgresIndexedColumns table;
 		table.schema = schema.name.GetIdentifierName();
@@ -87,7 +104,18 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 			new_names[gone[0]] = added[0];
 		}
 	}
-	ChangeIndexes(context, table_name, table_name, [&](vector<string> &column_names) {
+	// the definition of an index has the names of DuckDB, a rename keeps the columns where they are
+	case_insensitive_map_t<string> new_definition_names;
+	if (columns_before.size() == columns_after.size()) {
+		auto names_before = GetDuckDBColumnNames(columns_before);
+		auto names_after = GetDuckDBColumnNames(columns_after);
+		for (idx_t i = 0; i < names_before.size(); i++) {
+			if (names_before[i] != names_after[i]) {
+				new_definition_names[names_before[i]] = names_after[i];
+			}
+		}
+	}
+	ChangeIndexes(context, table_name, table_name, [&](CreateIndexInfo &info, vector<string> &column_names) {
 		auto change = PostgresIndexChange::NONE;
 		for (auto &column_name : column_names) {
 			auto new_name = new_names.find(column_name);
@@ -100,15 +128,24 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 			column_name = new_name->second;
 			change = PostgresIndexChange::CHANGED;
 		}
+		for (auto &expression : info.parsed_expressions) {
+			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
+			    *expression, [&](ColumnRefExpression &colref) {
+				    // the references have no table in front of the column
+				    auto new_name = new_definition_names.find(colref.ColumnNames().back().GetIdentifierName());
+				    if (new_name != new_definition_names.end()) {
+					    colref.ColumnNamesMutable().back() = Identifier(new_name->second);
+					    change = PostgresIndexChange::CHANGED;
+				    }
+			    });
+		}
 		return change;
 	});
 }
 
-void PostgresIndexSet::ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
-                                     const std::function<PostgresIndexChange(vector<string> &)> &change) {
-	if (ReloadFromPostgres(context)) {
-		return;
-	}
+void PostgresIndexSet::ChangeIndexes(
+    ClientContext &context, const string &table_name, const string &new_table_name,
+    const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change) {
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	// the changed indexes with the columns that they use now, a dropped one has no definition
 	unordered_map<string, pair<unique_ptr<CreateInfo>, vector<string>>> changed;
@@ -117,14 +154,15 @@ void PostgresIndexSet::ChangeIndexes(ClientContext &context, const string &table
 		if (index.table_name != table_name) {
 			return;
 		}
+		auto info = index.GetInfo();
 		auto column_names = index.column_names;
-		auto index_change = change(column_names);
+		auto index_change = change(info->Cast<CreateIndexInfo>(), column_names);
 		if (index_change == PostgresIndexChange::NONE) {
 			return;
 		}
 		auto &definition = changed[entry.name.GetIdentifierName()];
 		if (index_change == PostgresIndexChange::CHANGED) {
-			definition = make_pair(index.GetInfo(), std::move(column_names));
+			definition = make_pair(std::move(info), std::move(column_names));
 		}
 	});
 	for (auto &index : changed) {

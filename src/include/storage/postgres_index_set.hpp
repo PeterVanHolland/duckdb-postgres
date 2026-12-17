@@ -49,7 +49,7 @@ protected:
 	                                            const vector<string> &column_names = vector<string>());
 	//! Replaces the changed indexes of a table, a rollback brings the old ones back
 	void ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
-	                   const std::function<PostgresIndexChange(vector<string> &)> &change);
+	                   const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;

@@ -189,7 +189,7 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 		table_name = table ? table->name.GetIdentifierName() : string();
 		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
 	} else if (changes_columns) {
-		columns_before = postgres_catalog.GetIndexedColumns(context);
+		columns_before = postgres_catalog.GetIndexedColumns(context, renames_column);
 	}
 	tables.AlterTable(context, postgres_transaction, alter);
 	if (changes_columns) {
