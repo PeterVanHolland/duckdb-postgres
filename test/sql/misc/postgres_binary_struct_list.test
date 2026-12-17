@@ -1,0 +1,63 @@
+# name: test/sql/misc/postgres_binary_struct_list.test
+# description: A list field of a struct is written with the OID of its array type
+# group: [misc]
+
+require postgres_scanner
+
+# the field of the record names integer[], the array in it names integer
+statement ok
+COPY (SELECT {'a': 1, 'l': [1, 2]} AS s) TO '{TEST_DIR}/pg_binary_struct_list.bin' (FORMAT postgres_binary)
+
+query II
+SELECT hex(content[42:45]), hex(content[58:61]) FROM read_blob('{TEST_DIR}/pg_binary_struct_list.bin')
+----
+000003EF	00000017
+
+# a list of lists is an array of the same type with two dimensions
+statement ok
+COPY (SELECT {'l': [[1, 2], [3, 4]]} AS s) TO '{TEST_DIR}/pg_binary_struct_list.bin' (FORMAT postgres_binary)
+
+query III
+SELECT hex(content[30:33]), hex(content[38:41]), hex(content[46:49])
+FROM read_blob('{TEST_DIR}/pg_binary_struct_list.bin')
+----
+000003EF	00000002	00000017
+
+# an empty list
+statement ok
+COPY (SELECT {'l': []::INTEGER[]} AS s) TO '{TEST_DIR}/pg_binary_struct_list.bin' (FORMAT postgres_binary)
+
+query II
+SELECT hex(content[30:33]), hex(content[46:49]) FROM read_blob('{TEST_DIR}/pg_binary_struct_list.bin')
+----
+000003EF	00000017
+
+# the element types that the writer has an OID for
+statement ok
+CREATE TABLE array_oids AS FROM (VALUES
+	('BOOL', 1000, 16), ('INT2', 1005, 21), ('INT4', 1007, 23), ('INT8', 1016, 20), ('FLOAT4', 1021, 700),
+	('FLOAT8', 1022, 701), ('TEXT', 1015, 1043), ('BLOB', 1001, 17), ('DATE', 1182, 1082), ('TIME', 1183, 1083),
+	('TIMESTAMP', 1115, 1114), ('INTERVAL', 1187, 1186), ('TIMETZ', 1270, 1266), ('TIMESTAMPTZ', 1185, 1184),
+	('BIT', 1561, 1560), ('UUID', 2951, 2950)) t(type_name, array_oid, element_oid)
+
+foreach type BOOL INT2 INT4 INT8 FLOAT4 FLOAT8 TEXT BLOB DATE TIME TIMESTAMP INTERVAL TIMETZ TIMESTAMPTZ BIT UUID
+
+statement ok
+COPY (SELECT {'l': [NULL::{type}]} AS s) TO '{TEST_DIR}/pg_binary_struct_list.bin' (FORMAT postgres_binary)
+
+query II
+SELECT hex(content[30:33]) = printf('%08X', array_oid), hex(content[46:49]) = printf('%08X', element_oid)
+FROM read_blob('{TEST_DIR}/pg_binary_struct_list.bin'), array_oids WHERE type_name = '{type}'
+----
+true	true
+
+endloop
+
+# a field that is no list keeps the OID of its type
+statement ok
+COPY (SELECT {'a': 1, 'b': 'x'} AS s) TO '{TEST_DIR}/pg_binary_struct_list.bin' (FORMAT postgres_binary)
+
+query II
+SELECT hex(content[30:33]), hex(content[42:45]) FROM read_blob('{TEST_DIR}/pg_binary_struct_list.bin')
+----
+00000017	00000413
