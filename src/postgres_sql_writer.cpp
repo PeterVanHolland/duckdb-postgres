@@ -73,6 +73,7 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 	writer.CollectNames(node);
 	writer.CollectResultNodes(node);
 	writer.result_types = result_types;
+	writer.can_execute_locally = catalog.CanExecuteLocally(node);
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
 	result.requires_time_zone = writer.requires_time_zone;
@@ -605,6 +606,10 @@ bool PostgresSQLWriter::IsCTEReference(const BaseTableRef &ref) {
 
 void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 	AddQueryName(expr.GetAlias());
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto type = PostgresCapabilities::ResolveType(expr.Cast<CastExpression>().TargetType());
+		has_float = has_float || TypeVisitor::Contains(type, LogicalTypeId::FLOAT);
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subquery = expr.Cast<SubqueryExpression>();
 		CollectNames(*subquery.SubqueryMutable()->node);
@@ -680,6 +685,7 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 			requires_time_zone = true;
 		}
 		auto read_type = PostgresColumnReadType(table, column);
+		has_float = has_float || TypeVisitor::Contains(column.Type(), LogicalTypeId::FLOAT);
 		auto entry = column_read_types.find(name);
 		if (entry == column_read_types.end()) {
 			column_read_types[name] = read_type;
@@ -1297,6 +1303,126 @@ bool PostgresSQLWriter::HasDefaultDivisionSemantics() {
 		return false;
 	}
 	return true;
+}
+
+static bool PostgresIsArithmeticOperator(const string &name) {
+	return name == "+" || name == "-" || name == "*" || name == "/";
+}
+
+//! The type of an operand of a binary + - * /
+LogicalType PostgresSQLWriter::InferOperandType(const ParsedExpression &expr) {
+	LogicalType type = LogicalType::INVALID;
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		if (func.GetArguments().size() == 2 && PostgresIsArithmeticOperator(func.FunctionName().GetIdentifierName())) {
+			type = InferArithmeticType(func);
+		}
+	}
+	// not InferType: the statement stays as it is when it is pushed
+	return type.id() == LogicalTypeId::INVALID ? InferTypeInternal(expr) : type;
+}
+
+//! The type DuckDB gives a binary + - * /, bound from the types of its operands: a probe of the operation itself
+//! binds everything below it, once per operation of a chain
+LogicalType PostgresSQLWriter::InferArithmeticType(const FunctionExpression &func) {
+	auto entry = arithmetic_types.find(&func);
+	if (entry != arithmetic_types.end()) {
+		return entry->second;
+	}
+	string key = func.FunctionName().GetIdentifierName();
+	vector<unique_ptr<ParsedExpression>> operands;
+	for (auto &argument : func.GetArguments()) {
+		auto type = InferOperandType(argument.GetExpression());
+		if (type.id() == LogicalTypeId::INVALID) {
+			arithmetic_types[&func] = type;
+			return type;
+		}
+		key += "|" + type.ToString();
+		operands.push_back(make_uniq<CastExpression>(type, make_uniq<ConstantExpression>(Literal::Null())));
+	}
+	auto bound_type = operand_type_results.find(key);
+	if (bound_type == operand_type_results.end()) {
+		auto probe = make_uniq<SelectNode>();
+		probe->select_list.push_back(make_uniq<FunctionExpression>(func.FunctionName(), std::move(operands)));
+		probe->from_table = make_uniq<EmptyTableRef>();
+		LogicalType result = LogicalType::INVALID;
+		try {
+			auto binder = Binder::CreateBinder(context);
+			auto bound = binder->Bind(*probe);
+			if (bound.types.size() == 1) {
+				result = bound.types[0];
+			}
+		} catch (std::exception &) {
+			// DuckDB has no such operation for these types
+		}
+		bound_type = operand_type_results.emplace(key, result).first;
+	}
+	arithmetic_types[&func] = bound_type->second;
+	return bound_type->second;
+}
+
+//! Whether a FLOAT can occur in the expression: a column, a constant or a cast of that type, or what is not known
+bool PostgresSQLWriter::CanHoldFloat(const ParsedExpression &expr) {
+	auto entry = can_hold_float.find(&expr);
+	if (entry != can_hold_float.end()) {
+		return entry->second;
+	}
+	bool result = true;
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF:
+	case ExpressionClass::CONSTANT: {
+		auto type = InferTypeInternal(expr);
+		result = type.id() == LogicalTypeId::INVALID || TypeVisitor::Contains(type, LogicalTypeId::FLOAT);
+		break;
+	}
+	case ExpressionClass::CAST: {
+		auto type = PostgresCapabilities::ResolveType(expr.Cast<CastExpression>().TargetType());
+		result = TypeVisitor::Contains(type, LogicalTypeId::FLOAT);
+		break;
+	}
+	case ExpressionClass::CASE: {
+		auto &case_expr = expr.Cast<CaseExpression>();
+		result = CanHoldFloat(case_expr.Else());
+		for (auto &check : case_expr.CaseChecks()) {
+			result = result || CanHoldFloat(*check.then_expr);
+		}
+		break;
+	}
+	case ExpressionClass::FUNCTION:
+	case ExpressionClass::OPERATOR:
+		result = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { result = result || CanHoldFloat(child); });
+		break;
+	default:
+		break;
+	}
+	can_hold_float[&expr] = result;
+	return result;
+}
+
+//! Whether DuckDB computes a binary + - * / with FLOAT values where Postgres computes with DOUBLE PRECISION values
+bool PostgresSQLWriter::IsFloatArithmeticMismatch(const FunctionExpression &func) {
+	auto &left = func.GetArguments()[0].GetExpression();
+	auto &right = func.GetArguments()[1].GetExpression();
+	if (!CanHoldFloat(left) && !CanHoldFloat(right)) {
+		return false;
+	}
+	auto left_type = InferOperandType(left);
+	auto right_type = InferOperandType(right);
+	if (left_type.id() == LogicalTypeId::INVALID || right_type.id() == LogicalTypeId::INVALID) {
+		// an operand that can be a FLOAT has no known type - with a DOUBLE both systems compute with DOUBLE values
+		return left_type.id() != LogicalTypeId::DOUBLE && right_type.id() != LogicalTypeId::DOUBLE;
+	}
+	if (InferArithmeticType(func).id() != LogicalTypeId::FLOAT) {
+		return false;
+	}
+	// Postgres computes with REAL values when both operands are a REAL (or a NULL without a type) - a division is
+	// written with DOUBLE PRECISION values
+	auto is_real = [](const LogicalType &type) {
+		return type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::SQLNULL;
+	};
+	return func.FunctionName().GetIdentifierName() == "/" || !is_real(left_type) || !is_real(right_type);
 }
 
 string PostgresSQLWriter::WriteDivision(const ParsedExpression &left, const ParsedExpression &right) {
@@ -2044,6 +2170,10 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 		if (children.size() == 2) {
 			auto &left_expr = children[0].GetExpression();
 			auto &right_expr = children[1].GetExpression();
+			if (can_execute_locally && has_float && PostgresIsArithmeticOperator(name) &&
+			    IsFloatArithmeticMismatch(func)) {
+				throw PostgresPushdownNotSupported("unsupported arithmetic with FLOAT values");
+			}
 			if (name == "/" || name == "%" || name == "||") {
 				auto left_type = InferType(left_expr);
 				auto right_type = InferType(right_expr);
