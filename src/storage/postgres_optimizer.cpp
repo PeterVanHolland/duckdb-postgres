@@ -1,6 +1,7 @@
 #include "storage/postgres_optimizer.hpp"
 
 #include <map>
+#include <set>
 
 #include "duckdb/planner/logical_operator.hpp"
 
@@ -19,6 +20,8 @@ namespace duckdb {
 
 struct PostgresOperators {
 	std::map<string, vector<reference<LogicalGet>>> scans;
+	//! The attachments that a postgres_execute of the statement runs on
+	std::set<string> executes;
 };
 
 static void GatherPostgresScans(LogicalOperator &op, PostgresOperators &result) {
@@ -35,6 +38,20 @@ static void GatherPostgresScans(LogicalOperator &op, PostgresOperators &result) 
 	// recurse into children
 	for (auto &child : op.children) {
 		GatherPostgresScans(*child, result);
+	}
+}
+
+static void GatherPostgresExecutes(LogicalOperator &op, PostgresOperators &result) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (get.function.GetName().GetIdentifierName() == "postgres_execute") {
+			auto &bind_data = get.bind_data->Cast<PostgresBindData>();
+			result.executes.insert(bind_data.catalog_name.GetIdentifierName());
+		}
+	}
+	// a table function can have its input plan in its children
+	for (auto &child : op.children) {
+		GatherPostgresExecutes(*child, result);
 	}
 }
 
@@ -117,10 +134,18 @@ void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<Logi
 		// no scans
 		return;
 	}
+	GatherPostgresExecutes(*plan, operators);
 	for (auto &entry : operators.scans) {
 		auto multiple_scans = entry.second.size() > 1;
+		// a postgres_execute can write or lock on the connection of the transaction between two reads of a scan
+		auto beside_execute = operators.executes.count(entry.first) > 0;
 		for (auto &scan : entry.second) {
 			auto &bind_data = scan.get().bind_data->Cast<PostgresBindData>();
+			if (beside_execute) {
+				bind_data.requires_materialization = true;
+				bind_data.can_use_main_thread = true;
+				continue;
+			}
 			// if there is a single scan in the plan we can always stream using the main thread
 			// if there is more than one scan we either (1) need to materialize, or (2) cannot use the main thread
 			if (multiple_scans) {
