@@ -78,6 +78,8 @@ public:
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
 	//! The cached entry with exactly this name, if there is one
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
+	//! Whether a statement has dropped the entry of this name since the cache was cleared
+	bool IsDropped(const string &name);
 
 protected:
 	//! Drops the entries that were read from Postgres and are not cached yet, called with load_lock held

@@ -845,6 +845,14 @@ void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
 }
 
+void PostgresCatalog::OlderSchemaReadStarted() {
+	schemas.OlderReadStarted();
+}
+
+void PostgresCatalog::OlderSchemaReadEnded() {
+	schemas.OlderReadEnded();
+}
+
 vector<reference<PostgresSchemaEntry>> PostgresCatalog::GetSchemaEntries(ClientContext &context) {
 	vector<reference<PostgresSchemaEntry>> entries;
 	ScanSchemas(context, [&](SchemaCatalogEntry &schema) { entries.push_back(schema.Cast<PostgresSchemaEntry>()); });

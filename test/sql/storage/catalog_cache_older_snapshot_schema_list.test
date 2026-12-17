@@ -1,0 +1,488 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_schema_list.test
+# description: The list of schemas that a transaction has read with an older snapshot is read again after it
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS older_list_old, older_list_new, older_list_kept CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS older_list_own, older_list_late, older_list_last CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS older_list_again, older_list_only, older_list_gone CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS older_list_mine, older_list_seen, older_list_role CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS older_list_other')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE older_list_other (i INTEGER)')
+
+statement ok
+DETACH ext
+
+# with the information schema every transaction reads the catalog on its own connection
+foreach information_schema false true
+
+statement ok
+SET pg_use_information_schema_introspection = {information_schema}
+
+statement ok con1
+SET pg_use_information_schema_introspection = {information_schema}
+
+statement ok con2
+SET pg_use_information_schema_introspection = {information_schema}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.older_list_old
+
+statement ok
+CREATE SCHEMA s.older_list_kept
+
+statement ok
+CREATE SCHEMA s.older_list_again
+
+statement ok
+CREATE SCHEMA s.older_list_gone
+
+# a transaction that has written reads the catalog on its own connection, with its snapshot
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (1)
+
+statement ok
+DROP SCHEMA s.older_list_old
+
+statement ok
+CREATE SCHEMA s.older_list_new
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_list_new.older_list_inside (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_gone
+older_list_kept
+older_list_old
+
+statement ok con1
+CREATE TEMPORARY TABLE older_list_oids AS
+SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+# a schema that another transaction has created and not committed, one that it has dropped and created again,
+# and one that it has dropped
+statement ok con2
+DROP SCHEMA s.older_list_again
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE SCHEMA s.older_list_own
+
+statement ok con2
+CREATE SCHEMA s.older_list_again
+
+statement ok con2
+DROP SCHEMA s.older_list_gone
+
+statement ok con1
+COMMIT
+
+# the list is read again, the schema that is gone goes and the new one is found
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_kept
+older_list_new
+older_list_own
+
+# with the table that it has
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'older_list_new'
+----
+older_list_inside
+
+statement ok
+CREATE TABLE s.older_list_new.older_list_t (i INTEGER)
+
+# the schemas that are still there keep their entries
+query I con1
+SELECT schema_name FROM duckdb_schemas() JOIN older_list_oids USING (schema_name, oid)
+WHERE database_name = 's' AND schema_name LIKE 'older_list_%'
+----
+older_list_kept
+
+# and the other transaction still has its schemas
+statement ok con2
+CREATE TABLE s.older_list_own.older_list_t (i INTEGER)
+
+statement ok con2
+CREATE TABLE s.older_list_again.older_list_t (i INTEGER)
+
+statement ok con2
+COMMIT
+
+# the schema that it has dropped did not come back
+statement ok
+CREATE SCHEMA s.older_list_gone
+
+statement ok
+DROP SCHEMA s.older_list_gone
+
+statement ok con1
+DROP TABLE older_list_oids
+
+# also after a rollback
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (2)
+
+statement ok
+DROP SCHEMA s.older_list_kept
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_kept
+older_list_new
+older_list_own
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_new
+older_list_own
+
+# a second transaction with an older snapshot reads the list again with its snapshot
+statement ok con2
+BEGIN
+
+statement ok con2
+INSERT INTO s.older_list_other VALUES (3)
+
+statement ok
+CREATE SCHEMA s.older_list_late
+
+statement ok
+DROP SCHEMA s.older_list_own CASCADE
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (4)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_late
+older_list_new
+
+statement ok con1
+COMMIT
+
+# what the cache has stays, the schema that its snapshot still has is added
+query I con2
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_late
+older_list_new
+older_list_own
+
+statement ok con2
+COMMIT
+
+# and the list is read once more after that transaction
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_late
+older_list_new
+
+# a transaction that only reads, and a cache that is cleared again before it ends
+statement ok con1
+BEGIN
+
+statement ok con1
+SELECT count(*) FROM s.older_list_other
+
+statement ok
+CREATE SCHEMA s.older_list_last
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+COMMIT
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_last
+older_list_late
+older_list_new
+
+# a transaction reads a schema that it has created and not committed with its older snapshot. The schema stays
+# when the list is read again while that transaction runs
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (6)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE SCHEMA s.older_list_mine
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'older_list_mine'
+----
+1
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'older_list_mine'
+----
+1
+
+statement ok con2
+CREATE TABLE s.older_list_mine.older_list_t (i INTEGER)
+
+statement ok con2
+COMMIT
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'older_list_%' ORDER BY ALL
+----
+older_list_again
+older_list_last
+older_list_late
+older_list_mine
+older_list_new
+
+# an attachment of one schema, which the older snapshot does not have yet
+statement ok
+ATTACH 'dbname=postgresscanner' AS f (TYPE POSTGRES, SCHEMA 'older_list_only')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('f', 'INSERT INTO older_list_other VALUES (5)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA older_list_only')
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'f'
+----
+0
+
+statement ok con1
+COMMIT
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'f'
+----
+older_list_only
+
+statement ok
+DETACH f
+
+statement ok
+DROP SCHEMA s.older_list_only
+
+statement ok
+DROP SCHEMA s.older_list_new CASCADE
+
+statement ok
+DROP SCHEMA s.older_list_again CASCADE
+
+statement ok
+DROP SCHEMA s.older_list_mine CASCADE
+
+statement ok
+DROP SCHEMA s.older_list_late
+
+statement ok
+DROP SCHEMA s.older_list_last
+
+statement ok
+DETACH s
+
+endloop
+
+# with the information schema a transaction that has only read reads the list again on its own connection as well,
+# with its snapshot. A pool connection can have another role
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+SELECT count(*) FROM s.older_list_other
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (8)
+
+statement ok
+CREATE SCHEMA s.older_list_role
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'older_list_role'
+----
+0
+
+statement ok con2
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'older_list_role'
+----
+1
+
+statement ok
+DROP SCHEMA s.older_list_role
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok con1
+RESET pg_use_information_schema_introspection
+
+statement ok con2
+RESET pg_use_information_schema_introspection
+
+# without the staleness check a transaction reads the tables of a schema on demand with its snapshot. A schema
+# that it finds with the catalog as it is now comes with its tables as they are now
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+SELECT count(*) FROM s.older_list_other
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (7)
+
+statement ok
+CREATE SCHEMA s.older_list_seen
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_list_seen.older_list_inside (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I con2
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'older_list_seen'
+----
+older_list_inside
+
+statement ok con2
+COMMIT
+
+statement ok
+DROP SCHEMA s.older_list_seen CASCADE
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE older_list_other')
+
+statement ok
+DETACH ext

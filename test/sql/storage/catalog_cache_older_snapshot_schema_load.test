@@ -230,10 +230,7 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name LI
 statement ok con1
 ROLLBACK
 
-# the list of the schemas stays as the transaction has read it, until the cache is cleared
-statement ok
-CALL postgres_clear_cache()
-
+# the list of the schemas is read again after the transaction
 query I
 SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
 ----

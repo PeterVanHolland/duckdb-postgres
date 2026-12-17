@@ -262,6 +262,14 @@ void PostgresTransaction::ReloadAfterOlderRead(PostgresInSchemaSet &set) {
 	reload_sets.at(set).older_read = true;
 }
 
+void PostgresTransaction::ReloadSchemasAtEnd() {
+	lock_guard<mutex> l(referenced_entries_lock);
+	if (!reload_schemas) {
+		reload_schemas = true;
+		postgres_catalog.OlderSchemaReadStarted();
+	}
+}
+
 void PostgresTransaction::ReloadSets(bool committed) {
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
@@ -273,6 +281,10 @@ void PostgresTransaction::ReloadSets(bool committed) {
 		}
 	}
 	reload_sets.clear();
+	if (reload_schemas) {
+		reload_schemas = false;
+		postgres_catalog.OlderSchemaReadEnded();
+	}
 }
 
 bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,

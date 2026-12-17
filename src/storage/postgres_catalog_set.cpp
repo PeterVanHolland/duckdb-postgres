@@ -590,6 +590,11 @@ shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) 
 	return entry == entries.end() ? nullptr : entry->second;
 }
 
+bool PostgresCatalogSet::IsDropped(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	return dropped_entries.find(name) != dropped_entries.end();
+}
+
 void PostgresCatalogSet::SetNotLoaded() {
 	lock_guard<mutex> load_guard(load_lock);
 	is_loaded = false;

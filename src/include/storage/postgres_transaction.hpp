@@ -62,6 +62,8 @@ public:
 	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
 	//! statement, the set is loaded again after the transaction, also after a commit
 	void ReloadAfterOlderRead(PostgresInSchemaSet &set);
+	//! Reads the list of schemas again after the transaction, which has read it with an older snapshot
+	void ReloadSchemasAtEnd();
 	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
 	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
@@ -123,6 +125,8 @@ private:
 	};
 	//! Protected by referenced_entries_lock
 	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
+	//! Protected by referenced_entries_lock
+	bool reload_schemas = false;
 	struct ReconciledEntry {
 		string signature;
 		idx_t checked_at = 0;

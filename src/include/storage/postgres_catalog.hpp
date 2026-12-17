@@ -142,6 +142,9 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	//! The start and the end of a transaction's read of the list of schemas with an older snapshot
+	void OlderSchemaReadStarted();
+	void OlderSchemaReadEnded();
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
 	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
