@@ -55,7 +55,7 @@ public:
 
 private:
 	string SerializeSecret(const BaseSecret &secret);
-	unique_ptr<const BaseSecret> DeserializeSecret(PostgresCatalog &postgres_catalog, const string &hex_string,
+	unique_ptr<const BaseSecret> DeserializeSecret(PostgresCatalog &postgres_catalog, const string &bytea_text,
 	                                               const string &secret_name);
 	optional_ptr<PostgresCatalog> GetPostgresCatalog(ClientContext &context);
 
