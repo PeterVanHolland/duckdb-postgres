@@ -130,7 +130,9 @@ public:
 	static uint32_t TypeNameToPostgresOid(const string &type_name);
 	static bool SupportedPostgresOid(const LogicalType &input);
 	//! The number of dimensions that a list has as an array in Postgres
-	static idx_t ArrayDimensions(const LogicalType &type);
+	static idx_t ArrayDimensions(const LogicalType &type, optional_ptr<const PostgresType> postgres_type = nullptr);
+	//! Whether a type is a geometric type that is read as a list of doubles
+	static bool IsGeometryList(const PostgresType &type);
 	static LogicalType RemoveAlias(const LogicalType &type);
 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
 	static string QuotePostgresIdentifier(const string &text);
