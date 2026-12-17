@@ -270,6 +270,38 @@ void PostgresTransaction::ReloadSchemasAtEnd() {
 	}
 }
 
+PostgresSchemaSet &PostgresTransaction::GetSchemas(PostgresSchemaSet &cache) {
+	lock_guard<mutex> l(own_schemas_lock);
+	idx_t clears = postgres_catalog.CacheClears();
+	if (!own_schemas) {
+		if (!LostCatalogChanges()) {
+			seen_clears = clears;
+			return cache;
+		}
+		// whoever loads the cache now does not see the changes
+		own_schemas = cache.CreateEmpty();
+	} else if (seen_clears != clears) {
+		own_schemas->ClearEntries();
+	}
+	seen_clears = clears;
+	return *own_schemas;
+}
+
+void PostgresTransaction::NoteCatalogChange() {
+	// a clear since the statement has read the catalog has lost the change
+	idx_t not_noted = DConstants::INVALID_INDEX;
+	change_clears.compare_exchange_strong(not_noted, seen_clears);
+}
+
+bool PostgresTransaction::LostCatalogChanges() {
+	idx_t clears = change_clears;
+	if (clears == DConstants::INVALID_INDEX || clears == postgres_catalog.CacheClears()) {
+		return false;
+	}
+	// schemas of its own would not have the types and indexes of the session, they are not read in this mode
+	return !PostgresUtils::UseInformationSchemaIntrospection(GetContext());
+}
+
 void PostgresTransaction::ReloadSets(bool committed) {
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
@@ -285,6 +317,11 @@ void PostgresTransaction::ReloadSets(bool committed) {
 		reload_schemas = false;
 		postgres_catalog.OlderSchemaReadEnded();
 	}
+	if (LostCatalogChanges()) {
+		// others have loaded the cache without the changes
+		postgres_catalog.ClearCache();
+	}
+	change_clears = DConstants::INVALID_INDEX;
 }
 
 bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,

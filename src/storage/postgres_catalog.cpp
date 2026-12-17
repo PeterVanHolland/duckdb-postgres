@@ -624,8 +624,10 @@ void PostgresCatalog::Initialize(bool load_builtin) {
 
 optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
-	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction,
-	                              info.GetQualifiedName().Schema().GetIdentifierName());
+	auto &schema_set = postgres_transaction.GetSchemas(schemas);
+	postgres_transaction.NoteCatalogChange();
+	auto entry = schema_set.GetEntry(transaction.GetContext(), postgres_transaction,
+	                                 info.GetQualifiedName().Schema().GetIdentifierName());
 	if (entry) {
 		switch (info.on_conflict) {
 		case OnCreateConflict::REPLACE_ON_CONFLICT: {
@@ -634,7 +636,7 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			try_drop.SetName(info.GetQualifiedName().Schema());
 			try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 			try_drop.cascade = false;
-			schemas.DropEntry(postgres_transaction, try_drop);
+			schema_set.DropEntry(postgres_transaction, try_drop);
 			break;
 		}
 		case OnCreateConflict::IGNORE_ON_CONFLICT:
@@ -645,19 +647,21 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			                      info.GetQualifiedName().Schema());
 		}
 	}
-	return schemas.CreateSchema(postgres_transaction, info);
+	return schema_set.CreateSchema(postgres_transaction, info);
 }
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
+	auto &schema_set = postgres_transaction.GetSchemas(schemas);
+	postgres_transaction.NoteCatalogChange();
 	auto schema_name =
-	    schemas.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
+	    schema_set.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetName(Identifier(schema_name));
 	vector<PostgresIndexedColumns> columns_before;
 	if (info.cascade) {
 		columns_before = GetIndexedColumns(context);
 	}
-	schemas.DropEntry(postgres_transaction, info);
+	schema_set.DropEntry(postgres_transaction, info);
 	if (info.cascade) {
 		IndexedColumnsChanged(context, columns_before, false);
 		InvalidateDependents(context);
@@ -666,8 +670,8 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 
 void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
-	schemas.Scan(context, postgres_transaction,
-	             [&](CatalogEntry &schema) { callback(schema.Cast<PostgresSchemaEntry>()); });
+	postgres_transaction.GetSchemas(schemas).Scan(
+	    context, postgres_transaction, [&](CatalogEntry &schema) { callback(schema.Cast<PostgresSchemaEntry>()); });
 }
 
 optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransaction transaction,
@@ -675,14 +679,15 @@ optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransactio
                                                                OnEntryNotFound if_not_found) {
 	auto schema_name = schema_lookup.GetEntryName();
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
+	auto &schema_set = postgres_transaction.GetSchemas(schemas);
 	if (schema_name == "pg_temp") {
 		schema_name = postgres_transaction.GetTemporarySchema();
 	}
-	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction, schema_name);
+	auto entry = schema_set.GetEntry(transaction.GetContext(), postgres_transaction, schema_name);
 	if (!entry && schema_name == DEFAULT_SCHEMA) {
 		// DuckDB's default schema name - resolve it to the default schema of the Postgres database,
 		// unless a schema with that name exists in Postgres
-		entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction, default_schema.GetIdentifierName());
+		entry = schema_set.GetEntry(transaction.GetContext(), postgres_transaction, default_schema.GetIdentifierName());
 	}
 	if (!entry && if_not_found != OnEntryNotFound::RETURN_NULL) {
 		throw BinderException("Schema with name \"%s\" not found", schema_name);
@@ -772,7 +777,7 @@ void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
 			continue;
 		}
 		// a schema that the statement dropped took its indexes with it
-		auto schema = schemas.GetCachedEntry(before.schema);
+		auto schema = PostgresTransaction::Get(context, *this).GetSchemas(schemas).GetCachedEntry(before.schema);
 		if (schema) {
 			schema->Cast<PostgresSchemaEntry>().IndexedColumnsChanged(context, before, after, renamed);
 		}
@@ -792,9 +797,10 @@ void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const stri
 	             " UNION SELECT pg_inherits.inhrelid FROM pg_inherits JOIN children ON inhparent = children.inhrelid) "
 	             "SELECT DISTINCT nspname FROM children JOIN pg_class ON pg_class.oid = inhrelid "
 	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
-	auto result = PostgresTransaction::Get(context, *this).Query(query);
+	auto &transaction = PostgresTransaction::Get(context, *this);
+	auto result = transaction.Query(query);
 	for (idx_t row = 0; row < result->Count(); row++) {
-		auto schema = schemas.GetCachedEntry(result->GetString(row, 0));
+		auto schema = transaction.GetSchemas(schemas).GetCachedEntry(result->GetString(row, 0));
 		if (schema) {
 			schema->Cast<PostgresSchemaEntry>().ReloadIndexes(context);
 		}
@@ -810,6 +816,7 @@ void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheI
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
+	PostgresTransaction::Get(context, *this).NoteCatalogChange();
 	if (invalidation.type != CatalogType::SEQUENCE_ENTRY) {
 		InvalidateEntry(context, invalidation);
 	}
@@ -822,11 +829,12 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 
 void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
 	auto &transaction = PostgresTransaction::Get(context, *this);
+	auto &schema_set = transaction.GetSchemas(schemas);
 	if (invalidation.type == CatalogType::SCHEMA_ENTRY) {
-		schemas.InvalidateEntry(invalidation.name, invalidation.dropped);
+		schema_set.InvalidateEntry(invalidation.name, invalidation.dropped);
 		return;
 	}
-	auto schema = schemas.GetEntry(context, transaction, invalidation.schema);
+	auto schema = schema_set.GetEntry(context, transaction, invalidation.schema);
 	if (!schema) {
 		return;
 	}
@@ -843,6 +851,10 @@ void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCach
 
 void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
+}
+
+idx_t PostgresCatalog::CacheClears() const {
+	return schemas.Clears();
 }
 
 void PostgresCatalog::OlderSchemaReadStarted() {

@@ -297,7 +297,10 @@ SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name 
 statement ok con1
 COMMIT
 
-query I
+statement ok
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+query I con2
 SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'older_list_mine'
 ----
 1

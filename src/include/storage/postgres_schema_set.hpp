@@ -30,6 +30,8 @@ public:
 	void OlderReadStarted();
 	//! That transaction has ended, the list is read again at the next use
 	void OlderReadEnded();
+	//! A set for the same schemas without entries
+	unique_ptr<PostgresSchemaSet> CreateEmpty() const;
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;

@@ -60,6 +60,9 @@ public:
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	//! keep_names preserves the names in other cases and the dropped names
 	void ClearEntries(bool keep_names = false);
+	idx_t Clears() const {
+		return clears;
+	}
 	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
 	bool IsEmpty();
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
@@ -183,6 +186,7 @@ private:
 	case_insensitive_map_t<string> entry_map;
 	atomic<bool> is_loaded;
 	atomic<thread_id> loading_thread;
+	atomic<idx_t> clears {0};
 	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
 	unordered_set<string> invalidated_entries;
 	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop (protected by

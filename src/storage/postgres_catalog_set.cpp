@@ -753,6 +753,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	set_snapshot.clear();
 	set_checked_at = 0;
 	is_loaded = false;
+	clears++;
 }
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)

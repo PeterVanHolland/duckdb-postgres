@@ -151,6 +151,10 @@ void PostgresSchemaSet::OlderReadEnded() {
 	SetNotLoaded();
 }
 
+unique_ptr<PostgresSchemaSet> PostgresSchemaSet::CreateEmpty() const {
+	return make_uniq<PostgresSchemaSet>(catalog, schemas_to_load);
+}
+
 void PostgresSchemaSet::ClearPreloadedEntries() {
 	list_loaded = false;
 	older_entries.clear();
