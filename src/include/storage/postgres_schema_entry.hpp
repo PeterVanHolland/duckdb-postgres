@@ -51,6 +51,8 @@ public:
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
 	static bool SchemaIsInternal(const string &name);
+	//! Loads the tables, types and indexes again at the next use, also the sets without entries
+	void ReloadContents(ClientContext &context);
 
 	//! Remove an entry from the cache - after it was modified by a statement that was executed in Postgres
 	void InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped);

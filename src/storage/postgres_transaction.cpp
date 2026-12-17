@@ -212,10 +212,16 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 }
 
 vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
-                                                                     bool &current) {
+                                                                     bool &current, bool use_pool) {
 	current = SeesCurrentCatalog();
 	PostgresPoolConnection pool_connection;
-	if (current || HasWritten(context) || !postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+	bool pooled = false;
+	if (!current && use_pool && !HasWritten(context)) {
+		// a new connection of the pool needs the token of the session
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
+		pooled = postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection);
+	}
+	if (!pooled) {
 		return ExecuteQueries(context, queries);
 	}
 	current = true;
@@ -248,13 +254,21 @@ void PostgresTransaction::ReloadAfterOlderSnapshot(PostgresInSchemaSet &set) {
 	}
 }
 
+void PostgresTransaction::ReloadAfterOlderRead(PostgresInSchemaSet &set) {
+	if (SeesCurrentCatalog() || !ReloadAtEnd(set)) {
+		return;
+	}
+	lock_guard<mutex> l(referenced_entries_lock);
+	reload_sets.at(set).older_read = true;
+}
+
 void PostgresTransaction::ReloadSets(bool committed) {
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
 		if (!committed) {
 			set.ReloadAtNextUse(std::move(entry.second.changed));
-		} else if (set.LoadedSince(entry.second.load_count)) {
-			// what was committed is what the cache has, unless someone has loaded the set with another view since
+		} else if (entry.second.older_read || set.LoadedSince(entry.second.load_count)) {
+			// what was committed is what the cache has, unless the set or an entry of it was read with another view
 			set.ReloadAtNextUse();
 		}
 	}
