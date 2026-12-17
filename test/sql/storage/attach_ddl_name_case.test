@@ -137,6 +137,32 @@ WHERE nspname = ''Ddl_Case_Schema'' AND lower(relname) = ''ddl_twin''')
 ----
 0
 
+# the index of a table that is dropped by a name in a third case leaves the catalog with it
+statement ok
+CREATE TABLE s.ddl_case_schema."Ddl_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.ddl_case_schema."DDL_TWIN" (x INTEGER)
+
+statement ok
+CREATE INDEX ddl_twin_index ON s.ddl_case_schema."DDL_TWIN" (x)
+
+statement ok
+DROP TABLE s.ddl_case_schema."Ddl_Twin"
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ddl_twin_index'
+----
+ddl_twin_index
+
+statement ok
+DROP TABLE s.ddl_case_schema.ddl_twin
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ddl_twin_index'
+----
+0
+
 # a table of the exact name that is not cached goes before a cached table in another case
 statement ok
 CREATE TABLE s.ddl_case_schema."Ddl_Exact" (x INTEGER)
