@@ -30,6 +30,9 @@ public:
 	PostgresConnectionPool(PostgresCatalog &postgres_catalog, ClientContext &context);
 
 public:
+	using dbconnector::pool::ConnectionPool<PostgresConnection>::Acquire;
+	//! Uses the OAuth token of the session when the pool opens a connection
+	PostgresPoolConnection Acquire(ClientContext &context);
 	bool TryGetConnection(PostgresPoolConnection &connection);
 
 	static void ValidatePoolAcquireMode(ClientContext &context, SetScope scope, Value &parameter);

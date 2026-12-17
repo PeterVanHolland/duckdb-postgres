@@ -505,11 +505,7 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
 		default_schema = "public";
 	}
 
-	PostgresPoolConnection connection;
-	{
-		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx);
-		connection = connection_pool->Acquire();
-	}
+	auto connection = connection_pool->Acquire(ctx);
 	this->version = connection.GetConnection().GetPostgresVersion(ctx);
 	InitializeRemotePushdown(ctx, connection.GetConnection());
 }
