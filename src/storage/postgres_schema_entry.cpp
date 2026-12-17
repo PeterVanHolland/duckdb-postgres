@@ -190,10 +190,12 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	string table_name, new_name;
 	vector<PostgresIndexedColumns> columns_before;
 	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
-	if (alter_type == AlterTableType::RENAME_TABLE) {
+	if (alter_type == AlterTableType::RENAME_TABLE || renames_column) {
 		auto table =
 		    tables.GetEntry(context, postgres_transaction, alter.GetQualifiedName().Name().GetIdentifierName());
 		table_name = table ? table->name.GetIdentifierName() : string();
+	}
+	if (alter_type == AlterTableType::RENAME_TABLE) {
 		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
 	} else if (changes_columns) {
 		columns_before = postgres_catalog.GetIndexedColumns(context, renames_column);
@@ -202,6 +204,9 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	if (changes_columns) {
 		indexes.ReloadFromPostgres(context);
 		postgres_catalog.IndexedColumnsChanged(context, columns_before, renames_column);
+		if (renames_column) {
+			postgres_catalog.ReloadIndexesOfChildren(context, name.GetIdentifierName(), table_name);
+		}
 	} else {
 		indexes.TableChanged(context, table_name, new_name);
 	}
@@ -307,6 +312,14 @@ void PostgresSchemaEntry::ReloadIndexes(ClientContext &context, const PostgresCa
 	} else {
 		indexes.TableChanged(context, invalidation.name, invalidation.renamed_to);
 	}
+	if (invalidation.renames_column) {
+		auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+		postgres_catalog.ReloadIndexesOfChildren(context, name.GetIdentifierName(), invalidation.name);
+	}
+}
+
+void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
+	indexes.ReloadFromPostgres(context);
 }
 
 PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {

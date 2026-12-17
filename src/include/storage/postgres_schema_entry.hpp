@@ -64,6 +64,7 @@ public:
 	void InvalidateDependents(ClientContext &context);
 	//! Updates the indexes after a statement that can drop or rename indexes
 	void ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation);
+	void ReloadIndexes(ClientContext &context);
 	void GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result);
 	void IndexedColumnsChanged(ClientContext &context, const PostgresIndexedColumns &before,
 	                           const PostgresIndexedColumns &after, bool renamed);

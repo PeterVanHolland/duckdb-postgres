@@ -21,23 +21,76 @@ PostgresIndexSet::PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<Postg
 }
 
 string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas, const string &table_condition) {
+	// one row per key with its column name or the text of its expression
 	string base_query = R"(
-SELECT pg_namespace.oid, tablename, indexname
-FROM pg_indexes
-JOIN pg_namespace ON (schemaname=nspname)
-${TABLES}${CONDITION}
-ORDER BY pg_namespace.oid;
+SELECT pg_namespace.oid, pg_class.relname, index_class.relname, indisunique, indisprimary, amname,
+       table_column.attname,
+       CASE WHEN table_column.attname IS NULL THEN pg_get_indexdef(indexrelid, key_column.attnum, true) END,
+       pg_get_expr(indpred, indrelid, true)
+FROM pg_index
+JOIN pg_class AS index_class ON index_class.oid = indexrelid
+JOIN pg_class ON pg_class.oid = indrelid
+JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+JOIN pg_am ON pg_am.oid = index_class.relam
+JOIN pg_attribute AS key_column ON key_column.attrelid = indexrelid AND indclass[key_column.attnum - 1] <> 0
+LEFT JOIN pg_attribute AS table_column
+    ON table_column.attrelid = indrelid AND table_column.attnum = indkey[key_column.attnum - 1]
+WHERE pg_class.relkind IN ('r', 'm', 'p') AND index_class.relkind IN ('i', 'I')${TABLES}
+${CONDITION}
+ORDER BY pg_namespace.oid, index_class.relname, key_column.attnum;
 )";
-	string tables;
-	if (!table_condition.empty()) {
-		tables = "JOIN pg_class ON relnamespace = pg_namespace.oid AND relname = tablename" + table_condition + "\n";
-	}
-	base_query = StringUtil::Replace(base_query, "${TABLES}", tables);
+	base_query = StringUtil::Replace(base_query, "${TABLES}", table_condition);
 	string condition;
 	if (schemas.size() > 0) {
-		condition += "WHERE pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
+		condition += "AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
 	}
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
+}
+
+struct PostgresIndexRows {
+	string table_name;
+	string index_name;
+	IndexConstraintType constraint_type;
+	string index_type;
+	vector<PostgresIndexKey> keys;
+	string predicate;
+};
+
+struct PostgresChangedIndex {
+	unique_ptr<CreateInfo> info;
+	vector<string> column_names;
+	vector<PostgresIndexKey> keys;
+	string predicate;
+};
+
+static vector<PostgresIndexRows> ReadIndexes(PostgresResultSlice &slice) {
+	auto &result = slice.GetResult();
+	vector<PostgresIndexRows> indexes;
+	for (idx_t row = slice.start; row < slice.end; row++) {
+		auto index_name = result.GetString(row, 2);
+		if (indexes.empty() || indexes.back().index_name != index_name) {
+			PostgresIndexRows index;
+			index.table_name = result.GetString(row, 1);
+			index.index_name = std::move(index_name);
+			if (result.GetBool(row, 4)) {
+				index.constraint_type = IndexConstraintType::PRIMARY;
+			} else if (result.GetBool(row, 3)) {
+				index.constraint_type = IndexConstraintType::UNIQUE;
+			} else {
+				index.constraint_type = IndexConstraintType::NONE;
+			}
+			index.index_type = result.GetString(row, 5);
+			if (!result.IsNull(row, 8)) {
+				index.predicate = result.GetString(row, 8);
+			}
+			indexes.push_back(std::move(index));
+		}
+		PostgresIndexKey key;
+		key.is_column = !result.IsNull(row, 6);
+		key.text = result.GetString(row, key.is_column ? 6 : 7);
+		indexes.back().keys.push_back(std::move(key));
+	}
+	return indexes;
 }
 
 void PostgresIndexSet::TableChanged(ClientContext &context, const string &table_name, const string &new_name) {
@@ -61,8 +114,7 @@ void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresI
 	set<string> table_names;
 	Scan(context, PostgresTransaction::Get(context, catalog), [&](CatalogEntry &entry) {
 		auto &index = entry.Cast<PostgresIndexEntry>();
-		// an index that was read from Postgres has no definition and follows nothing
-		if (!index.parsed_expressions.empty()) {
+		if (index.keys.empty()) {
 			table_names.insert(index.table_name);
 		}
 	});
@@ -153,13 +205,14 @@ void PostgresIndexSet::ChangeIndexes(
     const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change) {
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	// the changed indexes with the columns that they use now, a dropped one has no definition
-	unordered_map<string, pair<unique_ptr<CreateInfo>, vector<string>>> changed;
+	unordered_map<string, PostgresChangedIndex> changed;
 	Scan(context, transaction, [&](CatalogEntry &entry) {
 		auto &index = entry.Cast<PostgresIndexEntry>();
 		if (index.table_name != table_name) {
 			return;
 		}
-		auto info = index.GetInfo();
+		// an index that was read from Postgres keeps its keys, they are read again
+		auto info = index.keys.empty() ? index.GetInfo() : index.IndexCatalogEntry::GetInfo();
 		auto column_names = index.column_names;
 		auto index_change = change(info->Cast<CreateIndexInfo>(), column_names);
 		if (index_change == PostgresIndexChange::NONE) {
@@ -167,7 +220,10 @@ void PostgresIndexSet::ChangeIndexes(
 		}
 		auto &definition = changed[entry.name.GetIdentifierName()];
 		if (index_change == PostgresIndexChange::CHANGED) {
-			definition = make_pair(std::move(info), std::move(column_names));
+			definition.info = std::move(info);
+			definition.column_names = std::move(column_names);
+			definition.keys = index.keys;
+			definition.predicate = index.predicate;
 		}
 	});
 	for (auto &index : changed) {
@@ -177,17 +233,22 @@ void PostgresIndexSet::ChangeIndexes(
 	RetainEntries([&](CatalogEntry &entry) { return changed.find(entry.name.GetIdentifierName()) == changed.end(); });
 	for (auto &index : changed) {
 		auto &definition = index.second;
-		if (definition.first) {
-			CreateIndexEntry(transaction, definition.first->Cast<CreateIndexInfo>(), new_table_name, definition.second);
+		if (definition.info) {
+			CreateIndexEntry(transaction, definition.info->Cast<CreateIndexInfo>(), new_table_name,
+			                 definition.column_names, definition.keys, definition.predicate);
 		}
 	}
 }
 
 optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
                                                               const string &table_name,
-                                                              const vector<string> &column_names) {
+                                                              const vector<string> &column_names,
+                                                              const vector<PostgresIndexKey> &keys,
+                                                              const string &predicate) {
 	auto entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, info, table_name);
 	entry->column_names = column_names;
+	entry->keys = keys;
+	entry->predicate = predicate;
 	return CreateEntry(transaction, std::move(entry));
 }
 
@@ -200,11 +261,10 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		loads_ended = loads_started.load();
 		return;
 	}
-	unordered_set<string> retained;
-	unordered_map<string, unique_ptr<CreateInfo>> renamed;
-	if (reload || !index_result) {
+	bool reads_indexes = reload || !index_result;
+	bool current = true;
+	if (reads_indexes) {
 		// a transaction with an older snapshot does not see the change of the tables
-		bool current;
 		// the indexes of a table whose name is gone are left out
 		auto query = GetInitializeQuery({schema.name.GetIdentifierName()},
 		                                PostgresTableSet::GetCurrentNameCondition(transaction, schema));
@@ -212,23 +272,36 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		if (results.size() != 1) {
 			throw InternalException("PostgresIndexSet: expected one result for the query that loads indexes");
 		}
-		shared_ptr<PostgresResult> indexes = std::move(results[0]);
 		if (!current) {
 			transaction.ReloadAtEnd(*this);
 		}
-		// the cached indexes that Postgres still has stay as they are, on a renamed table as they were defined
-		unordered_map<string, string> index_tables;
-		for (idx_t row = 0; row < indexes->Count(); row++) {
-			index_tables[indexes->GetString(row, 2)] = indexes->GetString(row, 1);
+		auto count = results[0]->Count();
+		index_result = make_uniq<PostgresResultSlice>(std::move(results[0]), 0, count);
+	}
+	auto indexes = ReadIndexes(*index_result);
+	unordered_set<string> retained;
+	unordered_map<string, unique_ptr<CreateInfo>> renamed;
+	if (reads_indexes) {
+		// the definitions of the session stay, and the ones that Postgres has as they were read
+		unordered_map<string, reference<PostgresIndexRows>> read_indexes;
+		for (auto &index : indexes) {
+			read_indexes.emplace(index.index_name, index);
 		}
 		auto stays = [&](CatalogEntry &entry) {
 			const auto &index_name = entry.name.GetIdentifierName();
-			auto index_table = index_tables.find(index_name);
-			if (index_table == index_tables.end()) {
+			auto read_index = read_indexes.find(index_name);
+			if (read_index == read_indexes.end()) {
 				return false;
 			}
 			auto &index = entry.Cast<PostgresIndexEntry>();
-			if (index_table->second != index.table_name) {
+			auto &read = read_index->second.get();
+			if (!index.keys.empty()) {
+				if (read.table_name != index.table_name || read.constraint_type != index.index_constraint_type ||
+				    read.index_type != index.index_type || read.keys != index.keys ||
+				    read.predicate != index.predicate) {
+					return false;
+				}
+			} else if (read.table_name != index.table_name) {
 				renamed[index_name] = index.GetInfo();
 				return false;
 			}
@@ -236,25 +309,24 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 			return true;
 		};
 		ReconcileEntries(transaction, current, stays);
-		auto count = indexes->Count();
-		index_result = make_uniq<PostgresResultSlice>(std::move(indexes), 0, count);
 		reload = false;
 	}
-	auto &result = index_result->GetResult();
-	for (idx_t row = index_result->start; row < index_result->end; row++) {
-		auto table_name = result.GetString(row, 1);
-		auto index_name = result.GetString(row, 2);
-		if (retained.find(index_name) != retained.end()) {
+	for (auto &index : indexes) {
+		if (retained.find(index.index_name) != retained.end()) {
+			continue;
+		}
+		auto renamed_index = renamed.find(index.index_name);
+		if (renamed_index != renamed.end()) {
+			CreateIndexEntry(transaction, renamed_index->second->Cast<CreateIndexInfo>(), index.table_name);
 			continue;
 		}
 		CreateIndexInfo info;
-		info.constraint_type = IndexConstraintType::NONE;
+		info.constraint_type = index.constraint_type;
+		info.index_type = index.index_type;
 		info.SetQualifiedName(
 		    QualifiedName(info.GetQualifiedName().Catalog(), schema.name, info.GetQualifiedName().Name()));
-		info.SetIndexName(Identifier(index_name));
-		auto renamed_index = renamed.find(index_name);
-		auto &index_info = renamed_index == renamed.end() ? info : renamed_index->second->Cast<CreateIndexInfo>();
-		CreateIndexEntry(transaction, index_info, table_name);
+		info.SetIndexName(Identifier(index.index_name));
+		CreateIndexEntry(transaction, info, index.table_name, vector<string>(), index.keys, index.predicate);
 	}
 	index_result.reset();
 	loads_ended = loads_started.load();

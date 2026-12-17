@@ -150,6 +150,8 @@ public:
 	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context, bool renames_column = false);
 	void IndexedColumnsChanged(ClientContext &context, const vector<PostgresIndexedColumns> &columns_before,
 	                           bool renamed);
+	//! Reads the indexes of the descendants of a table again after a column of the table is renamed
+	void ReloadIndexesOfChildren(ClientContext &context, const string &schema_name, const string &table_name);
 	//! Notes what the cache needs from before the statement of an invalidation runs
 	void PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);

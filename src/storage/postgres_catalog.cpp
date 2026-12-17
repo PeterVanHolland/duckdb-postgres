@@ -779,6 +779,28 @@ void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
 	}
 }
 
+void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const string &schema_name,
+                                              const string &table_name) {
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return;
+	}
+	auto query = "WITH RECURSIVE children AS (SELECT inhrelid FROM pg_inherits "
+	             "JOIN pg_class ON pg_class.oid = inhparent JOIN pg_namespace ON pg_namespace.oid = relnamespace "
+	             "WHERE nspname = " +
+	             PostgresUtils::WriteLiteral(schema_name) +
+	             " AND relname = " + PostgresUtils::WriteLiteral(table_name) +
+	             " UNION SELECT pg_inherits.inhrelid FROM pg_inherits JOIN children ON inhparent = children.inhrelid) "
+	             "SELECT DISTINCT nspname FROM children JOIN pg_class ON pg_class.oid = inhrelid "
+	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
+	auto result = PostgresTransaction::Get(context, *this).Query(query);
+	for (idx_t row = 0; row < result->Count(); row++) {
+		auto schema = schemas.GetCachedEntry(result->GetString(row, 0));
+		if (schema) {
+			schema->Cast<PostgresSchemaEntry>().ReloadIndexes(context);
+		}
+	}
+}
+
 void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation) {
 	// a table that is dropped, replaced or changed in its columns
 	bool changes_table = invalidation.indexes && !invalidation.name.empty() && invalidation.renamed_to.empty();
