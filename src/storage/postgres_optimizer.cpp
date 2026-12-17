@@ -24,6 +24,20 @@ struct PostgresOperators {
 	std::set<string> executes;
 };
 
+static void GatherPostgresExecutes(LogicalOperator &op, PostgresOperators &result) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (get.function.GetName().GetIdentifierName() == "postgres_execute") {
+			auto &bind_data = get.bind_data->Cast<PostgresBindData>();
+			result.executes.insert(bind_data.catalog_name.GetIdentifierName());
+		}
+	}
+	// a table function can have its input plan in its children
+	for (auto &child : op.children) {
+		GatherPostgresExecutes(*child, result);
+	}
+}
+
 static void GatherPostgresScans(LogicalOperator &op, PostgresOperators &result) {
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = op.Cast<LogicalGet>();
@@ -38,20 +52,6 @@ static void GatherPostgresScans(LogicalOperator &op, PostgresOperators &result) 
 	// recurse into children
 	for (auto &child : op.children) {
 		GatherPostgresScans(*child, result);
-	}
-}
-
-static void GatherPostgresExecutes(LogicalOperator &op, PostgresOperators &result) {
-	if (op.type == LogicalOperatorType::LOGICAL_GET) {
-		auto &get = op.Cast<LogicalGet>();
-		if (get.function.GetName().GetIdentifierName() == "postgres_execute") {
-			auto &bind_data = get.bind_data->Cast<PostgresBindData>();
-			result.executes.insert(bind_data.catalog_name.GetIdentifierName());
-		}
-	}
-	// a table function can have its input plan in its children
-	for (auto &child : op.children) {
-		GatherPostgresExecutes(*child, result);
 	}
 }
 
