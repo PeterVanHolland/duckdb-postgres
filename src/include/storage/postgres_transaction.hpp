@@ -82,6 +82,9 @@ public:
 		return unique_lock<mutex>(connection_lock);
 	}
 
+	//! Whether the transaction has written something that other connections do not see, or that is not known
+	bool HasUncommittedWrites(ClientContext &context);
+
 private:
 	PostgresCatalog &postgres_catalog;
 	PostgresPoolConnection connection;
@@ -93,7 +96,7 @@ private:
 	//! The number of the query that has started the Postgres transaction, see ExecuteCatalogQueries
 	idx_t started_query = MAXIMUM_QUERY_ID;
 	//! Whether the transaction has written something in Postgres (it has a transaction id)
-	bool has_written = false;
+	atomic<bool> has_written {false};
 	AccessMode access_mode;
 	PostgresIsolationLevel isolation_level;
 	string temporary_schema;
