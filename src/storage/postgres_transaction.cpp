@@ -296,8 +296,12 @@ bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string
 	}
 	// others can have committed since the snapshot was taken, the pool is not waited for
 	PostgresPoolConnection pool_connection;
-	if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
-		return false;
+	{
+		// a new connection of the pool needs the token of the session
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
+		if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+			return false;
+		}
 	}
 	for (auto &view : pool_connection.GetConnection().ExecuteQueries(context, query)) {
 		views.push_back(std::move(view));
