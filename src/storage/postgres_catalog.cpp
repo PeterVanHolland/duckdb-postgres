@@ -331,6 +331,16 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
 	func_ref->alias = Identifier("postgres_query");
+	auto dimensions = make_shared_ptr<PostgresResultDimensions>();
+	bool multi_dimensional = false;
+	for (auto &type : bound.types) {
+		dimensions->dimensions.push_back(PostgresUtils::ArrayDimensions(type));
+		multi_dimensional = multi_dimensional || dimensions->dimensions.back() > 1;
+	}
+	if (multi_dimensional) {
+		// Postgres describes the type of a result without the dimensions of an array
+		func_ref->bind_info = std::move(dimensions);
+	}
 
 	// convert the result to the exact types and names DuckDB would produce
 	auto select_node = make_uniq<SelectNode>();
