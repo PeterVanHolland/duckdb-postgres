@@ -331,6 +331,9 @@ SinkResultType PostgresInsert::SinkPlain(ClientContext &context, DataChunk &chun
 	gstate.varchar_chunk.Reset();
 	for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
 		switch (chunk.data[c].GetType().id()) {
+		case LogicalTypeId::INTERVAL:
+			PostgresUtils::CastIntervalToVarchar(chunk.data[c], gstate.varchar_chunk.data[c], chunk.size());
+			break;
 		case LogicalTypeId::BLOB:
 			PostgresCastBlob(chunk.data[c], gstate.varchar_chunk.data[c], chunk.size());
 			break;

@@ -1,0 +1,201 @@
+# name: test/sql/storage/attach_interval_style.test
+# description: An INTERVAL that is written as text (COPY in text format, UPDATE, MERGE, plain INSERT, a constant of a pushed statement) keeps its fields when the Postgres session has IntervalStyle sql_standard
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS st (TYPE POSTGRES, SCHEMA 'public', USE_TEXT_PROTOCOL true)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS interval_style')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS interval_style_plain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS interval_style_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE interval_style_pair AS (a INTEGER, v INTERVAL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE interval_style (kind VARCHAR, id INTEGER, iv INTERVAL, ivl INTERVAL[],
+ivll INTERVAL[][], p interval_style_pair)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE interval_style_plain (id INTEGER, iv INTERVAL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the rows of a local table are not pushed down. With sql_standard a minus in front of the first field holds for
+# all fields unless a later field has a sign
+statement ok
+CREATE TABLE local_values AS SELECT id, iv, [iv, NULL, iv] AS ivl, [[iv], [iv]] AS ivll, {'a': id, 'v': iv} AS p
+FROM (VALUES (1, INTERVAL '-1 day 2 hours'), (2, INTERVAL '1 month -3 days 4 hours'), (3, INTERVAL '-1 month 2 days'),
+    (4, INTERVAL '-1 year 2 months'), (5, INTERVAL '-1 second'), (6, INTERVAL '1 day -2 hours'),
+    (7, INTERVAL '-1 day -2 hours'), (8, INTERVAL '-1 month 3 days -4 hours 5.25 seconds'), (9, INTERVAL '0 seconds'),
+    (10, NULL), (11, INTERVAL '-2 months 0.000001 seconds'), (12, INTERVAL '-14 months 3 days 4 hours')) t(id, iv)
+
+# rows for the UPDATE and the MERGE
+statement ok
+INSERT INTO s.interval_style SELECT 'update', id, NULL, NULL, NULL, NULL FROM local_values
+
+statement ok
+INSERT INTO s.interval_style SELECT 'merge', id, NULL, NULL, NULL, NULL FROM local_values
+
+statement ok
+SET pg_use_binary_copy = false
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL IntervalStyle = ''sql_standard''')
+
+statement ok
+INSERT INTO s.interval_style SELECT 'text', * FROM local_values
+
+statement ok
+RESET pg_use_binary_copy
+
+# an UPDATE and the update of a MERGE always write their values as text
+statement ok
+UPDATE s.interval_style AS c SET iv = l.iv, ivl = l.ivl, ivll = l.ivll
+FROM local_values l WHERE c.id = l.id AND c.kind = 'update'
+
+statement ok
+MERGE INTO s.interval_style AS c USING local_values l ON c.id = l.id AND c.kind = 'merge'
+WHEN MATCHED THEN UPDATE SET iv = l.iv, ivl = l.ivl, ivll = l.ivll
+
+# a constant of a statement that is pushed down
+query I
+SELECT list(id ORDER BY id) FROM s.interval_style WHERE kind = 'text' AND iv = INTERVAL '-1 day 2 hours'
+----
+[1]
+
+query II
+EXPLAIN (FORMAT JSON) SELECT list(id ORDER BY id) FROM s.interval_style
+WHERE kind = 'text' AND iv = INTERVAL '-1 day 2 hours'
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*INTERVAL '-1 day \+02:00:00'.*
+
+# a constant whose first field is not negative is sent as before
+query I
+SELECT list(id ORDER BY id) FROM s.interval_style WHERE kind = 'text' AND iv = INTERVAL '1 month -3 days 4 hours'
+----
+[2]
+
+query II
+EXPLAIN (FORMAT JSON) SELECT list(id ORDER BY id) FROM s.interval_style
+WHERE kind = 'text' AND iv = INTERVAL '1 month -3 days 4 hours'
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*INTERVAL '1 month -3 days 04:00:00'.*
+
+statement ok
+INSERT INTO s.interval_style (kind, id, iv) VALUES ('constant', 1, INTERVAL '-1 month 2 days')
+
+statement ok
+COMMIT
+
+# with the text protocol the rows are sent as INSERT statements
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('st', 'SET LOCAL IntervalStyle = ''sql_standard''')
+
+statement ok
+INSERT INTO st.interval_style_plain SELECT id, iv FROM local_values
+
+statement ok
+COMMIT
+
+query TIT
+SELECT kind, id, iv FROM s.interval_style ORDER BY kind, id
+----
+constant	1	-1 month 2 days
+merge	1	-1 day 02:00:00
+merge	2	1 month -3 days 04:00:00
+merge	3	-1 month 2 days
+merge	4	-10 months
+merge	5	-00:00:01
+merge	6	1 day -02:00:00
+merge	7	-1 day -02:00:00
+merge	8	-1 month 3 days -03:59:54.75
+merge	9	00:00:00
+merge	10	NULL
+merge	11	-2 months 00:00:00.000001
+merge	12	-1 year -2 months 3 days 04:00:00
+text	1	-1 day 02:00:00
+text	2	1 month -3 days 04:00:00
+text	3	-1 month 2 days
+text	4	-10 months
+text	5	-00:00:01
+text	6	1 day -02:00:00
+text	7	-1 day -02:00:00
+text	8	-1 month 3 days -03:59:54.75
+text	9	00:00:00
+text	10	NULL
+text	11	-2 months 00:00:00.000001
+text	12	-1 year -2 months 3 days 04:00:00
+update	1	-1 day 02:00:00
+update	2	1 month -3 days 04:00:00
+update	3	-1 month 2 days
+update	4	-10 months
+update	5	-00:00:01
+update	6	1 day -02:00:00
+update	7	-1 day -02:00:00
+update	8	-1 month 3 days -03:59:54.75
+update	9	00:00:00
+update	10	NULL
+update	11	-2 months 00:00:00.000001
+update	12	-1 year -2 months 3 days 04:00:00
+
+query IT
+SELECT id, iv FROM s.interval_style_plain ORDER BY id
+----
+1	-1 day 02:00:00
+2	1 month -3 days 04:00:00
+3	-1 month 2 days
+4	-10 months
+5	-00:00:01
+6	1 day -02:00:00
+7	-1 day -02:00:00
+8	-1 month 3 days -03:59:54.75
+9	00:00:00
+10	NULL
+11	-2 months 00:00:00.000001
+12	-1 year -2 months 3 days 04:00:00
+
+# the values in the arrays and in the composite are the ones of the local table
+query TI
+SELECT c.kind, count(*) FROM s.interval_style c JOIN local_values l ON c.id = l.id
+WHERE CAST(c.ivl AS VARCHAR) IS NOT DISTINCT FROM CAST(l.ivl AS VARCHAR)
+    AND CAST(c.ivll AS VARCHAR) IS NOT DISTINCT FROM CAST(l.ivll AS VARCHAR) AND c.kind <> 'constant'
+GROUP BY c.kind ORDER BY c.kind
+----
+merge	12
+text	12
+update	12
+
+query I
+SELECT count(*) FROM s.interval_style c JOIN local_values l ON c.id = l.id
+WHERE c.kind = 'text' AND CAST(c.p AS VARCHAR) IS NOT DISTINCT FROM CAST(l.p AS VARCHAR)
+----
+12
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE interval_style')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE interval_style_plain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE interval_style_pair')
