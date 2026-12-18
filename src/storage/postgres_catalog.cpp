@@ -771,9 +771,9 @@ void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
 		if (!before.exists || (after.exists && after.columns == before.columns)) {
 			continue;
 		}
-		// a schema that the statement dropped took its indexes with it
+		// a schema that the statement dropped took its indexes with it, its name can find one in another case
 		auto schema = schemas.GetCachedEntry(before.schema);
-		if (schema) {
+		if (schema && schema->name.GetIdentifierName() == before.schema) {
 			schema->Cast<PostgresSchemaEntry>().IndexedColumnsChanged(context, before, after, renamed);
 		}
 	}
