@@ -172,6 +172,17 @@ bool PostgresTransaction::SeesCurrentCatalog() {
 	return started_query == active_query;
 }
 
+bool PostgresTransaction::HasUncommittedWrites(ClientContext &context) {
+	auto &con = GetConnectionRaw();
+	{
+		auto lock = con.Lock();
+		if (PQtransactionStatus(con.GetConn()) == PQTRANS_IDLE) {
+			return false;
+		}
+	}
+	return HasWritten(context);
+}
+
 bool PostgresTransaction::HasWritten(ClientContext &context) {
 	if (has_written) {
 		return true;
@@ -193,7 +204,9 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 		return true;
 	}
 	auto result = GetConnectionRaw().Query(context, query);
-	has_written = result->GetBool(0, 0);
+	if (result->GetBool(0, 0)) {
+		has_written = true;
+	}
 	return has_written;
 }
 

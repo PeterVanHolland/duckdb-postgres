@@ -1,0 +1,336 @@
+# name: test/sql/storage/postgres_execute_scan.test
+# description: Test table scans after a write of the same transaction that DuckDB does not know of
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# this test inspects the connections used by parallel table scans
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS raw_write_scan_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP FUNCTION IF EXISTS raw_write_scan_touch()')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS raw_write_scan, raw_write_scan_other, raw_write_scan_small, raw_write_scan_secrets')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE raw_write_scan AS SELECT 1 AS i FROM generate_series(1, 10000)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE raw_write_scan_other AS SELECT 1 AS i FROM generate_series(1, 10000)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE raw_write_scan_small AS SELECT 1 AS i')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION raw_write_scan_touch() RETURNS integer LANGUAGE sql AS ''UPDATE raw_write_scan SET i = 6 RETURNING 1''')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW raw_write_scan_view AS SELECT raw_write_scan_touch() AS touched')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE raw_write_scan')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE raw_write_scan_other')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE raw_write_scan_small')
+
+statement ok
+SET threads=4
+
+statement ok
+SET pg_pages_per_task=1
+
+query III
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other), (SELECT sum(i) FROM s.raw_write_scan_small)
+----
+10000	10000	1
+
+statement ok
+PREPARE scans AS SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+# a scan that starts the transaction does not ask Postgres whether the transaction has written
+query I
+SELECT sum(i) FROM s.raw_write_scan
+----
+10000
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%_if_assigned()%'
+----
+0
+
+# only the connection of the transaction sees what a raw statement has written
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'UPDATE raw_write_scan SET i = 2')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+----
+20000	10000
+
+query I
+SELECT sum(i) FROM s.raw_write_scan
+----
+20000
+
+query II
+EXECUTE scans
+----
+20000	10000
+
+# Postgres is asked until the transaction has written
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%_if_assigned()%'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'SET TRANSACTION SNAPSHOT%'
+----
+0
+
+# each of the three scans has read the table with one COPY
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT "i" FROM "public"."raw_write_scan" %'
+----
+3
+
+statement ok
+ROLLBACK
+
+# a raw statement that was prepared before the transaction
+statement ok
+PREPARE raw_write AS SELECT * FROM postgres_execute('s', 'UPDATE raw_write_scan SET i = 3')
+
+statement ok
+BEGIN
+
+statement ok
+EXECUTE raw_write
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+----
+30000	10000
+
+statement ok
+ROLLBACK
+
+# a raw statement that returns rows
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM postgres_query('s', 'UPDATE raw_write_scan SET i = 4 RETURNING i')
+----
+10000
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+----
+40000	10000
+
+statement ok
+ROLLBACK
+
+# a raw statement that has not written leaves the scans on their other connections
+statement ok
+BEGIN
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42')
+----
+42
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+----
+10000	10000
+
+query I
+SELECT sum(i) FROM s.raw_write_scan
+----
+10000
+
+# every scan with more than one reader has asked
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%_if_assigned()%'
+----
+3
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'SET TRANSACTION SNAPSHOT%'
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'UPDATE raw_write_scan SET i = 5')
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+----
+50000	10000
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%_if_assigned()%'
+----
+4
+
+statement ok
+ROLLBACK
+
+# a scan that only reads on the connection of the transaction does not ask
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'UPDATE raw_write_scan_small SET i = 2')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT sum(i) FROM s.raw_write_scan_small
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%_if_assigned()%'
+----
+0
+
+statement ok
+ROLLBACK
+
+# a write while the statement is bound, a staleness query that writes checks the tables that are not loaded
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+SET GLOBAL pg_staleness_query = 'WITH w AS (UPDATE raw_write_scan SET i = 7 RETURNING 1) SELECT pg_class.oid, relname, pg_class.xmin::text FROM pg_class WHERE relnamespace = ${SCHEMA}::regnamespace AND relkind = ''r'''
+
+query I
+SELECT sum(i) FROM s.raw_write_scan
+----
+70000
+
+statement ok
+RESET GLOBAL pg_staleness_query
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+CALL postgres_execute('s', 'UPDATE raw_write_scan SET i = 1')
+
+query I
+SELECT sum(i) FROM s.raw_write_scan
+----
+10000
+
+# a raw statement that starts the transaction in Postgres itself
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'BEGIN ISOLATION LEVEL REPEATABLE READ; UPDATE raw_write_scan SET i = 8', use_transaction=false, prepare=false)
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT min(i) FROM s.raw_write_scan)
+----
+80000	8
+
+statement ok
+ROLLBACK
+
+# a view of Postgres whose function writes
+statement ok
+BEGIN
+
+query I
+SELECT touched FROM s.raw_write_scan_view
+----
+1
+
+query II
+SELECT (SELECT sum(i) FROM s.raw_write_scan), (SELECT sum(i) FROM s.raw_write_scan_other)
+----
+60000	10000
+
+statement ok
+ROLLBACK
+
+# the secret storage writes on the connection of the transaction as well
+statement ok
+ATTACH 'dbname=postgresscanner' AS secrets (TYPE POSTGRES, SECRET_STORAGE_TABLE raw_write_scan_secrets)
+
+loop i 0 40
+
+statement ok
+CREATE SECRET raw_write_scan_${i} IN postgres_secrets (TYPE POSTGRES, HOST 'localhost', USER 'someone', DATABASE 'postgresscanner')
+
+endloop
+
+statement ok
+CALL postgres_execute('secrets', 'ANALYZE raw_write_scan_secrets')
+
+statement ok
+BEGIN
+
+statement ok
+DROP SECRET raw_write_scan_7 FROM postgres_secrets
+
+query II
+SELECT (SELECT count(*) FROM secrets.raw_write_scan_secrets), (SELECT count(*) FROM secrets.raw_write_scan_secrets)
+----
+39	39
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE SECRET raw_write_scan_new IN postgres_secrets (TYPE POSTGRES, HOST 'localhost')
+
+query II
+SELECT (SELECT count(*) FROM secrets.raw_write_scan_secrets), (SELECT count(*) FROM secrets.raw_write_scan_secrets)
+----
+41	41
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW raw_write_scan_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP FUNCTION raw_write_scan_touch()')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE raw_write_scan, raw_write_scan_other, raw_write_scan_small, raw_write_scan_secrets')
