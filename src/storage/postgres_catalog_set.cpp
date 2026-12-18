@@ -681,10 +681,12 @@ bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
 
 bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	lock_guard<mutex> l(entry_lock);
-	string entry_name;
-	FindEntryLocked(name, entry_name);
+	string entry_name = name;
 	if (dropped) {
-		dropped_entries.insert(entry_name);
+		// the name that the DROP sends to Postgres, an entry in another case is not dropped
+		dropped_entries.insert(name);
+	} else {
+		FindEntryLocked(name, entry_name);
 	}
 	return InvalidateEntryLocked(entry_name);
 }

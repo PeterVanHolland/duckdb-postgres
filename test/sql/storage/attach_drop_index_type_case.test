@@ -16,6 +16,9 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_drop_table, "Case_Named_Type", "Case_Named_Index"')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_cleared_table')
+
+statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Case_Named_Sequence"')
 
 statement ok
@@ -297,6 +300,12 @@ does not exist
 
 query I
 SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE lower(indexname) = ''case_exact_index''')
+----
+Case_Exact_Index
+
+# and the index in the other case stays in the catalog
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'case_exact_index'
 ----
 Case_Exact_Index
 
