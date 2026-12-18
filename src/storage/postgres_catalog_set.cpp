@@ -584,12 +584,6 @@ void PostgresCatalogSet::EraseEntry(const string &name) {
 	entry_staleness.erase(name);
 }
 
-shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
-	lock_guard<mutex> l(entry_lock);
-	auto entry = entries.find(name);
-	return entry == entries.end() ? nullptr : entry->second;
-}
-
 void PostgresCatalogSet::SetNotLoaded() {
 	lock_guard<mutex> load_guard(load_lock);
 	is_loaded = false;
@@ -715,18 +709,26 @@ bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
 
 bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	lock_guard<mutex> l(entry_lock);
-	string entry_name;
-	FindEntryLocked(name, entry_name);
+	string entry_name = name;
 	if (dropped) {
-		dropped_entries.insert(entry_name);
+		// the name that the DROP sends to Postgres, an entry in another case is not dropped
+		dropped_entries.insert(name);
+	} else {
+		FindEntryLocked(name, entry_name);
 	}
 	return InvalidateEntryLocked(entry_name);
 }
 
-void PostgresCatalogSet::ClearEntries(bool keep_names) {
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	string entry_name;
+	auto entry = FindEntryLocked(name, entry_name);
+	return entry ? *entry : nullptr;
+}
+
+void PostgresCatalogSet::ClearEntries(bool keep_dropped_names, bool keep_names) {
 	lock_guard<mutex> load_guard(load_lock);
-	ClearPreloadedEntries();
-	ClearEntriesLocked(keep_names);
+	ClearEntriesLocked(keep_dropped_names, keep_names);
 }
 
 bool PostgresCatalogSet::IsEmpty() {
@@ -735,10 +737,12 @@ bool PostgresCatalogSet::IsEmpty() {
 	return entries.empty() && (is_loaded || PreloadedEntriesEmpty());
 }
 
-void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
+void PostgresCatalogSet::ClearEntriesLocked(bool keep_dropped_names, bool keep_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	if (!keep_names) {
 		entry_map.clear();
+	}
+	if (!keep_dropped_names) {
 		dropped_entries.clear();
 	}
 	entries.clear();
@@ -748,6 +752,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	set_snapshot.clear();
 	set_checked_at = 0;
 	is_loaded = false;
+	EntriesCleared();
 }
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
@@ -787,7 +792,9 @@ shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &n
 			return entry;
 		}
 	}
-	return GetCachedEntry(name);
+	// the entry of exactly this name
+	auto entry = GetCachedEntry(name);
+	return entry && entry->name.GetIdentifierName() == name ? entry : nullptr;
 }
 
 void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, bool current,

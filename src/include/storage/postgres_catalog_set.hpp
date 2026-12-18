@@ -58,10 +58,12 @@ public:
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
-	//! keep_names preserves the names in other cases and the dropped names
-	void ClearEntries(bool keep_names = false);
+	//! keep_dropped_names: dropped names keep their meaning. keep_names: the names in other cases too
+	void ClearEntries(bool keep_dropped_names = false, bool keep_names = false);
 	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
 	bool IsEmpty();
+	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached. dropped is set for a statement that drops the entry in Postgres
 	bool InvalidateEntry(const string &name, bool dropped = false);
@@ -76,13 +78,8 @@ public:
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	//! The cached entry with exactly this name, if there is one
-	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 
 protected:
-	//! Drops the entries that were read from Postgres and are not cached yet, called with load_lock held
-	virtual void ClearPreloadedEntries() {
-	}
 	//! Whether the set holds a result that was read with the schemas and has no rows, called with load_lock held
 	virtual bool PreloadedEntriesEmpty() const {
 		return false;
@@ -108,6 +105,10 @@ protected:
 	//! Called before LoadEntries with the markers that were just read: entries that were read from Postgres in
 	//! advance must not be used when something could have changed since then
 	virtual void VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
+	}
+	//! Called with load_lock held when all the entries are removed from the cache: entries that were read from
+	//! Postgres in advance are older than what has made the cache invalid
+	virtual void EntriesCleared() {
 	}
 	void TryLoadEntries(ClientContext &context, PostgresTransaction &transaction);
 
@@ -144,7 +145,7 @@ private:
 	//! Runs LoadEntries, must be called with load_lock held
 	void LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction);
 	//! Must be called with load_lock held
-	void ClearEntriesLocked(bool keep_names = false);
+	void ClearEntriesLocked(bool keep_dropped_names = false, bool keep_names = false);
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be

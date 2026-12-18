@@ -724,6 +724,8 @@ void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCach
 		return;
 	}
 	auto &postgres_schema = schema->Cast<PostgresSchemaEntry>();
+	// Postgres changes the indexes of a table, its partitions and their indexes with it
+	postgres_schema.InvalidateDependentEntries(context, invalidation.type, invalidation.name);
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
 	} else {
