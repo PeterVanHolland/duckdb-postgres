@@ -96,7 +96,7 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 		}
 		remote_time_zone = result->GetString(0, 5);
 	}
-	capabilities = PostgresCapabilities(std::move(info));
+	capabilities = PostgresCapabilities(std::move(info), this);
 }
 
 template <class T>
