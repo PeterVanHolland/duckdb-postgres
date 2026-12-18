@@ -12,6 +12,12 @@ ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 statement ok
 USE s;
 
+statement ok
+CREATE OR REPLACE TABLE date_lists(d DATE[], t TIMESTAMP[]);
+
+statement ok
+INSERT INTO date_lists VALUES ([DATE '0044-03-15 (BC)', DATE '1992-01-01'], [TIMESTAMP '0044-03-15 (BC) 12:00:00']);
+
 foreach plain FALSE TRUE
 
 statement ok
@@ -64,13 +70,6 @@ INSERT INTO dates VALUES (DATE '5881580-07-10');
 ----
 out of range
 
-endloop
-
-statement ok
-RESET pg_use_text_protocol 
-
-# TODO: BC with text proto
-
 query I
 SELECT * FROM dates
 ----
@@ -79,6 +78,17 @@ NULL
 1950-01-01
 4714-11-24 (BC)
 5874897-12-31
+
+# a list quotes the value with the era
+query II
+SELECT * FROM date_lists
+----
+['0044-03-15 (BC)', 1992-01-01]	['0044-03-15 (BC) 12:00:00']
+
+endloop
+
+statement ok
+RESET pg_use_text_protocol 
 
 statement ok
 DELETE FROM dates
