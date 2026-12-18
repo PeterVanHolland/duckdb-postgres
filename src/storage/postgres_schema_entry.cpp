@@ -268,7 +268,7 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 			tables.ClearEntries(/*keep_dropped_names=*/true);
 		}
 		// the indexes of the table (and of its partitions) are dropped with it
-		indexes.ClearEntries(/*keep_dropped_names=*/true);
+		indexes.ReloadAtNextUse(context);
 		break;
 	case CatalogType::INDEX_ENTRY: {
 		auto index = indexes.GetCachedEntry(name);
@@ -280,7 +280,7 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		// a table that is not cached under its name can have partitions
 		if (!table || table->name.GetIdentifierName() != table_name || TableHasChildren(table_name)) {
 			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
-			indexes.ClearEntries(/*keep_dropped_names=*/true);
+			indexes.ReloadAtNextUse(context);
 		}
 		break;
 	}
