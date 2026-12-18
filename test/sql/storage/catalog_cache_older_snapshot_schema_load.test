@@ -154,6 +154,86 @@ older_load_own
 statement ok
 DROP TABLE s.older_load_empty.older_load_first
 
+# a name that the session has dropped keeps its meaning when the transaction fills the cleared cache again
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Older_Load_Twin", "OLDER_LOAD_TWIN"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older_Load_Twin" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "OLDER_LOAD_TWIN" (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP TABLE s.public."Older_Load_Twin"
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_load_other
+----
+0
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'OLDER_LOAD_TWIN'
+----
+1
+
+statement ok con1
+DROP TABLE IF EXISTS s.public."Older_Load_Twin"
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_class WHERE relname = ''OLDER_LOAD_TWIN''')
+----
+1
+
+# also when the transaction has written and reads the catalog on its own connection
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_load_other VALUES (1)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'OLDER_LOAD_TWIN'
+----
+1
+
+statement ok con1
+DROP TABLE IF EXISTS s.public."Older_Load_Twin"
+
+query I con1
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_class WHERE relname = ''OLDER_LOAD_TWIN''')
+----
+1
+
+statement ok con1
+ROLLBACK
+
+statement ok
+DROP TABLE IF EXISTS s.public."Older_Load_Twin"
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_class WHERE relname = ''OLDER_LOAD_TWIN''')
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE "OLDER_LOAD_TWIN"')
+
 statement ok
 DETACH s
 

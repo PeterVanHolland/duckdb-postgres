@@ -58,7 +58,7 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
-	void ClearPreloadedEntries() override {
+	void EntriesCleared() override {
 		table_result.reset();
 	}
 	bool PreloadedEntriesEmpty() const override {

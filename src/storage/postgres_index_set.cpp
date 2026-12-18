@@ -42,8 +42,13 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 	loads_started++;
 	unordered_set<string> retained;
 	unordered_map<string, unique_ptr<CreateInfo>> renamed;
-	if (reload || !index_result) {
-		// a transaction with an older snapshot does not see the change of the tables
+	if (index_result && !reload) {
+		// read together with the schemas
+		CreateEntries(transaction, index_result->GetResult(), index_result->start, index_result->end, retained,
+		              renamed);
+	} else if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// The indexes were removed from the cache (ClearEntries) or the tables have changed: they are read again
+		// for this schema. A transaction with an older snapshot does not see the change of the tables
 		bool current;
 		// the indexes of a table whose name is gone are left out
 		auto query = GetInitializeQuery({schema.name.GetIdentifierName()},
@@ -76,12 +81,21 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 			return true;
 		};
 		ReconcileEntries(transaction, current, stays);
-		auto count = indexes->Count();
-		index_result = make_uniq<PostgresResultSlice>(std::move(indexes), 0, count);
 		reload = false;
+		CreateEntries(transaction, *indexes, 0, indexes->Count(), retained, renamed);
 	}
-	auto &result = index_result->GetResult();
-	for (idx_t row = index_result->start; row < index_result->end; row++) {
+	index_result.reset();
+	loads_ended = loads_started.load();
+}
+
+void PostgresIndexSet::EntriesCleared() {
+	index_result.reset();
+}
+
+void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end,
+                                     const unordered_set<string> &retained,
+                                     unordered_map<string, unique_ptr<CreateInfo>> &renamed) {
+	for (idx_t row = start; row < end; row++) {
 		auto table_name = result.GetString(row, 1);
 		auto index_name = result.GetString(row, 2);
 		if (retained.find(index_name) != retained.end()) {
@@ -99,8 +113,6 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		auto index_entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, index_info, table_name);
 		CreateEntry(transaction, std::move(index_entry));
 	}
-	index_result.reset();
-	loads_ended = loads_started.load();
 }
 
 bool PostgresIndexSet::GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) {
