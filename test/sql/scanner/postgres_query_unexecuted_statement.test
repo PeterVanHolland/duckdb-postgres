@@ -1,0 +1,231 @@
+# name: test/sql/scanner/postgres_query_unexecuted_statement.test
+# description: A postgres_query that is bound and never executed does not leave its statement on the connection
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+SET VARIABLE c = postgres_pin_connection('s')
+
+# only explained
+statement ok
+EXPLAIN FROM postgres_query('s', 'SELECT 1 AS only_explained', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT')
+
+# the statement of the listing itself is the only one
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+# the bind of the statement fails after the bind of the call
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 2 AS error_later', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT') t, nosuch_table
+----
+nosuch_table
+
+# prepared and deallocated without an execution
+statement ok
+PREPARE p AS FROM postgres_query('s', 'SELECT 3 AS prepared_only', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT')
+
+statement ok
+DEALLOCATE p
+
+query I
+FROM postgres_query('s', 'SELECT 4 AS executed', connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+4
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+# two calls in one statement that is only explained
+statement ok
+EXPLAIN SELECT * FROM postgres_query('s', 'SELECT 5 AS first_call', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT'), postgres_query('s', 'SELECT 6 AS second_call', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT')
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+# a command, and a query with a parameter, whose statement has a name in the default mode too
+statement ok
+EXPLAIN FROM postgres_query('s', 'SET application_name = ''only_explained''', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT')
+
+statement ok
+EXPLAIN FROM postgres_query('s', 'SELECT $1::INT AS with_parameter', params=row(7), connection=getvariable('c'))
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+# DuckDB keeps no plan of a PREPARE that reads a variable, the execution binds again
+statement ok
+PREPARE q AS FROM postgres_query('s', 'SELECT 8 AS prepared', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT')
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+query I
+EXECUTE q
+----
+8
+
+query I
+EXECUTE q
+----
+8
+
+statement ok
+DEALLOCATE q
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('c'))
+
+# a call that DuckDB refuses after its bind
+statement ok
+ATTACH 'dbname=postgresscanner' AS ro (TYPE POSTGRES, READ_ONLY)
+
+statement ok
+SET VARIABLE c = postgres_pin_connection('ro')
+
+statement error
+FROM postgres_query('ro', 'SELECT 9 AS refused', connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT',
+modifies_database := true)
+----
+attached in read-only mode
+
+query T
+FROM postgres_query('ro', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+statement ok
+SELECT postgres_close_pinned_connection('ro', getvariable('c'))
+
+# the connection of a transaction
+statement ok
+BEGIN
+
+statement ok
+EXPLAIN FROM postgres_query('s', 'SELECT 10 AS only_explained', query_mode='PLAIN_QUERY_TEXT')
+
+query I
+FROM postgres_query('s', 'SELECT count(*) FROM pg_prepared_statements', query_mode='PLAIN_QUERY_TEXT')
+----
+1
+
+# DuckDB keeps the plan of this PREPARE, its statement stays until the execution
+statement ok
+PREPARE kept AS FROM postgres_query('s', 'SELECT 11 AS kept', query_mode='PLAIN_QUERY_TEXT')
+
+statement ok
+EXPLAIN FROM postgres_query('s', 'SELECT 12 AS only_explained', query_mode='PLAIN_QUERY_TEXT')
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT 11 AS kept
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+query I
+EXECUTE kept
+----
+11
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+# a plan that is kept and never executed
+statement ok
+PREPARE unused AS FROM postgres_query('s', 'SELECT 13 AS unused', query_mode='PLAIN_QUERY_TEXT')
+
+statement ok
+DEALLOCATE unused
+
+query T
+FROM postgres_query('s', 'SELECT statement FROM pg_prepared_statements ORDER BY prepare_time',
+query_mode='PLAIN_QUERY_TEXT')
+----
+SELECT statement FROM pg_prepared_statements ORDER BY prepare_time
+
+# the first call fails the transaction before the call of the subquery is executed, the next bind closes its statement
+statement error
+SELECT (SELECT * FROM postgres_query('s', 'SELECT 14 AS never_executed', query_mode='PLAIN_QUERY_TEXT')), *
+FROM postgres_query('s', 'SELECT 1/0', query_mode='PLAIN_QUERY_TEXT')
+----
+division by zero
+
+statement error
+FROM postgres_query('s', 'SELECT 15', query_mode='PLAIN_QUERY_TEXT')
+----
+current transaction is aborted
+
+statement ok
+ROLLBACK
+
+# the server has closed the connection, the close of the statement of the EXPLAIN reports it
+statement ok
+SET VARIABLE c = postgres_pin_connection('s')
+
+statement ok
+SET VARIABLE pid = (
+	SELECT pid FROM postgres_query('s', 'SELECT pg_backend_pid() AS pid', connection=getvariable('c'))
+)
+
+statement ok
+EXPLAIN FROM postgres_query('s', 'SELECT 16 AS only_explained', connection=getvariable('c'),
+query_mode='PLAIN_QUERY_TEXT')
+
+# the timeout makes pg_terminate_backend wait for the backend to exit
+query I
+FROM postgres_query('s', 'SELECT pg_terminate_backend($1, 10000) AS terminated', params=row(getvariable('pid')))
+----
+true
+
+statement error
+FROM postgres_query('s', 'SELECT 17', connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+Failed to close prepared statement
+
+statement error
+FROM postgres_query('s', 'SELECT 18', connection=getvariable('c'), query_mode='PLAIN_QUERY_TEXT')
+----
+Failed to prepare query
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('c'))

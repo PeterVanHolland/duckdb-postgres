@@ -227,6 +227,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	});
 
 	PostgresConnection &con = *con_ptr;
+	PostgresPreparedStatement::CloseAbandoned(context, con);
 
 	if (!ExtractFlag(input, "prepare", true)) {
 		if (param_values.size() > 0) {
@@ -261,8 +262,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		PGresult *prepared_res_ptr;
 		if (con.PrepareAndDescribeUnnamed(context, sql, prepared_res_ptr, describe_prepared)) {
 			PostgresResult describe_owner(describe_prepared);
-			prepared = make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, string(), sql,
-			                                                prepared_res_ptr);
+			prepared = make_uniq<PostgresPreparedStatement>(con, pool_connection_id, string(), sql, prepared_res_ptr);
 			describe_owner.res = nullptr;
 		}
 	}
@@ -272,8 +272,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 			Printer::Print("PREPARE " + stmt_name + ": " + sql + "\n");
 		}
 		PGresult *prepared_res_ptr = con.Prepare(context, stmt_name, sql);
-		prepared =
-		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepared_res_ptr);
+		prepared = make_uniq<PostgresPreparedStatement>(con, pool_connection_id, stmt_name, sql, prepared_res_ptr);
 		// use describe_prepared
 		describe_prepared = con.DescribePrepared(context, prepared->GetName());
 	}
@@ -336,10 +335,11 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	result->query_mode = query_mode;
 	result->params = PostgresParameters(std::move(param_types), std::move(param_values));
 	result->use_transaction = use_transaction;
-	result->prepared_statement = std::move(prepared);
 	result->clear_catalog_cache = ExtractFlag(input, "clear_catalog_cache", false);
 	PostgresScanFunction::PrepareBind(catalog.GetPostgresVersion(), context, *result, 0, catalog);
 	RegisterDatabaseAccess(context, input, catalog);
+	// nothing fails after the bind data has taken the statement
+	result->prepared_statement = std::move(prepared);
 	return std::move(result);
 }
 
