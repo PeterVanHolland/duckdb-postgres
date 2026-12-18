@@ -1,0 +1,184 @@
+# name: test/sql/storage/attach_replace_options.test
+# description: ATTACH OR REPLACE with the connection string of the attached database applies SCHEMA and a secret
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach schema_name attach_replace_a attach_replace_b
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS {schema_name} CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA {schema_name}')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE attach_replace_a.t AS SELECT 1 AS i')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE attach_replace_b.t AS SELECT 7 AS i')
+
+# the schema of the statement is the one that the names of the database mean
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'attach_replace_a')
+
+query I
+SELECT i FROM s.t
+----
+1
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'attach_replace_b')
+
+query I
+SELECT i FROM s.t
+----
+7
+
+# a write goes to the table of that schema
+statement ok
+INSERT INTO s.t VALUES (8)
+
+# a list of schemas: the first one is the default schema
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA ['attach_replace_a', 'attach_replace_b'])
+
+query II
+SELECT (SELECT list(i ORDER BY i) FROM s.t), (SELECT list(i ORDER BY i) FROM s.attach_replace_b.t)
+----
+[1]	[7, 8]
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA ['attach_replace_b', 'attach_replace_a'])
+
+query I
+SELECT list(i ORDER BY i) FROM s.t
+----
+[7, 8]
+
+# the same statement keeps the attached database
+statement ok
+SET VARIABLE attached_oid = (SELECT database_oid FROM duckdb_databases() WHERE database_name = 's')
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA ['attach_replace_b', 'attach_replace_a'])
+
+query I
+SELECT database_oid = getvariable('attached_oid') FROM duckdb_databases() WHERE database_name = 's'
+----
+true
+
+# a list without its second schema
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA ['attach_replace_b'])
+
+query II
+SELECT count(*), (SELECT list(i ORDER BY i) FROM s.t)
+FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'attach_replace_a'
+----
+0	[7, 8]
+
+# a value that is no schema name is refused as by an ATTACH, and the attached database stays
+statement error
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 42)
+----
+must be either "VARCHAR" or "VARCHAR[]"
+
+query I
+SELECT list(i ORDER BY i) FROM s.t
+----
+[7, 8]
+
+# without the option the database has all schemas again
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'public'
+----
+1
+
+# A secret gives a part of the connection string: the database is attached again for a statement that names a secret
+statement ok
+CREATE SECRET attach_replace_secret (TYPE POSTGRES, CONNECT_TIMEOUT '30')
+
+statement ok
+CREATE SECRET attach_replace_secret_b (TYPE POSTGRES, CONNECT_TIMEOUT '30')
+
+statement ok
+SET VARIABLE attached_oid = (SELECT database_oid FROM duckdb_databases() WHERE database_name = 's')
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SECRET attach_replace_secret)
+
+query I
+SELECT database_oid = getvariable('attached_oid') FROM duckdb_databases() WHERE database_name = 's'
+----
+false
+
+# the same secret keeps the database
+statement ok
+SET VARIABLE attached_oid = (SELECT database_oid FROM duckdb_databases() WHERE database_name = 's')
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SECRET attach_replace_secret)
+
+query I
+SELECT database_oid = getvariable('attached_oid') FROM duckdb_databases() WHERE database_name = 's'
+----
+true
+
+# a name in another case can be another secret, in a storage that keeps the case of a name
+statement ok
+SET VARIABLE attached_oid = (SELECT database_oid FROM duckdb_databases() WHERE database_name = 's')
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SECRET ATTACH_REPLACE_SECRET)
+
+query I
+SELECT database_oid = getvariable('attached_oid') FROM duckdb_databases() WHERE database_name = 's'
+----
+false
+
+# another secret, and no secret after one
+statement ok
+SET VARIABLE attached_oid = (SELECT database_oid FROM duckdb_databases() WHERE database_name = 's')
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES, SECRET attach_replace_secret_b)
+
+query I
+SELECT database_oid = getvariable('attached_oid') FROM duckdb_databases() WHERE database_name = 's'
+----
+false
+
+statement ok
+SET VARIABLE attached_oid = (SELECT database_oid FROM duckdb_databases() WHERE database_name = 's')
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT database_oid = getvariable('attached_oid') FROM duckdb_databases() WHERE database_name = 's'
+----
+false
+
+statement ok
+DROP SECRET attach_replace_secret
+
+statement ok
+DROP SECRET attach_replace_secret_b
+
+foreach schema_name attach_replace_a attach_replace_b
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA {schema_name} CASCADE')
+
+endloop

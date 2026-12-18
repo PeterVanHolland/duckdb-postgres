@@ -13,7 +13,7 @@
 
 namespace duckdb {
 
-static vector<string> ExtractSchemas(Value &value) {
+vector<string> PostgresStorageExtension::ExtractSchemas(const Value &value) {
 	if (value.IsNull()) {
 		throw BinderException("Value for \"SCHEMA\" option must not be null");
 	}
@@ -131,7 +131,7 @@ static unique_ptr<Catalog> PostgresAttach(optional_ptr<StorageExtensionInfo> sto
 		if (lower_name == "secret") {
 			secret_name = entry.second.ToString();
 		} else if (lower_name == "schema") {
-			schemas_to_load = ExtractSchemas(entry.second);
+			schemas_to_load = PostgresStorageExtension::ExtractSchemas(entry.second);
 		} else if (lower_name == "isolation_level") {
 			auto param = entry.second.ToString();
 			auto lparam = StringUtil::Lower(param);

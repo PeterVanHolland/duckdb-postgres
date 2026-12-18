@@ -36,6 +36,7 @@
 #include "postgres_connection.hpp"
 #include "postgres_oauth.hpp"
 #include "postgres_secrets.hpp"
+#include "postgres_storage.hpp"
 #include "postgres_sql_writer.hpp"
 #include "postgres_utils.hpp"
 #include "storage/postgres_schema_entry.hpp"
@@ -496,6 +497,7 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
       connect_sessions(std::make_shared<dbconnector::connect::ConnectSessions<PostgresConnection>>(
           *connection_pool, "postgres_connect_session")) {
 	auto secret_entry = GetSecretEntry(ctx, secret_name);
+	this->secret_name = secret_name;
 	this->rds_token_config = PostgresAws::ExtractTokenConfigFromSecret(ctx, secret_entry);
 	if (!rds_token_config.Enabled()) {
 		this->connection_string = CreateConnectionString(secret_entry, attach_path);
@@ -682,6 +684,24 @@ bool PostgresCatalog::InMemory() {
 
 string PostgresCatalog::GetDBPath() {
 	return attach_path;
+}
+
+bool PostgresCatalog::HasConflictingAttachOptions(const string &path, const AttachOptions &options) {
+	if (Catalog::HasConflictingAttachOptions(path, options)) {
+		return true;
+	}
+	// the secret and the schemas say which tables the names of the database mean
+	string statement_secret;
+	vector<string> statement_schemas;
+	for (auto &entry : options.options) {
+		auto lower_name = StringUtil::Lower(entry.first);
+		if (lower_name == "secret") {
+			statement_secret = entry.second.ToString();
+		} else if (lower_name == "schema") {
+			statement_schemas = PostgresStorageExtension::ExtractSchemas(entry.second);
+		}
+	}
+	return statement_secret != secret_name || statement_schemas != schemas.GetSchemasToLoad();
 }
 
 DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
