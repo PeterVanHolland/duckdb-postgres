@@ -269,7 +269,8 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 			filter_text = table_scan::FilterPushdown::TransformFilter(config, column_name, filter, column_id);
 		} else {
 			auto string_cast = GetStringCast(bind_data, column_id, expr);
-			if (string_cast.empty() && column_id < bind_data.postgres_types.size() &&
+			if (bind_data.instance_type != PostgresInstanceType::REDSHIFT &&
+			    column_id >= bind_data.postgres_type_names.size() && column_id < bind_data.postgres_types.size() &&
 			    bind_data.postgres_types[column_id].oid == JSONOID) {
 				// a JSON column that was created through DuckDB has no type name
 				string_cast = "::TEXT";
