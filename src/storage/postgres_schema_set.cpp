@@ -191,19 +191,6 @@ optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &t
 	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 
-void PostgresSchemaSet::ClearSchemas(bool keep_dropped_names) {
-	if (!keep_dropped_names) {
-		// emptied in place, the cached schema entries and the ones that follow share them
-		lock_guard<mutex> l(dropped_names_lock);
-		for (auto &names : dropped_names) {
-			names.second.tables->Clear();
-			names.second.indexes->Clear();
-			names.second.types->Clear();
-		}
-	}
-	ClearEntries(keep_dropped_names);
-}
-
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {
 	string create_sql = "CREATE SCHEMA ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {

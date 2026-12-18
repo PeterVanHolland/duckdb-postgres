@@ -25,8 +25,6 @@ public:
 	bool GetOnlyCase(PostgresTransaction &transaction, const string &schema_name, string &only_name) override;
 	//! A schema entry shares the dropped names of the entry it takes the place of
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
-	//! Removes the schemas from the cache, and their dropped names unless keep_dropped_names is set
-	void ClearSchemas(bool keep_dropped_names);
 
 	static string GetInitializeQuery(const vector<string> &schemas);
 	static string GetInitializeQueryInformationSchema(const vector<string> &schemas);
