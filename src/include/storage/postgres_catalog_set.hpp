@@ -48,12 +48,11 @@ struct PostgresStalenessCheck {
 	string set_signature;
 };
 
-//! The names that statements have dropped in a catalog set, shared with the set that takes its place
+//! The dropped names of a catalog set, kept across clears and shared with the set that takes its place
 class PostgresDroppedNames {
 public:
 	bool Contains(const string &name);
 	void Insert(const string &name);
-	void Clear();
 
 private:
 	mutex lock;
@@ -70,8 +69,7 @@ public:
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
-	//! keep_dropped_names: the names that statements have dropped keep their meaning
-	void ClearEntries(bool keep_dropped_names = false);
+	void ClearEntries();
 	//! Uses the dropped names of the set that this one takes the place of
 	void ShareDroppedNames(shared_ptr<PostgresDroppedNames> names);
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
@@ -148,7 +146,7 @@ private:
 	//! Runs LoadEntries, must be called with load_lock held
 	void LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction);
 	//! Must be called with load_lock held
-	void ClearEntriesLocked(bool keep_dropped_names = false);
+	void ClearEntriesLocked();
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be

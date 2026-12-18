@@ -222,7 +222,7 @@ void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name, 
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
-	tables.ClearEntries(/*keep_dropped_names=*/true);
+	tables.ClearEntries();
 }
 
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
@@ -243,16 +243,16 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		}
 		if (TableHasChildren(name)) {
 			// the partitions (inheritance children) are dropped with the table
-			tables.ClearEntries(/*keep_dropped_names=*/true);
+			tables.ClearEntries();
 		}
 		// the indexes of the table (and of its partitions) are dropped with it
-		indexes.ClearEntries(/*keep_dropped_names=*/true);
+		indexes.ClearEntries();
 		break;
 	case CatalogType::INDEX_ENTRY: {
 		auto index = indexes.GetCachedEntry(name);
 		if (index && TableHasChildren(index->Cast<PostgresIndexEntry>().table_name)) {
 			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
-			indexes.ClearEntries(/*keep_dropped_names=*/true);
+			indexes.ClearEntries();
 		}
 		break;
 	}
