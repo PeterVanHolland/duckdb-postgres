@@ -174,6 +174,42 @@ EXPLAIN SELECT i, v FROM s.rp_basic WHERE i > 7
 ----
 physical_plan	<!REGEX>:(?s).*Postgres Query.*
 
+# folded constants keep the regular table scan
+statement ok
+CREATE OR REPLACE TABLE s.rp_plain_scan AS
+SELECT i::INTEGER AS id, DATE '2020-01-01' + i::INTEGER AS d FROM range(10) t(i)
+
+query II
+EXPLAIN SELECT id FROM s.rp_plain_scan WHERE id > CAST(7 AS BIGINT)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT id FROM s.rp_plain_scan WHERE d >= DATE '2020-01-09'
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT id FROM s.rp_plain_scan WHERE id IN (CAST(8 AS BIGINT), length('123456789'))
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I rowsort
+SELECT id FROM s.rp_plain_scan
+WHERE id > CAST(7 AS BIGINT) AND d >= DATE '2020-01-09' AND id IN (CAST(8 AS BIGINT), 9)
+----
+8
+9
+
+# a cast of a column is no plain filter
+query II
+EXPLAIN SELECT id FROM s.rp_plain_scan WHERE CAST(id AS BIGINT) > 7
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DROP TABLE s.rp_plain_scan
+
 # when the settings at attach time do not allow parallel table scans, plain table scans are pushed down as well
 statement ok
 SET pg_use_ctid_scan = false
