@@ -664,7 +664,7 @@ WHERE database_name = 's' AND cleared_oids.oid IS NULL
 statement ok
 DROP TABLE cleared_oids
 
-# a name that the transaction has dropped does not find the entry in another case after the clear, nor after it
+# a name that the transaction has dropped does not find the entry in another case after the clear, nor after the commit
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE cleared_case (i INTEGER)')
 
@@ -676,6 +676,12 @@ CALL postgres_execute('s', 'CREATE SCHEMA cleared_names')
 
 statement ok
 CALL postgres_execute('s', 'CREATE SCHEMA "Cleared_Names"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_names.cleared_later (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_names."Cleared_Later" (i INTEGER)')
 
 statement ok
 CALL postgres_clear_cache()
@@ -701,11 +707,16 @@ DROP TABLE IF EXISTS s.public."Cleared_Case"
 statement ok con1
 DROP SCHEMA IF EXISTS s."Cleared_Names"
 
+# and a name that it drops after the clear
+statement ok con1
+DROP TABLE s.cleared_names."Cleared_Later"
+
 query II con1
-SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_class WHERE relname = ''cleared_case''),
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_tables
+WHERE schemaname || ''.'' || tablename IN (''public.cleared_case'', ''cleared_names.cleared_later'')),
 (SELECT count(*) FROM pg_namespace WHERE nspname = ''cleared_names'')')
 ----
-1	1
+2	1
 
 statement ok con1
 COMMIT
@@ -714,19 +725,23 @@ statement ok
 DROP TABLE IF EXISTS s.public."Cleared_Case"
 
 statement ok
+DROP TABLE IF EXISTS s.cleared_names."Cleared_Later"
+
+statement ok
 DROP SCHEMA IF EXISTS s."Cleared_Names"
 
 query II
-SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_class WHERE relname = ''cleared_case''),
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_tables
+WHERE schemaname || ''.'' || tablename IN (''public.cleared_case'', ''cleared_names.cleared_later'')),
 (SELECT count(*) FROM pg_namespace WHERE nspname = ''cleared_names'')')
 ----
-1	1
+2	1
 
 statement ok
 DROP TABLE s.cleared_case
 
 statement ok
-DROP SCHEMA s.cleared_names
+DROP SCHEMA s.cleared_names CASCADE
 
 statement ok
 DETACH s
