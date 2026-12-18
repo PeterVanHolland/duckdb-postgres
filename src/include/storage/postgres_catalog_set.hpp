@@ -58,7 +58,8 @@ public:
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
-	void ClearEntries();
+	//! keep_dropped_names: the names that statements have dropped keep their meaning
+	void ClearEntries(bool keep_dropped_names = false);
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
@@ -133,7 +134,7 @@ private:
 	//! Runs LoadEntries, must be called with load_lock held
 	void LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction);
 	//! Must be called with load_lock held
-	void ClearEntriesLocked();
+	void ClearEntriesLocked(bool keep_dropped_names = false);
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be

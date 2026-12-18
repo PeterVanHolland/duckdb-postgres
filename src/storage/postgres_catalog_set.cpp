@@ -696,15 +696,17 @@ shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) 
 	return entry ? *entry : nullptr;
 }
 
-void PostgresCatalogSet::ClearEntries() {
+void PostgresCatalogSet::ClearEntries(bool keep_dropped_names) {
 	lock_guard<mutex> load_guard(load_lock);
-	ClearEntriesLocked();
+	ClearEntriesLocked(keep_dropped_names);
 }
 
-void PostgresCatalogSet::ClearEntriesLocked() {
+void PostgresCatalogSet::ClearEntriesLocked(bool keep_dropped_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	entry_map.clear();
-	dropped_entries.clear();
+	if (!keep_dropped_names) {
+		dropped_entries.clear();
+	}
 	entries.clear();
 	invalidated_entries.clear();
 	entry_staleness.clear();
