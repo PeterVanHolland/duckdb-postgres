@@ -35,16 +35,38 @@ ORDER BY pg_namespace.oid;
 }
 
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
-	if (!index_result) {
-		// a lazily loaded schema reads its indexes on first use, information_schema introspection reads none
-		if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
-			return;
-		}
-		index_result = make_uniq<PostgresResultSlice>(
-		    transaction.Query(GetInitializeQuery(vector<string> {schema.name.GetIdentifierName()})));
+	if (index_result) {
+		// read together with the schemas
+		CreateEntries(transaction, index_result->GetResult(), index_result->start, index_result->end);
+		index_result.reset();
+		return;
 	}
-	auto &result = index_result->GetResult();
-	for (idx_t row = index_result->start; row < index_result->end; row++) {
+	// Removed from the cache (ClearEntries) or not read with the schemas (LAZY_LOAD): read for this schema
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// indexes are not read in this mode
+		return;
+	}
+	vector<string> schemas {schema.name.GetIdentifierName()};
+	auto query = GetInitializeQuery(schemas);
+	if (!PostgresUtils::StalenessQueryEnabled(context)) {
+		auto result = transaction.Query(query);
+		CreateEntries(transaction, *result, 0, result->Count());
+		return;
+	}
+	// like the tables: a transaction that has an older snapshot does not fill the cache with what it sees
+	auto results = transaction.ExecuteCatalogQueries(context, query);
+	if (results.size() != 1) {
+		throw InternalException("PostgresIndexSet: expected one result for the query that loads indexes");
+	}
+	CreateEntries(transaction, *results[0], 0, results[0]->Count());
+}
+
+void PostgresIndexSet::EntriesCleared() {
+	index_result.reset();
+}
+
+void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end) {
+	for (idx_t row = start; row < end; row++) {
 		auto table_name = result.GetString(row, 1);
 		auto index_name = result.GetString(row, 2);
 		CreateIndexInfo info;
@@ -56,7 +78,6 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		auto index_entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, info, table_name);
 		CreateEntry(transaction, std::move(index_entry));
 	}
-	index_result.reset();
 }
 
 void PGUnqualifyColumnReferences(ParsedExpression &expr) {
