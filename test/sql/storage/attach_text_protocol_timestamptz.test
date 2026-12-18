@@ -1,0 +1,132 @@
+# name: test/sql/storage/attach_text_protocol_timestamptz.test
+# description: With the text protocol, rows that are not pushed down are inserted with the offset of their TIMESTAMPTZ values
+# group: [storage]
+
+require postgres_scanner
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET TimeZone = 'UTC'
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
+
+statement ok
+DROP TABLE IF EXISTS s.text_protocol_timestamptz
+
+statement ok
+DROP TABLE IF EXISTS s.text_protocol_timestamptz_ctas
+
+statement ok
+CREATE TABLE s.text_protocol_timestamptz (id INTEGER, tz TIMESTAMPTZ)
+
+statement ok
+CREATE TABLE local_values (id INTEGER, tz TIMESTAMPTZ)
+
+statement ok
+INSERT INTO local_values VALUES (1, '2024-03-04 05:06:07+00'), (2, '2024-03-04 05:06:07.123456+00'), (3, '1800-01-01 00:00:00+00'), (4, '0044-03-15 (BC) 12:00:00+00'), (5, 'infinity'), (6, '-infinity'), (7, NULL)
+
+# Postgres reads a time without an offset in the time zone of its session, which SET LOCAL changes for the
+# transaction. The rows of a local table are sent as INSERT statements
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL TimeZone = ''Asia/Tokyo''')
+
+statement ok
+INSERT INTO s.text_protocol_timestamptz SELECT * FROM local_values
+
+statement ok
+CREATE TABLE s.text_protocol_timestamptz_ctas AS SELECT * FROM local_values
+
+statement ok
+COMMIT
+
+# the stored values as Postgres shows them in UTC
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, (tz AT TIME ZONE ''UTC'')::VARCHAR FROM text_protocol_timestamptz ORDER BY id')
+----
+1	2024-03-04 05:06:07
+2	2024-03-04 05:06:07.123456
+3	1800-01-01 00:00:00
+4	0044-03-15 12:00:00 BC
+5	infinity
+6	-infinity
+7	NULL
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, (tz AT TIME ZONE ''UTC'')::VARCHAR FROM text_protocol_timestamptz_ctas ORDER BY id')
+----
+1	2024-03-04 05:06:07
+2	2024-03-04 05:06:07.123456
+3	1800-01-01 00:00:00
+4	0044-03-15 12:00:00 BC
+5	infinity
+6	-infinity
+7	NULL
+
+# the text does not follow the time zone or the calendar of the DuckDB session
+statement ok
+SET TimeZone = 'America/Los_Angeles'
+
+statement ok
+SET Calendar = 'islamic'
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL TimeZone = ''Asia/Tokyo''')
+
+statement ok
+INSERT INTO s.text_protocol_timestamptz SELECT id + 10, tz FROM local_values WHERE id <= 3
+
+statement ok
+COMMIT
+
+statement ok
+SET Calendar = 'gregorian'
+
+statement ok
+SET TimeZone = 'UTC'
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, (tz AT TIME ZONE ''UTC'')::VARCHAR FROM text_protocol_timestamptz WHERE id > 10 ORDER BY id')
+----
+11	2024-03-04 05:06:07
+12	2024-03-04 05:06:07.123456
+13	1800-01-01 00:00:00
+
+# a constant that is not pushed down takes the same way
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL TimeZone = ''Asia/Tokyo''')
+
+statement ok
+INSERT INTO s.text_protocol_timestamptz VALUES (8, TIMESTAMPTZ '2024-03-04 05:06:07+00')
+
+statement ok
+COMMIT
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, (tz AT TIME ZONE ''UTC'')::VARCHAR FROM text_protocol_timestamptz WHERE id = 8')
+----
+8	2024-03-04 05:06:07
+
+statement ok
+DROP TABLE s.text_protocol_timestamptz
+
+statement ok
+DROP TABLE s.text_protocol_timestamptz_ctas
