@@ -83,6 +83,21 @@ protected:
 	//! Query that returns (identity, name, revision marker) of the entries. With PER_ENTRY and a non-empty
 	//! entry_name it only returns that entry
 	virtual string GetStalenessQuery(ClientContext &context, const string &entry_name) const;
+	//! Query that returns a row if Postgres has an entry with the name, also one that cannot be loaded. Empty if
+	//! Postgres cannot be asked: an entry whose name only differs in case then answers for the name as it is
+	virtual string GetExistsQuery(ClientContext &context, const string &entry_name) const {
+		return string();
+	}
+	//! Whether Postgres answers the query of GetExistsQuery, which returns no query anymore once this is false.
+	//! Postgres can be asked for that here: must not be called with entry_lock held
+	virtual bool SupportsExistsQuery(ClientContext &context, PostgresTransaction &transaction) {
+		return true;
+	}
+	//! Query that returns a row if the catalog of Postgres has an entry with the name, for the staleness check of
+	//! a name that Postgres did not have. Empty if there is none: the name is checked with the staleness query
+	virtual string GetNameCheckQuery(ClientContext &context, const string &entry_name) const {
+		return string();
+	}
 	//! Query that returns the snapshot of the server, empty if it cannot be used with the staleness query
 	virtual string GetSnapshotQuery(ClientContext &context) const {
 		return string();
@@ -136,6 +151,10 @@ private:
 	//! Makes sure that the cached entry reflects everything that was committed in Postgres before the current
 	//! statement has started: the entry is removed from the cache if it has changed
 	void VerifyEntry(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	//! The same for a name that Postgres did not have (PER_ENTRY): it is forgotten if Postgres has it now
+	void VerifyAbsentName(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	//! Stores what a check has found for such a name. Must be called with entry_lock held
+	void UpdateAbsentNameLocked(const string &name, bool exists, const PostgresStalenessCheck &check);
 	//! The same for all the entries of the set, including the ones that were created or dropped
 	void VerifyEntries(ClientContext &context, PostgresTransaction &transaction);
 	//! Whether nothing was committed in Postgres since the set was checked the last time
@@ -157,6 +176,15 @@ private:
 	unordered_set<string> invalidated_entries;
 	//! Staleness state, protected by entry_lock
 	unordered_map<string, EntryStaleness> entry_staleness;
+	//! Names that Postgres was asked for and did not have, while an entry whose name only differs in case is cached:
+	//! that entry answers for them (protected by entry_lock)
+	unordered_map<string, EntryStaleness> absent_names;
+	//! The same for the answers that a transaction got after it had written, with the query number of the statement
+	//! that has asked last: they are used by that statement only (protected by entry_lock)
+	unordered_map<string, idx_t> statement_absent_names;
+	//! The name that is looked up under load_lock. Emptied when an entry with the name is created: an answer of
+	//! Postgres for the name is not kept then (protected by entry_lock)
+	string asked_name;
 	//! The result of the custom staleness query when the entries were loaded (WHOLE_SET)
 	string set_signature;
 	//! Server snapshot taken before the set as a whole was checked the last time

@@ -45,6 +45,8 @@ public:
 	//! Query that returns the snapshot of the server (it changes when a transaction that has written something
 	//! completes), empty if the staleness check of the tables cannot use it
 	static string GetSnapshotQuery(ClientContext &context, PostgresVersion version);
+	//! Query that returns a row if the server supports the queries that a lookup by an exact name sends
+	static string GetExistsProbeQuery(PostgresVersion version);
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
@@ -53,6 +55,9 @@ protected:
 	}
 	PostgresStalenessMode StalenessMode(ClientContext &context) const override;
 	string GetStalenessQuery(ClientContext &context, const string &table_name) const override;
+	string GetExistsQuery(ClientContext &context, const string &table_name) const override;
+	bool SupportsExistsQuery(ClientContext &context, PostgresTransaction &transaction) override;
+	string GetNameCheckQuery(ClientContext &context, const string &table_name) const override;
 	string GetSnapshotQuery(ClientContext &context) const override;
 	void VerifyPreloadedEntries(const PostgresStalenessCheck &check) override;
 

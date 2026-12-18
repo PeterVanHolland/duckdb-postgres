@@ -1,0 +1,860 @@
+# name: test/sql/storage/catalog_cache_exact_name_other_case.test
+# description: A cached table whose name only differs in case answers for a name once Postgres was asked for the name itself
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+foreach table_name "EXACT_NAME_TW" "Exact_Name_Tw" "EXACT_NAME_TE" "EXACT_NAME_TR" "Exact_Name_Tr" "EXACT_NAME_TF" "Exact_Name_Tf" "EXACT_NAME_TG" "Exact_Name_Tg" "EXACT_NAME_TH" "Exact_Name_Th" "EXACT_NAME_TZ" "Exact_Name_Tz" "EXACT_NAME_TS" "Exact_Name_Ts" "EXACT_NAME_TM" exact_name_tm "EXACT_NAME_TO" "Exact_Name_To" "EXACT_NAME_TY" "Exact_Name_Ty" "Exact_Name_Tb" "EXACT_NAME_TB" "EXACT_NAME_TC" "Exact_Name_Tc" "EXACT_NAME_TD" "Exact_Name_Td" "EXACT_NAME_TK" "Exact_Name_Tk" "EXACT_NAME_TN" "EXACT_NAME_TU" "Exact_Name_Tu" exact_name_tg_away exact_name_tr_away exact_name_ta_away "EXACT_NAME_T2" "Exact_Name_T2" "EXACT_NAME_TA" "Exact_Name_Ta" "EXACT_NAME_TJ" "EXACT_NAME_TV" "Exact_Name_Tv" "EXACT_NAME_TX" "EXACT_NAME\TQ" "Exact_Name\Tq" "EXACT_NAME\''TP"
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS {table_name}')
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS exact_name_ops CASCADE')
+
+# ---------------------------------------------------------------------------
+# Without the staleness check: another client creates a table next to a cached one
+# ---------------------------------------------------------------------------
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TW" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TE" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TR" AS SELECT 3 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TF" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TG" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TH" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TZ" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TS" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TM" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TO" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TK" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TN" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TJ" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TV" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME\TQ" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME\''TP" AS SELECT 2 AS x')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# Postgres has no table with the name in lower case: the cached table answers
+query I
+SELECT x FROM s.public.exact_name_tw
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Tw" AS SELECT 1 AS x')
+
+# the name of the new table was not looked up before: it finds the new table, not the cached one
+query I
+SELECT x FROM s.public."Exact_Name_Tw"
+----
+1
+
+statement ok
+INSERT INTO s.public."Exact_Name_Tw" VALUES (10)
+
+statement ok
+DELETE FROM s.public."Exact_Name_Tw" WHERE x = 1
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT (SELECT sum(x) FROM "Exact_Name_Tw"), (SELECT sum(x) FROM "EXACT_NAME_TW")')
+----
+10	2
+
+# the other names find the table that they found before
+query II
+SELECT (SELECT x FROM s.public.exact_name_tw), (SELECT x FROM s.public."EXACT_NAME_TW")
+----
+2	2
+
+# another client renames the table that answered for a name to that name: the statement that still uses the cached
+# table fails and removes it from the cache, the next one asks Postgres for the name again
+query I
+SELECT x FROM s.public."Exact_Name_Tr"
+----
+3
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "EXACT_NAME_TR" RENAME TO "Exact_Name_Tr"')
+
+statement error
+SELECT x FROM s.public."Exact_Name_Tr"
+----
+does not exist
+
+query I
+SELECT x FROM s.public."Exact_Name_Tr"
+----
+3
+
+# the answer for the name is forgotten with the table that answered: a new table with the name of that table does not
+# answer when the table itself has to be loaded again
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TR" AS SELECT 4 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "Exact_Name_Tr" RENAME TO exact_name_tr_away')
+
+statement error
+SELECT x FROM s.public."Exact_Name_Tr"
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE exact_name_tr_away RENAME TO "Exact_Name_Tr"')
+
+query II
+SELECT (SELECT x FROM s.public."Exact_Name_Tr"), (SELECT x FROM s.public."EXACT_NAME_TR")
+----
+3	4
+
+# Postgres has a table with the name that cannot be loaded (it has no columns): the cached table does not answer
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Tz" ()')
+
+statement error
+SELECT * FROM s.public."Exact_Name_Tz"
+----
+does not exist
+
+statement error
+DELETE FROM s.public."Exact_Name_Tz"
+----
+does not exist
+
+query I
+SELECT x FROM s.public."EXACT_NAME_TZ"
+----
+2
+
+# a transaction with an older snapshot: the name is resolved with the catalog as it is now. The transaction cannot
+# load the new table yet, and the cached table does not answer for its name
+statement ok con1
+BEGIN
+
+query I con1
+SELECT x FROM s.public."EXACT_NAME_TS"
+----
+2
+
+statement ok con2
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Ts" AS SELECT 1 AS x')
+
+statement error con1
+SELECT x FROM s.public."Exact_Name_Ts"
+----
+does not exist
+
+statement ok con1
+COMMIT
+
+query I con1
+SELECT x FROM s.public."Exact_Name_Ts"
+----
+1
+
+# The session of a transaction has answered that Postgres has no table with a name. Another client creates one:
+# the next statement of the transaction is not answered from what the session remembers
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.public."EXACT_NAME_TM" VALUES (3)
+
+# the transaction has a lock on the catalog table itself
+query I con1
+SELECT * FROM postgres_query('s', 'SELECT count(*) > 0 FROM pg_catalog.pg_class')
+----
+true
+
+query I con1
+SELECT min(x) FROM s.public.exact_name_tm
+----
+2
+
+statement ok con2
+CALL postgres_execute('ext', 'CREATE TABLE exact_name_tm AS SELECT 1 AS x')
+
+statement error con1
+SELECT min(x) FROM s.public.exact_name_tm
+----
+does not exist
+
+statement ok con1
+ROLLBACK
+
+query I con1
+SELECT min(x) FROM s.public.exact_name_tm
+----
+1
+
+# Postgres is asked once for a name in another case, with one query, and the answer is
+# remembered. No table is loaded for it (a table is loaded with a query that reads pg_attribute.attnotnull), and a
+# transaction that has not sent anything is not asked whether it has written
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public.exact_name_te
+----
+2
+
+query III
+SELECT count(*) FILTER (WHERE query LIKE '%pg_identify_object%exact_name_te%'), count(*) FILTER (WHERE query LIKE '%attnotnull%'), count(*) FILTER (WHERE query LIKE '%_if_assigned%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0	0
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public.exact_name_te
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_class%' OR query LIKE '%pg_identify_object%'
+----
+0
+
+# the name of the cached table itself is never asked for
+query I
+SELECT x FROM s.public."EXACT_NAME_TE"
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_class%' OR query LIKE '%pg_identify_object%'
+----
+0
+
+# a transaction that has sent something but has not written remembers the answer as well
+statement ok
+BEGIN
+
+query I
+SELECT x FROM s.public."EXACT_NAME_TN"
+----
+2
+
+query I
+SELECT x FROM s.public."Exact_Name_Tn"
+----
+2
+
+statement ok
+COMMIT
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public."Exact_Name_Tn"
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_class%' OR query LIKE '%pg_identify_object%'
+----
+0
+
+# another client renames a column of the cached table: the statement that uses the old column fails and removes the
+# table from the cache, the name in another case loads it again
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "EXACT_NAME_TE" RENAME COLUMN x TO x2')
+
+statement error
+SELECT x FROM s.public.exact_name_te
+----
+does not exist
+
+query I
+SELECT x2 FROM s.public.exact_name_te
+----
+2
+
+# a name that a cached table answered for is asked again after the cache was cleared
+query I
+SELECT x FROM s.public."Exact_Name_Tf"
+----
+2
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT x FROM s.public."EXACT_NAME_TF"
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Tf" AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.public."Exact_Name_Tf"
+----
+1
+
+# the attachment creates a table with a name that a cached table answered for
+query I
+SELECT x FROM s.public."Exact_Name_Tg"
+----
+2
+
+statement ok
+CREATE TABLE s.public."Exact_Name_Tg" AS SELECT 1 AS x
+
+query I
+SELECT x FROM s.public."Exact_Name_Tg"
+----
+1
+
+# another client renames the new table away and back. The statement in between fails and removes the table from the
+# cache: afterwards Postgres is asked for the name again, the other table does not answer
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "Exact_Name_Tg" RENAME TO exact_name_tg_away')
+
+statement error
+SELECT x FROM s.public."Exact_Name_Tg"
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE exact_name_tg_away RENAME TO "Exact_Name_Tg"')
+
+query I
+SELECT x FROM s.public."Exact_Name_Tg"
+----
+1
+
+# a transaction drops a table: the table whose name only differs in case answers for the name while the table is
+# gone. Postgres is asked once per statement, the answer is not remembered: the transaction can be rolled back
+statement ok
+CREATE TABLE s.public."Exact_Name_Tk" AS SELECT 1 AS x
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.public."Exact_Name_Tk"
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public."Exact_Name_Tk"
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_identify_object%Exact_Name_Tk%'
+----
+1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.public."Exact_Name_Tk"
+----
+1
+
+# an index with the name is no table: the cached table answers. The question does not resolve the name of a
+# catalog table, a temporary table with such a name does not change it
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Exact_Name_Tj" ON public."EXACT_NAME_TJ" (x)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TEMP TABLE pg_class (i INTEGER)')
+
+query I
+SELECT x FROM s.public."Exact_Name_Tj"
+----
+2
+
+statement ok
+ROLLBACK
+
+# the answer for a name is forgotten when the table that answered is gone, also when the table with the name cannot
+# be loaded: a new table in the other case does not answer for it
+query I
+SELECT x FROM s.public."Exact_Name_Tv"
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE "EXACT_NAME_TV"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Tv" ()')
+
+statement error
+SELECT x FROM s.public."Exact_Name_Tv"
+----
+does not exist
+
+statement error
+SELECT * FROM s.public."Exact_Name_Tv"
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TV" AS SELECT 4 AS x')
+
+statement error
+SELECT * FROM s.public."Exact_Name_Tv"
+----
+does not exist
+
+query I
+SELECT x FROM s.public."EXACT_NAME_TV"
+----
+4
+
+# the question calls the functions and the operator of the catalog, whatever the search path of the session is: a
+# function and an operator of the user with the same names are not called
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA exact_name_ops')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE FUNCTION exact_name_ops.false_eq(text, text) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN false; END $$')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE OPERATOR exact_name_ops.= (LEFTARG = text, RIGHTARG = text, PROCEDURE = exact_name_ops.false_eq)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE FUNCTION exact_name_ops.pg_current_xact_id_if_assigned() RETURNS xid8 LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''function of the user called''; END $$')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_T2" AS SELECT 2 AS x')
+
+query I
+SELECT x FROM s.public."EXACT_NAME_T2"
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_T2" AS SELECT 1 AS x')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = exact_name_ops, pg_catalog, public')
+
+query I
+SELECT x FROM s.public."Exact_Name_T2"
+----
+1
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA exact_name_ops CASCADE')
+
+# a name with a backslash is asked for with a literal that reads the same whether standard_conforming_strings is
+# on or off
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name\Tq" AS SELECT 1 AS x')
+
+query II
+SELECT (SELECT x FROM s.public."Exact_Name\Tq"), (SELECT x FROM s.public."exact_name\'tp")
+----
+1	2
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c standard_conforming_strings=off''' AS q (TYPE POSTGRES)
+
+query I
+SELECT x FROM q.public."exact_name\'tp"
+----
+2
+
+statement ok
+DETACH q
+
+# a transaction creates a table through postgres_execute: its own connection is asked, the name finds the new table
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Exact_Name_To" AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.public."Exact_Name_To"
+----
+1
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.public."Exact_Name_To"
+----
+1
+
+# an ALTER TABLE through DuckDB loads the tables of the schema again: a name is asked for again afterwards
+query I
+SELECT x FROM s.public."Exact_Name_Th"
+----
+2
+
+statement ok
+ALTER TABLE s.public."EXACT_NAME_TH" ADD COLUMN y INTEGER
+
+query II
+SELECT x, y FROM s.public."EXACT_NAME_TH"
+----
+2	NULL
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Th" AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.public."Exact_Name_Th"
+----
+1
+
+# ---------------------------------------------------------------------------
+# With the staleness check
+# ---------------------------------------------------------------------------
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+# two tables that are created through DuckDB: the second one is not answered by the first
+statement ok
+CREATE TABLE s.public."Exact_Name_Tb" (x INTEGER)
+
+statement ok
+CREATE TABLE s.public."EXACT_NAME_TB" (x INTEGER)
+
+statement ok
+INSERT INTO s.public."Exact_Name_Tb" VALUES (1)
+
+statement ok
+INSERT INTO s.public."EXACT_NAME_TB" VALUES (2)
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT (SELECT sum(x) FROM "Exact_Name_Tb"), (SELECT sum(x) FROM "EXACT_NAME_TB")')
+----
+1	2
+
+query II
+SELECT (SELECT x FROM s.public."Exact_Name_Tb"), (SELECT x FROM s.public."EXACT_NAME_TB")
+----
+1	2
+
+# another client changes one of two cached tables: the changed table is loaded again, the other one does not answer
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TC" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Tc" AS SELECT 1 AS x')
+
+query II
+SELECT (SELECT x FROM s.public."Exact_Name_Tc"), (SELECT x FROM s.public."EXACT_NAME_TC")
+----
+1	2
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "Exact_Name_Tc" ADD COLUMN y INTEGER')
+
+query II
+SELECT x, y FROM s.public."Exact_Name_Tc"
+----
+1	NULL
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "EXACT_NAME_TC" ADD COLUMN z INTEGER')
+
+query II
+SELECT x, z FROM s.public."EXACT_NAME_TC"
+----
+2	NULL
+
+# a name that was answered by the cached table finds a table that another client creates with that name later
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TD" AS SELECT 2 AS x')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public."Exact_Name_Td"
+----
+2
+
+# the statement sends the check of a lookup and the question for the name, it does not check the answer again
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%Exact_Name_Td%'
+----
+2
+
+query I
+SELECT x FROM s.public."Exact_Name_Td"
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Td" AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.public."Exact_Name_Td"
+----
+1
+
+statement ok
+DELETE FROM s.public."Exact_Name_Td"
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT (SELECT count(*) FROM "Exact_Name_Td"), (SELECT count(*) FROM "EXACT_NAME_TD")')
+----
+0	1
+
+# and the name falls back to the cached table again when that table is dropped
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE "Exact_Name_Td"')
+
+query I
+SELECT x FROM s.public."Exact_Name_Td"
+----
+2
+
+# a table that another client has created is found by a name in another case: the tables are looked up a second
+# time after the new ones are loaded, and Postgres is asked for the name before the new table answers. The table
+# function looks its table up once, a statement that reads a table looks it up several times
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TX" AS SELECT 2 AS x')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT name, type FROM pragma_table_info('s.public.exact_name_tx')
+----
+x	INTEGER
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_identify_object%exact_name_tx%'
+----
+1
+
+query I
+SELECT x FROM s.public.exact_name_tx
+----
+2
+
+# a transaction that has written and has an older snapshot, and two tables that were not looked up before: the one
+# that another client has created before the snapshot does not answer for the one that it has created afterwards
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TU" AS SELECT 2 AS x')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.public."EXACT_NAME_TB" VALUES (5)
+
+statement ok con2
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Tu" AS SELECT 1 AS x')
+
+statement error con1
+SELECT name, type FROM pragma_table_info('s.public."Exact_Name_Tu"')
+----
+does not exist
+
+statement error con1
+SELECT x FROM s.public."Exact_Name_Tu"
+----
+does not exist
+
+statement ok con1
+ROLLBACK
+
+query II con1
+SELECT (SELECT x FROM s.public."Exact_Name_Tu"), (SELECT x FROM s.public."EXACT_NAME_TU")
+----
+1	2
+
+# a table without columns and a table whose name only differs in case, both created by another client: the second
+# one does not answer for the name of the first
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Ty" ()')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TY" AS SELECT 2 AS x')
+
+statement error
+SELECT * FROM s.public."Exact_Name_Ty"
+----
+does not exist
+
+query I
+SELECT x FROM s.public."EXACT_NAME_TY"
+----
+2
+
+# names in another case cost no query of their own while nothing is committed in Postgres: the snapshot of the
+# server is read once per statement, also for two such names, and no table is loaded
+statement ok
+SET VARIABLE snapshot_before = (SELECT s FROM postgres_query('ext', 'SELECT txid_current_snapshot()::text AS s'))
+
+query II
+SELECT (SELECT x FROM s.public."Exact_Name_Td"), (SELECT x FROM s.public.exact_name_tx)
+----
+2	2
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT (SELECT x FROM s.public."Exact_Name_Td"), (SELECT x FROM s.public.exact_name_tx)
+----
+2	2
+
+statement ok
+SET VARIABLE snapshot_reads = (SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%')
+
+# no table is loaded and Postgres is not asked for a name again
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%attnotnull%'), count(*) FILTER (WHERE query LIKE '%pg_identify_object%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+0	0
+
+# a second read is right when another session of the server has committed something in between
+query I
+SELECT getvariable('snapshot_reads') = 1 OR getvariable('snapshot_before') <> (SELECT s FROM postgres_query('ext', 'SELECT txid_current_snapshot()::text AS s'))
+----
+true
+
+# after another session has committed something, the cached table and the name that it answers for are checked in
+# one round trip
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO "EXACT_NAME_TB" VALUES (9)')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public."Exact_Name_Td"
+----
+2
+
+query II
+SELECT count(*), count(*) FILTER (WHERE query LIKE '%EXACT_NAME_TD%SELECT 1 FROM pg_class%Exact_Name_Td%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%'
+----
+1	1
+
+# the name is checked on its own when the table that answered for it is not cached: another client renames that
+# table away and back and creates a table with the name
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "EXACT_NAME_TA" AS SELECT 2 AS x')
+
+query I
+SELECT x FROM s.public."Exact_Name_Ta"
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "EXACT_NAME_TA" RENAME TO exact_name_ta_away')
+
+statement error
+SELECT x FROM s.public."EXACT_NAME_TA"
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE exact_name_ta_away RENAME TO "EXACT_NAME_TA"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Name_Ta" AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.public."Exact_Name_Ta"
+----
+1
+
+query I
+SELECT x FROM s.public."EXACT_NAME_TA"
+----
+2
+
+# the answer that is remembered for a name is not checked while a table with the name is cached: a transaction that
+# has created the table sends no query for it
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.public."Exact_Name_Td" (x INTEGER)
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.public."Exact_Name_Td"
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%current_snapshot()%'
+----
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+foreach table_name "EXACT_NAME_TW" "Exact_Name_Tw" "EXACT_NAME_TE" "EXACT_NAME_TR" "Exact_Name_Tr" "EXACT_NAME_TF" "Exact_Name_Tf" "EXACT_NAME_TG" "Exact_Name_Tg" "EXACT_NAME_TH" "Exact_Name_Th" "EXACT_NAME_TZ" "Exact_Name_Tz" "EXACT_NAME_TS" "Exact_Name_Ts" "EXACT_NAME_TM" exact_name_tm "EXACT_NAME_TO" "Exact_Name_To" "EXACT_NAME_TY" "Exact_Name_Ty" "Exact_Name_Tb" "EXACT_NAME_TB" "EXACT_NAME_TC" "Exact_Name_Tc" "EXACT_NAME_TD" "EXACT_NAME_TK" "Exact_Name_Tk" "EXACT_NAME_TN" "EXACT_NAME_TU" "Exact_Name_Tu" "EXACT_NAME\TQ" "Exact_Name\Tq" "EXACT_NAME\''TP" "EXACT_NAME_TJ" "EXACT_NAME_TV" "Exact_Name_Tv" "EXACT_NAME_TX" "EXACT_NAME_TA" "Exact_Name_Ta" "EXACT_NAME_T2" "Exact_Name_T2"
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE {table_name}')
+
+endloop
