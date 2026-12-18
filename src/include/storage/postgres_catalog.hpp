@@ -138,6 +138,11 @@ public:
 		return connection_pool;
 	}
 
+	//! The table that holds the secrets of this database, empty when it has no secret storage
+	const string &GetSecretStorageTable() const {
+		return registered_secret_table;
+	}
+
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
@@ -187,6 +192,8 @@ private:
 	shared_ptr<PostgresConnectionPool> connection_pool;
 	Identifier default_schema;
 	SecretStorageTable secret_storage_table;
+	//! The name of the secret storage table once it is known to exist
+	string registered_secret_table;
 	//! Overrides what the shell prompt displays for this catalog - see GetConnectDisplay
 	string connect_display;
 	//! The CONNECT sessions of the clients
