@@ -447,7 +447,7 @@ unique_ptr<PostgresResultStream> PostgresConnection::BeginStream(optional_ptr<Cl
 	}
 	// without this mode libpq reads the whole result into its own memory before it returns the first row
 	if (!PQsetChunkedRowsMode(conn, NumericCast<int>(STANDARD_VECTOR_SIZE))) {
-		string error = PQerrorMessage(conn);
+		auto error = PostgresUtils::GetErrorMessage(nullptr, conn);
 		WaitState state(nullptr);
 		DiscardResults(state);
 		throw InternalException("Failed to read the Postgres query result in chunks: %s", error);
@@ -712,7 +712,7 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
 	PrepareForCommand(context);
 	auto res = PQsendQuery(GetConn(), queries.c_str());
 	if (res == 0) {
-		throw std::runtime_error("Failed to execute query: " + string(PQerrorMessage(GetConn())));
+		throw std::runtime_error("Failed to execute query: " + PostgresUtils::GetErrorMessage(nullptr, GetConn()));
 	}
 	vector<unique_ptr<PostgresResult>> results;
 	string error_message;
@@ -863,13 +863,13 @@ void PostgresConnection::FlushOutput(optional_ptr<ClientContext> context) {
 		}
 	}
 	if (flushed < 0) {
-		throw IOException("Failed to send COPY data to Postgres: %s", string(PQerrorMessage(conn)));
+		throw IOException("Failed to send COPY data to Postgres: %s", PostgresUtils::GetErrorMessage(nullptr, conn));
 	}
 }
 
 void PostgresConnection::ThrowCopyError(optional_ptr<ClientContext> context) {
 	PGconn *conn = GetConn();
-	string libpq_error = PQerrorMessage(conn);
+	auto libpq_error = PostgresUtils::GetErrorMessage(nullptr, conn);
 	if (PQisnonblocking(conn)) {
 		PQsetnonblocking(conn, 0);
 	}
