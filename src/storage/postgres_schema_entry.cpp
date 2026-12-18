@@ -275,4 +275,10 @@ PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {
 	}
 }
 
+void PostgresSchemaEntry::ShareDroppedNames(const PostgresSchemaDroppedNames &names) {
+	tables.ShareDroppedNames(names.tables);
+	indexes.ShareDroppedNames(names.indexes);
+	types.ShareDroppedNames(names.types);
+}
+
 } // namespace duckdb
