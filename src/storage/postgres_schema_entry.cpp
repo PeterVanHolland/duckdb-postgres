@@ -222,7 +222,7 @@ void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name, 
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
-	tables.ClearEntries();
+	tables.ClearEntries(/*keep_dropped_names=*/true);
 }
 
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {

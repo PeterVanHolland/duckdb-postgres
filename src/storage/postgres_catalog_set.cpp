@@ -493,7 +493,7 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 		}
 	}
 	if (reload) {
-		ClearEntriesLocked();
+		ClearEntriesLocked(/*keep_dropped_names=*/true);
 		LoadEntriesLocked(context, transaction);
 	}
 	if (mode == PostgresStalenessMode::WHOLE_SET) {
