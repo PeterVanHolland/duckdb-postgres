@@ -254,4 +254,19 @@ private:
 	idx_t unnamed_subquery_index = 0;
 };
 
+//! Verifies the tables that are looked up for a statement that is pushed down
+class PostgresLookupVerifier {
+public:
+	//! Add every catalog entry that the binder looks up
+	void Attach(Binder &binder);
+	void Add(CatalogEntry &entry);
+	//! Throws PostgresPushdownNotSupported when a table that was added has a column that DuckDB renamed
+	void Verify() const;
+	//! Adds one entry and verifies it
+	static void Verify(CatalogEntry &entry);
+
+private:
+	string unsupported_reason;
+};
+
 } // namespace duckdb

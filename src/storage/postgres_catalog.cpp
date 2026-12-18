@@ -280,9 +280,11 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		return PostgresExecuteLocally(std::move(local_node));
 	}
 	BoundStatement bound;
+	PostgresLookupVerifier lookups;
 	try {
 		auto bind_node = local_node->Copy();
 		auto binder = Binder::CreateBinder(context);
+		lookups.Attach(*binder);
 		bound = binder->Bind(*bind_node);
 	} catch (std::exception &ex) {
 		// the query cannot be bound - execute it locally so that DuckDB reports the error
@@ -294,6 +296,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 
 	PostgresWriterResult query;
 	try {
+		lookups.Verify();
 		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types);
 	} catch (PostgresPushdownNotSupported &ex) {
 		// the query contains a construct that cannot be translated for the types it operates on
