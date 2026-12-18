@@ -14,7 +14,7 @@ statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range, public.filter_read_parts')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS public.filter_read_pair_domain')
@@ -459,8 +459,120 @@ SELECT id FROM s.public.filter_read_range WHERE n > 1 ORDER BY id
 statement ok
 RESET pg_enable_filter_pushdown
 
+# a table with partitions has the table OID in its row id, the rows 1 and 101 have the same ctid
 statement ok
-CALL postgres_execute('s', 'DROP TABLE public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range')
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_parts(id INTEGER, n NUMERIC, note TEXT) PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_parts_1 PARTITION OF public.filter_read_parts FOR VALUES FROM (1) TO (101)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_parts_2 PARTITION OF public.filter_read_parts FOR VALUES FROM (101) TO (201)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_parts VALUES (1, 100000000000000010, ''keep''), (2, 5, ''keep''), (101, 100000000000000010, ''keep''), (102, 5, ''keep'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET VARIABLE filter_read_part = (SELECT oid FROM postgres_query('s', 'SELECT ''public.filter_read_parts_2''::regclass::oid::BIGINT AS oid'))
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown={pushdown}
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE n = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+101
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE n = 100000000000000010::DOUBLE AND tableoid = getvariable('filter_read_part') ORDER BY id
+----
+101
+
+# the table OID is read as a BIGINT, an oid is not negative and not above 4294967295
+query I
+SELECT id FROM s.public.filter_read_parts WHERE tableoid > -1 AND n = 5 ORDER BY id
+----
+2
+102
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE tableoid < -1 ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE tableoid < 5000000000 AND n = 5 ORDER BY id
+----
+2
+102
+
+endloop
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+# the scan sends both filters as it reads the columns
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE n = 5 AND tableoid > -1 ORDER BY id
+----
+2
+102
+
+statement ok
+CALL disable_logging()
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%CAST("n" AS DOUBLE PRECISION) = 5%' AND query LIKE '%tableoid::BIGINT > -1%'
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+UPDATE s.public.filter_read_parts SET note = 'changed' WHERE n <> 100000000000000010::DOUBLE
+
+query IT
+SELECT id, note FROM s.public.filter_read_parts ORDER BY id
+----
+1	keep
+2	changed
+101	keep
+102	changed
+
+# of two rows with the same ctid only the one that the filters select is deleted
+statement ok
+DELETE FROM s.public.filter_read_parts WHERE n = 100000000000000010::DOUBLE AND id < 100
+
+statement ok
+DELETE FROM s.public.filter_read_parts WHERE n <> 100000000000000010::DOUBLE AND tableoid = getvariable('filter_read_part')
+
+query I
+SELECT id FROM s.public.filter_read_parts ORDER BY id
+----
+2
+101
+
+statement ok
+UPDATE s.public.filter_read_parts SET note = 'none' WHERE tableoid < -1
+
+query IT
+SELECT id, note FROM s.public.filter_read_parts ORDER BY id
+----
+2	changed
+101	keep
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range, public.filter_read_parts')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN public.filter_read_pair_domain')

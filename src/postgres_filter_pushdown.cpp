@@ -115,7 +115,8 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		if (column_id == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
 			// a system column of Postgres: unlike rowid (that is NULL in a scan with filters) it has a value
 			auto &expr = table_scan::FilterUtil::GetExpression(filter, "PostgresFilterPushdown::TransformFilters");
-			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, "tableoid", expr);
+			// compared as the BIGINT that the scan reads, an oid has another range
+			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, "tableoid::BIGINT", expr);
 		} else if (IsVirtualColumn(column_id)) {
 			filter_text = table_scan::FilterPushdown::TransformFilter(config, "ctid", filter, column_id);
 		} else {
