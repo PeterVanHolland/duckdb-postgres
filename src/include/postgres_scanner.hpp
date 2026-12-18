@@ -104,7 +104,7 @@ public:
 	PostgresClearCacheFunction();
 
 	static void ClearCacheOnSetting(ClientContext &context, SetScope scope, Value &parameter);
-	static void ClearPostgresCaches(ClientContext &context);
+	static void ClearPostgresCaches(ClientContext &context, bool keep_dropped_names = false);
 };
 
 class PostgresQueryFunction : public TableFunction {

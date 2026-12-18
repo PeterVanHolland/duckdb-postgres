@@ -140,7 +140,8 @@ public:
 
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
-	void ClearCache();
+	//! With keep_dropped_names the names that statements have dropped keep their meaning
+	void ClearCache(bool keep_dropped_names = false);
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
 	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);

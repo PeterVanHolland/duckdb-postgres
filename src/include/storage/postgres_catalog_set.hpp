@@ -48,6 +48,18 @@ struct PostgresStalenessCheck {
 	string set_signature;
 };
 
+//! The names that statements have dropped in a catalog set, shared with the set that takes its place
+class PostgresDroppedNames {
+public:
+	bool Contains(const string &name);
+	void Insert(const string &name);
+	void Clear();
+
+private:
+	mutex lock;
+	unordered_set<string> names;
+};
+
 class PostgresCatalogSet {
 public:
 	PostgresCatalogSet(Catalog &catalog, bool is_loaded);
@@ -62,6 +74,8 @@ public:
 	void ClearEntries(bool keep_dropped_names = false, bool keep_names = false);
 	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
 	bool IsEmpty();
+	//! Uses the dropped names of the set that this one takes the place of
+	void ShareDroppedNames(shared_ptr<PostgresDroppedNames> names);
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
@@ -184,9 +198,8 @@ private:
 	atomic<thread_id> loading_thread;
 	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
 	unordered_set<string> invalidated_entries;
-	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop (protected by
-	//! entry_lock)
-	unordered_set<string> dropped_entries;
+	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop
+	shared_ptr<PostgresDroppedNames> dropped_entries;
 	//! Staleness state, protected by entry_lock
 	unordered_map<string, EntryStaleness> entry_staleness;
 	//! The result of the custom staleness query when the entries were loaded (WHOLE_SET)

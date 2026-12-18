@@ -49,7 +49,7 @@ public:
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
 		// clear caches and rebind
-		PostgresClearCacheFunction::ClearPostgresCaches(context);
+		PostgresClearCacheFunction::ClearPostgresCaches(context, /*keep_dropped_names=*/true);
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
 	}
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
