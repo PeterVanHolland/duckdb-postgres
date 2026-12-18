@@ -18,6 +18,7 @@
 namespace duckdb {
 class PostgresCatalog;
 class PostgresCatalogSet;
+class PostgresIndexSet;
 class PostgresSchemaEntry;
 class PostgresTableEntry;
 
@@ -48,6 +49,14 @@ public:
 	//! now. Such a transaction reads the catalog on another connection - unless it has changed something itself:
 	//! only its own connection sees that
 	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries);
+	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when the pool has no free one.
+	//! current is false when the result has the older snapshot of the transaction
+	unique_ptr<PostgresResult> QueryCatalog(ClientContext &context, const string &query, bool &current);
+	//! Notes an index set that the transaction has changed or read with its own view, it is loaded again after the
+	//! transaction. False with the information schema, the indexes are not read then
+	bool ReloadIndexesAtEnd(PostgresIndexSet &indexes);
+	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
+	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
 	static string GetBeginTransactionQuery(PostgresIsolationLevel isolation_level, AccessMode access_mode);
 
@@ -99,6 +108,8 @@ private:
 	string temporary_schema;
 	mutex referenced_entries_lock;
 	reference_map_t<CatalogEntry, shared_ptr<CatalogEntry>> referenced_entries;
+	//! The index sets of ReloadIndexesAtEnd with their load counts (protected by referenced_entries_lock)
+	reference_map_t<PostgresIndexSet, idx_t> reload_indexes;
 	struct ReconciledEntry {
 		string signature;
 		idx_t checked_at = 0;
@@ -119,6 +130,8 @@ private:
 	bool HasWritten(ClientContext &context);
 
 	string GetBeginTransactionQuery();
+	//! Marks the noted index sets for a reload, after a commit only the ones that were loaded in between
+	void ReloadIndexes(bool committed);
 };
 
 } // namespace duckdb

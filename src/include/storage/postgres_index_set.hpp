@@ -26,16 +26,36 @@ public:
 
 	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table);
+	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
+	//! Loads the indexes again at the next use and after the transaction, a statement has changed the tables
+	void ReloadAtNextUse(ClientContext &context);
+	void ReloadAtNextUse();
+	//! The number of loads that have ended
+	idx_t LoadCount() const {
+		return loads_ended;
+	}
+	//! Whether a load has ended since the count was read, or is running
+	bool LoadedSince(idx_t count) const {
+		idx_t started = loads_started;
+		idx_t ended = loads_ended;
+		return ended != count || started != ended;
+	}
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	void EntriesCleared() override;
 
 private:
-	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
+	//! retained: the cached indexes that stay. renamed: the definitions of cached indexes whose table was renamed
+	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end,
+	                   const unordered_set<string> &retained, unordered_map<string, unique_ptr<CreateInfo>> &renamed);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
+	//! Whether the result of the schema load is older than a change of the tables
+	atomic<bool> reload {false};
+	atomic<idx_t> loads_started {0};
+	atomic<idx_t> loads_ended {0};
 };
 
 } // namespace duckdb

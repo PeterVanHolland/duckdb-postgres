@@ -19,7 +19,10 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
 	connection = postgres_catalog.GetConnectionPool().Acquire();
 }
 
-PostgresTransaction::~PostgresTransaction() = default;
+PostgresTransaction::~PostgresTransaction() {
+	// a commit that has failed is a rollback
+	ReloadIndexes(false);
+}
 
 optional_ptr<ClientContext> PostgresTransaction::GetContext() {
 	return context.lock();
@@ -43,8 +46,10 @@ void PostgresTransaction::Commit() {
 			                           "queries was cancelled when the query was interrupted");
 		}
 	}
+	ReloadIndexes(true);
 }
 void PostgresTransaction::Rollback() {
+	ReloadIndexes(false);
 	auto &con = GetConnectionRaw();
 	// nothing that still runs on the connection is needed (the query has failed or was interrupted in the middle of
 	// a result or of a COPY), do not wait for it to complete
@@ -204,6 +209,55 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	}
 	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
+}
+
+unique_ptr<PostgresResult> PostgresTransaction::QueryCatalog(ClientContext &context, const string &query,
+                                                             bool &current) {
+	current = SeesCurrentCatalog();
+	PostgresPoolConnection pool_connection;
+	if (current || HasWritten(context) || !postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+		return Query(query);
+	}
+	current = true;
+	return pool_connection.GetConnection().Query(context, query);
+}
+
+bool PostgresTransaction::ReloadIndexesAtEnd(PostgresIndexSet &indexes) {
+	if (PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
+		return false;
+	}
+	lock_guard<mutex> l(referenced_entries_lock);
+	reload_indexes.emplace(indexes, indexes.LoadCount());
+	return true;
+}
+
+void PostgresTransaction::ReloadIndexes(bool committed) {
+	for (auto &entry : reload_indexes) {
+		auto &indexes = entry.first.get();
+		// what was committed is what the cache has, unless someone has loaded the indexes with another view since
+		if (!committed || indexes.LoadedSince(entry.second)) {
+			indexes.ReloadAtNextUse();
+		}
+	}
+	reload_indexes.clear();
+}
+
+bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,
+                                            vector<unique_ptr<PostgresResult>> &views) {
+	bool sees_current_catalog = SeesCurrentCatalog();
+	views.push_back(Query(query));
+	if (sees_current_catalog) {
+		return true;
+	}
+	// others can have committed since the snapshot was taken, the pool is not waited for
+	PostgresPoolConnection pool_connection;
+	if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+		return false;
+	}
+	for (auto &view : pool_connection.GetConnection().ExecuteQueries(context, query)) {
+		views.push_back(std::move(view));
+	}
+	return true;
 }
 
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {

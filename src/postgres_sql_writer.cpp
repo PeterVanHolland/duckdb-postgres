@@ -60,6 +60,7 @@
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_capabilities.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "storage/postgres_schema_entry.hpp"
 
 namespace duckdb {
 
@@ -3680,12 +3681,13 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	}
 	// the tables of the schema are reloaded - so that the table is also visible when scanning the schema
 	result.invalidations.push_back({CatalogType::TABLE_ENTRY, create_table->schema.name.GetIdentifierName(),
-	                                bound_info.GetTableName().GetIdentifierName(), true});
+	                                bound_info.GetTableName().GetIdentifierName(), true, false,
+	                                info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT});
 	// generate the same CREATE TABLE statement as a regular CREATE TABLE
 	bound_info.on_conflict = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT
 	                             ? OnCreateConflict::IGNORE_ON_CONFLICT
 	                             : OnCreateConflict::ERROR_ON_CONFLICT;
-	auto create_sql = GetPostgresCreateTable(bound_info);
+	auto create_sql = GetPostgresCreateTable(bound_info, create_table->schema.name.GetIdentifierName());
 	if (StringUtil::EndsWith(create_sql, ";")) {
 		create_sql = create_sql.substr(0, create_sql.size() - 1);
 	}
@@ -3769,17 +3771,28 @@ void PostgresSQLWriter::WriteCreateView(CreateViewInfo &info, PostgresWriterResu
 	this->result_types = nullptr;
 }
 
-pair<string, string> PostgresSQLWriter::ResolveEntryName(const QualifiedName &name) {
-	auto table = LookupTable(name);
-	if (table) {
-		return make_pair(table->ParentSchema().name.GetIdentifierName(), table->name.GetIdentifierName());
+pair<string, string> PostgresSQLWriter::ResolveEntryName(const QualifiedName &name, CatalogType type) {
+	bool is_table = type == CatalogType::TABLE_ENTRY || type == CatalogType::VIEW_ENTRY;
+	if (is_table) {
+		auto table = LookupTable(name);
+		if (table) {
+			return make_pair(table->ParentSchema().name.GetIdentifierName(), table->name.GetIdentifierName());
+		}
 	}
 	Identifier schema_name = name.Schema();
 	if (schema_name.empty()) {
 		auto default_schema = catalog.GetDefaultSchema();
 		schema_name = default_schema ? *default_schema : Identifier("public");
 	}
-	return make_pair(schema_name.GetIdentifierName(), name.Name().GetIdentifierName());
+	auto schema = Catalog::GetSchema(context, catalog.GetName(), schema_name, OnEntryNotFound::RETURN_NULL);
+	auto entry_name = name.Name().GetIdentifierName();
+	if (schema) {
+		schema_name = schema->name;
+		if (!is_table) {
+			entry_name = schema->Cast<PostgresSchemaEntry>().GetEntryName(context, type, entry_name);
+		}
+	}
+	return make_pair(schema_name.GetIdentifierName(), entry_name);
 }
 
 string PostgresSQLWriter::WriteQualifiedTableName(const QualifiedName &name) {
@@ -3808,12 +3821,18 @@ string PostgresSQLWriter::WriteDrop(const DropInfo &info, PostgresWriterResult &
 	}
 	PostgresCacheInvalidation invalidation;
 	invalidation.type = info.type;
+	invalidation.dropped = true;
+	invalidation.indexes = info.type == CatalogType::TABLE_ENTRY;
+	string drop_name;
 	if (info.type == CatalogType::SCHEMA_ENTRY) {
 		invalidation.name = info.GetQualifiedName().Name().GetIdentifierName();
+		drop_name = PostgresUtils::WriteIdentifier(invalidation.name);
 	} else {
-		auto entry_name = ResolveEntryName(info.GetQualifiedName());
+		auto entry_name = ResolveEntryName(info.GetQualifiedName(), info.type);
 		invalidation.schema = entry_name.first;
 		invalidation.name = entry_name.second;
+		drop_name =
+		    PostgresUtils::WriteIdentifier(entry_name.first) + "." + PostgresUtils::WriteIdentifier(entry_name.second);
 	}
 	if (info.type != CatalogType::SEQUENCE_ENTRY) {
 		// sequences are not cached
@@ -3846,11 +3865,7 @@ string PostgresSQLWriter::WriteDrop(const DropInfo &info, PostgresWriterResult &
 	if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
 		result += "IF EXISTS ";
 	}
-	if (info.type == CatalogType::SCHEMA_ENTRY) {
-		result += PostgresUtils::WriteIdentifier(info.GetQualifiedName().Name().GetIdentifierName());
-	} else {
-		result += WriteQualifiedTableName(info.GetQualifiedName());
-	}
+	result += drop_name;
 	if (info.cascade) {
 		result += " CASCADE";
 	}
@@ -3867,6 +3882,7 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 	invalidation.type = CatalogType::TABLE_ENTRY;
 	invalidation.schema = ResolveEntryName(alter_info.GetQualifiedName()).first;
 	invalidation.all_tables = true;
+	invalidation.indexes = true;
 	write_result.invalidations.push_back(std::move(invalidation));
 	auto table = LookupTable(alter_info.GetQualifiedName());
 	auto column_name = [&](const Identifier &name) {
