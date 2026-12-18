@@ -1,0 +1,840 @@
+# name: test/sql/storage/catalog_cache_cleared_open_transaction.test
+# description: A transaction keeps what it has changed in the catalog when the cache is cleared before it ends
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS cleared_tx, cleared_other, cleared_kind, cleared_second CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP VIEW IF EXISTS cleared_kind_view')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SEQUENCE IF EXISTS cleared_kind_seq CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS cleared_committed, cleared_own, cleared_gone, cleared_kind_table')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS cleared_typed, cleared_case, "Cleared_Case"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS cleared_names, "Cleared_Names" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS cleared_type, cleared_kind_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE cleared_committed (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE cleared_gone (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS clearpart')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS clearpart_far CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA clearpart_far')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE clearpart (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE clearpart_far.clearpart_1 PARTITION OF clearpart DEFAULT')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX clearpart_1_j ON clearpart_far.clearpart_1 (j)')
+
+statement ok
+DETACH ext
+
+# a statement that is pushed down changes the cache in another way, the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a schema with a table, a table in a schema that is there, and a table that is dropped
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER)
+
+statement ok con1
+INSERT INTO s.cleared_tx.t VALUES (42)
+
+statement ok con1
+CREATE TABLE s.cleared_own (i INTEGER)
+
+statement ok con1
+DROP TABLE s.cleared_gone
+
+# another connection clears the cache and loads it again, without what the transaction has not committed
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_tx'
+----
+0
+
+# the transaction finds what it has changed
+query I con1
+SELECT * FROM s.cleared_tx.t
+----
+42
+
+query I con1
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'cleared_%' ORDER BY ALL
+----
+cleared_committed
+cleared_own
+
+statement ok con1
+CREATE TABLE s.cleared_tx.u (i INTEGER)
+
+# the cache stays as the other connection has loaded it
+query I con2
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'cleared_%' ORDER BY ALL
+----
+cleared_committed
+cleared_gone
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_tx'
+----
+0
+
+statement ok con1
+ROLLBACK
+
+# nothing of it stays after the rollback
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_tx'
+----
+0
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'cleared_%' ORDER BY ALL
+----
+cleared_committed
+cleared_gone
+
+# a binder error of another connection clears the cache as well, and the transaction commits
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER)
+
+statement ok con1
+INSERT INTO s.cleared_tx.t VALUES (42)
+
+statement error con2
+SELECT no_such_column FROM s.cleared_committed
+----
+not found in FROM clause
+
+query I con1
+SELECT * FROM s.cleared_tx.t
+----
+42
+
+statement ok con1
+INSERT INTO s.cleared_tx.t VALUES (43)
+
+statement ok con1
+COMMIT
+
+query I con2
+SELECT count(*) FROM s.cleared_tx.t
+----
+2
+
+statement ok
+DROP SCHEMA s.cleared_tx CASCADE
+
+# a type and an index
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TYPE s.cleared_type AS ENUM ('a', 'b')
+
+statement ok con1
+CREATE INDEX cleared_index ON s.cleared_committed (i)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'cleared_type'
+----
+0
+
+query II con1
+SELECT (SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'cleared_type'),
+       (SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_index')
+----
+1	1
+
+statement ok con1
+CREATE TABLE s.cleared_own (c s.cleared_type)
+
+statement ok con1
+COMMIT
+
+query II con2
+SELECT (SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'cleared_type'),
+       (SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_index')
+----
+1	1
+
+statement ok
+DROP TABLE s.cleared_own
+
+statement ok
+DROP TYPE s.cleared_type
+
+statement ok
+DROP INDEX s.cleared_index
+
+# a schema that another connection creates after the clear is found by the others
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con3
+CREATE SCHEMA s.cleared_other
+
+statement ok con3
+CREATE TABLE s.cleared_other.t (i INTEGER)
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER)
+
+query I con2
+SELECT count(*) FROM s.cleared_other.t
+----
+0
+
+# a column that the cache of the transaction does not have clears it as well
+statement ok con1
+CALL postgres_execute('s', 'ALTER TABLE cleared_tx.t ADD COLUMN k INTEGER')
+
+query I con1
+SELECT count(k) FROM s.cleared_tx.t
+----
+0
+
+statement ok con1
+COMMIT
+
+query I con2
+SELECT count(k) FROM s.cleared_tx.t
+----
+0
+
+statement ok
+DROP SCHEMA s.cleared_tx CASCADE
+
+statement ok
+DROP SCHEMA s.cleared_other CASCADE
+
+# what the transaction changes after the clear
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER, j INTEGER)
+
+statement ok con1
+CREATE INDEX cleared_tx_index ON s.cleared_tx.t (j)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+query I con1
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'cleared_%'
+----
+cleared_tx_index
+
+# an index goes with its column
+statement ok con1
+ALTER TABLE s.cleared_tx.t DROP COLUMN j
+
+query I con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_tx_index'
+----
+0
+
+# a column that is renamed in a partitioned table has its new name in the index of a partition in another schema
+query I con1
+SELECT expressions FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'clearpart_1_j'
+----
+[j]
+
+statement ok con1
+ALTER TABLE s.clearpart RENAME COLUMN j TO k
+
+query I con1
+SELECT expressions FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'clearpart_1_j'
+----
+[k]
+
+# the cache keeps the name that the others see
+query I con2
+SELECT expressions FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'clearpart_1_j'
+----
+[j]
+
+# a table that is replaced
+statement ok con1
+CREATE OR REPLACE TABLE s.cleared_tx.t AS SELECT 'a' AS i
+
+query I con1
+SELECT column_type FROM (DESCRIBE s.cleared_tx.t)
+----
+VARCHAR
+
+# a second schema, and a dropped one
+statement ok con1
+CREATE SCHEMA s.cleared_second
+
+statement ok con1
+CREATE TABLE s.cleared_second.t (i INTEGER)
+
+statement ok con1
+DROP SCHEMA s.cleared_tx CASCADE
+
+query I con1
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'cleared_%'
+----
+cleared_second
+
+statement ok con1
+COMMIT
+
+query I con2
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'cleared_%'
+----
+cleared_second
+
+query I con2
+SELECT expressions FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'clearpart_1_j'
+----
+[k]
+
+statement ok
+ALTER TABLE s.clearpart RENAME COLUMN k TO j
+
+statement ok
+DROP SCHEMA s.cleared_second CASCADE
+
+# two transactions that have changed the catalog, and one of them clears the cache itself
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con3
+BEGIN
+
+statement ok con3
+CREATE SCHEMA s.cleared_other
+
+statement ok con3
+CREATE TABLE s.cleared_other.t (i INTEGER)
+
+statement ok con1
+CALL postgres_clear_cache()
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER)
+
+statement ok con3
+INSERT INTO s.cleared_other.t VALUES (1)
+
+statement ok con1
+INSERT INTO s.cleared_tx.t VALUES (2)
+
+query I con3
+SELECT * FROM s.cleared_other.t
+----
+1
+
+statement ok con1
+COMMIT
+
+statement ok con3
+COMMIT
+
+query II con2
+SELECT (SELECT i FROM s.cleared_tx.t), (SELECT i FROM s.cleared_other.t)
+----
+2	1
+
+statement ok
+DROP SCHEMA s.cleared_tx CASCADE
+
+statement ok
+DROP SCHEMA s.cleared_other CASCADE
+
+# every kind of catalog change, committed without another statement after the clear and a load by another connection
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_kind
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_kind'
+----
+1
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.cleared_kind_table (i INTEGER)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'cleared_kind_table'
+----
+1
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE VIEW s.cleared_kind_view AS SELECT 1 AS i
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+# the catalog has a view as a table
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'cleared_kind_view'
+----
+1
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE INDEX cleared_kind_index ON s.cleared_committed (i)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_kind_index'
+----
+1
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TYPE s.cleared_kind_type AS ENUM ('a')
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'cleared_kind_type'
+----
+1
+
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE s.cleared_kind_table ADD COLUMN j INTEGER
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'cleared_kind_table'
+----
+2
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.cleared_kind_table
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'cleared_kind_table'
+----
+0
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.cleared_kind
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_kind'
+----
+0
+
+statement ok
+DROP VIEW s.cleared_kind_view
+
+statement ok
+DROP INDEX s.cleared_kind_index
+
+statement ok
+DROP TYPE s.cleared_kind_type
+
+# a statement that changes the catalog does not clear the cache when nobody else has cleared it
+statement ok
+CREATE TEMPORARY TABLE cleared_oids AS SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.cleared_own (i INTEGER)
+
+statement ok con1
+COMMIT
+
+statement ok con1
+DROP TABLE s.cleared_own
+
+query I
+SELECT count(*) FROM duckdb_schemas() LEFT JOIN cleared_oids USING (schema_name, oid)
+WHERE database_name = 's' AND cleared_oids.oid IS NULL
+----
+0
+
+statement ok
+DROP TABLE cleared_oids
+
+# neither when the cache was cleared before the first change of the transaction
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.cleared_committed
+----
+0
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TEMPORARY TABLE cleared_oids AS SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+COMMIT
+
+query I
+SELECT schema_name FROM duckdb_schemas() LEFT JOIN cleared_oids USING (schema_name, oid)
+WHERE database_name = 's' AND cleared_oids.oid IS NULL
+----
+cleared_tx
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.cleared_committed
+----
+0
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE cleared_oids AS
+SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+DROP SCHEMA s.cleared_tx
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() LEFT JOIN cleared_oids USING (schema_name, oid)
+WHERE database_name = 's' AND cleared_oids.oid IS NULL
+----
+0
+
+statement ok
+DROP TABLE cleared_oids
+
+# a name that the transaction has dropped does not find the entry in another case after the clear, nor after the commit
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_case (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Cleared_Case" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA cleared_names')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "Cleared_Names"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_names.cleared_later (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_names."Cleared_Later" (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.public."Cleared_Case"
+
+statement ok con1
+DROP SCHEMA s."Cleared_Names"
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+DROP TABLE IF EXISTS s.public."Cleared_Case"
+
+statement ok con1
+DROP SCHEMA IF EXISTS s."Cleared_Names"
+
+# and a name that it drops after the clear
+statement ok con1
+DROP TABLE s.cleared_names."Cleared_Later"
+
+query II con1
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_tables
+WHERE schemaname || ''.'' || tablename IN (''public.cleared_case'', ''cleared_names.cleared_later'')),
+(SELECT count(*) FROM pg_namespace WHERE nspname = ''cleared_names'')')
+----
+2	1
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE IF EXISTS s.public."Cleared_Case"
+
+statement ok
+DROP TABLE IF EXISTS s.cleared_names."Cleared_Later"
+
+statement ok
+DROP SCHEMA IF EXISTS s."Cleared_Names"
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_tables
+WHERE schemaname || ''.'' || tablename IN (''public.cleared_case'', ''cleared_names.cleared_later'')),
+(SELECT count(*) FROM pg_namespace WHERE nspname = ''cleared_names'')')
+----
+2	1
+
+statement ok
+DROP TABLE s.cleared_case
+
+statement ok
+DROP SCHEMA s.cleared_names CASCADE
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# a sequence that is dropped with CASCADE takes its view with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE cleared_kind_seq')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW cleared_kind_seq_view AS SELECT last_value FROM cleared_kind_seq')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SEQUENCE IF EXISTS s.cleared_kind_seq CASCADE
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'cleared_kind_seq_view'
+----
+0
+
+statement ok
+DETACH s
+
+# in the information schema mode only the cache has the types of a session, a transaction does not clear it
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.cleared_own (i INTEGER)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+CREATE TYPE s.cleared_type AS ENUM ('a', 'b')
+
+statement ok con1
+COMMIT
+
+statement ok con2
+CREATE TABLE s.cleared_typed (c s.cleared_type)
+
+statement ok
+DROP TABLE s.cleared_typed
+
+statement ok
+DROP TABLE s.cleared_own
+
+statement ok
+DROP TYPE s.cleared_type
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_use_information_schema_introspection
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE cleared_committed, cleared_gone, clearpart')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA clearpart_far')
+
+statement ok
+DETACH ext

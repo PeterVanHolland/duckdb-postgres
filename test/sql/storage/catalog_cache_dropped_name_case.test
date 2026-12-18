@@ -1,0 +1,1095 @@
+# name: test/sql/storage/catalog_cache_dropped_name_case.test
+# description: Without the staleness check, a name in another case finds the table or schema that replaces a dropped one
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment that the cache of s does not see
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+# with and without statements that are pushed down as a whole
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS dropped_name_case CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "Dropped_Name_Case_Schema" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "DROPPED_NAME_CASE_SCHEMA" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "Dropped_Name_Case_Twin" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "DROPPED_NAME_CASE_TWIN" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA dropped_name_case')
+
+# two schemas that differ in case only
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "Dropped_Name_Case_Twin"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "DROPPED_NAME_CASE_TWIN"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "DROPPED_NAME_CASE_TWIN".t (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Pushed_Mixed", "PUSHED_MIXED", "pushed_Mixed"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Pushed_Triplet", "PUSHED_TRIPLET", "pushed_Triplet"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Explained_Twin", "EXPLAINED_TWIN"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Explained_Again", "EXPLAINED_AGAIN"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Pending_Twin", "PENDING_TWIN", "pending_Twin"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Waiting_Twin", "WAITING_TWIN"')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a table is dropped and created in another case
+statement ok
+CREATE TABLE s.dropped_name_case."Created_Mixed" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Created_Mixed" VALUES (7)
+
+query I
+SELECT x FROM s.dropped_name_case.created_mixed
+----
+7
+
+statement ok
+DROP TABLE s.dropped_name_case."Created_Mixed"
+
+statement ok
+CREATE TABLE s.dropped_name_case."CREATED_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."CREATED_MIXED" VALUES (8)
+
+# an index with such a name does not count
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX "created_Mixed" ON dropped_name_case."CREATED_MIXED" (x)')
+
+query I
+SELECT x FROM s.dropped_name_case.created_mixed
+----
+8
+
+# the same with a letter outside of ASCII
+statement ok
+CREATE TABLE s.dropped_name_case."Ä_Mixed" (x INTEGER)
+
+statement ok
+DROP TABLE s.dropped_name_case."Ä_Mixed"
+
+statement ok
+CREATE TABLE s.dropped_name_case."Ä_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Ä_MIXED" VALUES (8)
+
+query I
+SELECT x FROM s.dropped_name_case."Ä_mixed"
+----
+8
+
+# the same with a DROP that is pushed down as a whole
+statement ok
+CREATE TABLE s."Pushed_Mixed" (x INTEGER)
+
+statement ok
+INSERT INTO s."Pushed_Mixed" VALUES (7)
+
+query I
+SELECT x FROM s.pushed_mixed
+----
+7
+
+statement ok
+DROP TABLE s."Pushed_Mixed"
+
+statement ok
+CREATE TABLE s."PUSHED_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s."PUSHED_MIXED" VALUES (8)
+
+query I
+SELECT x FROM s.pushed_mixed
+----
+8
+
+statement ok
+DROP TABLE s."PUSHED_MIXED"
+
+# and created in a third case while the second table waits for a reload
+statement ok
+CREATE TABLE s."pushed_Mixed" (x INTEGER)
+
+statement ok
+INSERT INTO s."pushed_Mixed" VALUES (9)
+
+query I
+SELECT x FROM s.pushed_mixed
+----
+9
+
+statement ok
+DROP TABLE s."pushed_Mixed"
+
+# three tables, with two left none is taken, with one left it is found
+statement ok
+CREATE TABLE s."Pushed_Triplet" (x INTEGER)
+
+statement ok
+CREATE TABLE s."PUSHED_TRIPLET" (x INTEGER)
+
+statement ok
+CREATE TABLE s."pushed_Triplet" (x INTEGER)
+
+statement ok
+INSERT INTO s."pushed_Triplet" VALUES (3)
+
+statement ok
+DROP TABLE s."Pushed_Triplet"
+
+statement error
+SELECT x FROM s.pushed_triplet
+----
+does not exist
+
+statement ok
+DROP TABLE s."PUSHED_TRIPLET"
+
+query I
+SELECT x FROM s.pushed_triplet
+----
+3
+
+# the name of a dropped table that did not have the name does not find it either
+statement error
+SELECT x FROM s."PUSHED_TRIPLET"
+----
+does not exist
+
+statement ok
+DROP TABLE s."pushed_Triplet"
+
+# an explained DROP drops nothing, the names stay with the table
+statement ok
+CREATE TABLE s."Explained_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s."EXPLAINED_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s."Explained_Twin" VALUES (1)
+
+statement ok
+INSERT INTO s."EXPLAINED_TWIN" VALUES (2)
+
+statement ok
+EXPLAIN DROP TABLE s."Explained_Twin"
+
+query I
+SELECT x FROM s."Explained_Twin"
+----
+1
+
+query I
+SELECT x FROM s.explained_twin
+----
+1
+
+statement ok
+DROP TABLE s."Explained_Twin"
+
+statement ok
+DROP TABLE s."EXPLAINED_TWIN"
+
+# dropped, created again and its DROP explained in one transaction
+statement ok
+CREATE TABLE s."Explained_Again" (x INTEGER)
+
+statement ok
+CREATE TABLE s."EXPLAINED_AGAIN" (x INTEGER)
+
+statement ok
+INSERT INTO s."EXPLAINED_AGAIN" VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.public."Explained_Again"
+
+statement ok
+CREATE TABLE s."Explained_Again" (x INTEGER)
+
+statement ok
+INSERT INTO s."Explained_Again" VALUES (3)
+
+statement ok
+EXPLAIN DROP TABLE s."Explained_Again"
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s."Explained_Again"
+----
+3
+
+query I
+SELECT x FROM s.explained_again
+----
+3
+
+statement ok
+DROP TABLE s."Explained_Again"
+
+statement ok
+DROP TABLE s."EXPLAINED_AGAIN"
+
+# the other table waits for a reload after a DROP that is rolled back
+statement ok
+CREATE TABLE s."Waiting_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s."WAITING_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s."WAITING_TWIN" VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s."WAITING_TWIN"
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE s."Waiting_Twin"
+
+query I
+SELECT x FROM s.waiting_twin
+----
+2
+
+statement ok
+DROP TABLE s."WAITING_TWIN"
+
+# two of three tables are left and one of them waits for a reload, none is taken
+statement ok
+CREATE TABLE s."Pending_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s."PENDING_TWIN" (x INTEGER)
+
+statement ok
+CREATE TABLE s."pending_Twin" (x INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s."PENDING_TWIN"
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE s.public."Pending_Twin"
+
+statement error
+SELECT x FROM s.PENDING_twin
+----
+does not exist
+
+statement ok
+DROP TABLE s."PENDING_TWIN"
+
+statement ok
+DROP TABLE s."pending_Twin"
+
+# the same inside the transaction that drops the table
+statement ok
+CREATE TABLE s.dropped_name_case."Lone_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."LONE_TWIN" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."lone_Twin" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."LONE_TWIN" VALUES (2)
+
+statement ok
+INSERT INTO s.dropped_name_case."lone_Twin" VALUES (3)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE dropped_name_case."LONE_TWIN" RENAME COLUMN x TO z')
+
+statement error
+SELECT x FROM s.dropped_name_case."LONE_TWIN"
+----
+does not exist
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Lone_Twin"
+
+statement error
+SELECT x FROM s.dropped_name_case.lone_twin
+----
+does not exist
+
+statement ok
+ROLLBACK
+
+query I
+SELECT z FROM s.dropped_name_case."LONE_TWIN"
+----
+2
+
+# of two tables the one that has the name is dropped
+statement ok
+CREATE TABLE s.dropped_name_case."Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Twin" VALUES (1)
+
+statement ok
+INSERT INTO s.dropped_name_case."TWIN" VALUES (2)
+
+query I
+SELECT x FROM s.dropped_name_case.twin
+----
+1
+
+statement ok
+DROP TABLE s.dropped_name_case."Twin"
+
+# the name of the dropped table itself does not find the other one
+statement error
+SELECT x FROM s.dropped_name_case."Twin"
+----
+does not exist
+
+query I
+SELECT x FROM s.dropped_name_case.twin
+----
+2
+
+statement error
+SELECT x FROM s.dropped_name_case."Twin"
+----
+does not exist
+
+# three tables, the second one is dropped outside of DuckDB
+statement ok
+CREATE TABLE s.dropped_name_case."Triplet" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."TRIPLET" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."TripleT" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."TripleT" VALUES (3)
+
+statement ok
+DROP TABLE s.dropped_name_case."Triplet"
+
+statement error
+SELECT x FROM s.dropped_name_case.triplet
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE dropped_name_case."TRIPLET"')
+
+query I
+SELECT x FROM s.dropped_name_case.triplet
+----
+3
+
+# the table in another case is created outside of DuckDB
+statement ok
+CREATE TABLE s.dropped_name_case."Foreign_Mixed" (x INTEGER)
+
+statement ok
+DROP TABLE s.dropped_name_case."Foreign_Mixed"
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE dropped_name_case."FOREIGN_MIXED" AS SELECT 8 AS x')
+
+query I
+SELECT x FROM s.dropped_name_case.foreign_mixed
+----
+8
+
+# the drop is rolled back, the name finds the dropped table again
+statement ok
+CREATE TABLE s.dropped_name_case."Rolled_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."ROLLED_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Rolled_Twin" VALUES (1)
+
+statement ok
+INSERT INTO s.dropped_name_case."ROLLED_TWIN" VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Rolled_Twin"
+
+query I
+SELECT x FROM s.dropped_name_case.rolled_twin
+----
+2
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.dropped_name_case."Rolled_Twin"
+----
+1
+
+query I
+SELECT x FROM s.dropped_name_case.rolled_twin
+----
+1
+
+# dropped and created again under its name, a later drop is rolled back
+statement ok
+CREATE TABLE s.dropped_name_case."Again_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."AGAIN_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."AGAIN_TWIN" VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Again_Twin"
+
+statement ok
+CREATE TABLE s.dropped_name_case."Again_Twin" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Again_Twin" VALUES (3)
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.dropped_name_case.again_twin
+----
+3
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Again_Twin"
+
+query I
+SELECT x FROM s.dropped_name_case.again_twin
+----
+2
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.dropped_name_case."Again_Twin"
+----
+3
+
+query I
+SELECT x FROM s.dropped_name_case.again_twin
+----
+3
+
+# dropped and created in another case in one transaction
+statement ok
+CREATE TABLE s.dropped_name_case."Moved_Mixed" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Moved_Mixed" VALUES (7)
+
+query I
+SELECT x FROM s.dropped_name_case.moved_mixed
+----
+7
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Moved_Mixed"
+
+statement ok
+CREATE TABLE s.dropped_name_case."MOVED_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."MOVED_MIXED" VALUES (8)
+
+query I
+SELECT x FROM s.dropped_name_case.moved_mixed
+----
+8
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.dropped_name_case.moved_mixed
+----
+8
+
+# the name is found in a later statement of a transaction as well
+statement ok
+CREATE TABLE s.dropped_name_case."Later_Mixed" (x INTEGER)
+
+statement ok
+DROP TABLE s.dropped_name_case."Later_Mixed"
+
+statement ok
+CREATE TABLE s.dropped_name_case."LATER_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."LATER_MIXED" VALUES (8)
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.dropped_name_case."LATER_MIXED"
+----
+1
+
+query I
+SELECT x FROM s.dropped_name_case.later_mixed
+----
+8
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.dropped_name_case.later_mixed
+----
+8
+
+# created again outside of DuckDB without columns, the other table is not taken
+statement ok
+CREATE TABLE s.dropped_name_case."Bare_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."BARE_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."BARE_TWIN" VALUES (2)
+
+statement ok
+DROP TABLE s.dropped_name_case."Bare_Twin"
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE dropped_name_case."Bare_Twin" ()')
+
+statement error
+SELECT x FROM s.dropped_name_case.bare_twin
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE dropped_name_case."Bare_Twin"')
+
+# the same when the name that is asked for is such a table
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE dropped_name_case.bare_twin ()')
+
+statement error
+SELECT x FROM s.dropped_name_case.bare_twin
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE dropped_name_case.bare_twin')
+
+query I
+SELECT x FROM s.dropped_name_case.bare_twin
+----
+2
+
+# the other table is dropped outside of DuckDB, the cached one is not taken
+statement ok
+CREATE TABLE s.dropped_name_case."Stale_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."STALE_TWIN" (x INTEGER)
+
+statement ok
+DROP TABLE s.dropped_name_case."Stale_Twin"
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE dropped_name_case."STALE_TWIN"')
+
+statement error
+SELECT x FROM s.dropped_name_case.stale_twin
+----
+Table with name stale_twin does not exist
+
+# dropped and created again with postgres_execute in one transaction
+statement ok
+CREATE TABLE s.dropped_name_case."Executed_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.dropped_name_case."EXECUTED_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."EXECUTED_TWIN" VALUES (2)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Executed_Twin"
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE dropped_name_case."Executed_Twin" AS SELECT 5 AS x')
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.dropped_name_case."Executed_Twin"
+----
+5
+
+query I
+SELECT x FROM s.dropped_name_case.executed_twin
+----
+5
+
+# dropped and created in another case in a transaction that is rolled back
+statement ok
+CREATE TABLE s.dropped_name_case."Kept_Mixed" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."Kept_Mixed" VALUES (7)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.dropped_name_case."Kept_Mixed"
+
+statement ok
+CREATE TABLE s.dropped_name_case."KEPT_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case."KEPT_MIXED" VALUES (8)
+
+query I
+SELECT x FROM s.dropped_name_case.kept_mixed
+----
+8
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.dropped_name_case.kept_mixed
+----
+7
+
+# renamed outside of DuckDB to another case, the new name finds it
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE dropped_name_case."Renamed_Mixed" AS SELECT 7 AS x')
+
+query I
+SELECT x FROM s.dropped_name_case."Renamed_Mixed"
+----
+7
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE dropped_name_case."Renamed_Mixed" RENAME TO "RENAMED_MIXED"')
+
+# the cached table is not checked, the failing statement removes it from the cache
+statement error
+SELECT x FROM s.dropped_name_case."RENAMED_MIXED"
+----
+does not exist
+
+query I
+SELECT x FROM s.dropped_name_case."RENAMED_MIXED"
+----
+7
+
+# dropped and created again outside of DuckDB
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE dropped_name_case."Created_Again" AS SELECT 7 AS x')
+
+query I
+SELECT x FROM s.dropped_name_case."Created_Again"
+----
+7
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE dropped_name_case."Created_Again"')
+
+statement error
+SELECT x FROM s.dropped_name_case.created_again
+----
+does not exist
+
+statement error
+SELECT x FROM s.dropped_name_case.created_again
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE dropped_name_case."Created_Again" AS SELECT 8 AS x')
+
+query I
+SELECT x FROM s.dropped_name_case.created_again
+----
+8
+
+# a schema is dropped and created in another case
+statement ok
+CREATE SCHEMA s."Dropped_Name_Case_Schema"
+
+statement ok
+CREATE TABLE s."Dropped_Name_Case_Schema".t (x INTEGER)
+
+statement ok
+INSERT INTO s."Dropped_Name_Case_Schema".t VALUES (7)
+
+query I
+SELECT x FROM s.dropped_name_case_schema.t
+----
+7
+
+statement ok
+DROP SCHEMA s."Dropped_Name_Case_Schema" CASCADE
+
+statement ok
+CREATE SCHEMA s."DROPPED_NAME_CASE_SCHEMA"
+
+statement ok
+CREATE TABLE s."DROPPED_NAME_CASE_SCHEMA".t (x INTEGER)
+
+statement ok
+INSERT INTO s."DROPPED_NAME_CASE_SCHEMA".t VALUES (8)
+
+query I
+SELECT x FROM s.dropped_name_case_schema.t
+----
+8
+
+# back to the first spelling in one transaction
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s."DROPPED_NAME_CASE_SCHEMA" CASCADE
+
+statement ok
+CREATE SCHEMA s."Dropped_Name_Case_Schema"
+
+statement ok
+CREATE TABLE s."Dropped_Name_Case_Schema".t (x INTEGER)
+
+statement ok
+INSERT INTO s."Dropped_Name_Case_Schema".t VALUES (9)
+
+query I
+SELECT x FROM s.dropped_name_case_schema.t
+----
+9
+
+statement ok
+COMMIT
+
+query I
+SELECT x FROM s.dropped_name_case_schema.t
+----
+9
+
+statement ok
+DROP SCHEMA s."Dropped_Name_Case_Schema" CASCADE
+
+# of two schemas one is dropped and created again
+statement ok
+DROP SCHEMA s."Dropped_Name_Case_Twin"
+
+statement ok
+CREATE SCHEMA s."Dropped_Name_Case_Twin"
+
+# dropped and created again with postgres_execute in one transaction, the other schema is not taken
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s."Dropped_Name_Case_Twin"
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "Dropped_Name_Case_Twin"')
+
+statement ok
+COMMIT
+
+statement error
+SELECT count(*) FROM s.dropped_name_case_twin.t
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA "Dropped_Name_Case_Twin"')
+
+query I
+SELECT count(*) FROM s.dropped_name_case_twin.t
+----
+0
+
+statement ok
+DROP SCHEMA s."DROPPED_NAME_CASE_TWIN" CASCADE
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA dropped_name_case CASCADE')
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Outside_Twin", "OUTSIDE_TWIN", "Loaded_Twin", "LOADED_TWIN"')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a DROP that is rolled back, then a rolled back transaction that drops the table with postgres_execute
+statement ok
+CREATE TABLE s."Outside_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s."OUTSIDE_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s."Outside_Twin" VALUES (1)
+
+statement ok
+INSERT INTO s."OUTSIDE_TWIN" VALUES (2)
+
+query I
+SELECT x FROM s.outside_twin
+----
+1
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s."Outside_Twin"
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE "Outside_Twin"')
+
+query I
+SELECT x FROM s.outside_twin
+----
+2
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s."Outside_Twin"
+----
+1
+
+query I
+SELECT x FROM s.outside_twin
+----
+1
+
+statement ok
+DROP TABLE s."Outside_Twin"
+
+statement ok
+DROP TABLE s."OUTSIDE_TWIN"
+
+# another connection loads the table before its drop is committed, the first use fails
+statement ok
+CREATE TABLE s."Loaded_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s."LOADED_TWIN" (x INTEGER)
+
+statement ok
+INSERT INTO s."LOADED_TWIN" VALUES (2)
+
+query I
+SELECT count(*) FROM s.loaded_twin
+----
+0
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.public."Loaded_Twin"
+
+statement ok con2
+DESCRIBE s."Loaded_Twin"
+
+statement ok con1
+COMMIT
+
+statement error
+SELECT x FROM s.loaded_twin
+----
+does not exist
+
+query I
+SELECT x FROM s.loaded_twin
+----
+2
+
+statement ok
+DROP TABLE s."LOADED_TWIN"
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Info_Mixed", "INFO_MIXED"')
+
+# the attachment is limited to one schema
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "Dropped_Name_Case_Only" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "DROPPED_NAME_CASE_ONLY" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "Dropped_Name_Case_Only"')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'Dropped_Name_Case_Only')
+
+statement ok
+CREATE TABLE s."Dropped_Name_Case_Only".t (x INTEGER)
+
+statement ok
+INSERT INTO s.dropped_name_case_only.t VALUES (7)
+
+statement ok
+DROP SCHEMA s."Dropped_Name_Case_Only" CASCADE
+
+statement ok
+CREATE SCHEMA s."DROPPED_NAME_CASE_ONLY"
+
+statement ok
+CREATE TABLE s."DROPPED_NAME_CASE_ONLY".t (x INTEGER)
+
+query I
+SELECT count(*) FROM s.dropped_name_case_only.t
+----
+0
+
+statement ok
+DROP SCHEMA s."DROPPED_NAME_CASE_ONLY" CASCADE
+
+statement ok
+DETACH s
+
+# the tables and schemas are read from information_schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s."Info_Mixed" (x INTEGER)
+
+statement ok
+DROP TABLE s."Info_Mixed"
+
+statement ok
+CREATE TABLE s."INFO_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s."INFO_MIXED" VALUES (8)
+
+query I
+SELECT x FROM s.info_mixed
+----
+8
+
+statement ok
+DROP TABLE s."INFO_MIXED"
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
