@@ -276,6 +276,13 @@ CALL postgres_execute('s', 'CREATE TABLE info_idx_part PARTITION OF info_idx_par
 statement ok
 CREATE INDEX info_idx_parted_index ON s.info_idx_parted (j)
 
+# Postgres has an index of its own for the partition
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE tablename LIKE ''info_idx_part%'' ORDER BY 1')
+----
+info_idx_part_j_idx
+info_idx_parted_index
+
 statement ok
 ALTER TABLE s.info_idx_parted RENAME TO info_idx_parted_renamed
 
@@ -292,7 +299,7 @@ SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
 ----
 0
 
-# as in Postgres, where the partition had an index of its own
+# as in Postgres
 query I
 SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename LIKE ''info_idx_part%''')
 ----
