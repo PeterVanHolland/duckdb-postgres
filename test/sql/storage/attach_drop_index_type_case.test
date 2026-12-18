@@ -16,7 +16,8 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_drop_table, "Case_Named_Type", "Case_Named_Index"')
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_cleared_table, case_parted_table')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_cleared_table, case_parted_table, "Case_Fold_Table",
+"CASE_FOLD_TABLE"')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Case_Named_Sequence"')
@@ -333,6 +334,44 @@ SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name L
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE case_parted_table')
+
+# also when the cache only has a table in another case for the name of the table
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "CASE_FOLD_TABLE" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Case_Fold_Table" (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_fold_table_1 PARTITION OF "Case_Fold_Table" FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX case_fold_index ON "Case_Fold_Table" (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s."Case_Fold_Table"
+----
+0
+
+# a statement that fails in Postgres takes the table out of the cache
+statement error
+DROP VIEW IF EXISTS s."Case_Fold_Table"
+----
+is not a view
+
+statement ok
+DROP INDEX s.case_fold_index
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'case_fold%'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE "Case_Fold_Table", "CASE_FOLD_TABLE"')
 
 statement ok
 CALL postgres_clear_cache()
