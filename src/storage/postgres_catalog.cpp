@@ -700,7 +700,7 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
 	auto &transaction = PostgresTransaction::Get(context, *this);
 	if (invalidation.type == CatalogType::SCHEMA_ENTRY) {
-		schemas.InvalidateEntry(invalidation.name);
+		schemas.InvalidateEntry(invalidation.name, invalidation.dropped);
 		return;
 	}
 	auto schema = schemas.GetEntry(context, transaction, invalidation.schema);
@@ -713,7 +713,7 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
 	} else {
-		postgres_schema.InvalidateEntry(invalidation.type, invalidation.name);
+		postgres_schema.InvalidateEntry(invalidation.type, invalidation.name, invalidation.dropped);
 	}
 }
 

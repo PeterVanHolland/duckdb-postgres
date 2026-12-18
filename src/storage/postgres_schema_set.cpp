@@ -91,6 +91,15 @@ ORDER BY schema_name;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
+bool PostgresSchemaSet::GetOnlyCase(PostgresTransaction &transaction, const string &schema_name, string &only_name) {
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext());
+	// also the schemas that are not loaded, a schema that was created through the attachment is one of them
+	vector<string> all_schemas;
+	auto result = transaction.Query(information_schema ? GetInitializeQueryInformationSchema(all_schemas)
+	                                                   : GetInitializeQuery(all_schemas));
+	return GetOnlyCaseInResult(*result, information_schema ? 0 : 1, schema_name, only_name);
+}
+
 void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
 	string schema_query = GetInitializeQueryInformationSchema(schemas_to_load);
 	string tables_query = PostgresTableSet::GetInitializeQueryInformationSchema(schemas_to_load);

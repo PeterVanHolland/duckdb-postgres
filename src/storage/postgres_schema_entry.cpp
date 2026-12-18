@@ -210,8 +210,8 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 	    .GetEntry(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
 }
 
-void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name) {
-	GetCatalogSet(type).InvalidateEntry(name);
+void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name, bool dropped) {
+	GetCatalogSet(type).InvalidateEntry(name, dropped);
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
