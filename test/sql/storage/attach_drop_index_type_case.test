@@ -16,7 +16,7 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_drop_table, "Case_Named_Type", "Case_Named_Index"')
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_cleared_table')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_cleared_table, case_parted_table')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Case_Named_Sequence"')
@@ -308,6 +308,31 @@ query I
 SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'case_exact_index'
 ----
 Case_Exact_Index
+
+# the indexes of the partitions go with a DROP INDEX on their table, also when the tables are not loaded yet
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_parted_table (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_parted_table_1 PARTITION OF case_parted_table
+FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX case_parted_index ON case_parted_table (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP INDEX s.case_parted_index
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'case_parted%'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE case_parted_table')
 
 statement ok
 CALL postgres_clear_cache()

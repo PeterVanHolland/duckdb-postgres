@@ -254,7 +254,12 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		break;
 	case CatalogType::INDEX_ENTRY: {
 		auto index = indexes.GetCachedEntry(name);
-		if (index && TableHasChildren(index->Cast<PostgresIndexEntry>().table_name)) {
+		if (!index) {
+			break;
+		}
+		const auto &table_name = index->Cast<PostgresIndexEntry>().table_name;
+		// a table that is not cached can have partitions
+		if (!tables.GetCachedEntry(table_name) || TableHasChildren(table_name)) {
 			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
 			indexes.ClearEntries(/*keep_dropped_names=*/true);
 		}
