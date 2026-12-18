@@ -133,6 +133,8 @@ private:
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
+	//! Refuses a query with a subquery in a recursive term whose aggregate belongs to the term
+	void VerifyRecursiveTerms(QueryNode &node);
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);

@@ -74,6 +74,7 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 	writer.CollectResultNodes(node);
 	writer.result_types = result_types;
 	PostgresWriterResult result;
+	writer.VerifyRecursiveTerms(node);
 	result.sql = writer.WriteQueryNode(node);
 	result.requires_time_zone = writer.requires_time_zone;
 	if (writer.requires_iso_date_style) {
@@ -86,24 +87,28 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 //===--------------------------------------------------------------------===//
 // Local binding
 //===--------------------------------------------------------------------===//
-using PostgresTableCallback = std::function<void(BaseTableRef &ref)>;
+//! The callback for the base tables of a query, and the recursive CTEs of the query
+struct PostgresTableEnumeration {
+	const std::function<void(BaseTableRef &ref)> &callback;
+	vector<reference<RecursiveCTENode>> recursive_ctes;
+};
 
 static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t &outer_ctes,
-                                        const PostgresTableCallback &callback);
+                                        PostgresTableEnumeration &enumeration);
 
 static void PostgresEnumerateTablesExpr(ParsedExpression &expr, const identifier_set_t &ctes,
-                                        const PostgresTableCallback &callback) {
+                                        PostgresTableEnumeration &enumeration) {
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
-		PostgresEnumerateTablesNode(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, ctes, callback);
+		PostgresEnumerateTablesNode(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, ctes, enumeration);
 	}
 	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](ParsedExpression &child) { PostgresEnumerateTablesExpr(child, ctes, callback); });
+	    expr, [&](ParsedExpression &child) { PostgresEnumerateTablesExpr(child, ctes, enumeration); });
 }
 
 static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ctes,
-                                       const PostgresTableCallback &callback) {
+                                       PostgresTableEnumeration &enumeration) {
 	auto expr_callback = [&](unique_ptr<ParsedExpression> &child) {
-		PostgresEnumerateTablesExpr(*child, ctes, callback);
+		PostgresEnumerateTablesExpr(*child, ctes, enumeration);
 	};
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE: {
@@ -113,24 +118,24 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 			// a reference to a CTE that is visible at this position
 			return;
 		}
-		callback(base);
+		enumeration.callback(base);
 		return;
 	}
 	case TableReferenceType::JOIN: {
 		auto &join = ref.Cast<JoinRef>();
-		PostgresEnumerateTablesRef(*join.left, ctes, callback);
-		PostgresEnumerateTablesRef(*join.right, ctes, callback);
+		PostgresEnumerateTablesRef(*join.left, ctes, enumeration);
+		PostgresEnumerateTablesRef(*join.right, ctes, enumeration);
 		if (join.condition) {
 			expr_callback(join.condition);
 		}
 		return;
 	}
 	case TableReferenceType::SUBQUERY:
-		PostgresEnumerateTablesNode(*ref.Cast<SubqueryRef>().subquery->node, ctes, callback);
+		PostgresEnumerateTablesNode(*ref.Cast<SubqueryRef>().subquery->node, ctes, enumeration);
 		return;
 	case TableReferenceType::PIVOT: {
 		auto &pivot = ref.Cast<PivotRef>();
-		PostgresEnumerateTablesRef(*pivot.source, ctes, callback);
+		PostgresEnumerateTablesRef(*pivot.source, ctes, enumeration);
 		for (auto &aggregate : pivot.aggregates) {
 			expr_callback(aggregate);
 		}
@@ -146,7 +151,7 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 //! Enumerates the base table references of a query node, with the CTEs that are visible at each position -
 //! a CTE is visible in the query that defines it, in the CTEs defined after it, and in itself if it is recursive
 static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t &outer_ctes,
-                                        const PostgresTableCallback &callback) {
+                                        PostgresTableEnumeration &enumeration) {
 	identifier_set_t ctes = outer_ctes;
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second->query_node) {
@@ -154,16 +159,16 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 			if (cte.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
 				cte_ctes.insert(cte.first);
 			}
-			PostgresEnumerateTablesNode(*cte.second->query_node, cte_ctes, callback);
+			PostgresEnumerateTablesNode(*cte.second->query_node, cte_ctes, enumeration);
 		}
 		ctes.insert(cte.first);
 	}
 	auto expr_callback = [&](unique_ptr<ParsedExpression> &child) {
-		PostgresEnumerateTablesExpr(*child, ctes, callback);
+		PostgresEnumerateTablesExpr(*child, ctes, enumeration);
 	};
 	auto ref_callback = [&](unique_ptr<TableRef> &ref) {
 		if (ref) {
-			PostgresEnumerateTablesRef(*ref, ctes, callback);
+			PostgresEnumerateTablesRef(*ref, ctes, enumeration);
 		}
 	};
 	auto set_info_callback = [&](unique_ptr<UpdateSetInfo> &set_info) {
@@ -200,13 +205,14 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	}
 	case QueryNodeType::SET_OPERATION_NODE:
 		for (auto &child : node.Cast<SetOperationNode>().children) {
-			PostgresEnumerateTablesNode(*child, ctes, callback);
+			PostgresEnumerateTablesNode(*child, ctes, enumeration);
 		}
 		break;
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &recursive = node.Cast<RecursiveCTENode>();
-		PostgresEnumerateTablesNode(*recursive.left, ctes, callback);
-		PostgresEnumerateTablesNode(*recursive.right, ctes, callback);
+		enumeration.recursive_ctes.push_back(recursive);
+		PostgresEnumerateTablesNode(*recursive.left, ctes, enumeration);
+		PostgresEnumerateTablesNode(*recursive.right, ctes, enumeration);
 		break;
 	}
 	case QueryNodeType::UPDATE_QUERY_NODE: {
@@ -236,7 +242,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	case QueryNodeType::INSERT_QUERY_NODE: {
 		auto &insert = node.Cast<InsertQueryNode>();
 		if (insert.select_statement) {
-			PostgresEnumerateTablesNode(*insert.select_statement->node, ctes, callback);
+			PostgresEnumerateTablesNode(*insert.select_statement->node, ctes, enumeration);
 		}
 		ref_callback(insert.table_ref);
 		for (auto &expr : insert.returning_list) {
@@ -280,7 +286,8 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 }
 
 void PostgresSQLWriter::EnumerateTables(QueryNode &node, const std::function<void(BaseTableRef &ref)> &callback) {
-	PostgresEnumerateTablesNode(node, identifier_set_t(), callback);
+	PostgresTableEnumeration enumeration {callback};
+	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
 }
 
 void PostgresSQLWriter::QualifyTables(QueryNode &node, const Identifier &catalog_name) {
@@ -3196,6 +3203,28 @@ static vector<LogicalType> PostgresBindQueryTypes(ClientContext &context, const 
 			throw;
 		}
 		throw PostgresPushdownNotSupported(unsupported_reason);
+	}
+}
+
+void PostgresSQLWriter::VerifyRecursiveTerms(QueryNode &node) {
+	PostgresTableEnumeration enumeration {[](BaseTableRef &) {
+	}};
+	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
+	for (auto &cte : enumeration.recursive_ctes) {
+		for (auto &entry : PostgresCapabilities::RecursiveTermSubqueries(cte.get())) {
+			// Postgres takes no aggregate in the query that reads the recursive CTE, and an aggregate of a subquery
+			// over columns of that query alone belongs to it. The statement does not bind with it in a WHERE clause
+			auto exists = make_uniq<SubqueryExpression>();
+			exists->GetSubqueryTypeMutable() = SubqueryType::EXISTS;
+			exists->SubqueryMutable() = make_uniq<SelectStatement>();
+			exists->SubqueryMutable()->node = entry.subquery.Subquery()->node->Copy();
+			unique_ptr<ParsedExpression> where_clause = std::move(exists);
+			std::swap(entry.select.where_clause, where_clause);
+			auto probe = node.Copy();
+			std::swap(entry.select.where_clause, where_clause);
+			PostgresBindQueryTypes(context, catalog.GetName(), *probe, CommonTableExpressionMap(),
+			                       "Postgres computes an aggregate of a subquery in the recursive term");
+		}
 	}
 }
 
