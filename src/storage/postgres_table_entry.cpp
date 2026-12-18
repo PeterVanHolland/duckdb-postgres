@@ -87,6 +87,7 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 		function.filter_pushdown = BooleanValue::Get(filter_pushdown);
 	}
 	if (function.filter_pushdown) {
+		function.pushdown_complex_filter = PostgresFilterPushdown::PushdownComplexFilter;
 		function.pushdown_expression = PostgresFilterPushdown::CanPushExpressionDown;
 	}
 	return function;
