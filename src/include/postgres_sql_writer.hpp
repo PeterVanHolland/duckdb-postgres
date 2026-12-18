@@ -66,6 +66,12 @@ struct PostgresCacheInvalidation {
 	string name;
 	//! Remove all tables of the schema from the cache
 	bool all_tables = false;
+	//! The statement drops the entry
+	bool dropped = false;
+	//! The statement can drop or rename indexes of the schema
+	bool indexes = false;
+	//! Postgres also drops what depends on the entry, in any schema
+	bool cascade = false;
 };
 
 //! The result of serializing a query or statement for Postgres
@@ -159,7 +165,7 @@ private:
 	string WriteAlter(const AlterInfo &info, PostgresWriterResult &result);
 	string WriteQualifiedTableName(const QualifiedName &name);
 	//! The Postgres schema and name of an entry
-	pair<string, string> ResolveEntryName(const QualifiedName &name);
+	pair<string, string> ResolveEntryName(const QualifiedName &name, CatalogType type = CatalogType::TABLE_ENTRY);
 	string WriteSelectNode(const SelectNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);

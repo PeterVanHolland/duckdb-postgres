@@ -31,6 +31,11 @@ string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const strin
 	return GetInitializeQuery(version, vec, table);
 }
 
+string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
+                                            const string &table) {
+	return GetInitializeQuery(version, schemas, table, string());
+}
+
 //! Expression returning 'g' for generated columns, 'd' for columns that have a default value (including SERIAL and
 //! identity columns), and NULL otherwise
 static string GetColumnDefaultExpression(PostgresVersion version) {
@@ -81,8 +86,8 @@ LEFT JOIN pg_description tbl_desc ON tbl_desc.objoid=pg_class.oid AND tbl_desc.o
 WHERE relkind = 'v' ${CONDITION})";
 }
 
-string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
-                                            const string &table) {
+string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const vector<string> &schemas, const string &table,
+                                            const string &table_condition) {
 	string base_query = R"(
 SELECT pg_namespace.oid AS namespace_id, relname, relpages, attname,
     pg_type.typname type_name, atttypmod type_modifier, pg_attribute.attndims ndim,
@@ -119,6 +124,7 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
 	if (!table.empty()) {
 		condition += "AND relname=" + PostgresUtils::WriteLiteral(table);
 	}
+	condition += table_condition;
 	base_query = StringUtil::Replace(base_query, "${COLUMN_DEFAULT}", GetColumnDefaultExpression(version));
 	base_query = StringUtil::Replace(
 	    base_query, "${LATE_BINDING_VIEWS}",
@@ -287,7 +293,12 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 	}
 }
 
+void PostgresTableSet::ReloadAtNextUse(changed_entries_t changed) {
+	ClearEntries(/*keep_names=*/true);
+}
+
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
+	loads_started++;
 	if (table_result) {
 		CreateEntries(transaction, table_result->GetResult(), table_result->start, table_result->end);
 		table_result.reset();
@@ -299,9 +310,11 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 
 		auto result = RunLoadQuery(context, transaction, query);
 		auto rows = result->Count();
+		transaction.ReloadAfterOlderSnapshot(*this);
 
 		CreateEntries(transaction, *result, 0, rows);
 	}
+	loads_ended = loads_started.load();
 }
 
 unique_ptr<PostgresResult> PostgresTableSet::RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
@@ -413,6 +426,35 @@ static string GetTableInfoQuery(PostgresTransaction &transaction, PostgresSchema
 	                                                  schema.name.GetIdentifierName(), table_name);
 }
 
+string PostgresTableSet::GetCurrentNameCondition(PostgresTransaction &transaction, PostgresSchemaEntry &schema) {
+	auto version = schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion();
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	// the lookup functions take a text since Postgres 9.6
+	bool has_lookup = is_postgres && version >= PostgresVersion(9, 6);
+	bool started = transaction.GetTransactionState() == PostgresTransactionState::TRANSACTION_STARTED;
+	if (!started || !has_lookup || PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext())) {
+		return string();
+	}
+	// the catalog tables show the snapshot of the transaction, its statements find the tables as they are now
+	string name = "quote_ident(pg_namespace.nspname) || '.' || quote_ident(pg_class.relname)";
+	// to_regclass raises an error in a schema that the user may not use, there the id of the table gives its name
+	return " AND CASE WHEN pg_namespace.oid = to_regnamespace(quote_ident(pg_namespace.nspname)) AND "
+	       "has_schema_privilege(pg_namespace.oid, 'USAGE') THEN pg_class.oid = to_regclass(" +
+	       name + ") ELSE pg_class.oid::regclass::text = " + name + " END";
+}
+
+static string GetReloadQuery(PostgresTransaction &transaction, PostgresSchemaEntry &schema, const string &table_name,
+                             bool &checks_name) {
+	auto condition = PostgresTableSet::GetCurrentNameCondition(transaction, schema);
+	checks_name = !condition.empty();
+	if (!checks_name) {
+		return GetTableInfoQuery(transaction, schema, table_name);
+	}
+	auto version = schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion();
+	return PostgresTableSet::GetInitializeQuery(version, {schema.name.GetIdentifierName()}, table_name, condition);
+}
+
 unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(PostgresTransaction &transaction,
                                                              PostgresSchemaEntry &schema, const string &table_name) {
 	auto result = transaction.Query(GetTableInfoQuery(transaction, schema, table_name));
@@ -446,7 +488,8 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &transaction, const string &table_name) {
 	auto &context = *transaction.GetContext();
 	auto mode = StalenessMode(context);
-	auto query = GetTableInfoQuery(transaction, schema, table_name);
+	bool checks_name;
+	auto query = GetReloadQuery(transaction, schema, table_name, checks_name);
 	unique_ptr<PostgresTableInfo> table_info;
 	PostgresStalenessCheck check;
 	if (mode == PostgresStalenessMode::PER_ENTRY) {
@@ -458,6 +501,10 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 	} else {
 		auto result = RunLoadQuery(context, transaction, query);
 		table_info = GetTableInfo(transaction, schema, table_name, *result);
+		if (table_info && !checks_name) {
+			// an older snapshot still has a table that was dropped since
+			transaction.ReloadAfterOlderRead(*this);
+		}
 	}
 	EraseEntry(table_name);
 	if (!table_info) {
@@ -476,6 +523,24 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 		SetEntryModified(context, transaction, table_name, /*dropped=*/false);
 	}
 	return result;
+}
+
+bool PostgresTableSet::GetOnlyCase(PostgresTransaction &transaction, const string &table_name, string &only_name) {
+	auto &context = *transaction.GetContext();
+	auto schema_literal = PostgresUtils::WriteLiteral(schema.name.GetIdentifierName());
+	auto table_literal = PostgresUtils::WriteLiteral(table_name);
+	// Postgres narrows the names down by their length, they are compared as the cache compares them
+	string query;
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		query = "SELECT table_name FROM information_schema.tables WHERE table_schema = " + schema_literal +
+		        " AND length(table_name) = length(" + table_literal + ")";
+	} else {
+		query = "SELECT relname FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN "
+		        "('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = " +
+		        schema_literal + " AND length(relname) = length(" + table_literal + ")";
+	}
+	auto result = RunLoadQuery(context, transaction, query);
+	return GetOnlyCaseInResult(*result, 0, table_name, only_name);
 }
 
 // FIXME - this is almost entirely copied from TableCatalogEntry::ColumnsToSQL - should be unified
@@ -572,7 +637,7 @@ string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<C
 	return ss.str();
 }
 
-string GetPostgresCreateTable(CreateTableInfo &info) {
+string GetPostgresCreateTable(CreateTableInfo &info, const string &schema_name) {
 	for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
 		auto &col = info.columns.GetColumnMutable(LogicalIndex(i));
 		col.SetType(PostgresUtils::ToPostgresType(col.GetType()));
@@ -583,10 +648,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		ss << "IF NOT EXISTS ";
 	}
-	if (!info.GetQualifiedName().Schema().empty()) {
-		ss << PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
-		ss << ".";
-	}
+	ss << PostgresUtils::WriteIdentifier(schema_name) << ".";
 	ss << PostgresUtils::WriteIdentifier(info.GetTableName().GetIdentifierName());
 	ss << PostgresColumnsToSQL(info.columns, info.constraints);
 	ss << ";";
@@ -594,7 +656,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 }
 
 optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info) {
-	auto create_sql = GetPostgresCreateTable(info.Base());
+	auto create_sql = GetPostgresCreateTable(info.Base(), schema.name.GetIdentifierName());
 	transaction.Query(create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));
