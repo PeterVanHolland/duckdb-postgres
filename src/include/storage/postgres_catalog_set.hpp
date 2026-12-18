@@ -91,7 +91,7 @@ public:
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	//! Whether a statement has dropped the entry of this name
+	//! Whether a statement has dropped the entry of this name since the cache was cleared
 	bool IsDropped(const string &name);
 
 protected:
@@ -201,6 +201,8 @@ private:
 	unordered_set<string> invalidated_entries;
 	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop
 	shared_ptr<PostgresDroppedNames> dropped_entries;
+	//! The entries that were dropped since the cache was cleared (protected by entry_lock)
+	unordered_set<string> dropped_since_clear;
 	//! Staleness state, protected by entry_lock
 	unordered_map<string, EntryStaleness> entry_staleness;
 	//! The result of the custom staleness query when the entries were loaded (WHOLE_SET)

@@ -593,7 +593,8 @@ void PostgresCatalogSet::EraseEntry(const string &name) {
 }
 
 bool PostgresCatalogSet::IsDropped(const string &name) {
-	return dropped_entries->Contains(name);
+	lock_guard<mutex> l(entry_lock);
+	return dropped_since_clear.find(name) != dropped_since_clear.end();
 }
 
 void PostgresCatalogSet::SetNotLoaded() {
@@ -682,6 +683,7 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 		lock_guard<mutex> l(entry_lock);
 		entries.erase(name);
 		dropped_entries->Insert(name);
+		dropped_since_clear.insert(name);
 	}
 	SetEntryModified(*transaction.GetContext(), transaction, name, /*dropped=*/true);
 }
@@ -725,6 +727,7 @@ bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	if (dropped) {
 		// the name that the DROP sends to Postgres, an entry in another case is not dropped
 		dropped_entries->Insert(name);
+		dropped_since_clear.insert(name);
 	} else {
 		FindEntryLocked(name, entry_name);
 	}
@@ -753,6 +756,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	if (!keep_names) {
 		entry_map.clear();
+		dropped_since_clear.clear();
 	}
 	entries.clear();
 	invalidated_entries.clear();
