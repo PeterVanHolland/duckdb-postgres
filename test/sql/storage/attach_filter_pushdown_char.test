@@ -1,0 +1,228 @@
+# name: test/sql/storage/attach_filter_pushdown_char.test
+# description: A filter that the scan sends to Postgres compares a CHAR(n) with a string that ends in a space as DuckDB
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# statements are not sent to Postgres as a whole, so that the filters of the scan are tested
+statement ok
+SET pg_enable_remote_pushdown=false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_char, public.filter_char_fields')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS public.filter_char_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_char(id INTEGER, c CHAR(3), v VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_char VALUES (1, ''a'', ''a  ''), (2, ''ab'', ''ab''), (3, ''abc'', ''abc''), (4, NULL, NULL), (5, '''', '''')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_char_pair AS (k INTEGER, f CHAR(3))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_char_fields(id INTEGER, p public.filter_char_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_char_fields VALUES (1, ROW(1, ''a'')), (2, ROW(2, ''ab''))')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB reads a CHAR(n) without the spaces at its end: a string with a space at its end is another value
+query I
+SELECT id FROM s.public.filter_char WHERE c = 'a  ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE c >= 'ab ' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM s.public.filter_char WHERE c <> 'a  ' ORDER BY id
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM s.public.filter_char WHERE c = ' ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE c BETWEEN 'a ' AND 'ab ' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_char WHERE c > 'a ' AND c < 'abc ' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM s.public.filter_char WHERE c = 'a  ' OR c = 'ab' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_char WHERE c < 'a ' OR c = 'abc' ORDER BY id
+----
+1
+3
+5
+
+query I
+SELECT id FROM s.public.filter_char WHERE c IS NOT DISTINCT FROM 'a  ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE starts_with(c, 'a ') ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE c LIKE 'a  ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE c IN ('a  ', 'ab') ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_char WHERE c IN ('a  ', NULL) ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE c NOT IN ('a  ', 'zz') ORDER BY id
+----
+1
+2
+3
+5
+
+query I
+SELECT id FROM s.public.filter_char WHERE 'a  ' = c ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char WHERE c IS DISTINCT FROM 'a  ' ORDER BY id
+----
+1
+2
+3
+4
+5
+
+# the filter stays a filter of the scan
+query II
+EXPLAIN SELECT id FROM s.public.filter_char WHERE c = 'a  '
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+# a string without a space at its end, and a VARCHAR column
+query I
+SELECT id FROM s.public.filter_char WHERE c = 'a' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_char WHERE c = '' ORDER BY id
+----
+5
+
+query I
+SELECT id FROM s.public.filter_char WHERE c < 'ab' ORDER BY id
+----
+1
+5
+
+query I
+SELECT id FROM s.public.filter_char WHERE c IN ('a', 'abc') ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM s.public.filter_char WHERE v = 'a  ' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_char WHERE v >= 'ab ' ORDER BY id
+----
+3
+
+# the text protocol reads a CHAR(n) with its padding: there the filter is sent as before
+statement ok
+SET pg_use_text_protocol=true
+
+query I
+SELECT id FROM s.public.filter_char WHERE c = 'a  ' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_char WHERE c >= 'ab ' ORDER BY id
+----
+2
+3
+
+statement ok
+RESET pg_use_text_protocol
+
+# DELETE and UPDATE find their rows with the filter of the scan
+statement ok
+DELETE FROM s.public.filter_char WHERE c = 'a  '
+
+statement ok
+UPDATE s.public.filter_char SET v = 'changed' WHERE c >= 'ab '
+
+query IT
+SELECT id, v = 'changed' FROM s.public.filter_char ORDER BY id
+----
+1	false
+2	false
+3	true
+4	NULL
+5	false
+
+# a composite with a CHAR(n) field: Postgres compares the field in the same way, its filters stay with DuckDB
+query I
+SELECT id FROM s.public.filter_char_fields WHERE p.f = 'a  ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char_fields WHERE p.f >= 'ab ' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_char_fields WHERE p.f = 'a' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_char_fields WHERE p.k = 2 ORDER BY id
+----
+2
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_char_fields WHERE p.f = 'a'
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_char, public.filter_char_fields')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE public.filter_char_pair')

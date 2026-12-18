@@ -352,11 +352,11 @@ logical_opt	<!REGEX>:.*Limit.*
 statement ok
 RESET explain_output
 
-# a composite with a CHAR(n) field keeps its filters
+# and so does a filter on a composite with a CHAR(n) field, which Postgres compares without the spaces at its end
 query II
 EXPLAIN SELECT id FROM s.public.filter_read_places WHERE d.k = 2
 ----
-physical_plan	<REGEX>:.*Filters:.*
+physical_plan	<!REGEX>:.*Filters:.*
 
 # a NUMERIC that is read as VARCHAR
 statement ok

@@ -138,10 +138,15 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
+	//! The table of the current scope that a column reference reads, if the reference names one
+	optional_ptr<TableCatalogEntry> FindColumnTable(const ColumnRefExpression &colref);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
 	                                       bool ordering = false);
+	//! Whether an expression that is written as expr_str is a CHAR(n) column of one of the base tables in scope, also
+	//! behind a cast to VARCHAR
+	bool IsFixedCharColumn(const ParsedExpression &expr, const string &expr_str);
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
@@ -219,6 +224,8 @@ private:
 	case_insensitive_map_t<string> identifier_spelling;
 	//! The names of the columns of the tables referenced by the query
 	case_insensitive_set_t catalog_columns;
+	//! The aliases of the expressions of the statement
+	case_insensitive_set_t expression_aliases;
 	//! The types columns are read as by DuckDB, if they differ from their Postgres type ("?" if ambiguous)
 	case_insensitive_map_t<string> column_read_types;
 	//! The aliases of single-column table functions (without column aliases), and the names of the functions

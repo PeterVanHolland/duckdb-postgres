@@ -366,6 +366,37 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identi
 	return nullptr;
 }
 
+optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindColumnTable(const ColumnRefExpression &colref) {
+	if (table_scopes.empty()) {
+		return nullptr;
+	}
+	auto &names = colref.ColumnNames();
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	optional_ptr<TableCatalogEntry> found;
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() == 1 && table->ColumnExists(names[0])) {
+			found = table;
+			matches++;
+		} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
+			return table;
+		}
+	}
+	return names.size() == 1 && only_base_tables && matches == 1 ? found : nullptr;
+}
+
 LogicalType PostgresSQLWriter::InferType(const ParsedExpression &expr) {
 	auto result = InferTypeInternal(expr);
 	if (result.id() == LogicalTypeId::TIMESTAMP_TZ || result.id() == LogicalTypeId::TIME_TZ) {
@@ -380,37 +411,16 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && !table_scopes.empty()) {
 		// fast path: a column of one of the base tables in scope
-		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto &names = colref.ColumnNames();
 		if (names.size() == 1 && on_conflict_target && query_depth == on_conflict_depth &&
 		    on_conflict_target->ColumnExists(names[0])) {
 			// unqualified columns in ON CONFLICT DO UPDATE refer to the existing row
 			return on_conflict_target->GetColumn(names[0]).Type();
 		}
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes.back()) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (names.size() == 1 && table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
-			} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
-				return table->GetColumn(names[1]).Type();
-			}
-		}
-		if (names.size() == 1 && only_base_tables && matches == 1) {
-			return found->GetColumn(names[0]).Type();
+		auto table = FindColumnTable(colref);
+		if (table) {
+			return table->GetColumn(names.back()).Type();
 		}
 	}
 	interval_t interval;
@@ -610,6 +620,9 @@ void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 		CollectNames(*subquery.SubqueryMutable()->node);
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { CollectNames(child); });
+	if (!expr.GetAlias().empty()) {
+		expression_aliases.insert(expr.GetAlias().GetIdentifierName());
+	}
 }
 
 void PostgresSQLWriter::CollectNames(TableRef &ref) {
@@ -2275,6 +2288,98 @@ static string PostgresComparisonOperator(ExpressionType type) {
 	}
 }
 
+static bool PostgresContainsExpression(const ParsedExpression &expr, const ParsedExpression &target) {
+	if (&expr == &target) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { found = found || PostgresContainsExpression(child, target); });
+	return found;
+}
+
+//! Whether an expression stands in the condition of a join
+static bool PostgresIsInJoinCondition(const TableRef &ref, const ParsedExpression &expr) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (join.condition && PostgresContainsExpression(*join.condition, expr)) {
+		return true;
+	}
+	return PostgresIsInJoinCondition(*join.left, expr) || PostgresIsInJoinCondition(*join.right, expr);
+}
+
+//! Whether a table reference has a SEMI or ANTI join, which hides the names of its right side
+static bool PostgresHasSemiJoin(const TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	return join.type == JoinType::SEMI || join.type == JoinType::ANTI || PostgresHasSemiJoin(*join.left) ||
+	       PostgresHasSemiJoin(*join.right);
+}
+
+//! Whether an expression that is written as expr_str is a CHAR(n) column of one of the base tables in scope, also
+//! behind a cast to VARCHAR
+bool PostgresSQLWriter::IsFixedCharColumn(const ParsedExpression &expr, const string &expr_str) {
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast_expr = expr.Cast<CastExpression>();
+		return PostgresCapabilities::ResolveType(cast_expr.TargetType()) == LogicalType::VARCHAR &&
+		       IsFixedCharColumn(cast_expr.Child(), expr_str);
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	auto &colref = expr.Cast<ColumnRefExpression>();
+	auto &name = colref.ColumnNames().back();
+	if (on_conflict_target && query_depth == on_conflict_depth) {
+		// ON CONFLICT DO UPDATE also reads the row of the INSERT
+		return false;
+	}
+	if (!colref.IsQualified() && expression_aliases.count(name.GetIdentifierName()) > 0) {
+		// DuckDB can read the name as an alias of the SELECT list where Postgres reads the column
+		return false;
+	}
+	auto table = FindColumnTable(colref);
+	if (!table) {
+		return false;
+	}
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+		if (table_scopes.size() > 1 && table_ref.get() && PostgresIsInJoinCondition(*table_ref.get(), expr)) {
+			// a join condition reads a table of a query around it where a table of the same name is joined later
+			return false;
+		}
+		if (table_ref.get() && PostgresHasSemiJoin(*table_ref.get())) {
+			// what is joined later can have the name of the hidden table
+			return false;
+		}
+	}
+	for (auto &base : tables) {
+		if (!base.get().column_name_alias.empty()) {
+			// the columns have other names than in the catalog
+			return false;
+		}
+	}
+	auto &column = table->GetColumn(name);
+	auto column_str = WriteColumnName(*table, column);
+	if (colref.IsQualified()) {
+		column_str = WriteIdentifier(colref.ColumnNames()[0]) + "." + column_str;
+	}
+	if (expr_str != column_str) {
+		// the reference is written as something else, e.g. as a column whose name differs in case only
+		return false;
+	}
+	auto &postgres_types = table->Cast<PostgresTableEntry>().postgres_types;
+	auto index = column.Logical().index;
+	return index < postgres_types.size() && postgres_types[index].info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
+}
+
 //! Write the operands of a comparison (or of IN / BETWEEN) - constants that are compared with an expression of a
 //! different type are cast to the type DuckDB compares them as (with DuckDB's cast semantics)
 vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
@@ -2333,6 +2438,24 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
 			result.push_back(types[i] == target ? expr_str : WriteCast(expr_str, types[i], target));
+		}
+	}
+	// Postgres compares a CHAR(n) column and a string without the spaces at their ends, a binary read returns the
+	// column without them and DuckDB keeps the ones of the string
+	bool ends_in_space = false;
+	bool binary_read = catalog.GetReadProtocol(PostgresUtils::ExtractQueryMode(context),
+	                                           PostgresUtils::ExtractUseTextProtocol(context)) !=
+	                   PostgresReadProtocol::PLAIN_QUERY_TEXT;
+	for (idx_t i = 0; i < operands.size() && binary_read && target.id() == LogicalTypeId::VARCHAR; i++) {
+		if (is_constant[i] && !values[i].IsNull() && values[i].type() == target &&
+		    StringUtil::EndsWith(StringValue::Get(values[i]), " ")) {
+			ends_in_space = true;
+		}
+	}
+	// the pin of the collation below casts the first operand to TEXT as well
+	for (idx_t i = pin_collation ? 1 : 0; i < operands.size() && ends_in_space; i++) {
+		if (!is_constant[i] && IsFixedCharColumn(operands[i].get(), result[i])) {
+			result[i] = "CAST(" + result[i] + " AS TEXT)";
 		}
 	}
 	if (pin_collation) {

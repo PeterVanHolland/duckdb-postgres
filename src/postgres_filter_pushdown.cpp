@@ -3,6 +3,9 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "postgres_scanner.hpp"
 #include "postgres_type_oids.hpp"
 
@@ -63,8 +66,8 @@ static bool HasFieldsAsRead(const PostgresType &type) {
 	if (!GetReadType(type).empty()) {
 		return false;
 	}
-	// a CHAR(n) field is compared as a column of that type is
-	if (type.info != PostgresTypeAnnotation::STANDARD && type.info != PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
+	// also not a CHAR(n) field: Postgres compares it without the spaces at the end of a constant
+	if (type.info != PostgresTypeAnnotation::STANDARD) {
 		return false;
 	}
 	for (auto &child : type.children) {
@@ -92,6 +95,24 @@ static bool OnlyChecksNull(const string &filter_text, const string &column) {
 	return true;
 }
 
+//! Whether a filter compares with a string that ends in a space
+static bool HasConstantEndingInSpace(const Expression &filter) {
+	if (filter.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		auto &value = filter.Cast<BoundConstantExpression>().GetValue();
+		return value.type().id() == LogicalTypeId::VARCHAR && !value.IsNull() &&
+		       StringUtil::EndsWith(StringValue::Get(value), " ");
+	}
+	// an optional filter keeps its filter in the bind data
+	auto child_filter = ExpressionFilter::GetOptionalFilterChild(filter);
+	if (child_filter && HasConstantEndingInSpace(*child_filter)) {
+		return true;
+	}
+	bool result = false;
+	ExpressionIterator::EnumerateChildren(
+	    filter, [&](const Expression &child) { result = result || HasConstantEndingInSpace(child); });
+	return result;
+}
+
 bool PostgresFilterPushdown::CanPushExpressionDown(ClientContext &, const LogicalGet &, Expression &expr) {
 	using dbconnector::table_scan::FilterPushdown;
 
@@ -112,7 +133,7 @@ bool PostgresFilterPushdown::SupportsPushdownType(const FunctionData &bind_data_
 string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
                                                 optional_ptr<TableFilterSet> filters, const vector<string> &names,
                                                 const vector<PostgresType> &postgres_types,
-                                                PostgresInstanceType instance_type) {
+                                                PostgresInstanceType instance_type, bool use_text_protocol) {
 	using namespace dbconnector;
 	if (!filters || !filters->HasFilters()) {
 		// no filters
@@ -136,6 +157,13 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 			auto &expr = table_scan::FilterUtil::GetExpression(filter, "PostgresFilterPushdown::TransformFilters");
 			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, column, expr);
 			auto read_type = column_id < postgres_types.size() ? GetReadType(postgres_types[column_id]) : string();
+			if (read_type.empty() && !use_text_protocol && column_id < postgres_types.size() &&
+			    postgres_types[column_id].info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR &&
+			    HasConstantEndingInSpace(expr)) {
+				// Postgres compares a CHAR(n) without the spaces at the end of both sides, a binary read returns the
+				// value without them and DuckDB keeps the ones of the constant
+				read_type = "TEXT";
+			}
 			// a number is NULL with and without the cast to DOUBLE PRECISION, which fails outside of the range
 			bool only_checks_null = !read_type.empty() && NullCheckAsStored(postgres_types[column_id]) &&
 			                        OnlyChecksNull(filter_text, column);
