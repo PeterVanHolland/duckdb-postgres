@@ -22,7 +22,8 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Case_Public", "Ddl_Fold", "DDL_FOLD"')
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Alter", "DDL_ALTER", ddl_alter_other, ddl_alter_renamed')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Alter", "DDL_ALTER", ddl_alter, ddl_alter_other,
+ddl_alter_renamed')
 
 foreach leftover "Ddl_Twin_Schema" "DDL_TWIN_SCHEMA" "Ddl_Uncached_Schema"
 
@@ -284,6 +285,31 @@ SELECT * FROM postgres_query('s', 'SELECT nspname FROM pg_namespace WHERE lower(
 ----
 Ddl_Twin_Schema
 
+# nor after the user has cleared the cache with postgres_clear_cache() or with clear_catalog_cache
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP SCHEMA IF EXISTS s."DDL_TWIN_SCHEMA"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT nspname FROM pg_namespace WHERE lower(nspname) = ''ddl_twin_schema''')
+----
+Ddl_Twin_Schema
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', clear_catalog_cache=true)
+----
+42
+
+statement ok
+DROP SCHEMA IF EXISTS s."DDL_TWIN_SCHEMA"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT nspname FROM pg_namespace WHERE lower(nspname) = ''ddl_twin_schema''')
+----
+Ddl_Twin_Schema
+
 statement ok
 DROP SCHEMA s.ddl_twin_schema
 
@@ -399,8 +425,85 @@ DROP TABLE {prefix}ddl_alter_renamed
 
 endloop
 
+# nor after the user has cleared the cache with postgres_clear_cache() or with clear_catalog_cache
+statement ok
+CALL postgres_execute('s', 'INSERT INTO "DDL_ALTER" VALUES (9)')
+
+statement ok
+CREATE TABLE s.public."Ddl_Alter" (x INTEGER)
+
+statement ok
+DROP TABLE s.public."Ddl_Alter"
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP TABLE IF EXISTS s.public."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', clear_catalog_cache=true)
+----
+42
+
+statement ok
+DROP TABLE IF EXISTS s.public."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+# a table that is created outside under the dropped name is the one that the name means after a clear
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Ddl_Alter" (x INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.public."Ddl_Alter" VALUES (4)
+
+query I
+SELECT x FROM s.public."Ddl_Alter"
+----
+4
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT sum(x) FROM "Ddl_Alter"), (SELECT sum(x) FROM "DDL_ALTER")')
+----
+4	9
+
+statement ok
+DROP TABLE s.public."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+# after a clear and a DROP of the table in the other case, the dropped name does not find a table in a third case
+statement ok
+CALL postgres_clear_cache()
+
 statement ok
 DROP TABLE s.public."DDL_ALTER"
+
+statement ok
+CREATE TABLE s.public.ddl_alter (x INTEGER)
+
+statement error
+SELECT x FROM s.public."Ddl_Alter"
+----
+does not exist
+
+statement ok
+DROP TABLE s.public.ddl_alter
 
 # a schema that the cache does not have is not found by a name in another case, as in every other statement
 statement ok

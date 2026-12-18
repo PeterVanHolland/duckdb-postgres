@@ -718,6 +718,6 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 		                      "support RENAME TABLE, RENAME COLUMN, "
 		                      "ADD COLUMN and DROP COLUMN");
 	}
-	ClearEntries(/*keep_dropped_names=*/true);
+	ClearEntries();
 }
 } // namespace duckdb

@@ -140,8 +140,7 @@ public:
 
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
-	//! With keep_dropped_names the names that statements have dropped keep their meaning
-	void ClearCache(bool keep_dropped_names = false);
+	void ClearCache();
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 
 	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with

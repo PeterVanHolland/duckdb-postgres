@@ -240,7 +240,7 @@ void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType ty
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
-	tables.ClearEntries(/*keep_dropped_names=*/true);
+	tables.ClearEntries();
 }
 
 void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
@@ -265,7 +265,7 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		}
 		if (TableHasChildren(name)) {
 			// the partitions (inheritance children) are dropped with the table
-			tables.ClearEntries(/*keep_dropped_names=*/true);
+			tables.ClearEntries();
 		}
 		// the indexes of the table (and of its partitions) are dropped with it
 		indexes.ReloadAtNextUse(context);
