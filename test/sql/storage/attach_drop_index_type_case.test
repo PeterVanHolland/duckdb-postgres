@@ -16,6 +16,10 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_drop_table, "Case_Named_Type", "Case_Named_Index"')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS case_cleared_table, case_parted_table, "Case_Fold_Table",
+"CASE_FOLD_TABLE"')
+
+statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Case_Named_Sequence"')
 
 statement ok
@@ -282,6 +286,151 @@ WHERE lower(indexname) = ''case_exact_index''), (SELECT string_agg(typname, '','
 WHERE lower(typname) = ''case_exact_type'')')
 ----
 Case_Exact_Index	Case_Exact_Type
+
+# nor after the indexes of the schema were cleared with a dropped table
+statement ok
+CREATE OR REPLACE TABLE s.case_cleared_table (i INTEGER)
+
+statement ok
+DROP TABLE s.case_cleared_table
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE lower(indexname) = ''case_exact_index''')
+----
+Case_Exact_Index
+
+# nor after a column that is not found has cleared the cache
+statement error
+SELECT case_missing_column
+----
+was not found because the FROM clause is missing
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+statement error
+DROP TYPE s.case_exact_type
+----
+does not exist
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(indexname, '','') FROM pg_indexes
+WHERE lower(indexname) = ''case_exact_index''), (SELECT string_agg(typname, '','') FROM pg_type
+WHERE lower(typname) = ''case_exact_type'')')
+----
+Case_Exact_Index	Case_Exact_Type
+
+# nor after the user has cleared the cache with postgres_clear_cache() or with clear_catalog_cache
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+statement error
+DROP TYPE s.case_exact_type
+----
+does not exist
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', clear_catalog_cache=true)
+----
+42
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+statement error
+DROP TYPE s.case_exact_type
+----
+does not exist
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(indexname, '','') FROM pg_indexes
+WHERE lower(indexname) = ''case_exact_index''), (SELECT string_agg(typname, '','') FROM pg_type
+WHERE lower(typname) = ''case_exact_type'')')
+----
+Case_Exact_Index	Case_Exact_Type
+
+# and the index in the other case stays in the catalog
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'case_exact_index'
+----
+Case_Exact_Index
+
+# the indexes of the partitions go with a DROP INDEX on their table, also when the tables are not loaded yet
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_parted_table (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_parted_table_1 PARTITION OF case_parted_table
+FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX case_parted_index ON case_parted_table (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP INDEX s.case_parted_index
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'case_parted%'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE case_parted_table')
+
+# also when the cache only has a table in another case for the name of the table
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "CASE_FOLD_TABLE" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Case_Fold_Table" (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE case_fold_table_1 PARTITION OF "Case_Fold_Table" FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX case_fold_index ON "Case_Fold_Table" (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s."Case_Fold_Table"
+----
+0
+
+# a statement that fails in Postgres takes the table out of the cache
+statement error
+DROP VIEW IF EXISTS s."Case_Fold_Table"
+----
+is not a view
+
+statement ok
+DROP INDEX s.case_fold_index
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'case_fold%'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE "Case_Fold_Table", "CASE_FOLD_TABLE"')
 
 statement ok
 CALL postgres_clear_cache()
