@@ -892,7 +892,7 @@ SELECT index_name, table_name, is_unique FROM duckdb_indexes() WHERE database_na
 AND index_name LIKE 'drop_idx_part%' ORDER BY 1
 ----
 drop_idx_part_unique	drop_idx_parted	true
-drop_idx_parted_1_i_idx	drop_idx_parted_1	false
+drop_idx_parted_1_i_idx	drop_idx_parted_1	true
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE drop_idx_parted')
