@@ -16,10 +16,10 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_read_t, idx_read_new, idx_read_keys, idx_read_parent')
 
 statement ok
-CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_read_mixed, idx_read_moved')
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_read_up_t, idx_read_mixed, idx_read_moved, idx_read_range')
 
 statement ok
-CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_read_schema, idx_read_far CASCADE')
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_read_schema, idx_read_far, idx_read_up, "IDX_READ_UP" CASCADE')
 
 # the setting is read when the database is attached
 foreach pushdown true false
@@ -280,6 +280,39 @@ SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'idx
 ----
 CREATE INDEX idx_read_sess ON public.idx_read_new(d);
 
+# Postgres creates the index of a partitioned table on every partition, they are read with their definitions
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_range (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_range_1 PARTITION OF idx_read_range FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_range_2 PARTITION OF idx_read_range DEFAULT')
+
+statement ok
+CREATE UNIQUE INDEX idx_read_range_ij ON s.idx_read_range (i, j)
+
+query TTTT
+SELECT index_name, table_name, is_unique, sql FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name ~ 'idx_read_range' ORDER BY 1
+----
+idx_read_range_1_i_j_idx	idx_read_range_1	true	CREATE UNIQUE INDEX idx_read_range_1_i_j_idx ON public.idx_read_range_1(i, j);
+idx_read_range_2_i_j_idx	idx_read_range_2	true	CREATE UNIQUE INDEX idx_read_range_2_i_j_idx ON public.idx_read_range_2(i, j);
+idx_read_range_ij	idx_read_range	true	CREATE UNIQUE INDEX idx_read_range_ij ON public.idx_read_range(i, j);
+
+# and they go with it
+statement ok
+DROP INDEX s.idx_read_range_ij
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'idx_read_range'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE idx_read_range')
+
 statement ok
 DROP TABLE idx_read_oids
 
@@ -294,6 +327,65 @@ CALL postgres_execute('ext', 'DROP TABLE idx_read_new, idx_read_keys, idx_read_p
 
 statement ok
 CALL postgres_execute('ext', 'DROP SCHEMA idx_read_far')
+
+endloop
+
+# the schema of a partition that the cache has in another case only, its indexes are not read again
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA idx_read_up')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_up_t (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "IDX_READ_UP"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "IDX_READ_UP".idx_read_up_1 PARTITION OF idx_read_up_t DEFAULT')
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+ALTER TABLE s.idx_read_up_t RENAME COLUMN j TO k
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+query II
+SELECT count(*) FILTER (query LIKE '%pg_inherits%'), count(*) FILTER (query LIKE '%pg_get_indexdef%''idx_read_up''%')
+FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE idx_read_up_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA idx_read_up, "IDX_READ_UP"')
 
 endloop
 

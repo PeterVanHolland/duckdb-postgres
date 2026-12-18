@@ -17,6 +17,7 @@ namespace duckdb {
 class PostgresSchemaEntry;
 class TableCatalogEntry;
 struct PostgresIndexedColumns;
+struct PostgresIndexRows;
 
 enum class PostgresIndexChange : uint8_t { NONE, CHANGED, DROPPED };
 
@@ -45,6 +46,7 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void EntriesCleared() override;
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                            const string &table_name,
 	                                            const vector<string> &column_names = vector<string>(),
@@ -53,6 +55,11 @@ protected:
 	//! Replaces the changed indexes of a table, a rollback brings the old ones back
 	void ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
 	                   const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change);
+
+private:
+	//! retained: the cached indexes that stay. renamed: the definitions of cached indexes whose table was renamed
+	void CreateEntries(PostgresTransaction &transaction, const vector<PostgresIndexRows> &indexes,
+	                   const unordered_set<string> &retained, unordered_map<string, unique_ptr<CreateInfo>> &renamed);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;

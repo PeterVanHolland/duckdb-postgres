@@ -22,6 +22,9 @@ statement ok
 CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS older_list_mine, older_list_seen, older_list_role CASCADE')
 
 statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS older_list_case, "OLDER_LIST_CASE" CASCADE')
+
+statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS older_list_other')
 
 statement ok
@@ -319,6 +322,43 @@ older_list_last
 older_list_late
 older_list_mine
 older_list_new
+
+# a schema that is new since the older snapshot is loaded when the cache has its name in another case only
+statement ok
+CREATE SCHEMA s.older_list_case
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_list_other VALUES (9)
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "OLDER_LIST_CASE"')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND lower(schema_name) = 'older_list_case'
+----
+older_list_case
+
+statement ok con1
+COMMIT
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND lower(schema_name) = 'older_list_case'
+ORDER BY ALL
+----
+OLDER_LIST_CASE
+older_list_case
+
+statement ok
+DROP SCHEMA s."OLDER_LIST_CASE"
+
+statement ok
+DROP SCHEMA s.older_list_case
 
 # an attachment of one schema, which the older snapshot does not have yet
 statement ok

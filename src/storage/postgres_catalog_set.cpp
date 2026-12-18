@@ -14,8 +14,23 @@ namespace duckdb {
 //! query instead of one query per entry
 static constexpr idx_t MAX_ENTRY_RELOADS = 8;
 
+bool PostgresDroppedNames::Contains(const string &name) {
+	lock_guard<mutex> l(lock);
+	return names.find(name) != names.end();
+}
+
+void PostgresDroppedNames::Insert(const string &name) {
+	lock_guard<mutex> l(lock);
+	names.insert(name);
+}
+
 PostgresCatalogSet::PostgresCatalogSet(Catalog &catalog, bool is_loaded_p)
-    : catalog(catalog), is_loaded(is_loaded_p), loading_thread(thread_id()) {
+    : catalog(catalog), is_loaded(is_loaded_p), loading_thread(thread_id()),
+      dropped_entries(make_shared_ptr<PostgresDroppedNames>()) {
+}
+
+void PostgresCatalogSet::ShareDroppedNames(shared_ptr<PostgresDroppedNames> names) {
+	dropped_entries = std::move(names);
 }
 
 optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const string &name, string &entry_name) {
@@ -50,13 +65,9 @@ idx_t PostgresCatalogSet::FindOtherCaseLocked(const string &name, string &other_
 
 optional_ptr<CatalogEntry> PostgresCatalogSet::GetOtherCaseOfDropped(PostgresTransaction &transaction,
                                                                      const string &name, const string &dropped_name) {
-	{
-		lock_guard<mutex> l(entry_lock);
-		// a name that was dropped itself keeps its meaning
-		if (dropped_entries.find(name) != dropped_entries.end() ||
-		    dropped_entries.find(dropped_name) == dropped_entries.end()) {
-			return nullptr;
-		}
+	// a name that was dropped itself keeps its meaning
+	if (dropped_entries->Contains(name) || !dropped_entries->Contains(dropped_name)) {
+		return nullptr;
 	}
 	// the cache does not tell which entries Postgres has (it can be stale, a table without columns is not loaded)
 	string other_name;
@@ -553,12 +564,9 @@ string PostgresCatalogSet::GetEntryName(ClientContext &context, PostgresTransact
 	if (!entry || entry->name.GetIdentifierName() == name) {
 		return name;
 	}
-	{
-		lock_guard<mutex> l(entry_lock);
-		// a name that was dropped itself keeps its meaning
-		if (dropped_entries.find(name) != dropped_entries.end()) {
-			return name;
-		}
+	// a name that was dropped itself keeps its meaning
+	if (dropped_entries->Contains(name)) {
+		return name;
 	}
 	// several entries can have the name in another case, and one with the exact name can be missing in the cache
 	string only_name;
@@ -584,15 +592,9 @@ void PostgresCatalogSet::EraseEntry(const string &name) {
 	entry_staleness.erase(name);
 }
 
-shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
-	lock_guard<mutex> l(entry_lock);
-	auto entry = entries.find(name);
-	return entry == entries.end() ? nullptr : entry->second;
-}
-
 bool PostgresCatalogSet::IsDropped(const string &name) {
 	lock_guard<mutex> l(entry_lock);
-	return dropped_entries.find(name) != dropped_entries.end();
+	return dropped_since_clear.find(name) != dropped_since_clear.end();
 }
 
 void PostgresCatalogSet::SetNotLoaded() {
@@ -680,7 +682,8 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 	{
 		lock_guard<mutex> l(entry_lock);
 		entries.erase(name);
-		dropped_entries.insert(name);
+		dropped_entries->Insert(name);
+		dropped_since_clear.insert(name);
 	}
 	SetEntryModified(*transaction.GetContext(), transaction, name, /*dropped=*/true);
 }
@@ -720,17 +723,26 @@ bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
 
 bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	lock_guard<mutex> l(entry_lock);
-	string entry_name;
-	FindEntryLocked(name, entry_name);
+	string entry_name = name;
 	if (dropped) {
-		dropped_entries.insert(entry_name);
+		// the name that the DROP sends to Postgres, an entry in another case is not dropped
+		dropped_entries->Insert(name);
+		dropped_since_clear.insert(name);
+	} else {
+		FindEntryLocked(name, entry_name);
 	}
 	return InvalidateEntryLocked(entry_name);
 }
 
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	string entry_name;
+	auto entry = FindEntryLocked(name, entry_name);
+	return entry ? *entry : nullptr;
+}
+
 void PostgresCatalogSet::ClearEntries(bool keep_names) {
 	lock_guard<mutex> load_guard(load_lock);
-	ClearPreloadedEntries();
 	ClearEntriesLocked(keep_names);
 }
 
@@ -744,7 +756,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	if (!keep_names) {
 		entry_map.clear();
-		dropped_entries.clear();
+		dropped_since_clear.clear();
 	}
 	entries.clear();
 	invalidated_entries.clear();
@@ -754,6 +766,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	set_checked_at = 0;
 	is_loaded = false;
 	clears++;
+	EntriesCleared();
 }
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
@@ -793,7 +806,9 @@ shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &n
 			return entry;
 		}
 	}
-	return GetCachedEntry(name);
+	// the entry of exactly this name
+	auto entry = GetCachedEntry(name);
+	return entry && entry->name.GetIdentifierName() == name ? entry : nullptr;
 }
 
 void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, bool current,
