@@ -1,0 +1,140 @@
+# name: test/sql/storage/attach_update_native_types.test
+# description: UPDATE of columns that DuckDB reads as VARCHAR and that have another type in Postgres
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# with the remote pushdown the statement is sent as a whole, without it the values go through a temporary table
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS update_native_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS update_native_domain')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN update_native_domain AS VARCHAR(3)')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS update_native_mood CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE update_native_mood AS ENUM (''sad'', ''happy'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE CAST (varchar AS update_native_mood) WITH INOUT AS ASSIGNMENT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE update_native_types (id INTEGER, j JSONB, ip INET, x XML, n NUMERIC,
+big NUMERIC(40,2), arr INTEGER[], t TEXT, d update_native_domain, m update_native_mood)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO update_native_types VALUES (1, ''{"a": 1}'', ''10.0.0.1'', ''<a/>'', 100,
+1.5, ''{1,2}'', ''t'', ''ab'', ''sad'')')
+
+statement ok
+UPDATE s.update_native_types SET j = '{"a": 2}', ip = '10.0.0.2', x = '<b/>' WHERE id = 1
+
+query TTT
+SELECT j, ip, x FROM s.update_native_types
+----
+{"a": 2}	10.0.0.2/32	<b/>
+
+# a domain over VARCHAR(3) takes a text of that length, a longer one is an error and is not cut
+statement ok
+UPDATE s.update_native_types SET d = 'xyz' WHERE id = 1
+
+statement error
+UPDATE s.update_native_types SET d = 'abcd' WHERE id = 1
+----
+value too long
+
+query T
+SELECT d FROM s.update_native_types
+----
+xyz
+
+statement ok
+UPDATE s.update_native_types SET m = 'happy' WHERE id = 1
+
+query T
+SELECT m FROM s.update_native_types
+----
+happy
+
+# columns that DuckDB reads with their own type
+statement ok
+UPDATE s.update_native_types SET n = 200, big = 2.5, arr = [3, 4], t = 'u' WHERE id = 1
+
+query TTTT
+SELECT n, big, arr, t FROM s.update_native_types
+----
+200.0	2.5	[3, 4]	u
+
+# NUMERIC and arrays read as VARCHAR
+statement ok
+SET pg_numeric_as_varchar = true
+
+statement ok
+SET pg_array_as_varchar = true
+
+statement ok
+UPDATE s.update_native_types SET n = '300', big = '3.5', arr = '{5,6}' WHERE id = 1
+
+query TTT
+SELECT n, big, arr FROM s.update_native_types
+----
+300	3.50	{5,6}
+
+# Postgres reads the text as the type of the column
+statement error
+UPDATE s.update_native_types SET n = 'abc' WHERE id = 1
+----
+invalid input syntax
+
+# through information_schema the enum is read as VARCHAR and its type has no name, the text is assigned as before
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+UPDATE s.update_native_types SET m = 'sad' WHERE id = 1
+
+query T
+SELECT m FROM s.update_native_types
+----
+sad
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+RESET pg_numeric_as_varchar
+
+statement ok
+RESET pg_array_as_varchar
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE update_native_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN update_native_domain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE update_native_mood CASCADE')
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
