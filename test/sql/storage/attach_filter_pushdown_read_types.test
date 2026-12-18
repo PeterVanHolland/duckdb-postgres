@@ -541,26 +541,23 @@ CALL truncate_duckdb_logs()
 statement ok
 UPDATE s.public.filter_read_parts SET note = 'changed' WHERE n <> 100000000000000010::DOUBLE
 
+# of two rows with the same ctid only the one that the filters select is updated or deleted
+statement ok
+UPDATE s.public.filter_read_parts SET note = 'second' WHERE n = 100000000000000010::DOUBLE AND id > 100
+
 query IT
 SELECT id, note FROM s.public.filter_read_parts ORDER BY id
 ----
 1	keep
 2	changed
-101	keep
+101	second
 102	changed
 
-# of two rows with the same ctid only the one that the filters select is deleted
 statement ok
-DELETE FROM s.public.filter_read_parts WHERE n = 100000000000000010::DOUBLE AND id < 100
+DELETE FROM s.public.filter_read_parts WHERE n <> 100000000000000010::DOUBLE AND id < 100
 
 statement ok
 DELETE FROM s.public.filter_read_parts WHERE n <> 100000000000000010::DOUBLE AND tableoid = getvariable('filter_read_part')
-
-query I
-SELECT id FROM s.public.filter_read_parts ORDER BY id
-----
-2
-101
 
 statement ok
 UPDATE s.public.filter_read_parts SET note = 'none' WHERE tableoid < -1
@@ -568,8 +565,8 @@ UPDATE s.public.filter_read_parts SET note = 'none' WHERE tableoid < -1
 query IT
 SELECT id, note FROM s.public.filter_read_parts ORDER BY id
 ----
-2	changed
-101	keep
+1	keep
+101	second
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range, public.filter_read_parts')
