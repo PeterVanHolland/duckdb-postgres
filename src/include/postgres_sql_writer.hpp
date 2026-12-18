@@ -126,8 +126,10 @@ private:
 	bool IsCTEReference(const BaseTableRef &ref);
 
 	void CollectResultNodes(const QueryNode &node);
-	string WriteResultCast(const string &expr, idx_t column_index);
-	string WriteResultCast(const string &expr, const LogicalType &type);
+	//! Collect the names of a statement and decide whether its integer constants keep their type
+	void CollectStatement(QueryNode &node);
+	string WriteResultCast(const string &expr, idx_t column_index, bool integer_constant = false);
+	string WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant = false);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
@@ -145,7 +147,7 @@ private:
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
-	string WriteOrderedExpression(const ParsedExpression &expr);
+	string WriteOrderedExpression(const ParsedExpression &expr, bool typed = false);
 	string WriteStringOperand(const ParsedExpression &expr);
 	string WriteCast(const ParsedExpression &child, const LogicalType &target_type);
 	string WriteCast(const string &child_str, const LogicalType &source_type, const LogicalType &target_type);
@@ -189,8 +191,11 @@ private:
 	string WriteTableAlias(const TableRef &ref);
 
 	string WriteExpression(const ParsedExpression &expr);
-	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ");
-	string WriteArgumentList(const vector<FunctionArgument> &arguments);
+	//! Write an operand, a BIGINT constant keeps its type where Postgres reads its number as an INTEGER
+	string WriteTypedExpression(const ParsedExpression &expr);
+	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ",
+	                           bool typed = false);
+	string WriteArgumentList(const vector<FunctionArgument> &arguments, bool typed = false);
 	string WriteFunction(const FunctionExpression &func);
 	string WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children, bool distinct,
 	                         const string &order_by);
@@ -244,6 +249,10 @@ private:
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
 	optional_ptr<const vector<LogicalType>> result_types;
+	//! Whether the result is the columns of a view, which have the types that Postgres infers
+	bool view_result = false;
+	//! Whether a BIGINT constant keeps its type, not in a statement with a recursive CTE
+	bool typed_constants = true;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
