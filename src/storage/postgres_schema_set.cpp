@@ -182,6 +182,15 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	}
 }
 
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
+                                                          shared_ptr<CatalogEntry> entry) {
+	{
+		lock_guard<mutex> l(dropped_names_lock);
+		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(dropped_names[entry->name.GetIdentifierName()]);
+	}
+	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
+}
+
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {
 	string create_sql = "CREATE SCHEMA ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {

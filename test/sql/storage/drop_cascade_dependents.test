@@ -16,7 +16,7 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_base, drop_cascade_typed, drop_cascade_kept CASCADE')
 
 statement ok
-CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_late CASCADE')
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_late, drop_cascade_parted, "DROP_CASCADE_LEAF" CASCADE')
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Drop_Cascade_Twin", "DROP_CASCADE_TWIN" CASCADE')
@@ -361,6 +361,144 @@ ORDER BY ALL
 public	drop_cascade_late
 public	drop_cascade_typed
 
+# a table with partitions and a view of another schema on it go with a CASCADE and are back after a rollback
+statement ok
+CREATE SCHEMA s.drop_cascade_other
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_part PARTITION OF drop_cascade_parted FOR VALUES FROM (0) TO (9)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT i FROM drop_cascade_parted')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_parted
+----
+0
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_parted CASCADE
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+ROLLBACK
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+drop_cascade_other	drop_cascade_far
+public	drop_cascade_late
+public	drop_cascade_part
+public	drop_cascade_parted
+public	drop_cascade_typed
+
+# without CASCADE the partitions are back after a rollback as well
+statement ok
+DROP VIEW s.drop_cascade_other.drop_cascade_far
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_parted
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+ROLLBACK
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_part
+public	drop_cascade_parted
+public	drop_cascade_typed
+
+# a read of another connection before the commit does not keep the table and its partitions
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.drop_cascade_parted
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+DROP SCHEMA s.drop_cascade_other
+
+# the name in another case of a partition that went with its table finds the table that is created afterwards
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Drop_Cascade_Leaf" PARTITION OF drop_cascade_parted DEFAULT')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_leaf
+----
+0
+
+statement ok
+DROP TABLE s.drop_cascade_parted CASCADE
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "DROP_CASCADE_LEAF" AS SELECT 5 AS x')
+
+query I
+SELECT x FROM s.drop_cascade_leaf
+----
+5
+
+statement ok
+DROP TABLE s."DROP_CASCADE_LEAF"
+
 statement ok
 DROP TABLE s.drop_cascade_typed
 
@@ -554,6 +692,47 @@ DETACH s
 
 statement ok
 RESET pg_use_information_schema_introspection
+
+# with READ COMMITTED the partitions are back after a rolled back DROP of their table that a read followed
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, ISOLATION_LEVEL 'READ COMMITTED')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_part PARTITION OF drop_cascade_parted DEFAULT')
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+drop_cascade_part
+drop_cascade_parted
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_parted
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+
+statement ok
+ROLLBACK
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+drop_cascade_part
+drop_cascade_parted
+
+statement ok
+DROP TABLE s.drop_cascade_parted
+
+statement ok
+DETACH s
 
 # a column with a view in both schemas, the statement is not pushed down
 statement ok
