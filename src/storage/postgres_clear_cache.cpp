@@ -21,7 +21,7 @@ static unique_ptr<FunctionData> ClearCacheBind(ClientContext &context, TableFunc
 	return std::move(result);
 }
 
-void PostgresClearCacheFunction::ClearPostgresCaches(ClientContext &context) {
+void PostgresClearCacheFunction::ClearPostgresCaches(ClientContext &context, bool keep_dropped_names) {
 	auto databases = DatabaseManager::Get(context).GetDatabases(context);
 	for (auto &db_ref : databases) {
 		auto &db = *db_ref;
@@ -29,7 +29,7 @@ void PostgresClearCacheFunction::ClearPostgresCaches(ClientContext &context) {
 		if (catalog.GetCatalogType() != "postgres") {
 			continue;
 		}
-		catalog.Cast<PostgresCatalog>().ClearCache();
+		catalog.Cast<PostgresCatalog>().ClearCache(keep_dropped_names);
 	}
 }
 
@@ -43,7 +43,7 @@ static void ClearCacheFunction(ClientContext &context, TableFunctionInput &data_
 }
 
 void PostgresClearCacheFunction::ClearCacheOnSetting(ClientContext &context, SetScope scope, Value &parameter) {
-	PostgresClearCacheFunction::ClearPostgresCaches(context);
+	PostgresClearCacheFunction::ClearPostgresCaches(context, /*keep_dropped_names=*/true);
 }
 
 PostgresClearCacheFunction::PostgresClearCacheFunction()

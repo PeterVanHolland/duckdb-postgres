@@ -21,6 +21,9 @@ CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "Ddl_Case_Schema" CASCADE')
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Case_Public", "Ddl_Fold", "DDL_FOLD"')
 
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Alter", "DDL_ALTER", ddl_alter_other, ddl_alter_renamed')
+
 foreach leftover "Ddl_Twin_Schema" "DDL_TWIN_SCHEMA" "Ddl_Uncached_Schema"
 
 statement ok
@@ -267,6 +270,20 @@ SELECT * FROM postgres_query('s', 'SELECT nspname FROM pg_namespace WHERE lower(
 ----
 Ddl_Twin_Schema
 
+# nor after a column that is not found has cleared the cache
+statement error
+SELECT ddl_missing_column
+----
+was not found because the FROM clause is missing
+
+statement ok
+DROP SCHEMA IF EXISTS s."DDL_TWIN_SCHEMA"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT nspname FROM pg_namespace WHERE lower(nspname) = ''ddl_twin_schema''')
+----
+Ddl_Twin_Schema
+
 statement ok
 DROP SCHEMA s.ddl_twin_schema
 
@@ -302,6 +319,89 @@ DDL_FOLD
 statement ok
 DROP TABLE s."DDL_FOLD"
 
+# a dropped name does not reach the table in another case after another table is altered or indexed
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "DDL_ALTER" (x INTEGER)')
+
+# with the remote pushdown the ALTER TABLE is pushed down, the first DROP only by two name parts
+foreach prefix s. s.public.
+
+statement ok
+CREATE TABLE {prefix}ddl_alter_other (x INTEGER)
+
+statement ok
+CREATE TABLE {prefix}"Ddl_Alter" (x INTEGER)
+
+statement ok
+DROP TABLE {prefix}"Ddl_Alter"
+
+statement ok
+ALTER TABLE {prefix}ddl_alter_other ADD COLUMN y INTEGER
+
+statement ok
+DROP TABLE IF EXISTS s.public."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+# a CREATE gives the dropped name a table again
+statement ok
+CREATE TABLE {prefix}"Ddl_Alter" (x INTEGER)
+
+statement ok
+INSERT INTO {prefix}"Ddl_Alter" VALUES (3)
+
+query I
+SELECT x FROM {prefix}"Ddl_Alter"
+----
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM "Ddl_Alter"), (SELECT count(*) FROM "DDL_ALTER")')
+----
+1	0
+
+statement ok
+DROP TABLE {prefix}"Ddl_Alter"
+
+statement ok
+ALTER TABLE {prefix}ddl_alter_other RENAME TO ddl_alter_renamed
+
+statement ok
+DROP TABLE IF EXISTS s.public."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+statement ok
+CREATE TABLE {prefix}"Ddl_Alter" (x INTEGER)
+
+statement ok
+DROP TABLE {prefix}"Ddl_Alter"
+
+statement ok
+CREATE INDEX ddl_alter_index ON {prefix}ddl_alter_renamed (x)
+
+statement ok
+DROP TABLE IF EXISTS s.public."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+statement ok
+DROP TABLE {prefix}ddl_alter_renamed
+
+endloop
+
+statement ok
+DROP TABLE s.public."DDL_ALTER"
+
 # a schema that the cache does not have is not found by a name in another case, as in every other statement
 statement ok
 CALL postgres_execute('s', 'CREATE SCHEMA "Ddl_Uncached_Schema"')
@@ -330,6 +430,110 @@ statement ok
 DETACH s
 
 endloop
+
+# the same by names with two parts that are not pushed down
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s."Ddl_Alter" (x INTEGER)
+
+statement ok
+CREATE TABLE s."DDL_ALTER" (x INTEGER)
+
+statement ok
+CREATE TABLE s.ddl_alter_other (x INTEGER)
+
+statement ok
+DROP TABLE s."Ddl_Alter"
+
+statement ok
+ALTER TABLE s.ddl_alter_other ADD COLUMN y INTEGER
+
+statement ok
+ALTER TABLE s.ddl_alter_other RENAME TO ddl_alter_renamed
+
+statement ok
+CREATE INDEX ddl_alter_index ON s.ddl_alter_renamed (x)
+
+statement ok
+DROP TABLE IF EXISTS s."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+# nor after a column that is not found or a changed setting has cleared the cache
+statement error
+SELECT ddl_missing_column
+----
+was not found because the FROM clause is missing
+
+statement ok
+DROP TABLE IF EXISTS s."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+statement ok
+SET pg_array_as_varchar = true
+
+statement ok
+DROP TABLE IF EXISTS s."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+statement ok
+RESET pg_array_as_varchar
+
+# and after a custom staleness query has loaded all the tables of the schema again
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+SET GLOBAL pg_staleness_query = 'SELECT pg_class.oid, relname, pg_class.xmin FROM pg_class
+JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind = ''r'' AND nspname = ${SCHEMA} ORDER BY 1'
+
+statement ok
+CREATE TABLE s."Ddl_Alter" (x INTEGER)
+
+statement ok
+DROP TABLE s."Ddl_Alter"
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE ddl_alter_renamed RENAME TO ddl_alter_other')
+
+statement ok
+DROP TABLE IF EXISTS s."Ddl_Alter"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_alter''')
+----
+DDL_ALTER
+
+statement ok
+RESET GLOBAL pg_staleness_query
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+DROP TABLE s."DDL_ALTER"
+
+statement ok
+DROP TABLE s.ddl_alter_other
+
+statement ok
+DETACH s
 
 statement ok
 RESET pg_enable_remote_pushdown
