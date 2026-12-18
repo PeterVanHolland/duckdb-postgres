@@ -200,6 +200,19 @@ void ParsePostgresCTID(PostgresCTIDParser &ctid_parser, string_t list) {
 	ParsePostgresNested(ctid_parser, list, '(', ')');
 }
 
+//! The texts of a result become the strings of a VARCHAR vector as they are
+static void CheckTexts(Vector &source, idx_t count) {
+	UnifiedVectorFormat vdata;
+	source.ToUnifiedFormat(vdata);
+	auto strings = UnifiedVectorFormat::GetData<string_t>(vdata);
+	for (idx_t i = 0; i < count; i++) {
+		auto idx = vdata.sel->get_index(i);
+		if (vdata.validity.RowIsValid(idx)) {
+			PostgresUtils::CheckText(strings[idx].GetData(), strings[idx].GetSize());
+		}
+	}
+}
+
 void PostgresTextReader::ConvertList(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count) {
 	// lists have the format {1, 2, 3}
 	UnifiedVectorFormat vdata;
@@ -243,6 +256,7 @@ void PostgresTextReader::ConvertStruct(Vector &source, Vector &target, const Pos
 			for (idx_t c = 0; c < children.size(); c++) {
 				FlatVector::SetNull(struct_parser.data.data[c], i, true);
 			}
+			struct_parser.row_offset++;
 			continue;
 		}
 		ParsePostgresStruct(struct_parser, strings[i]);
@@ -370,6 +384,10 @@ void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const Pos
 		return;
 	}
 	switch (target.GetType().id()) {
+	case LogicalTypeId::VARCHAR:
+		CheckTexts(source, count);
+		VectorOperations::Cast(context, source, target, count);
+		break;
 	case LogicalTypeId::LIST:
 		ConvertList(source, target, postgres_type, count);
 		break;

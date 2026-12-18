@@ -1,0 +1,118 @@
+# name: test/sql/storage/attach_text_not_utf8_client_encoding.test
+# description: An attachment with another client encoding in its connection string - strings that are only compared are read as they arrive, a name that is not valid UTF-8 raises an error
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a connection pooler does not pass the client encoding and the options of a connection string on
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS text_not_utf8_enc CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA text_not_utf8_enc')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_not_utf8_enc.t (k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_not_utf8_enc.t VALUES (7)')
+
+# the version, the encoding, the time zone and the snapshot of the server and the markers of a custom staleness query are
+# parsed or compared, they never become text - functions in front of pg_catalog and the query end them in a character
+# that is the byte E9 in LATIN1
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION text_not_utf8_enc.version() RETURNS text LANGUAGE sql AS $$SELECT pg_catalog.version() || chr(233)$$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION text_not_utf8_enc.current_setting(text) RETURNS text LANGUAGE sql AS $$SELECT pg_catalog.current_setting($1) || chr(233)$$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION text_not_utf8_enc.pg_encoding_to_char(integer) RETURNS name LANGUAGE sql AS $$SELECT (pg_catalog.pg_encoding_to_char($1)::text || chr(233))::name$$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION text_not_utf8_enc.pg_current_snapshot() RETURNS text LANGUAGE sql AS $$SELECT pg_catalog.txid_current_snapshot()::text || chr(233)$$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION text_not_utf8_enc.txid_current_snapshot() RETURNS text LANGUAGE sql AS $$SELECT pg_catalog.txid_current_snapshot()::text || chr(233)$$')
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+SET GLOBAL pg_staleness_query = 'SELECT c.oid::text || chr(233), c.relname::text || chr(233), c.xmin::text || chr(233) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ${SCHEMA} AND c.relkind = ''r'' ORDER BY c.oid'
+
+statement ok
+ATTACH 'dbname=postgresscanner client_encoding=LATIN1 options=''-c search_path=text_not_utf8_enc,pg_catalog,public''' AS l (TYPE POSTGRES, SCHEMA 'text_not_utf8_enc')
+
+query I
+SELECT k FROM l.text_not_utf8_enc.t
+----
+7
+
+statement ok
+DETACH l
+
+statement ok
+RESET GLOBAL pg_staleness_query
+
+# a table that appears behind the load of the catalog: the staleness check reads its name, with the snapshot functions
+# in front of pg_catalog
+statement ok
+ATTACH 'dbname=postgresscanner client_encoding=LATIN1 options=''-c search_path=text_not_utf8_enc,pg_catalog,public''' AS l (TYPE POSTGRES, SCHEMA 'text_not_utf8_enc')
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'l'
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_not_utf8_enc.U&"t\00E9" (k INTEGER)')
+
+statement error
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'l'
+----
+Invalid unicode in the data of Postgres: the text "t\xE9" is not valid UTF-8
+
+# a table that was loaded before is still read
+query I
+SELECT k FROM l.text_not_utf8_enc.t
+----
+7
+
+# no query with the name is written to the query log
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement error
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'l'
+----
+Invalid unicode in the data of Postgres: the text "t\xE9" is not valid UTF-8
+
+statement ok
+CALL disable_logging()
+
+# the tables are listed again when the name is gone
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE text_not_utf8_enc.U&"t\00E9" RENAME TO safe_name')
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'l' ORDER BY ALL
+----
+safe_name
+t
+
+statement ok
+DETACH l
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA text_not_utf8_enc CASCADE')

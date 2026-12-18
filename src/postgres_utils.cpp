@@ -9,7 +9,9 @@
 #include "postgres_scanner.hpp"
 #include "postgres_type_oids.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
+#include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
 
@@ -911,6 +913,28 @@ void PostgresUtils::DeduplicateColumns(vector<Identifier> &names) {
 			name_map[new_column_name]++;
 		}
 	}
+}
+
+void PostgresUtils::CheckText(const char *data, idx_t size) {
+	if (Utf8Proc::IsValid(data, size)) {
+		return;
+	}
+	// the message shows the start of the text
+	static constexpr idx_t PREVIEW_SIZE = 64;
+	auto preview_size = size > PREVIEW_SIZE ? PREVIEW_SIZE : size;
+	auto preview = Blob::ToString(string_t(data, UnsafeNumericCast<uint32_t>(preview_size)));
+	string cut;
+	if (preview_size < size) {
+		cut = " (the first " + to_string(preview_size) + " of " + to_string(size) + " bytes)";
+	}
+	throw InvalidInputException(
+	    "Invalid unicode in the data of Postgres: the text \"%s\"%s is not valid UTF-8\n* A text or a name in "
+	    "another client encoding: attach with client_encoding=UTF8 in the connection string, Postgres then converts "
+	    "it to UTF-8 (not in a SQL_ASCII database)\n* A \"char\" value, a text of a SQL_ASCII database or of a "
+	    "file: the bytes can be read as BLOB, as bytea from postgres_query or with BLOB as the type of a column of "
+	    "a file\n* A name of a SQL_ASCII database: rename the object in Postgres, or alias the column inside the "
+	    "SQL passed to postgres_query",
+	    preview, cut);
 }
 
 } // namespace duckdb

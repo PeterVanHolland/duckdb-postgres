@@ -1,0 +1,359 @@
+# name: test/sql/storage/attach_text_not_utf8.test
+# description: Postgres can send a text or a name that is not valid UTF-8 (the type "char", a session with another client encoding) - it raises an error instead of becoming a VARCHAR or a name of DuckDB
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the binary protocol has one byte for a "char", whatever the encodings are
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY AUTO
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT ''a''::"char" AS c')
+----
+a
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT (-1)::"char" AS c')
+----
+Invalid unicode in the data of Postgres: the text "\xFF" is not valid UTF-8
+
+statement error
+SELECT upper(c[2]) FROM postgres_query('s', 'SELECT ARRAY[''a''::"char", (-1)::"char"] AS c')
+----
+Invalid unicode in the data of Postgres: the text "\xFF" is not valid UTF-8
+
+endloop
+
+# a session with the client encoding LATIN1 sends the character with the code 233 as the byte E9
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT AUTO
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query TTI
+SELECT s, a[1], length(l) FROM postgres_query('s', 'SELECT chr(233) || ''t'' || chr(233) AS s, ARRAY[chr(233)] AS a, repeat(chr(233), 100) AS l')
+----
+été	é	100
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT upper(s) FROM postgres_query('s', 'SELECT chr(233) || ''t'' || chr(233) AS s')
+----
+Invalid unicode in the data of Postgres: the text "\xE9t\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT a FROM postgres_query('s', 'SELECT ARRAY[''ok'', chr(233)] AS a')
+----
+Invalid unicode in the data of Postgres: the text "\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+# a row behind a valid one
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT s FROM postgres_query('s', 'SELECT * FROM (VALUES (1, ''ok''), (2, NULL), (3, ''x'' || chr(233))) v(k, s) ORDER BY k')
+----
+Invalid unicode in the data of Postgres: the text "x\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+# the error does not invalidate the database
+query I
+SELECT 42
+----
+42
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+# the hints, and the start of a long text
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT s FROM postgres_query('s', 'SELECT repeat(chr(233), 100) AS s')
+----
+<REGEX>:.*the text "(\\xE9){64}" \(the first 64 of 100 bytes\) is not valid UTF-8.*A text or a name in another client encoding: attach with client_encoding=UTF8 in the connection string, Postgres then converts it to UTF-8 \(not in a SQL_ASCII database\).*A "char" value, a text of a SQL_ASCII database or of a file: the bytes can be read as BLOB, as bytea from postgres_query or with BLOB as the type of a column of a file.*A name of a SQL_ASCII database: rename the object in Postgres, or alias the column inside the SQL passed to postgres_query.*
+
+statement ok
+ROLLBACK
+
+# the bytes as bytea
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+query T
+SELECT hex(b) FROM postgres_query('s', 'SELECT convert_to(chr(233) || ''t'' || chr(233), ''LATIN1'') AS b')
+----
+E974E9
+
+statement ok
+ROLLBACK
+
+# an invalid byte behind the start that the message shows
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT s FROM postgres_query('s', 'SELECT repeat(''a'', 64) || chr(233) AS s')
+----
+<REGEX>:.*the text "a{64}" \(the first 64 of 65 bytes\) is not valid UTF-8.*
+
+statement ok
+ROLLBACK
+
+# the byte of a "char" as bytea
+query T
+SELECT hex(b) FROM postgres_query('s', 'SELECT charsend((-1)::"char") AS b')
+----
+FF
+
+# the name of a column of a result
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 1 AS U&"\00E9"')
+----
+Invalid unicode in the data of Postgres: the text "\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+query I
+SELECT "é" FROM postgres_query('s', 'SELECT 1 AS U&"\00E9"')
+----
+1
+
+# names of the catalog - an attachment of one schema, the session reads every name of what is attached
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS text_not_utf8 CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA text_not_utf8')
+
+# without the pushdown of whole queries, which reads a composite value as a text on some servers
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS n (TYPE POSTGRES, SCHEMA 'text_not_utf8')
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# a column
+statement ok
+CALL postgres_execute('n', 'CREATE TABLE text_not_utf8.t (k INTEGER, U&"\00E9" INTEGER)')
+
+statement ok
+CALL postgres_execute('n', 'INSERT INTO text_not_utf8.t VALUES (1, 2)')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('n', 'SET LOCAL client_encoding = LATIN1')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+SELECT * FROM n.text_not_utf8.t
+----
+Invalid unicode in the data of Postgres: the text "\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT k, "é" FROM n.text_not_utf8.t
+----
+1	2
+
+statement ok
+CALL postgres_execute('n', 'DROP TABLE text_not_utf8.t')
+
+# a field of a composite type
+statement ok
+CALL postgres_execute('n', 'CREATE TYPE text_not_utf8.c AS (U&"\00E9" INTEGER)')
+
+statement ok
+CALL postgres_execute('n', 'CREATE TABLE text_not_utf8.t (k INTEGER, c text_not_utf8.c)')
+
+statement ok
+CALL postgres_execute('n', 'INSERT INTO text_not_utf8.t VALUES (1, ROW(2))')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('n', 'SET LOCAL client_encoding = LATIN1')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+SELECT upper(c::VARCHAR) FROM n.text_not_utf8.t
+----
+Invalid unicode in the data of Postgres: the text "\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT upper(c::VARCHAR) FROM n.text_not_utf8.t
+----
+{'É': 2}
+
+statement ok
+CALL postgres_execute('n', 'DROP TABLE text_not_utf8.t')
+
+statement ok
+CALL postgres_execute('n', 'DROP TYPE text_not_utf8.c')
+
+# a table, which also stops the read of another table
+statement ok
+CALL postgres_execute('n', 'CREATE TABLE text_not_utf8.U&"t\00E9" (k INTEGER)')
+
+statement ok
+CALL postgres_execute('n', 'CREATE TABLE text_not_utf8.t (k INTEGER)')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('n', 'SET LOCAL client_encoding = LATIN1')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+SELECT * FROM n.text_not_utf8.t
+----
+Invalid unicode in the data of Postgres: the text "t\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM n.text_not_utf8."té"
+----
+0
+
+statement ok
+CALL postgres_execute('n', 'DROP TABLE text_not_utf8.U&"t\00E9"')
+
+statement ok
+CALL postgres_execute('n', 'DROP TABLE text_not_utf8.t')
+
+# under the text protocol a composite value behind a NULL one is checked as well
+statement ok
+CALL postgres_execute('n', 'CREATE TYPE text_not_utf8.c AS (v TEXT)')
+
+statement ok
+CALL postgres_execute('n', 'CREATE TABLE text_not_utf8.t (k INTEGER, a text_not_utf8.c[])')
+
+statement ok
+CALL postgres_execute('n', 'INSERT INTO text_not_utf8.t VALUES (1, ARRAY[NULL, ROW(chr(233))]::text_not_utf8.c[])')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query IT
+SELECT k, a FROM n.text_not_utf8.t
+----
+1	[NULL, {'v': é}]
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('n', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT k, a FROM n.text_not_utf8.t
+----
+Invalid unicode in the data of Postgres: the text "\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET pg_query_mode
+
+# the scan of a table in the default mode
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('n', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT k, a FROM n.text_not_utf8.t
+----
+Invalid unicode in the data of Postgres: the text "\xE9" is not valid UTF-8
+
+statement ok
+ROLLBACK
+
+statement ok
+DETACH n
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA text_not_utf8 CASCADE')

@@ -143,6 +143,9 @@ public:
 	static PostgresQueryMode ExtractQueryMode(Value &value);
 	//! The value of the pg_use_text_protocol setting
 	static bool ExtractUseTextProtocol(ClientContext &ctx);
+	//! Raises an error for a text that is not valid UTF-8, which a VARCHAR and a name of DuckDB have to be - Postgres
+	//! sends such bytes for the type "char", under a client encoding that is not UTF8 and from a SQL_ASCII database
+	static void CheckText(const char *data, idx_t size);
 	static PostgresCatalog &GetCatalogByName(ClientContext &context, const std::string &name);
 
 	static void DeduplicateColumns(vector<Identifier> &names);
