@@ -48,6 +48,17 @@ struct PostgresStalenessCheck {
 	string set_signature;
 };
 
+//! The dropped names of a catalog set, kept across clears and shared with the set that takes its place
+class PostgresDroppedNames {
+public:
+	bool Contains(const string &name);
+	void Insert(const string &name);
+
+private:
+	mutex lock;
+	unordered_set<string> names;
+};
+
 class PostgresCatalogSet {
 public:
 	PostgresCatalogSet(Catalog &catalog, bool is_loaded);
@@ -58,10 +69,14 @@ public:
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
-	//! keep_names preserves the names in other cases and the dropped names
+	//! keep_names preserves the names in other cases
 	void ClearEntries(bool keep_names = false);
 	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
 	bool IsEmpty();
+	//! Uses the dropped names of the set that this one takes the place of
+	void ShareDroppedNames(shared_ptr<PostgresDroppedNames> names);
+	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached. dropped is set for a statement that drops the entry in Postgres
 	bool InvalidateEntry(const string &name, bool dropped = false);
@@ -76,15 +91,10 @@ public:
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	//! The cached entry with exactly this name, if there is one
-	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Whether a statement has dropped the entry of this name since the cache was cleared
 	bool IsDropped(const string &name);
 
 protected:
-	//! Drops the entries that were read from Postgres and are not cached yet, called with load_lock held
-	virtual void ClearPreloadedEntries() {
-	}
 	//! Whether the set holds a result that was read with the schemas and has no rows, called with load_lock held
 	virtual bool PreloadedEntriesEmpty() const {
 		return false;
@@ -110,6 +120,10 @@ protected:
 	//! Called before LoadEntries with the markers that were just read: entries that were read from Postgres in
 	//! advance must not be used when something could have changed since then
 	virtual void VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
+	}
+	//! Called with load_lock held when all the entries are removed from the cache: entries that were read from
+	//! Postgres in advance are older than what has made the cache invalid
+	virtual void EntriesCleared() {
 	}
 	void TryLoadEntries(ClientContext &context, PostgresTransaction &transaction);
 
@@ -185,9 +199,10 @@ private:
 	atomic<thread_id> loading_thread;
 	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
 	unordered_set<string> invalidated_entries;
-	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop (protected by
-	//! entry_lock)
-	unordered_set<string> dropped_entries;
+	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop
+	shared_ptr<PostgresDroppedNames> dropped_entries;
+	//! The entries that were dropped since the cache was cleared (protected by entry_lock)
+	unordered_set<string> dropped_since_clear;
 	//! Staleness state, protected by entry_lock
 	unordered_map<string, EntryStaleness> entry_staleness;
 	//! The result of the custom staleness query when the entries were loaded (WHOLE_SET)

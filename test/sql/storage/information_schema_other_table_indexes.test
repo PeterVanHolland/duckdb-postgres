@@ -13,6 +13,9 @@ statement ok
 CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS info_dep_schema, info_dep_case, "INFO_DEP_CASE" CASCADE')
 
 statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS info_dep_twin, "INFO_DEP_TWIN" CASCADE')
+
+statement ok
 CALL postgres_execute('ext',
     'DROP SCHEMA IF EXISTS info_dep_s_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb CASCADE')
 
@@ -60,6 +63,18 @@ CALL postgres_execute('ext', 'CREATE TABLE info_dep_case.info_dep_c (i INTEGER)'
 
 statement ok
 CALL postgres_execute('ext', 'CREATE TABLE "INFO_DEP_CASE".info_dep_c (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA info_dep_twin')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "INFO_DEP_TWIN"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE info_dep_twin.info_dep_c (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "INFO_DEP_TWIN".info_dep_c (i INTEGER)')
 
 statement ok
 SET pg_enable_remote_pushdown = {pushdown}
@@ -429,6 +444,26 @@ info_dep_t2_i	public	info_dep_t2
 
 statement ok
 DROP SCHEMA s.info_dep_case CASCADE
+
+# also when the cache finds the other schema by the name of the dropped one
+statement ok
+CREATE INDEX info_dep_twin_lower ON s.info_dep_twin.info_dep_c (i)
+
+statement ok
+CREATE INDEX info_dep_twin_upper ON s."INFO_DEP_TWIN".info_dep_c (i)
+
+statement ok
+DROP SCHEMA s.info_dep_twin CASCADE
+
+query TTT
+SELECT index_name, schema_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_dep_other_j	public	info_dep_other
+info_dep_t2_i	public	info_dep_t2
+info_dep_twin_upper	INFO_DEP_TWIN	info_dep_c
+
+statement ok
+DROP SCHEMA s."INFO_DEP_TWIN" CASCADE
 
 # a transaction with a role that does not see the tables keeps their indexes
 statement ok

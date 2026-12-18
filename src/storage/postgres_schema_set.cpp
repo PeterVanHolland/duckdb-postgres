@@ -151,7 +151,7 @@ void PostgresSchemaSet::OlderReadEnded() {
 	SetNotLoaded();
 }
 
-void PostgresSchemaSet::ClearPreloadedEntries() {
+void PostgresSchemaSet::EntriesCleared() {
 	list_loaded = false;
 	older_entries.clear();
 }
@@ -196,8 +196,11 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 	}
 	vector<string> missing;
 	for (auto &name : names) {
+		// the name of a schema that is not cached can find one in another case
+		auto entry = GetCachedEntry(name);
+		bool cached = entry && entry->name.GetIdentifierName() == name;
 		// a schema that a statement has dropped stays out, its transaction may not have committed yet
-		if (!GetCachedEntry(name) && !IsDropped(name)) {
+		if (!cached && !IsDropped(name)) {
 			missing.push_back(name);
 		}
 	}
@@ -276,6 +279,15 @@ void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 		}
 		CreateEntry(transaction, std::move(schema));
 	}
+}
+
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
+                                                          shared_ptr<CatalogEntry> entry) {
+	{
+		lock_guard<mutex> l(dropped_names_lock);
+		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(dropped_names[entry->name.GetIdentifierName()]);
+	}
+	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {
