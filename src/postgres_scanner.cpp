@@ -310,7 +310,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	bool col_names_required = false;
 	string col_names = WriteColumnNames(bind_data, lstate, col_names_required);
 	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data.names,
-	                                                                bind_data.instance_type);
+	                                                                bind_data.postgres_types, bind_data.instance_type);
 
 	string filter;
 
