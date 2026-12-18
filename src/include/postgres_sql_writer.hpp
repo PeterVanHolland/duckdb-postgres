@@ -21,6 +21,7 @@
 namespace duckdb {
 class BaseTableRef;
 class AlterInfo;
+struct BoundStatement;
 class ColumnDefinition;
 class CreateStatement;
 struct CreateViewInfo;
@@ -36,6 +37,7 @@ class CaseExpression;
 class FunctionArgument;
 class ColumnRefExpression;
 class FunctionExpression;
+class GroupByNode;
 class OperatorExpression;
 class PostgresCatalog;
 class RecursiveCTENode;
@@ -82,6 +84,27 @@ struct PostgresWriterResult {
 	vector<PostgresCacheInvalidation> invalidations;
 };
 
+//! The types that a term of a recursive CTE is cast from and to
+struct PostgresTermTypes {
+	vector<LogicalType> source_types;
+	vector<LogicalType> target_types;
+	//! Whether a select around the term casts its results
+	bool wrapped;
+};
+
+//! An entry of a sum or a product in postfix order, an operand, a number or an operation
+struct PostgresOrderedOperand {
+	optional_ptr<const ParsedExpression> expr;
+	int64_t number;
+	bool is_operation;
+};
+
+//! A sum or a product in the order in which DuckDB computes it
+struct PostgresOperationOrder {
+	LogicalType type;
+	vector<PostgresOrderedOperand> operands;
+};
+
 //! Serializes a parsed query tree into Postgres SQL.
 //! This mirrors the structure of the DuckDB ToString() methods, with Postgres-specific differences
 //! applied during serialization:
@@ -126,11 +149,35 @@ private:
 	bool IsCTEReference(const BaseTableRef &ref);
 
 	void CollectResultNodes(const QueryNode &node);
-	string WriteResultCast(const string &expr, idx_t column_index);
-	string WriteResultCast(const string &expr, const LogicalType &type);
+	//! Collect the names of a statement and decide whether its integer constants keep their type
+	void CollectStatement(QueryNode &node);
+	string WriteResultCast(const string &expr, idx_t column_index, bool integer_constant = false);
+	string WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant = false);
+	//! Collect the types of the terms of a recursive CTE, false when the terms cannot be cast
+	bool CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names);
+	string WriteTermCast(const string &expr_str, const LogicalType &source_type, const LogicalType &type);
+	//! Whether DuckDB binds an expression as a SMALLINT
+	bool IsSmallint(const ParsedExpression &expr);
+	bool IsSmallintInternal(const ParsedExpression &expr);
+	//! Sums and products in the order in which DuckDB computes them, read from its rewrite of a probe
+	void CollectOperation(const ParsedExpression &expr);
+	void CollectReorderedOperations(const ParsedExpression &expr);
+	bool TryCollectOrder(const ParsedExpression &expr, const string &name);
+	string WriteReorderedOperation(const FunctionExpression &func, const PostgresOperationOrder &order);
+	//! Whether the operations of an expression make it NULL when a column of a table is NULL
+	bool IsNullWithColumn(const ParsedExpression &expr);
+	//! Whether DuckDB has to compute an expression to find out whether it is NULL
+	bool IsComputedForNull(const ParsedExpression &expr);
+	//! Whether a number takes the SMALLINT type of another expression
+	bool IsSmallintNumber(const ParsedExpression &expr, const ParsedExpression &typed_expr);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
+	//! Bind a probe query that evaluates an expression over the FROM clause of the enclosing SELECT, grouped by
+	//! "groups" if given
+	bool TryBindProbe(const ParsedExpression &expr, BoundStatement &bound, optional_ptr<GroupByNode> groups = nullptr);
+	//! Whether DuckDB keeps the ORDER BY of an aggregate, as its result depends on the order of its rows
+	bool IsOrderedAggregate(const FunctionExpression &func);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
@@ -138,6 +185,8 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
+	//! The table of the current scope that a column reference reads, if the reference names one
+	optional_ptr<TableCatalogEntry> FindColumnTable(const ColumnRefExpression &colref);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
@@ -145,7 +194,8 @@ private:
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
-	string WriteOrderedExpression(const ParsedExpression &expr);
+	string WriteOrderedExpression(const ParsedExpression &expr, bool typed = false,
+	                              optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteStringOperand(const ParsedExpression &expr);
 	string WriteCast(const ParsedExpression &child, const LogicalType &target_type);
 	string WriteCast(const string &child_str, const LogicalType &source_type, const LogicalType &target_type);
@@ -163,6 +213,7 @@ private:
 	string WriteSelectNode(const SelectNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
+	string WriteFirstTerm(const QueryNode &term);
 	string WriteUpdateNode(const UpdateQueryNode &node);
 	string WriteDeleteNode(const DeleteQueryNode &node);
 	string WriteInsertNode(const InsertQueryNode &node);
@@ -183,17 +234,25 @@ private:
 	string WriteResultModifiers(const QueryNode &node,
 	                            optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
 	//! "node" - the query whose result is ordered, nullptr for the ORDER BY of a window / aggregate
-	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
+	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr,
+	                      bool skip_constants = false);
 
 	string WriteTableRef(const TableRef &ref, bool lateral = false);
 	string WriteTableAlias(const TableRef &ref);
 
 	string WriteExpression(const ParsedExpression &expr);
-	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ");
+	//! The Postgres type that an integer constant or a call with an INTEGER result in Postgres keeps, a constant
+	//! above BIGINT follows the type of the operation
+	string TypedConstantType(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
+	//! Write an operand whose integer constant keeps its type
+	string WriteTypedExpression(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
+	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ",
+	                           bool typed = false, optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteArgumentList(const vector<FunctionArgument> &arguments);
 	string WriteFunction(const FunctionExpression &func);
+	//! Write a call, function is the expression of a scalar function or an aggregate and null for a window function
 	string WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children, bool distinct,
-	                         const string &order_by);
+	                         const string &order_by, optional_ptr<const FunctionExpression> function = nullptr);
 	string WriteAggregate(const FunctionExpression &func, const string &name);
 	bool TryWriteSpecialFunction(const string &name, const vector<FunctionArgument> &children, string &result);
 	string WriteDatePart(const string &part, const ParsedExpression &arg);
@@ -243,7 +302,42 @@ private:
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
+	//! The query of the statement when DuckDB computes its results for every row that it returns
+	optional_ptr<const QueryNode> computed_node;
+	//! The query whose aggregates read the same rows in DuckDB and in Postgres
+	optional_ptr<const QueryNode> aggregate_node;
 	optional_ptr<const vector<LogicalType>> result_types;
+	//! Whether the result is the columns of a view, which have the types that Postgres infers
+	bool view_result = false;
+	//! The terms of the recursive CTEs whose results are cast
+	unordered_map<const QueryNode *, PostgresTermTypes> term_types;
+	//! Whether a BIGINT constant keeps its type, not beside a recursive CTE whose terms are written as they are
+	bool typed_constants = true;
+	//! Whether the statement has a typed UHUGEINT constant
+	bool uhugeint_constants = false;
+	//! Whether the statement has a SMALLINT column or a cast to SMALLINT
+	bool smallint_values = false;
+	//! Whether the statement has a sum or a product that DuckDB computes in another order
+	bool has_reordered_operation = false;
+	unordered_set<const ParsedExpression *> collected_operations;
+	//! Whether the probe of a sum or a product is grouped like the query
+	bool key_operands = true;
+	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
+	bool smallint_numbers = false;
+	//! Whether a number takes the type of a SMALLINT beside it in the arguments of an aggregate
+	bool aggregate_numbers = false;
+	//! Whether the expression is in a CASE or a COALESCE with a text outside the SMALLINT range
+	bool wide_text = false;
+	//! Whether DuckDB can drop the keys of an ORDER BY behind its first key
+	bool dropped_keys = false;
+	unordered_map<const ParsedExpression *, bool> smallint_cache;
+	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
+	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;
+	unordered_map<const ParsedExpression *, PostgresOperationOrder> reordered_operands;
+	//! The operations of the sums and products that are written as before
+	unordered_set<const ParsedExpression *> unordered_operations;
+	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
+	bool typed_values = true;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
