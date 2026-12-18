@@ -11,10 +11,12 @@
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/parser/query_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 #include "duckdb/parser/tableref.hpp"
@@ -33,6 +35,13 @@ struct PostgresPushdownInfo {
 	bool unicode_case_mapping = false;
 	//! Whether the database was attached read-only - DML and DDL are never pushed down then
 	bool read_only = false;
+};
+
+//! A subquery with an aggregate over a column, in a clause that takes an aggregate of the SELECT of a recursive term
+//! that reads the recursive CTE. Postgres takes the subquery if the aggregate does not belong to that SELECT
+struct PostgresRecursiveTermSubquery {
+	SelectNode &select;
+	SubqueryExpression &subquery;
 };
 
 //! Decides which parsed constructs can be serialized by PostgresSQLWriter and executed in Postgres
@@ -57,6 +66,8 @@ public:
 	//! Resolve a cast target / column type expression against the built-in DuckDB types,
 	//! returns LogicalTypeId::INVALID for types that are not built-in
 	static LogicalType ResolveType(const TypeExpression &type_expr);
+	//! The subqueries of a recursive term whose aggregates the binder has to place
+	static vector<PostgresRecursiveTermSubquery> RecursiveTermSubqueries(RecursiveCTENode &cte);
 	//! Constant INTERVAL values are represented as add(add(to_months(m), to_days(d)), to_microseconds(us)) -
 	//! recognize this representation
 	static bool TryGetIntervalLiteral(const ParsedExpression &expr, interval_t &result);
@@ -88,6 +99,8 @@ private:
 	}
 
 private:
+	//! Whether the writer asks the binder which query the aggregate of a subquery in a recursive term belongs to
+	bool writer_binds_aggregates = true;
 	PostgresPushdownInfo info;
 	//! Whether the writer pins the C collation for string ordering (and falls back to local execution where it
 	//! cannot) - not possible for statements, which cannot be executed locally instead

@@ -1384,6 +1384,7 @@ struct PostgresRecursiveTerm {
 	const Identifier &name;
 	idx_t reference_count = 0;
 	bool supported = true;
+	vector<PostgresRecursiveTermSubquery> subqueries;
 };
 
 static void PostgresCheckRecursiveNode(QueryNode &node, bool allowed, PostgresRecursiveTerm &term);
@@ -1404,8 +1405,20 @@ static bool PostgresHasColumnRef(const ParsedExpression &expr) {
 	return result;
 }
 
-//! Whether an expression has an aggregate that belongs to the query of the expression
-static bool PostgresHasAggregate(ParsedExpression &expr, bool in_subquery) {
+static bool PostgresHasAggregate(ParsedExpression &expr, bool in_subquery, bool with_tables);
+
+//! Whether a subquery has an aggregate over a column, in any of its queries
+static bool PostgresHasColumnAggregate(QueryNode &node) {
+	bool result = false;
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &child) {
+		result = result || PostgresHasAggregate(*child, true, true);
+	});
+	return result;
+}
+
+//! Whether an expression has an aggregate that belongs to the query of the expression. In a subquery with tables
+//! only the binder knows that from the columns of the aggregate, with_tables counts each aggregate over a column
+static bool PostgresHasAggregate(ParsedExpression &expr, bool in_subquery, bool with_tables) {
 	// Postgres counts GROUPING as an aggregate
 	bool is_aggregate = expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION;
 	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -1418,12 +1431,14 @@ static bool PostgresHasAggregate(ParsedExpression &expr, bool in_subquery) {
 	bool result = false;
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subquery = *expr.Cast<SubqueryExpression>().SubqueryMutable()->node;
-		if (subquery.type == QueryNodeType::SELECT_NODE) {
+		if (with_tables) {
+			result = PostgresHasColumnAggregate(subquery);
+		} else if (subquery.type == QueryNodeType::SELECT_NODE) {
 			auto &select = subquery.Cast<SelectNode>();
 			if (!select.from_table || select.from_table->type == TableReferenceType::EMPTY_FROM) {
 				// a subquery without tables computes an aggregate over a column for the query of that column
 				auto check_aggregate = [&](ParsedExpression &child) {
-					result = result || PostgresHasAggregate(child, true);
+					result = result || PostgresHasAggregate(child, true, false);
 				};
 				PostgresEnumerateSelectExpressions(select, check_aggregate);
 				ParsedExpressionIterator::EnumerateQueryNodeModifiers(
@@ -1431,9 +1446,22 @@ static bool PostgresHasAggregate(ParsedExpression &expr, bool in_subquery) {
 			}
 		}
 	}
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](ParsedExpression &child) { result = result || PostgresHasAggregate(child, in_subquery); });
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		result = result || PostgresHasAggregate(child, in_subquery, with_tables);
+	});
 	return result;
+}
+
+static void PostgresCollectAggregateSubqueries(ParsedExpression &expr, SelectNode &select,
+                                               PostgresRecursiveTerm &term) {
+	ParsedExpressionIterator::VisitExpressionMutable<SubqueryExpression>(expr, [&](SubqueryExpression &subquery) {
+		if (PostgresHasColumnAggregate(*subquery.SubqueryMutable()->node)) {
+			term.subqueries.push_back({select, subquery});
+		}
+		if (subquery.GetChild()) {
+			PostgresCollectAggregateSubqueries(*subquery.GetChildMutable(), select, term);
+		}
+	});
 }
 
 //! Checks the references of a FROM clause, returns whether the query of the clause reads the recursive CTE itself
@@ -1492,7 +1520,7 @@ static void PostgresCheckRecursiveNode(QueryNode &node, bool allowed, PostgresRe
 		bool has_reference = select.from_table && PostgresCheckRecursiveRef(*select.from_table, allowed, term);
 		auto check_expression = [&](ParsedExpression &expr) {
 			PostgresCheckRecursiveExpression(expr, term);
-			if (has_reference && PostgresHasAggregate(expr, false)) {
+			if (has_reference && PostgresHasAggregate(expr, false, false)) {
 				// Postgres takes no aggregate in the query that reads the recursive CTE
 				term.supported = false;
 			}
@@ -1500,6 +1528,20 @@ static void PostgresCheckRecursiveNode(QueryNode &node, bool allowed, PostgresRe
 		PostgresEnumerateSelectExpressions(select, check_expression);
 		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
 		    node, [&](unique_ptr<ParsedExpression> &expr) { check_expression(*expr); });
+		if (has_reference) {
+			// a WHERE or GROUP BY clause takes no aggregate of its query
+			auto collect = [&](ParsedExpression &expr) {
+				PostgresCollectAggregateSubqueries(expr, select, term);
+			};
+			for (auto &expr : select.select_list) {
+				collect(*expr);
+			}
+			if (select.having) {
+				collect(*select.having);
+			}
+			ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+			    node, [&](unique_ptr<ParsedExpression> &expr) { collect(*expr); });
+		}
 		break;
 	}
 	case QueryNodeType::SET_OPERATION_NODE: {
@@ -1525,6 +1567,12 @@ static void PostgresCheckRecursiveNode(QueryNode &node, bool allowed, PostgresRe
 	default:
 		break;
 	}
+}
+
+vector<PostgresRecursiveTermSubquery> PostgresCapabilities::RecursiveTermSubqueries(RecursiveCTENode &cte) {
+	PostgresRecursiveTerm term {cte.ctename};
+	PostgresCheckRecursiveNode(*cte.right, true, term);
+	return std::move(term.subqueries);
 }
 
 bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
@@ -1607,6 +1655,10 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 		auto recursive_term = cte.right->Copy();
 		PostgresCheckRecursiveNode(*recursive_term, true, term);
 		if (!term.supported) {
+			return false;
+		}
+		if (!writer_binds_aggregates && !term.subqueries.empty()) {
+			// only the binder knows whether such an aggregate belongs to the query that reads the recursive CTE
 			return false;
 		}
 		return SupportsResultModifiers(node);
@@ -1970,7 +2022,10 @@ bool PostgresCapabilities::SupportsPushdown(const SQLStatement &statement) {
 					return false;
 				}
 			}
-			return StatementCapabilities().SupportsQueryTypeIndependent(*query);
+			auto capabilities = StatementCapabilities();
+			// DuckDB can create the table and run the query on its own, a view exists in Postgres only
+			capabilities.writer_binds_aggregates = false;
+			return capabilities.SupportsQueryTypeIndependent(*query);
 		}
 		case CatalogType::VIEW_ENTRY: {
 			auto &view_info = create_info.Cast<CreateViewInfo>();
