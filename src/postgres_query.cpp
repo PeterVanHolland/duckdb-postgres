@@ -135,6 +135,14 @@ static vector<Value> ExtractParams(TableFunctionBindInput &input) {
 	return vector<Value>();
 }
 
+static idx_t ExtractResultDimensions(TableFunctionBindInput &input, idx_t column_index) {
+	if (!input.ref.bind_info) {
+		return 0;
+	}
+	auto &dimensions = input.ref.bind_info->Cast<PostgresResultDimensions>().dimensions;
+	return column_index < dimensions.size() ? dimensions[column_index] : 0;
+}
+
 static vector<string> ExtractPreliminaryQueries(TableFunctionBindInput &input) {
 	vector<string> queries;
 	auto it = input.named_parameters.find("preliminary_queries");
@@ -307,6 +315,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		postgres_type.oid = PQftype(describe_prepared, c);
 		PostgresTypeData type_data;
 		type_data.instance_type = catalog.GetPostgresVersion().type_v;
+		type_data.array_dimensions = ExtractResultDimensions(input, c);
 		if (type_data.instance_type == PostgresInstanceType::REDSHIFT) {
 			type_data.type_name = PostgresUtils::RedshiftOidToName(postgres_type.oid);
 		}

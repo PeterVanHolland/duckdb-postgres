@@ -112,7 +112,7 @@ struct PostgresCTIDParser {
 };
 
 template <class T>
-void ParsePostgresNested(T &parser, string_t list, char start, char end) {
+void ParsePostgresNested(T &parser, string_t list, char start, char end, char delimiter = ',') {
 	auto str = list.GetData();
 	auto size = list.GetSize();
 	if (size == 0 || str[0] != start || str[size - 1] != end) {
@@ -166,9 +166,8 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 			quoted = true;
 			was_quoted = true;
 			break;
-		case ',':
-			if (!delims.empty()) {
-				// in a nested struct
+		default:
+			if (c != delimiter || !delims.empty()) {
 				current_string += c;
 				break;
 			}
@@ -177,9 +176,6 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 				parser.AddString(current_string, was_quoted);
 			}
 			current_string = string();
-			break;
-		default:
-			current_string += c;
 		}
 	}
 	if (!current_string.empty() || was_quoted) {
@@ -188,8 +184,59 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 	parser.Finish();
 }
 
-void ParsePostgresList(PostgresListParser &list_parser, string_t list) {
-	ParsePostgresNested(list_parser, list, '{', '}');
+void ParsePostgresList(PostgresListParser &list_parser, string_t list, char delimiter) {
+	ParsePostgresNested(list_parser, list, '{', '}', delimiter);
+}
+
+//! Adds the numbers of a geometric value such as [(1,2),(3,4)] or <(1,2),3> in the order of the text
+void ParsePostgresGeometry(PostgresListParser &list_parser, string_t value, PostgresTypeAnnotation info) {
+	idx_t opened = 0;
+	idx_t closed = 0;
+	idx_t braces = 0;
+	bool quoted = false;
+	string current_string;
+	for (auto c : value.GetString()) {
+		switch (c) {
+		case '{':
+			braces++;
+			opened++;
+			break;
+		case '(':
+		case '[':
+		case '<':
+			opened++;
+			break;
+		case ')':
+		case ']':
+		case '>':
+		case '}':
+			closed++;
+			break;
+		case ',':
+			break;
+		default:
+			current_string += c;
+			continue;
+		}
+		if (!current_string.empty()) {
+			list_parser.AddString(current_string, quoted);
+			current_string = string();
+		}
+	}
+	// only a line is written in braces, other braces are those of an array that holds more than one value
+	if (opened != closed || braces != (info == PostgresTypeAnnotation::GEOM_LINE ? 1 : 0)) {
+		throw InvalidInputException("Invalid Postgres geometric value %s", value.GetString());
+	}
+}
+
+//! A box has a comma in its text, so the elements of an array of boxes are separated by semicolons
+static char PostgresArrayDelimiter(const LogicalType &type, const PostgresType &postgres_type) {
+	auto element = &postgres_type;
+	for (auto child = &type; child->id() == LogicalTypeId::LIST && !element->children.empty();
+	     child = &ListType::GetChildType(*child)) {
+		element = &element->children[0];
+	}
+	return element->info == PostgresTypeAnnotation::GEOM_BOX ? ';' : ',';
 }
 
 void ParsePostgresStruct(PostgresStructParser &struct_parser, string_t list) {
@@ -209,6 +256,8 @@ void PostgresTextReader::ConvertList(Vector &source, Vector &target, const Postg
 	auto list_data = FlatVector::GetDataMutable<list_entry_t>(target);
 
 	PostgresListParser list_parser;
+	bool geometry = PostgresUtils::IsGeometryList(postgres_type);
+	auto delimiter = PostgresArrayDelimiter(target.GetType(), postgres_type);
 	for (idx_t i = 0; i < count; i++) {
 		if (!vdata.validity.RowIsValid(i)) {
 			// NULL value - skip
@@ -216,7 +265,11 @@ void PostgresTextReader::ConvertList(Vector &source, Vector &target, const Postg
 			continue;
 		}
 		list_data[i].offset = list_parser.size;
-		ParsePostgresList(list_parser, strings[i]);
+		if (geometry) {
+			ParsePostgresGeometry(list_parser, strings[i], postgres_type.info);
+		} else {
+			ParsePostgresList(list_parser, strings[i], delimiter);
+		}
 		list_data[i].length = list_parser.size - list_data[i].offset;
 	}
 	if (list_parser.size > 0) {
