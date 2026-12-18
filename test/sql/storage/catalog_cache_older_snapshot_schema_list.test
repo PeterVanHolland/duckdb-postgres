@@ -336,8 +336,10 @@ CALL postgres_execute('s', 'CREATE SCHEMA "OLDER_LIST_CASE"')
 statement ok
 CALL postgres_clear_cache()
 
-statement ok con1
-SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+query I con1
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND lower(schema_name) = 'older_list_case'
+----
+older_list_case
 
 statement ok con1
 COMMIT
