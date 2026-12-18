@@ -35,8 +35,14 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void EntriesCleared() override;
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                            const string &table_name);
+
+private:
+	//! retained: the cached indexes that stay. renamed: the definitions of cached indexes whose table was renamed
+	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end,
+	                   const unordered_set<string> &retained, unordered_map<string, unique_ptr<CreateInfo>> &renamed);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
