@@ -28,6 +28,12 @@ struct PostgresTypeLoad {
 	vector<reference<PostgresTypeSet>> deferred;
 };
 
+//! The revision of an enum or composite type, as it was read together with the types of its schema
+struct PostgresTypeRows {
+	string schema;
+	string revision;
+};
+
 class PostgresTypeSet : public PostgresInSchemaSet {
 public:
 	explicit PostgresTypeSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> enum_result = nullptr,
@@ -41,9 +47,22 @@ public:
 	               const std::function<void(CatalogEntry &)> &callback);
 	//! A statement has changed the types that match in Postgres
 	void InvalidateTypes(const std::function<bool(CatalogEntry &)> &match);
+	//! The types are created again from these results, which were read for every schema at once
+	void SetResults(unique_ptr<PostgresResultSlice> enum_result, unique_ptr<PostgresResultSlice> composite_type_result);
 
 	static string GetInitializeEnumsQuery(PostgresVersion version, const vector<string> &schemas);
 	static string GetInitializeCompositesQuery(const vector<string> &schemas);
+	//! Whether the staleness check of a table covers the enum and composite types of its columns. reads_types: only
+	//! for a session that reads these types, which a session with the information schema does not
+	static bool ChecksColumnTypes(ClientContext &context, PostgresVersion version, bool reads_types = true);
+	//! Stands in a marker for the revision of a type outside of the attached schemas, which is read as VARCHAR
+	static constexpr const char *OUTSIDE_TYPE_ROWS = "-";
+	//! SQL for the revision of the fields and labels of a row of pg_type, a part of the revision marker of a table
+	static string GetTypeRows();
+	//! SQL for the revision of what gives the type its name: its own row and the row of its schema
+	static string GetTypeNameRows();
+	//! Reads the schema, the oid and both revisions of every enum and composite type, empty without that check
+	static string GetTypeRowsQuery(ClientContext &context, PostgresVersion version, const vector<string> &schemas);
 
 protected:
 	bool HasInternalDependencies() const override {

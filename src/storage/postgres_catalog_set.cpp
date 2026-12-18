@@ -162,6 +162,9 @@ PostgresStalenessCheck PostgresCatalogSet::RunStalenessCheck(ClientContext &cont
 			signature += '\0';
 			signature += result.GetString(row, 2);
 			check.signatures[result.GetString(row, 1)] = std::move(signature);
+			if (result.ColumnCount() > 3) {
+				check.details[result.GetString(row, 1)] = result.GetString(row, 3);
+			}
 			continue;
 		}
 		check.set_signature += result.GetString(row, 0);
@@ -193,6 +196,7 @@ void PostgresCatalogSet::LoadEntriesLocked(ClientContext &context, PostgresTrans
 			VerifyPreloadedEntries(check);
 		}
 		LoadEntries(context, transaction);
+		VerifyLoadedEntries(check);
 		if (mode != PostgresStalenessMode::NONE) {
 			lock_guard<mutex> l(entry_lock);
 			entry_staleness.clear();
@@ -244,12 +248,13 @@ bool PostgresCatalogSet::SnapshotUnchanged(ClientContext &context, idx_t query_n
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	string snapshot;
 	idx_t checked_at;
+	// also not the snapshot that a check of another set has read
+	auto snapshot_query = GetSnapshotQuery(context);
+	if (snapshot_query.empty()) {
+		return false;
+	}
 	if (!pg_catalog.GetStalenessSnapshot(query_number, snapshot, checked_at)) {
 		// no check has read the snapshot since the statement has started
-		auto snapshot_query = GetSnapshotQuery(context);
-		if (snapshot_query.empty()) {
-			return false;
-		}
 		{
 			lock_guard<mutex> l(entry_lock);
 			if (set_snapshot.empty()) {
@@ -339,6 +344,7 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	    staleness->second.signature == current_signature) {
 		staleness->second.checked_at = check.checked_at;
 		staleness->second.snapshot = check.snapshot;
+		VerifyCheckedEntry(entry_name, check);
 		return;
 	}
 	if (transaction.IsReconciled(*this, entry_name, current_signature, check.checked_at)) {
@@ -532,6 +538,11 @@ void PostgresCatalogSet::SetEntryModified(ClientContext &context, PostgresTransa
 	if (dropped) {
 		invalidated_entries.erase(name);
 	}
+}
+
+void PostgresCatalogSet::ResetSnapshot() {
+	lock_guard<mutex> l(entry_lock);
+	set_snapshot.clear();
 }
 
 void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &info) {

@@ -63,6 +63,9 @@ public:
 	void InvalidateRowType(CatalogType type, const string &name);
 	//! A table was altered, any composite type and any struct column can hold the fields of its row type
 	void InvalidateCompositeTypes();
+	//! The enum and composite types are created again from these results
+	void SetTypeResults(unique_ptr<PostgresResultSlice> enum_result,
+	                    unique_ptr<PostgresResultSlice> composite_type_result);
 	void InvalidateCompositeHolders();
 
 private:

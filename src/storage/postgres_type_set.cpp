@@ -202,6 +202,54 @@ bool PostgresTypeSet::CreatePendingCompositeType(PostgresTransaction &transactio
 	return true;
 }
 
+bool PostgresTypeSet::ChecksColumnTypes(ClientContext &context, PostgresVersion version, bool reads_types) {
+	if (!PostgresUtils::StalenessQueryEnabled(context) || !PostgresUtils::GetCustomStalenessQuery(context).empty()) {
+		return false;
+	}
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return false;
+	}
+	if (reads_types && PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the columns of such types are read as VARCHAR
+		return false;
+	}
+	// the search for the types needs Postgres 9.3
+	return version >= PostgresVersion(9, 3);
+}
+
+string PostgresTypeSet::GetTypeRows() {
+	return R"(pg_type.oid::text
+        || '.' || COALESCE((SELECT string_agg(attnum::text || '.' || pg_attribute.xmin::text, ',' ORDER BY attnum)
+            FROM pg_attribute WHERE pg_type.typrelid <> 0 AND attrelid = pg_type.typrelid AND attnum > 0), '')
+        || '.' || COALESCE((SELECT string_agg(pg_enum.oid::text || '.' || pg_enum.xmin::text, ','
+            ORDER BY pg_enum.oid) FROM pg_enum WHERE enumtypid = pg_type.oid), ''))";
+}
+
+string PostgresTypeSet::GetTypeNameRows() {
+	return "pg_type.oid::text || '.' || pg_type.xmin::text || '.' || pg_namespace.xmin::text";
+}
+
+string PostgresTypeSet::GetTypeRowsQuery(ClientContext &context, PostgresVersion version,
+                                         const vector<string> &schemas) {
+	if (!ChecksColumnTypes(context, version)) {
+		return string();
+	}
+	string base_query = R"(
+SELECT pg_namespace.nspname, pg_type.oid, ${TYPE_ROWS} || ' ' || ${TYPE_NAME_ROWS}
+FROM pg_type
+JOIN pg_namespace ON pg_namespace.oid = pg_type.typnamespace
+WHERE pg_type.typtype IN ('c', 'e')${CONDITION}
+ORDER BY pg_type.oid;
+)";
+	string condition;
+	if (schemas.size() > 0) {
+		condition = " AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
+	}
+	base_query = StringUtil::Replace(base_query, "${TYPE_ROWS}", GetTypeRows());
+	base_query = StringUtil::Replace(base_query, "${TYPE_NAME_ROWS}", GetTypeNameRows());
+	return StringUtil::Replace(base_query, "${CONDITION}", condition);
+}
+
 optional_ptr<CatalogEntry> PostgresTypeSet::FindType(ClientContext &context, PostgresTransaction &transaction,
                                                      const string &name, bool &found) {
 	auto entry = GetEntry(context, transaction, name);
@@ -234,6 +282,19 @@ void PostgresTypeSet::InvalidateTypes(const std::function<bool(CatalogEntry &)> 
 	reload = true;
 }
 
+void PostgresTypeSet::SetResults(unique_ptr<PostgresResultSlice> new_enum_result,
+                                 unique_ptr<PostgresResultSlice> new_composite_type_result) {
+	lock_guard<std::recursive_mutex> l(catalog.Cast<PostgresCatalog>().GetTypesLock());
+	// as after the first load of the schemas: the next lookup creates the types from the results
+	ClearEntries();
+	changed = false;
+	// without results (the schema is gone in Postgres) the set reads its types itself
+	reload = !new_enum_result || !new_composite_type_result;
+	enum_result = std::move(new_enum_result);
+	composite_type_result = std::move(new_composite_type_result);
+	pending_composite_types.clear();
+}
+
 void PostgresTypeSet::ScanTypes(ClientContext &context, PostgresTransaction &transaction,
                                 const std::function<void(CatalogEntry &)> &callback) {
 	lock_guard<std::recursive_mutex> l(catalog.Cast<PostgresCatalog>().GetTypesLock());
@@ -252,16 +313,26 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 	if (!enum_result || !composite_type_result) {
 		if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 			// this introspection reads no types
+			catalog.Cast<PostgresCatalog>().DropTypeRows({schema.name.GetIdentifierName()}, false);
 			return;
 		}
 		// a lookup of this load does not read the types again
 		changed = false;
 		vector<string> schemas {schema.name.GetIdentifierName()};
 		auto version = catalog.Cast<PostgresCatalog>().GetPostgresVersion();
-		auto query = GetInitializeEnumsQuery(version, schemas) + GetInitializeCompositesQuery(schemas);
+		// the revisions first: types that are newer than their revisions are read again by the next check
+		auto type_rows_query = GetTypeRowsQuery(context, version, schemas);
+		auto query =
+		    type_rows_query + GetInitializeEnumsQuery(version, schemas) + GetInitializeCompositesQuery(schemas);
 		// on the connection of the load of the tables, a table and the types of its columns come from one catalog
 		auto results = PostgresUtils::StalenessQueryEnabled(context) ? transaction.ExecuteCatalogQueries(context, query)
 		                                                             : transaction.ExecuteQueries(context, query);
+		if (type_rows_query.empty()) {
+			catalog.Cast<PostgresCatalog>().DropTypeRows(schemas, false);
+		} else if (!results.empty()) {
+			catalog.Cast<PostgresCatalog>().SetTypeRows(*results[0], schemas, false);
+			results.erase(results.begin());
+		}
 		if (results.size() != 2) {
 			throw InternalException("PostgresTypeSet: expected two results for the queries that load types");
 		}

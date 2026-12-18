@@ -241,6 +241,11 @@ void PostgresSchemaEntry::InvalidateCompositeTypes() {
 	    [](CatalogEntry &entry) { return entry.Cast<TypeCatalogEntry>().user_type.id() == LogicalTypeId::STRUCT; });
 }
 
+void PostgresSchemaEntry::SetTypeResults(unique_ptr<PostgresResultSlice> enum_result,
+                                         unique_ptr<PostgresResultSlice> composite_type_result) {
+	types.SetResults(std::move(enum_result), std::move(composite_type_result));
+}
+
 void PostgresSchemaEntry::InvalidateCompositeHolders() {
 	tables.InvalidateCompositeHolders();
 }
