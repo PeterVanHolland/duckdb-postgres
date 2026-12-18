@@ -14,6 +14,7 @@
 #include "postgres_oauth.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_sql_writer.hpp"
 #include "postgres_result.hpp"
 #include "postgres_binary_reader.hpp"
 #include "postgres_text_reader.hpp"
@@ -422,6 +423,14 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		prepared_statement->Destroy(con);
 	}
 
+	vector<PostgresCacheInvalidation> invalidations;
+	if (bind_data.command_only && bind_data.invalidations) {
+		invalidations = bind_data.invalidations->entries;
+	}
+	// before the preliminary queries, one of them drops the table that the statement replaces
+	for (auto &invalidation : invalidations) {
+		pg_catalog->PrepareInvalidation(context, invalidation);
+	}
 	for (const string &query : bind_data.preliminary_queries) {
 		con.Execute(context, query);
 	}
@@ -433,6 +442,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// when a collection is present, so no postgres scan connection is opened).
 		unique_ptr<PostgresResult> pg_res = con.Query(context, bind_data.sql, bind_data.params);
 		HandleCatalogCache(context, bind_data);
+		for (auto &invalidation : invalidations) {
+			pg_catalog->InvalidateCacheEntry(context, invalidation);
+		}
 		vector<LogicalType> rowcount_types {LogicalType::BIGINT};
 		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), rowcount_types);
 		DataChunk rowcount_chunk;
