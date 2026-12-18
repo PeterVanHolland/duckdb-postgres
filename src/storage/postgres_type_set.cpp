@@ -213,4 +213,13 @@ optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(PostgresTransaction &tran
 	return CreateEntry(transaction, std::move(type_entry));
 }
 
+bool PostgresTypeSet::GetOnlyCase(PostgresTransaction &transaction, const string &type_name, string &only_name) {
+	// a DROP TYPE can name any type of the schema, also one that is not loaded
+	auto query = "SELECT typname, pg_type.oid FROM pg_type JOIN pg_namespace ON typnamespace = pg_namespace.oid "
+	             "WHERE nspname = " +
+	             PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()) + " AND length(typname) = length(" +
+	             PostgresUtils::WriteLiteral(type_name) + ")";
+	return GetOnlyCaseOfNames(transaction, query, "to_regtype", type_name, only_name);
+}
+
 } // namespace duckdb

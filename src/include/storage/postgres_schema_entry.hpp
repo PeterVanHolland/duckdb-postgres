@@ -20,6 +20,13 @@
 namespace duckdb {
 class PostgresTransaction;
 
+//! The names that statements have dropped in the sets of a schema
+struct PostgresSchemaDroppedNames {
+	shared_ptr<PostgresDroppedNames> tables = make_shared_ptr<PostgresDroppedNames>();
+	shared_ptr<PostgresDroppedNames> indexes = make_shared_ptr<PostgresDroppedNames>();
+	shared_ptr<PostgresDroppedNames> types = make_shared_ptr<PostgresDroppedNames>();
+};
+
 class PostgresSchemaEntry : public SchemaCatalogEntry {
 public:
 	PostgresSchemaEntry(Catalog &catalog, CreateSchemaInfo &info);
@@ -48,10 +55,15 @@ public:
 	void DropEntry(ClientContext &context, DropInfo &info) override;
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
+	//! Uses the dropped names of the schema entry that this one takes the place of
+	void ShareDroppedNames(const PostgresSchemaDroppedNames &names);
+
 	static bool SchemaIsInternal(const string &name);
 
 	//! Remove an entry from the cache - after it was modified by a statement that was executed in Postgres
-	void InvalidateEntry(CatalogType type, const string &name);
+	void InvalidateEntry(CatalogType type, const string &name, bool dropped);
+	//! The name in Postgres of the entry that a DROP statement means by a name
+	string GetEntryName(ClientContext &context, CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
 	//! Remove the entries that Postgres changes together with a table or an index from the cache, when a DDL
@@ -66,7 +78,7 @@ private:
 	void AlterTable(PostgresTransaction &transaction, AddColumnInfo &info);
 	void AlterTable(PostgresTransaction &transaction, RemoveColumnInfo &info);
 
-	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
+	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &entry_name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
 	//! Whether the cached table has partitions or inheritance children
