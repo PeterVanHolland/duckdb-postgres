@@ -723,8 +723,8 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	}
 }
 
-void PostgresCatalog::ClearCache(bool keep_dropped_names) {
-	schemas.ClearSchemas(keep_dropped_names);
+void PostgresCatalog::ClearCache() {
+	schemas.ClearEntries();
 }
 
 void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {

@@ -327,6 +327,42 @@ WHERE lower(typname) = ''case_exact_type'')')
 ----
 Case_Exact_Index	Case_Exact_Type
 
+# nor after the user has cleared the cache with postgres_clear_cache() or with clear_catalog_cache
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+statement error
+DROP TYPE s.case_exact_type
+----
+does not exist
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', clear_catalog_cache=true)
+----
+42
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+statement error
+DROP TYPE s.case_exact_type
+----
+does not exist
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT string_agg(indexname, '','') FROM pg_indexes
+WHERE lower(indexname) = ''case_exact_index''), (SELECT string_agg(typname, '','') FROM pg_type
+WHERE lower(typname) = ''case_exact_type'')')
+----
+Case_Exact_Index	Case_Exact_Type
+
 # and the index in the other case stays in the catalog
 query I
 SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'case_exact_index'
