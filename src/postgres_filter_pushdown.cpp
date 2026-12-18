@@ -132,8 +132,7 @@ static bool IsBuiltinType(const string &type_name, const string &name) {
 //! CHARACTER(n) the trailing blanks, INET the notation of the address, JSON has no comparison operators. The
 //! filters of these columns compare the string that DuckDB reads: returns the cast that is added to the column,
 //! an empty string when Postgres compares the column as the same string already.
-static string GetStringCast(const PostgresBindData &bind_data, column_t column_id, const Expression &filter_expr,
-                            bool use_text_protocol) {
+static string GetStringCast(const PostgresBindData &bind_data, column_t column_id, const Expression &filter_expr) {
 	if (bind_data.instance_type == PostgresInstanceType::REDSHIFT) {
 		// another dialect, e.g. TEXT is VARCHAR(256) there
 		return string();
@@ -156,10 +155,6 @@ static string GetStringCast(const PostgresBindData &bind_data, column_t column_i
 		if (IsBuiltinType(type_name, "char")) {
 			// the single-byte "char" type: Postgres compares the first byte of the constant
 			return "::TEXT";
-		}
-		if (use_text_protocol) {
-			// the text protocol reads the padding, the cast would strip blanks that DuckDB reads
-			return string();
 		}
 		// CHARACTER(n) is read without the trailing blanks, that is what the cast to TEXT returns. Postgres ignores
 		// the trailing blanks of both sides, so it compares the same strings unless a constant has them
@@ -198,7 +193,7 @@ static bool HasFieldsAsRead(const PostgresType &type) {
 		// Postgres compares no JSON values
 		return false;
 	}
-	// also not a CHAR(n) field: Postgres compares it without the spaces at the end of a constant
+	// nor a CHARACTER(n) or "char" field, its comparison with a constant can differ from DuckDB's
 	if (type.info != PostgresTypeAnnotation::STANDARD) {
 		return false;
 	}
@@ -245,8 +240,8 @@ bool PostgresFilterPushdown::SupportsPushdownType(const FunctionData &bind_data_
 }
 
 string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
-                                                optional_ptr<TableFilterSet> filters, const PostgresBindData &bind_data,
-                                                bool use_text_protocol) {
+                                                optional_ptr<TableFilterSet> filters,
+                                                const PostgresBindData &bind_data) {
 	using namespace dbconnector;
 	auto &names = bind_data.names;
 	if (!filters || !filters->HasFilters()) {
@@ -273,7 +268,7 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		} else if (IsVirtualColumn(column_id)) {
 			filter_text = table_scan::FilterPushdown::TransformFilter(config, column_name, filter, column_id);
 		} else {
-			auto string_cast = GetStringCast(bind_data, column_id, expr, use_text_protocol);
+			auto string_cast = GetStringCast(bind_data, column_id, expr);
 			if (bind_data.instance_type != PostgresInstanceType::REDSHIFT &&
 			    column_id >= bind_data.postgres_type_names.size() && column_id < bind_data.postgres_types.size() &&
 			    bind_data.postgres_types[column_id].oid == JSONOID) {

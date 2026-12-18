@@ -69,12 +69,23 @@ PostgresSQLWriter::PostgresSQLWriter(ClientContext &context, PostgresCatalog &ca
 
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
                                                    optional_ptr<const vector<LogicalType>> result_types) {
+	return WriteQuery(context, catalog, node, result_types, true);
+}
+
+PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
+                                                   optional_ptr<const vector<LogicalType>> result_types,
+                                                   bool cast_char_columns) {
 	PostgresSQLWriter writer(context, catalog);
+	writer.cast_char_columns = cast_char_columns;
 	writer.CollectNames(node);
 	writer.CollectResultNodes(node);
 	writer.result_types = result_types;
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
+	if (writer.char_cast_written && writer.char_value_as_stored) {
+		// the casts reach only a part of the CHARACTER values, the statement is written without them
+		return WriteQuery(context, catalog, node, result_types, false);
+	}
 	result.requires_time_zone = writer.requires_time_zone;
 	if (writer.requires_iso_date_style) {
 		// reverted at the end of the transaction
@@ -2320,25 +2331,27 @@ static bool PostgresHasSemiJoin(const TableRef &ref) {
 	       PostgresHasSemiJoin(*join.right);
 }
 
-//! Whether an expression that is written as expr_str is a CHAR(n) column of one of the base tables in scope, also
-//! behind a cast to VARCHAR
-bool PostgresSQLWriter::IsFixedCharColumn(const ParsedExpression &expr, const string &expr_str) {
-	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
-		auto &cast_expr = expr.Cast<CastExpression>();
-		return PostgresCapabilities::ResolveType(cast_expr.TargetType()) == LogicalType::VARCHAR &&
-		       IsFixedCharColumn(cast_expr.Child(), expr_str);
+//! Whether a value of a type can be one that DuckDB reads without its padding
+static bool PostgresHasFixedChar(const PostgresType &type) {
+	if (type.info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
+		return true;
 	}
-	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-		return false;
+	for (auto &child : type.children) {
+		if (PostgresHasFixedChar(child)) {
+			return true;
+		}
 	}
-	auto &colref = expr.Cast<ColumnRefExpression>();
+	return false;
+}
+
+bool PostgresSQLWriter::IsBaseTableColumn(const ColumnRefExpression &colref, const string &expr_str, bool &fixed_char) {
 	auto &name = colref.ColumnNames().back();
 	if (on_conflict_target && query_depth == on_conflict_depth) {
-		// ON CONFLICT DO UPDATE also reads the row of the INSERT
+		// DuckDB has the excluded row of ON CONFLICT DO UPDATE as it is inserted, with its blanks
 		return false;
 	}
 	if (!colref.IsQualified() && expression_aliases.count(name.GetIdentifierName()) > 0) {
-		// DuckDB can read the name as an alias of the SELECT list where Postgres reads the column
+		// the name can be a result column, e.g. as an ORDER BY key
 		return false;
 	}
 	auto table = FindColumnTable(colref);
@@ -2351,8 +2364,8 @@ bool PostgresSQLWriter::IsFixedCharColumn(const ParsedExpression &expr, const st
 		if (table_ref.get()) {
 			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
 		}
-		if (table_scopes.size() > 1 && table_ref.get() && PostgresIsInJoinCondition(*table_ref.get(), expr)) {
-			// a join condition reads a table of a query around it where a table of the same name is joined later
+		if (table_scopes.size() > 1 && table_ref.get() && PostgresIsInJoinCondition(*table_ref.get(), colref)) {
+			// a table that is joined later can hide the outer table that the condition reads
 			return false;
 		}
 		if (table_ref.get() && PostgresHasSemiJoin(*table_ref.get())) {
@@ -2371,13 +2384,44 @@ bool PostgresSQLWriter::IsFixedCharColumn(const ParsedExpression &expr, const st
 	if (colref.IsQualified()) {
 		column_str = WriteIdentifier(colref.ColumnNames()[0]) + "." + column_str;
 	}
-	if (expr_str != column_str) {
-		// the reference is written as something else, e.g. as a column whose name differs in case only
-		return false;
-	}
 	auto &postgres_types = table->Cast<PostgresTableEntry>().postgres_types;
 	auto index = column.Logical().index;
-	return index < postgres_types.size() && postgres_types[index].info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
+	if (index >= postgres_types.size()) {
+		return false;
+	}
+	fixed_char = postgres_types[index].info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
+	if (!fixed_char) {
+		if (PostgresHasFixedChar(postgres_types[index])) {
+			// a field of the column can be such a value
+			return false;
+		}
+		auto read_type = PostgresColumnReadType(*table, column);
+		if (!read_type.empty()) {
+			column_str = "CAST(" + column_str + " AS " + read_type + ")";
+		}
+	}
+	// the reference can be written as something else, e.g. as a column whose name differs in case only
+	return expr_str == column_str;
+}
+
+bool PostgresSQLWriter::CastsCharColumns() {
+	if (!cast_char_columns) {
+		return false;
+	}
+	// only a binary read removes the padding
+	auto protocol = catalog.GetReadProtocol(PostgresUtils::ExtractQueryMode(context),
+	                                        PostgresUtils::ExtractUseTextProtocol(context));
+	return protocol == PostgresReadProtocol::COPY_BINARY || protocol == PostgresReadProtocol::PLAIN_QUERY_BINARY;
+}
+
+//! Whether an operand of a comparison is a column reference, also behind a cast to VARCHAR
+static bool PostgresIsColumnOperand(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast_expr = expr.Cast<CastExpression>();
+		return PostgresCapabilities::ResolveType(cast_expr.TargetType()) == LogicalType::VARCHAR &&
+		       PostgresIsColumnOperand(cast_expr.Child());
+	}
+	return expr.GetExpressionClass() == ExpressionClass::COLUMN_REF;
 }
 
 //! Write the operands of a comparison (or of IN / BETWEEN) - constants that are compared with an expression of a
@@ -2428,11 +2472,7 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 	// ends with a blank. The operands that are compared with such a constant are cast to TEXT, that is the value
 	// DuckDB reads: the constant is compared as TEXT then (the cast of the constant is not enough for an IN list)
 	bool has_trailing_blanks = false;
-	// no cast under the text protocol, it reads the padding that the cast would strip
-	bool binary_read = catalog.GetReadProtocol(PostgresUtils::ExtractQueryMode(context),
-	                                           PostgresUtils::ExtractUseTextProtocol(context)) !=
-	                   PostgresReadProtocol::PLAIN_QUERY_TEXT;
-	if (target.id() == LogicalTypeId::VARCHAR && binary_read) {
+	if (target.id() == LogicalTypeId::VARCHAR) {
 		for (idx_t i = 0; i < operands.size(); i++) {
 			if (!is_constant[i] || values[i].IsNull() || values[i].type().id() != LogicalTypeId::VARCHAR) {
 				continue;
@@ -2440,6 +2480,10 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			auto &str = StringValue::Get(values[i]);
 			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
 		}
+	}
+	idx_t expression_count = 0;
+	for (auto constant : is_constant) {
+		expression_count += constant ? 0 : 1;
 	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
@@ -2454,11 +2498,20 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			}
 			result.push_back(WriteConstant(*cast_value));
 		} else {
+			// inside another expression the CHAR(n) columns are written as the text DuckDB reads
+			auto columns_as_text = char_columns_as_text;
+			bool column_operand = PostgresIsColumnOperand(operands[i].get());
+			if (has_trailing_blanks) {
+				char_columns_as_text = !column_operand && CastsCharColumns();
+			}
+			// a column that is compared with constants only needs no such cast
+			char_reference_allowed = column_operand && expression_count == 1;
 			auto expr_str = WriteExpression(operands[i].get());
+			char_reference_allowed = false;
+			char_columns_as_text = columns_as_text;
 			if (types[i] != target) {
 				expr_str = WriteCast(expr_str, types[i], target);
-			} else if (has_trailing_blanks && IsFixedCharColumn(operands[i].get(), expr_str)) {
-				// only a CHAR(n) column, a cast around another expression removes the blanks of a string in it
+			} else if (has_trailing_blanks) {
 				expr_str = "CAST(" + expr_str + " AS TEXT)";
 			}
 			result.push_back(std::move(expr_str));
@@ -2537,10 +2590,29 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
-	case ExpressionClass::COLUMN_REF:
-		return WriteColumnRef(expr.Cast<ColumnRefExpression>());
+	case ExpressionClass::COLUMN_REF: {
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto result = WriteColumnRef(colref);
+		bool fixed_char = false;
+		if (!cast_char_columns) {
+			return result;
+		}
+		if (!IsBaseTableColumn(colref, result, fixed_char)) {
+			// it can be a CHARACTER value
+			char_value_as_stored = true;
+		} else if (fixed_char && char_columns_as_text) {
+			// the value DuckDB reads has no padding
+			char_cast_written = true;
+			result = "CAST(" + result + " AS TEXT)";
+		} else if (fixed_char && !char_reference_allowed) {
+			char_value_as_stored = true;
+		}
+		return result;
+	}
 	case ExpressionClass::STAR: {
 		auto &star = expr.Cast<StarExpression>();
+		// a star outside the result of the statement can have CHARACTER values
+		char_value_as_stored = char_value_as_stored || !char_reference_allowed;
 		if (!star.RelationName().empty()) {
 			// qualified star (e.g. t.*)
 			return WriteIdentifier(star.RelationName()) + ".*";
@@ -2669,6 +2741,9 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			}
 			return result + WriteTableAlias(ref);
 		}
+		// USING and NATURAL compare the columns as they are stored
+		char_value_as_stored =
+		    char_value_as_stored || !join.using_columns.empty() || join.ref_type == JoinRefType::NATURAL;
 		string result = "(" + WriteTableRef(*join.left) + " ";
 		bool lateral_right = false;
 		if (join.ref_type == JoinRefType::CROSS) {
@@ -3037,6 +3112,8 @@ string PostgresSQLWriter::WriteResultModifiers(const QueryNode &node,
 		switch (modifier->type) {
 		case ResultModifierType::ORDER_MODIFIER: {
 			auto &order_modifier = modifier->Cast<OrderModifier>();
+			// the ORDER BY of a set operation names its result columns
+			char_value_as_stored = char_value_as_stored || node.type != QueryNodeType::SELECT_NODE;
 			result += " ORDER BY " + WriteOrderList(order_modifier.orders, &node);
 			break;
 		}
@@ -3607,6 +3684,8 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 	if (node.join_condition) {
 		result += WriteExpression(*node.join_condition);
 	} else if (!node.using_columns.empty()) {
+		// the columns of USING are compared as they are stored
+		char_value_as_stored = true;
 		// Postgres has no USING clause for MERGE
 		auto target_binding =
 		    node.target->alias.empty() ? node.target->Cast<BaseTableRef>().Table() : node.target->alias;
@@ -3725,6 +3804,8 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 PostgresWriterResult PostgresSQLWriter::WriteStatement(ClientContext &context, PostgresCatalog &catalog,
                                                        SQLStatement &statement) {
 	PostgresSQLWriter writer(context, catalog);
+	// these statements are written without the casts of CHAR(n) columns
+	writer.cast_char_columns = false;
 	PostgresWriterResult result;
 	switch (statement.type) {
 	case StatementType::CREATE_STATEMENT: {
@@ -4115,6 +4196,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.from_table) {
 		table_scopes.back().push_back(node.from_table);
 	}
+	// Postgres has to find the GROUP BY keys in the expressions of the query, they stay as they are
+	char_value_as_stored = char_value_as_stored || !node.groups.grouping_sets.empty();
 	result += "SELECT ";
 	bool has_distinct = false;
 	for (auto &modifier : node.modifiers) {
@@ -4168,8 +4251,12 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += ", ";
 		}
 		auto &select_expr = *node.select_list[i];
-		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
+		// DuckDB reads a bare column of the result of the statement
+		char_reference_allowed = result_nodes.size() == 1 && result_nodes.count(&node) > 0 &&
+		                         (expr_class == ExpressionClass::COLUMN_REF || expr_class == ExpressionClass::STAR);
+		auto expr_str = WriteExpression(select_expr);
+		char_reference_allowed = false;
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
 		} else if (use_result_types) {
