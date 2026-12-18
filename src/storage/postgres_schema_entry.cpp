@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "storage/postgres_index_entry.hpp"
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
@@ -57,6 +58,8 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 	info.SetQualifiedName(Identifier(), name, Identifier(entry_name));
 	info.cascade = false;
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
+	// the indexes and the partitions of a replaced table go with it
+	InvalidateDependentEntries(context, catalog_type, entry_name);
 	// a CREATE statement replaces the entry of its own name only
 	GetCatalogSet(catalog_type).DropEntry(PostgresTransaction::Get(context, catalog), info);
 	if (catalog_type == CatalogType::TABLE_ENTRY) {
@@ -84,7 +87,11 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateFunction(CatalogTransactio
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
                                                             TableCatalogEntry &table) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	return indexes.CreateIndex(postgres_transaction, info, table);
+	auto result = indexes.CreateIndex(postgres_transaction, info, table);
+	// Postgres has created an index on every partition of a partitioned table: the indexes are loaded again
+	InvalidateDependentEntries(transaction.GetContext(), CatalogType::INDEX_ENTRY,
+	                           info.GetIndexName().GetIdentifierName());
+	return result;
 }
 
 string PGGetCreateViewSQL(PostgresSchemaEntry &schema, CreateViewInfo &info) {
@@ -205,6 +212,9 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	NoteChange(transaction, info.type, entry_name);
+	// Postgres drops the indexes of a table and its partitions (with their indexes) with it, and the indexes of
+	// the partitions with the index of a partitioned table: they are removed from the cache as well
+	InvalidateDependentEntries(context, info.type, entry_name);
 	GetCatalogSet(info.type).DropEntry(transaction, info);
 	if (info.type == CatalogType::TABLE_ENTRY) {
 		indexes.ReloadAtNextUse(context);
@@ -263,6 +273,50 @@ void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
 	indexes.ReloadAtNextUse(context);
 }
 
+bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
+	auto table = tables.GetCachedEntry(table_name);
+	return table && table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
+}
+
+void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name) {
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// information_schema does not tell which tables have partitions, and the indexes are not read from it
+		return;
+	}
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+		if (!tables.GetCachedEntry(name)) {
+			// a new table
+			break;
+		}
+		if (TableHasChildren(name)) {
+			// a rollback brings the partitions back, another transaction can load them before the commit
+			PostgresTransaction::Get(context, catalog).ReloadAtEnd(tables);
+			// the partitions (inheritance children) are dropped with the table
+			tables.ClearEntries();
+		}
+		// the indexes of the table (and of its partitions) are dropped with it
+		indexes.ReloadAtNextUse(context);
+		break;
+	case CatalogType::INDEX_ENTRY: {
+		auto index = indexes.GetCachedEntry(name);
+		if (!index) {
+			break;
+		}
+		const auto &table_name = index->Cast<PostgresIndexEntry>().table_name;
+		auto table = tables.GetCachedEntry(table_name);
+		// a table that is not cached under its name can have partitions
+		if (!table || table->name.GetIdentifierName() != table_name || TableHasChildren(table_name)) {
+			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
+			indexes.ReloadAtNextUse(context);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
 PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {
 	switch (type) {
 	case CatalogType::TABLE_ENTRY:
@@ -275,6 +329,12 @@ PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {
 	default:
 		throw InternalException("Type not supported for GetCatalogSet");
 	}
+}
+
+void PostgresSchemaEntry::ShareDroppedNames(const PostgresSchemaDroppedNames &names) {
+	tables.ShareDroppedNames(names.tables);
+	indexes.ShareDroppedNames(names.indexes);
+	types.ShareDroppedNames(names.types);
 }
 
 } // namespace duckdb
