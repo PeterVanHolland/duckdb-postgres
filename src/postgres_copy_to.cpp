@@ -1,3 +1,4 @@
+#include "duckdb/common/operator/string_cast.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/vector/map_vector.hpp"
@@ -252,6 +253,13 @@ void CastBlobToPostgres(ClientContext &context, Vector &input, Vector &result, i
 	}
 }
 
+void CastTimestampTZToPostgres(Vector &input, Vector &result, idx_t size) {
+	// the UTC time with its offset: the cast of a session with ICU follows its time zone and its calendar
+	auto &heap = StringVector::GetStringHeap(result);
+	UnaryExecutor::Execute<timestamp_tz_t, string_t>(
+	    input, result, size, [&](timestamp_tz_t value) { return StringCast::Operation<timestamp_tz_t>(value, heap); });
+}
+
 void CastGeometryToPostgres(ClientContext &context, Vector &input, Vector &result, idx_t size) {
 	// Cast to WKT format
 	VectorOperations::Cast(context, input, result, size);
@@ -265,6 +273,9 @@ void CastToPostgresVarchar(ClientContext &context, Vector &input, Vector &result
 		break;
 	case LogicalTypeId::STRUCT:
 		CastStructToPostgres(context, input, result, size);
+		break;
+	case LogicalTypeId::TIMESTAMP_TZ:
+		CastTimestampTZToPostgres(input, result, size);
 		break;
 	case LogicalTypeId::GEOMETRY:
 		CastGeometryToPostgres(context, input, result, size);
