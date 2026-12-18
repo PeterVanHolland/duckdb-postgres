@@ -2985,6 +2985,11 @@ static string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDef
 		known = false;
 		return "?";
 	}
+	if (index < pg_table.postgres_assignment_type_names.size() &&
+	    !pg_table.postgres_assignment_type_names[index].empty()) {
+		// a cast to the column type would cut the value
+		return pg_table.postgres_assignment_type_names[index];
+	}
 	return type_name;
 }
 
@@ -3043,6 +3048,17 @@ string PostgresSQLWriter::WriteAssignmentCast(const string &expr_str, const Logi
 		// DuckDB converts the value to a string (or enum value) - Postgres parses the text representation
 		auto text = source_type.id() == LogicalTypeId::VARCHAR ? expr_str
 		                                                       : WriteCast(expr_str, source_type, LogicalType::VARCHAR);
+		auto &pg_table = table.Cast<PostgresTableEntry>();
+		auto index = column.Logical().index;
+		if (index < pg_table.postgres_interval_modifiers.size() && pg_table.postgres_interval_modifiers[index] >= 0) {
+			// A cast reads a number without a unit as seconds. The input function reads it with the fields of the
+			// interval, as it reads a literal or the text of a row (1186 is the interval type). It gets the fields
+			// without the precision, which the cast to the column type applies once
+			static constexpr int64_t INTERVAL_FULL_PRECISION = 0xFFFF;
+			auto fields = pg_table.postgres_interval_modifiers[index] | INTERVAL_FULL_PRECISION;
+			text = "\"pg_catalog\".\"interval_in\"(\"pg_catalog\".\"textout\"(CAST(" + text +
+			       " AS \"pg_catalog\".\"text\")), 1186, " + to_string(fields) + ")";
+		}
 		return "CAST(" + text + " AS " + native_type + ")";
 	}
 	if (source_type == target_type) {
