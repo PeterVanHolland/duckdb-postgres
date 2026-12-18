@@ -1,3 +1,4 @@
+#include "duckdb/common/operator/string_cast.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/common/vector/map_vector.hpp"
@@ -257,6 +258,15 @@ void CastGeometryToPostgres(ClientContext &context, Vector &input, Vector &resul
 	VectorOperations::Cast(context, input, result, size);
 }
 
+template <class T>
+void CastFloatToPostgres(Vector &input, Vector &result, idx_t size) {
+	auto &heap = StringVector::GetStringHeap(result);
+	UnaryExecutor::Execute<T, string_t>(input, result, size, [&](T value) {
+		// Postgres has one NaN, which NUMERIC does not read with a sign
+		return Value::IsNan(value) ? string_t("NaN", 3) : StringCast::Operation<T>(value, heap);
+	});
+}
+
 void CastToPostgresVarchar(ClientContext &context, Vector &input, Vector &result, idx_t size) {
 	auto &type = input.GetType();
 	switch (type.id()) {
@@ -271,6 +281,12 @@ void CastToPostgresVarchar(ClientContext &context, Vector &input, Vector &result
 		break;
 	case LogicalTypeId::BLOB:
 		CastBlobToPostgres(context, input, result, size);
+		break;
+	case LogicalTypeId::FLOAT:
+		CastFloatToPostgres<float>(input, result, size);
+		break;
+	case LogicalTypeId::DOUBLE:
+		CastFloatToPostgres<double>(input, result, size);
 		break;
 	default:
 		VectorOperations::Cast(context, input, result, size);
