@@ -2985,7 +2985,31 @@ static string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDef
 		known = false;
 		return "?";
 	}
+	if (index < pg_table.postgres_assignment_type_names.size() &&
+	    !pg_table.postgres_assignment_type_names[index].empty()) {
+		// a cast to the column type would cut the value
+		return pg_table.postgres_assignment_type_names[index];
+	}
 	return type_name;
+}
+
+//! The type whose input function has to read a text that is assigned to the column, empty for most columns
+static const string &ColumnInputType(TableCatalogEntry &table, const ColumnDefinition &column) {
+	static const string NO_TYPE;
+	auto &pg_table = table.Cast<PostgresTableEntry>();
+	auto index = column.Logical().index;
+	if (column.Type().id() != LogicalTypeId::VARCHAR || index >= pg_table.postgres_interval_array_types.size()) {
+		return NO_TYPE;
+	}
+	return pg_table.postgres_interval_array_types[index];
+}
+
+//! The text as the input function of the type reads it, with the type modifier, as COPY does. Postgres has no
+//! expression that calls that function for an array, a record with one column of the type that is filled from a
+//! JSON object does
+static string WriteTypeInput(const string &type, const string &text) {
+	return "(SELECT \"c\" FROM \"pg_catalog\".\"json_to_record\"(\"pg_catalog\".\"json_build_object\"('c', CAST(" +
+	       text + " AS \"pg_catalog\".\"text\"))) AS \"r\"(\"c\" " + type + "))";
 }
 
 string PostgresSQLWriter::WriteAssignment(const ParsedExpression &expr, TableCatalogEntry &table,
@@ -3010,7 +3034,8 @@ string PostgresSQLWriter::WriteAssignment(const ParsedExpression &expr, TableCat
 				throw PostgresPushdownNotSupported("invalid value for a column of type " + target_type.ToString());
 			}
 			if (value.IsNull() || value.type().id() == LogicalTypeId::VARCHAR) {
-				return expr_str;
+				auto &input_type = ColumnInputType(table, column);
+				return input_type.empty() ? expr_str : WriteTypeInput(input_type, expr_str);
 			}
 		} else {
 			// cast constants locally - with DuckDB's cast semantics
@@ -3043,6 +3068,21 @@ string PostgresSQLWriter::WriteAssignmentCast(const string &expr_str, const Logi
 		// DuckDB converts the value to a string (or enum value) - Postgres parses the text representation
 		auto text = source_type.id() == LogicalTypeId::VARCHAR ? expr_str
 		                                                       : WriteCast(expr_str, source_type, LogicalType::VARCHAR);
+		auto &input_type = ColumnInputType(table, column);
+		if (!input_type.empty()) {
+			return WriteTypeInput(input_type, text);
+		}
+		auto &pg_table = table.Cast<PostgresTableEntry>();
+		auto index = column.Logical().index;
+		if (index < pg_table.postgres_interval_modifiers.size() && pg_table.postgres_interval_modifiers[index] >= 0) {
+			// A cast reads a number without a unit as seconds. The input function reads it with the fields of the
+			// interval, as it reads a literal or the text of a row (1186 is the interval type). It gets the fields
+			// without the precision, which the cast to the column type applies once
+			static constexpr int64_t INTERVAL_FULL_PRECISION = 0xFFFF;
+			auto fields = pg_table.postgres_interval_modifiers[index] | INTERVAL_FULL_PRECISION;
+			text = "\"pg_catalog\".\"interval_in\"(\"pg_catalog\".\"textout\"(CAST(" + text +
+			       " AS \"pg_catalog\".\"text\")), 1186, " + to_string(fields) + ")";
+		}
 		return "CAST(" + text + " AS " + native_type + ")";
 	}
 	if (source_type == target_type) {
