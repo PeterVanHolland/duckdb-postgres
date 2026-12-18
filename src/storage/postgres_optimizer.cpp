@@ -38,6 +38,20 @@ static void GatherPostgresScans(LogicalOperator &op, PostgresOperators &result) 
 	}
 }
 
+//! Whether Postgres applies every table filter of the scan, DuckDB applies the others behind the scan
+static bool ScanAppliesTableFilters(LogicalGet &get) {
+	if (!get.function.supports_pushdown_type) {
+		return true;
+	}
+	for (auto &entry : get.table_filters) {
+		auto column_id = get.GetColumnIndex(entry.GetIndex()).GetPrimaryIndex();
+		if (!get.function.supports_pushdown_type(*get.bind_data, column_id)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 	if (op->type == LogicalOperatorType::LOGICAL_LIMIT) {
 		auto &limit = op->Cast<LogicalLimit>();
@@ -54,6 +68,11 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 
 		auto &get = child.get().Cast<LogicalGet>();
 		if (!PostgresCatalog::IsPostgresScan(get.function.GetName().GetIdentifierName())) {
+			OptimizePostgresScanLimitPushdown(op->children[0]);
+			return;
+		}
+		if (!ScanAppliesTableFilters(get)) {
+			// the limit counts the rows behind the filter
 			OptimizePostgresScanLimitPushdown(op->children[0]);
 			return;
 		}
