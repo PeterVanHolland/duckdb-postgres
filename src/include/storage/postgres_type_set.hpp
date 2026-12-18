@@ -25,6 +25,7 @@ public:
 
 public:
 	optional_ptr<CatalogEntry> CreateType(PostgresTransaction &transaction, CreateTypeInfo &info);
+	bool GetOnlyCase(PostgresTransaction &transaction, const string &type_name, string &only_name) override;
 
 	static string GetInitializeEnumsQuery(PostgresVersion version, const vector<string> &schemas);
 	static string GetInitializeCompositesQuery(const vector<string> &schemas);

@@ -1,0 +1,809 @@
+# name: test/sql/storage/drop_cascade_dependents.test
+# description: A DROP with CASCADE takes what Postgres dropped with the entry out of the catalog cache
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS drop_cascade_other CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_base, drop_cascade_typed, drop_cascade_kept CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_late, drop_cascade_parted, "DROP_CASCADE_LEAF" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Drop_Cascade_Twin", "DROP_CASCADE_TWIN" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "drop_Cascade_Twin" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS drop_cascade_mood, drop_cascade_unsaved CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SEQUENCE IF EXISTS drop_cascade_seq CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_cascade_late (i INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO drop_cascade_late VALUES (1)')
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.drop_cascade_other
+
+statement ok
+CREATE TABLE s.drop_cascade_base (i INTEGER)
+
+statement ok
+CREATE TABLE s.drop_cascade_kept AS SELECT 42 AS i
+
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_base
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT i FROM public.drop_cascade_base')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the tables of the other schema are read with the schemas and not used yet
+query I
+FROM s.drop_cascade_kept
+----
+42
+
+# a table with a view in its schema and one in another schema
+statement ok
+DROP TABLE s.drop_cascade_base CASCADE
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_kept
+public	drop_cascade_late
+
+statement error
+SELECT count(*) FROM s.drop_cascade_view
+----
+Table with name drop_cascade_view does not exist
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+query I
+FROM s.drop_cascade_kept
+----
+42
+
+# a type with a column of a table and an index on that column
+statement ok
+CREATE TYPE s.drop_cascade_mood AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE s.drop_cascade_typed (i INTEGER, m s.drop_cascade_mood)
+
+statement ok
+INSERT INTO s.drop_cascade_typed VALUES (1, 'a')
+
+statement ok
+CREATE INDEX drop_cascade_index ON s.drop_cascade_typed (m)
+
+query IT
+FROM s.drop_cascade_typed
+----
+1	a
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_cascade_index'
+----
+drop_cascade_index
+
+statement ok
+DROP TYPE s.drop_cascade_mood CASCADE
+
+query I
+FROM s.drop_cascade_typed
+----
+1
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_cascade_index'
+----
+
+# a view with a view on it
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_kept
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT i FROM public.drop_cascade_view')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+FROM s.drop_cascade_other.drop_cascade_far
+----
+42
+
+# the row type of a view is a type of its schema
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_cascade_far'
+----
+1
+
+statement ok
+DROP VIEW s.drop_cascade_view CASCADE
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_cascade_far'
+----
+0
+
+# a schema with a table that a view of another schema reads
+statement ok
+CREATE TABLE s.drop_cascade_other.drop_cascade_inner AS SELECT 7 AS i
+
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_other.drop_cascade_inner
+
+query I
+FROM s.drop_cascade_view
+----
+7
+
+statement ok
+DROP SCHEMA s.drop_cascade_other CASCADE
+
+statement error
+SELECT count(*) FROM s.drop_cascade_view
+----
+Table with name drop_cascade_view does not exist
+
+query I
+FROM s.drop_cascade_kept
+----
+42
+
+# what the cache knows about the names in other cases stays, of three tables none is taken while two are left
+statement ok
+CREATE TABLE s."Drop_Cascade_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s."DROP_CASCADE_TWIN" (x INTEGER)
+
+statement ok
+CREATE TABLE s."drop_Cascade_Twin" (x INTEGER)
+
+statement ok
+INSERT INTO s."drop_Cascade_Twin" VALUES (3)
+
+statement ok
+DROP TABLE s."Drop_Cascade_Twin" CASCADE
+
+statement error
+SELECT x FROM s.drop_cascade_twin
+----
+does not exist
+
+statement ok
+DROP TABLE s."DROP_CASCADE_TWIN" CASCADE
+
+query I
+SELECT x FROM s.drop_cascade_twin
+----
+3
+
+# the name of a dropped table does not find the one that is left
+statement error
+SELECT x FROM s."DROP_CASCADE_TWIN"
+----
+does not exist
+
+statement ok
+DROP TABLE s."drop_Cascade_Twin" CASCADE
+
+# a rollback brings back what was dropped
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_kept
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_kept CASCADE
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+ROLLBACK
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_kept
+public	drop_cascade_late
+public	drop_cascade_typed
+public	drop_cascade_view
+
+query I
+FROM s.drop_cascade_view
+----
+42
+
+# a commit that Postgres refuses is a rollback
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_kept CASCADE
+
+statement ok
+CREATE TYPE s.drop_cascade_unsaved AS ENUM ('x')
+
+statement ok
+INSERT INTO s.drop_cascade_late VALUES (1)
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement error
+COMMIT
+----
+duplicate key value
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_kept
+public	drop_cascade_late
+public	drop_cascade_typed
+public	drop_cascade_view
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_cascade_unsaved'
+----
+0
+
+# another connection loads the view before the drop is committed
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.drop_cascade_kept CASCADE
+
+statement ok con2
+DESCRIBE s.drop_cascade_view
+
+statement ok con1
+COMMIT
+
+statement error
+SELECT count(*) FROM s.drop_cascade_view
+----
+Table with name drop_cascade_view does not exist
+
+# a transaction with an older snapshot reads the tables again when it has ended
+statement ok
+CREATE TABLE s.drop_cascade_kept AS SELECT 42 AS i
+
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_kept
+
+statement ok con2
+BEGIN
+
+query I con2
+SELECT count(*) FROM s.drop_cascade_late
+----
+1
+
+statement ok
+DROP TABLE s.drop_cascade_kept CASCADE
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con2
+COMMIT
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+# a table with partitions and a view of another schema on it go with a CASCADE and are back after a rollback
+statement ok
+CREATE SCHEMA s.drop_cascade_other
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_part PARTITION OF drop_cascade_parted FOR VALUES FROM (0) TO (9)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT i FROM drop_cascade_parted')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_parted
+----
+0
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_parted CASCADE
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+ROLLBACK
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+drop_cascade_other	drop_cascade_far
+public	drop_cascade_late
+public	drop_cascade_part
+public	drop_cascade_parted
+public	drop_cascade_typed
+
+# without CASCADE the partitions are back after a rollback as well
+statement ok
+DROP VIEW s.drop_cascade_other.drop_cascade_far
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_parted
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+ROLLBACK
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_part
+public	drop_cascade_parted
+public	drop_cascade_typed
+
+# a read of another connection before the commit does not keep the table and its partitions
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.drop_cascade_parted
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+UNION ALL
+SELECT schema_name, view_name FROM duckdb_views() WHERE database_name = 's' AND view_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+public	drop_cascade_late
+public	drop_cascade_typed
+
+statement ok
+DROP SCHEMA s.drop_cascade_other
+
+# the name in another case of a partition that went with its table finds the table that is created afterwards
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Drop_Cascade_Leaf" PARTITION OF drop_cascade_parted DEFAULT')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_leaf
+----
+0
+
+statement ok
+DROP TABLE s.drop_cascade_parted CASCADE
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "DROP_CASCADE_LEAF" AS SELECT 5 AS x')
+
+query I
+SELECT x FROM s.drop_cascade_leaf
+----
+5
+
+statement ok
+DROP TABLE s."DROP_CASCADE_LEAF"
+
+statement ok
+DROP TABLE s.drop_cascade_typed
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a column with a view of another schema, the statement is one that is pushed down
+statement ok
+CREATE SCHEMA s.drop_cascade_other
+
+statement ok
+CREATE TABLE s.drop_cascade_base (i INTEGER, j INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT j FROM public.drop_cascade_base')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+0
+
+statement ok
+ALTER TABLE s.drop_cascade_base DROP COLUMN j CASCADE
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+# a sequence with a view on it
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE drop_cascade_seq')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT last_value FROM drop_cascade_seq')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+FROM s.drop_cascade_other.drop_cascade_far
+----
+1
+
+statement ok
+DROP SEQUENCE IF EXISTS s.drop_cascade_seq CASCADE
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+# a schema without cached entries keeps its cache, there is nothing that Postgres can have dropped
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_base
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_view
+----
+0
+
+query I
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+UNION ALL
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+----
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_cascade_other.drop_cascade_unseen (i INTEGER PRIMARY KEY)')
+
+statement ok
+DROP VIEW s.drop_cascade_view CASCADE
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+UNION ALL
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+UNION ALL
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+----
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+UNION ALL
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+UNION ALL
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'drop_cascade_other'
+ORDER BY ALL
+----
+drop_cascade_unseen
+drop_cascade_unseen
+drop_cascade_unseen_pkey
+
+# a schema whose tables were not read again since the last CASCADE can have what the next one drops
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT i FROM public.drop_cascade_base')
+
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_base
+
+statement ok
+DROP VIEW s.drop_cascade_view CASCADE
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.drop_cascade_base CASCADE
+
+statement ok con2
+DESCRIBE s.drop_cascade_other.drop_cascade_far
+
+statement ok con1
+COMMIT
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+statement ok
+DROP TABLE s.drop_cascade_other.drop_cascade_unseen
+
+statement ok
+DROP SCHEMA s.drop_cascade_other
+
+statement ok
+DROP TABLE s.drop_cascade_late
+
+# the tables are read again in the information schema mode too
+statement ok
+DETACH s
+
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.drop_cascade_kept AS SELECT 42 AS i
+
+statement ok
+CREATE VIEW s.drop_cascade_view AS SELECT i FROM drop_cascade_kept
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_kept CASCADE
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+
+statement ok
+ROLLBACK
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+drop_cascade_kept
+drop_cascade_view
+
+statement ok
+DROP TABLE s.drop_cascade_kept CASCADE
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+# with READ COMMITTED the partitions are back after a rolled back DROP of their table that a read followed
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, ISOLATION_LEVEL 'READ COMMITTED')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_cascade_part PARTITION OF drop_cascade_parted DEFAULT')
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+drop_cascade_part
+drop_cascade_parted
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_parted
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+
+statement ok
+ROLLBACK
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%' ORDER BY ALL
+----
+drop_cascade_part
+drop_cascade_parted
+
+statement ok
+DROP TABLE s.drop_cascade_parted
+
+statement ok
+DETACH s
+
+# a column with a view in both schemas, the statement is not pushed down
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.drop_cascade_other
+
+statement ok
+CREATE TABLE s.drop_cascade_base (i INTEGER, j INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_view AS SELECT j FROM drop_cascade_base')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW drop_cascade_other.drop_cascade_far AS SELECT j FROM public.drop_cascade_base')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+0
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+ORDER BY ALL
+----
+drop_cascade_other	drop_cascade_far
+public	drop_cascade_base
+public	drop_cascade_view
+
+statement error
+ALTER TABLE s.drop_cascade_base DROP COLUMN j
+----
+other objects depend on it
+
+statement ok
+ALTER TABLE s.drop_cascade_base DROP COLUMN j CASCADE
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.drop_cascade_base)
+----
+i
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_cascade%'
+----
+public	drop_cascade_base
+
+statement error
+SELECT count(*) FROM s.drop_cascade_other.drop_cascade_far
+----
+Table with name drop_cascade_far does not exist
+
+# a column that is gone already
+statement ok
+ALTER TABLE s.drop_cascade_base DROP COLUMN IF EXISTS j CASCADE
+
+statement ok
+DROP TABLE s.drop_cascade_base
+
+statement ok
+DROP SCHEMA s.drop_cascade_other
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_enable_remote_pushdown
