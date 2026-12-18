@@ -20,6 +20,13 @@
 namespace duckdb {
 class PostgresTransaction;
 
+//! The names that statements have dropped in the sets of a schema
+struct PostgresSchemaDroppedNames {
+	shared_ptr<PostgresDroppedNames> tables = make_shared_ptr<PostgresDroppedNames>();
+	shared_ptr<PostgresDroppedNames> indexes = make_shared_ptr<PostgresDroppedNames>();
+	shared_ptr<PostgresDroppedNames> types = make_shared_ptr<PostgresDroppedNames>();
+};
+
 class PostgresSchemaEntry : public SchemaCatalogEntry {
 public:
 	PostgresSchemaEntry(Catalog &catalog, CreateSchemaInfo &info);
@@ -47,6 +54,9 @@ public:
 	void Scan(CatalogType type, const std::function<void(CatalogEntry &)> &callback) override;
 	void DropEntry(ClientContext &context, DropInfo &info) override;
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
+
+	//! Uses the dropped names of the schema entry that this one takes the place of
+	void ShareDroppedNames(const PostgresSchemaDroppedNames &names);
 
 	static bool SchemaIsInternal(const string &name);
 

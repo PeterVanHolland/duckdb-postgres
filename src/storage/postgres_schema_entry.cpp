@@ -226,7 +226,7 @@ void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name, 
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
-	tables.ClearEntries();
+	tables.ClearEntries(/*keep_dropped_names=*/true);
 }
 
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
@@ -283,6 +283,12 @@ PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {
 	default:
 		throw InternalException("Type not supported for GetCatalogSet");
 	}
+}
+
+void PostgresSchemaEntry::ShareDroppedNames(const PostgresSchemaDroppedNames &names) {
+	tables.ShareDroppedNames(names.tables);
+	indexes.ShareDroppedNames(names.indexes);
+	types.ShareDroppedNames(names.types);
 }
 
 } // namespace duckdb
