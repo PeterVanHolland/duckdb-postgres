@@ -584,6 +584,13 @@ bool PostgresCatalogSet::InvalidateEntry(const string &name) {
 	return InvalidateEntryLocked(entry_name);
 }
 
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	string entry_name;
+	auto entry = FindEntryLocked(name, entry_name);
+	return entry ? *entry : nullptr;
+}
+
 void PostgresCatalogSet::InvalidateEntries(const std::function<bool(CatalogEntry &)> &match) {
 	// a load that is running adds its entries first
 	lock_guard<mutex> load_guard(load_lock);
@@ -614,6 +621,7 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 	set_snapshot.clear();
 	set_checked_at = 0;
 	is_loaded = false;
+	EntriesCleared();
 }
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)

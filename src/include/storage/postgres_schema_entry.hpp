@@ -54,6 +54,11 @@ public:
 	void InvalidateEntry(CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
+	//! Remove the entries that Postgres changes together with a table or an index from the cache, when a DDL
+	//! statement on that entry is executed. DROP TABLE drops the indexes of the table, and the partitions (or
+	//! inheritance children) of the table with their indexes. CREATE INDEX / DROP INDEX on a partitioned table
+	//! create / drop the indexes of the partitions. The tables and / or the indexes of the schema are loaded again
+	void InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name);
 	//! The table or view was created or dropped
 	void InvalidateRowType(CatalogType type, const string &name);
 	//! A table was altered, any composite type and any struct column can hold the fields of its row type
@@ -69,6 +74,8 @@ private:
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
+	//! Whether the cached table has partitions or inheritance children
+	bool TableHasChildren(const string &table_name);
 
 private:
 	PostgresTableSet tables;
