@@ -413,7 +413,7 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 	} else if (pgtypename == "varchar" || pgtypename == "text") {
 		return LogicalType::VARCHAR;
 	} else if (pgtypename == "json") {
-		// the filters of a scan cast a JSON column by this oid
+		// the filters of a scan know a JSON field of a composite by this oid
 		postgres_type.oid = JSONOID;
 		return LogicalType::VARCHAR;
 	} else if (pgtypename == "jsonb") {

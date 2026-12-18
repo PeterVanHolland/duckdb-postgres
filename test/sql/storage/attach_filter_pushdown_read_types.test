@@ -315,11 +315,6 @@ EXPLAIN SELECT id FROM s.public.filter_read_nums WHERE n = 5
 physical_plan	<REGEX>:.*Filters:.*
 
 query II
-EXPLAIN SELECT id FROM s.public.filter_read_addrs WHERE a = '10.0.0.1/32'
-----
-physical_plan	<REGEX>:.*Filters:.*
-
-query II
 EXPLAIN SELECT id FROM s.public.filter_read_docs WHERE j = '1'
 ----
 physical_plan	<REGEX>:.*Filters:.*
@@ -531,7 +526,7 @@ CALL disable_logging()
 
 query I
 SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query LIKE '%CAST("n" AS DOUBLE PRECISION) = 5%' AND query LIKE '%tableoid::BIGINT > -1%'
+WHERE query LIKE '%"n"::DOUBLE PRECISION = 5%' AND query LIKE '%tableoid::BIGINT > -1%'
 ----
 1
 

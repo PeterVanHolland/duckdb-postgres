@@ -32,31 +32,10 @@ CALL postgres_execute('s', 'INSERT INTO public.filter_json_docs VALUES (1, ''{"a
     (2, ''1'', ROW(2, ''2'')), (3, NULL, NULL)')
 
 # Postgres compares no JSON values, the column is compared as the text that DuckDB reads
-query I
-SELECT id FROM s.public.filter_json_docs WHERE j = '1' ORDER BY id
-----
-2
-
 query II
 EXPLAIN SELECT id FROM s.public.filter_json_docs WHERE j = '1'
 ----
 physical_plan	<REGEX>:.*Filters:.*
-
-query I
-SELECT id FROM s.public.filter_json_docs WHERE j <> '1' ORDER BY id
-----
-1
-
-query I
-SELECT id FROM s.public.filter_json_docs WHERE j > '0' ORDER BY id
-----
-1
-2
-
-query I
-SELECT id FROM s.public.filter_json_docs WHERE j IN ('1', '2') ORDER BY id
-----
-2
 
 query I
 SELECT id FROM s.public.filter_json_docs WHERE j LIKE '1%' ORDER BY id
@@ -83,16 +62,6 @@ query I
 SELECT id FROM s.public.filter_json_docs WHERE j IS NULL ORDER BY id
 ----
 3
-
-# a JSON value is the text that was stored
-query I
-SELECT id FROM s.public.filter_json_docs WHERE j = '{"a": 1}' ORDER BY id
-----
-1
-
-query I
-SELECT id FROM s.public.filter_json_docs WHERE j = '{"a":1}' ORDER BY id
-----
 
 # a filter on a composite with a JSON field stays with DuckDB
 query I

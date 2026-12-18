@@ -65,7 +65,7 @@ SELECT id FROM s.rp_char_spaces WHERE c >= 'ab ' ORDER BY id
 query II
 EXPLAIN (FORMAT JSON) SELECT id FROM s.rp_char_spaces WHERE c >= 'ab ' ORDER BY id
 ----
-physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WHERE \(CAST\(\\"c\\" AS TEXT\)( COLLATE \\"C\\")? >= 'ab '\).*
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WHERE \(CAST\((CAST\()?\\"c\\" AS TEXT\)( AS TEXT\) COLLATE \\"C\\")? >= 'ab '\).*
 
 query I
 SELECT id FROM s.rp_char_spaces WHERE 'a  ' = c ORDER BY id
@@ -376,7 +376,7 @@ DELETE FROM s.rp_char_spaces WHERE c = 'a  '
 query II
 EXPLAIN (FORMAT JSON) UPDATE s.rp_char_spaces SET v = 'changed' WHERE c >= 'ab '
 ----
-physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*UPDATE \\"public\\".\\"rp_char_spaces\\" SET .* WHERE \(CAST\(\\"c\\" AS TEXT\)( COLLATE \\"C\\")? >= 'ab '\).*
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*UPDATE \\"public\\".\\"rp_char_spaces\\" SET .* WHERE \(CAST\((CAST\()?\\"c\\" AS TEXT\)( AS TEXT\) COLLATE \\"C\\")? >= 'ab '\).*
 
 statement ok
 UPDATE s.rp_char_spaces SET v = 'changed' WHERE c >= 'ab '

@@ -2423,6 +2423,24 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			throw PostgresPushdownNotSupported("operands cannot be compared");
 		}
 	}
+	// Postgres ignores the trailing blanks when it compares a CHARACTER(n) column with a string constant, DuckDB
+	// reads the column without them and compares it as a string, so that it is never equal to a constant that
+	// ends with a blank. The operands that are compared with such a constant are cast to TEXT, that is the value
+	// DuckDB reads: the constant is compared as TEXT then (the cast of the constant is not enough for an IN list)
+	bool has_trailing_blanks = false;
+	// no cast under the text protocol, it reads the padding that the cast would strip
+	bool binary_read = catalog.GetReadProtocol(PostgresUtils::ExtractQueryMode(context),
+	                                           PostgresUtils::ExtractUseTextProtocol(context)) !=
+	                   PostgresReadProtocol::PLAIN_QUERY_TEXT;
+	if (target.id() == LogicalTypeId::VARCHAR && binary_read) {
+		for (idx_t i = 0; i < operands.size(); i++) {
+			if (!is_constant[i] || values[i].IsNull() || values[i].type().id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
+			auto &str = StringValue::Get(values[i]);
+			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
+		}
+	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
 			if (values[i].type() == target || values[i].IsNull()) {
@@ -2437,25 +2455,13 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			result.push_back(types[i] == target ? expr_str : WriteCast(expr_str, types[i], target));
-		}
-	}
-	// Postgres compares a CHAR(n) column and a string without the spaces at their ends, a binary read returns the
-	// column without them and DuckDB keeps the ones of the string
-	bool ends_in_space = false;
-	bool binary_read = catalog.GetReadProtocol(PostgresUtils::ExtractQueryMode(context),
-	                                           PostgresUtils::ExtractUseTextProtocol(context)) !=
-	                   PostgresReadProtocol::PLAIN_QUERY_TEXT;
-	for (idx_t i = 0; i < operands.size() && binary_read && target.id() == LogicalTypeId::VARCHAR; i++) {
-		if (is_constant[i] && !values[i].IsNull() && values[i].type() == target &&
-		    StringUtil::EndsWith(StringValue::Get(values[i]), " ")) {
-			ends_in_space = true;
-		}
-	}
-	// the pin of the collation below casts the first operand to TEXT as well
-	for (idx_t i = pin_collation ? 1 : 0; i < operands.size() && ends_in_space; i++) {
-		if (!is_constant[i] && IsFixedCharColumn(operands[i].get(), result[i])) {
-			result[i] = "CAST(" + result[i] + " AS TEXT)";
+			if (types[i] != target) {
+				expr_str = WriteCast(expr_str, types[i], target);
+			} else if (has_trailing_blanks && IsFixedCharColumn(operands[i].get(), expr_str)) {
+				// only a CHAR(n) column, a cast around another expression removes the blanks of a string in it
+				expr_str = "CAST(" + expr_str + " AS TEXT)";
+			}
+			result.push_back(std::move(expr_str));
 		}
 	}
 	if (pin_collation) {
