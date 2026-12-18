@@ -29,7 +29,7 @@ SELECT (sm + 1) + (-1) FROM s.rp_smallint_reorder ORDER BY i
 query II
 EXPLAIN SELECT (sm + 1) + (-1) FROM s.rp_smallint_reorder
 ----
-physical_plan	<REGEX>:(?s).*CAST\(\(\("sm" \+ 1\) \+ \(-1\)\) AS SMALLINT\).*
+physical_plan	<REGEX>:(?s).*SELECT CAST\("sm" AS SMALLINT\) AS.*
 
 query I
 SELECT (sm + 32767) + (s2 + (-32767)) FROM s.rp_smallint_reorder ORDER BY i
@@ -90,7 +90,7 @@ out of range
 query II
 EXPLAIN SELECT ((sm - (-1)) + (-2)) + 1 FROM s.rp_smallint_reorder
 ----
-physical_plan	<REGEX>:(?s).*\("sm" - CAST\(\(?-1\)? AS SMALLINT\)\) \+ \(-2\)\) \+ 1\).*
+physical_plan	<REGEX>:(?s).*SMALLINT\) \+ CAST\(\("sm" - CAST\(\(-1\) AS SMALLINT\)\) AS SMALLINT\)\).*
 
 # so are a sum with one number and a product of a column and a number
 statement error

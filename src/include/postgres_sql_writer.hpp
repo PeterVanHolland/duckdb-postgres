@@ -37,6 +37,7 @@ class CaseExpression;
 class FunctionArgument;
 class ColumnRefExpression;
 class FunctionExpression;
+class GroupByNode;
 class OperatorExpression;
 class PostgresCatalog;
 class RecursiveCTENode;
@@ -89,6 +90,19 @@ struct PostgresTermTypes {
 	vector<LogicalType> target_types;
 	//! Whether a select around the term casts its results
 	bool wrapped;
+};
+
+//! An entry of a sum or a product in postfix order, an operand, a number or an operation
+struct PostgresOrderedOperand {
+	optional_ptr<const ParsedExpression> expr;
+	int64_t number;
+	bool is_operation;
+};
+
+//! A sum or a product in the order in which DuckDB computes it
+struct PostgresOperationOrder {
+	LogicalType type;
+	vector<PostgresOrderedOperand> operands;
 };
 
 //! Serializes a parsed query tree into Postgres SQL.
@@ -145,8 +159,11 @@ private:
 	//! Whether DuckDB binds an expression as a SMALLINT
 	bool IsSmallint(const ParsedExpression &expr);
 	bool IsSmallintInternal(const ParsedExpression &expr);
-	//! Mark the sums and products that DuckDB computes in another order
+	//! Sums and products in the order in which DuckDB computes them, read from its rewrite of a probe
+	void CollectOperation(const ParsedExpression &expr);
 	void CollectReorderedOperations(const ParsedExpression &expr);
+	bool TryCollectOrder(const ParsedExpression &expr, const string &name);
+	string WriteReorderedOperation(const FunctionExpression &func, const PostgresOperationOrder &order);
 	//! Whether the operations of an expression make it NULL when a column of a table is NULL
 	bool IsNullWithColumn(const ParsedExpression &expr);
 	//! Whether DuckDB has to compute an expression to find out whether it is NULL
@@ -156,8 +173,9 @@ private:
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
-	//! Bind a probe query that evaluates an expression over the FROM clause of the enclosing SELECT
-	bool TryBindProbe(const ParsedExpression &expr, BoundStatement &bound);
+	//! Bind a probe query that evaluates an expression over the FROM clause of the enclosing SELECT, grouped by
+	//! "groups" if given
+	bool TryBindProbe(const ParsedExpression &expr, BoundStatement &bound, optional_ptr<GroupByNode> groups = nullptr);
 	//! Whether DuckDB keeps the ORDER BY of an aggregate, as its result depends on the order of its rows
 	bool IsOrderedAggregate(const FunctionExpression &func);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
@@ -299,6 +317,11 @@ private:
 	bool uhugeint_constants = false;
 	//! Whether the statement has a SMALLINT column or a cast to SMALLINT
 	bool smallint_values = false;
+	//! Whether the statement has a sum or a product that DuckDB computes in another order
+	bool has_reordered_operation = false;
+	unordered_set<const ParsedExpression *> collected_operations;
+	//! Whether the probe of a sum or a product is grouped like the query
+	bool key_operands = true;
 	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
 	bool smallint_numbers = false;
 	//! Whether a number takes the type of a SMALLINT beside it in the arguments of an aggregate
@@ -310,6 +333,9 @@ private:
 	unordered_map<const ParsedExpression *, bool> smallint_cache;
 	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
 	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;
+	unordered_map<const ParsedExpression *, PostgresOperationOrder> reordered_operands;
+	//! The operations of the sums and products that are written as before
+	unordered_set<const ParsedExpression *> unordered_operations;
 	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
 	bool typed_values = true;
 	//! The nesting depth of the query node that is being written

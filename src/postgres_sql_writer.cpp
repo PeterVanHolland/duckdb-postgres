@@ -56,6 +56,10 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/function/scalar/generic_functions.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
 #include "postgres_utils.hpp"
@@ -497,8 +501,12 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	return result;
 }
 
-bool PostgresSQLWriter::TryBindProbe(const ParsedExpression &expr, BoundStatement &bound) {
+bool PostgresSQLWriter::TryBindProbe(const ParsedExpression &expr, BoundStatement &bound,
+                                     optional_ptr<GroupByNode> groups) {
 	auto probe = make_uniq<SelectNode>();
+	if (groups) {
+		probe->groups = groups->Copy();
+	}
 	probe->select_list.push_back(expr.Copy());
 	if (!table_scopes.empty()) {
 		for (auto &table : table_scopes.back()) {
@@ -533,21 +541,29 @@ bool PostgresSQLWriter::TryBindProbe(const ParsedExpression &expr, BoundStatemen
 	return true;
 }
 
+//! The first operator of a type in the plan of a probe, below the CTEs of the query
+static optional_ptr<LogicalOperator> PostgresFindProbeOperator(LogicalOperator &plan, LogicalOperatorType type) {
+	reference<LogicalOperator> op = plan;
+	while (op.get().type != type) {
+		if (op.get().children.empty()) {
+			return nullptr;
+		}
+		bool is_cte = op.get().type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE;
+		op = *op.get().children[is_cte ? 1 : 0];
+	}
+	return op.get();
+}
+
 bool PostgresSQLWriter::IsOrderedAggregate(const FunctionExpression &func) {
 	BoundStatement bound;
 	if (!TryBindProbe(func, bound)) {
 		return false;
 	}
-	// the aggregation of the probe is the first one below the CTEs of the query
-	reference<LogicalOperator> op = *bound.plan;
-	while (op.get().type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-		if (op.get().children.empty()) {
-			return false;
-		}
-		bool is_cte = op.get().type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE;
-		op = *op.get().children[is_cte ? 1 : 0];
+	auto op = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+	if (!op) {
+		return false;
 	}
-	auto &aggregate = op.get().expressions[0]->Cast<BoundAggregateExpression>();
+	auto &aggregate = op->expressions[0]->Cast<BoundAggregateExpression>();
 	return aggregate.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
 }
 
@@ -691,6 +707,7 @@ bool PostgresSQLWriter::IsCTEReference(const BaseTableRef &ref) {
 }
 
 void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
+	CollectOperation(expr);
 	AddQueryName(expr.GetAlias());
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subquery = expr.Cast<SubqueryExpression>();
@@ -843,6 +860,7 @@ void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 	}
 	uhugeint_constants = typed_constants && enumeration.has_uhugeint_constant;
 	smallint_values = typed_constants && (smallint_values || enumeration.has_smallint_cast);
+	has_reordered_operation = typed_constants && has_reordered_operation;
 }
 
 void PostgresSQLWriter::CollectResultNodes(const QueryNode &node) {
@@ -1004,17 +1022,21 @@ struct PostgresOperationChain {
 	idx_t last_constant = 0;
 };
 
+static bool PostgresIsOperation(const ParsedExpression &expr, const string &name) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	return func.GetArguments().size() == 2 && func.FunctionName().GetIdentifierName() == name;
+}
+
 static void PostgresCollectChain(const ParsedExpression &expr, const string &name, PostgresOperationChain &chain) {
-	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-		auto &func = expr.Cast<FunctionExpression>();
-		auto &children = func.GetArguments();
-		if (children.size() == 2 && func.FunctionName().GetIdentifierName() == name) {
-			chain.operations.push_back(&expr);
-			for (auto &child : children) {
-				PostgresCollectChain(child.GetExpression(), name, chain);
-			}
-			return;
+	if (PostgresIsOperation(expr, name)) {
+		chain.operations.push_back(&expr);
+		for (auto &child : expr.Cast<FunctionExpression>().GetArguments()) {
+			PostgresCollectChain(child.GetExpression(), name, chain);
 		}
+		return;
 	}
 	Value value;
 	if (PostgresCapabilities::TryGetConstantValue(expr, value)) {
@@ -1024,33 +1046,215 @@ static void PostgresCollectChain(const ParsedExpression &expr, const string &nam
 	chain.operand_count++;
 }
 
-void PostgresSQLWriter::CollectReorderedOperations(const ParsedExpression &expr) {
-	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION || reordered_operations.count(&expr) > 0) {
-		return;
+static bool PostgresCollectOperation(const ParsedExpression &expr, PostgresOperationChain &chain) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
 	}
 	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
 	if (name != "+" && name != "*") {
-		return;
+		return false;
 	}
-	PostgresOperationChain chain;
 	PostgresCollectChain(expr, name, chain);
-	bool reordered;
+	return true;
+}
+
+//! Whether DuckDB computes the operands of a sum or a product in another order than they are written
+static bool PostgresIsReordered(const PostgresOperationChain &chain, const string &name) {
 	if (name == "+") {
 		// DuckDB adds the numbers of a sum first, unless they are its first operands
-		reordered = chain.constant_count > 1 && chain.last_constant != chain.constant_count - 1;
-	} else {
-		// DuckDB multiplies the numbers of a product first and moves a single number behind the other operands
-		bool is_last = chain.constant_count == 1 && chain.last_constant == chain.operand_count - 1;
-		reordered = chain.constant_count > 0 && chain.operand_count > 2 && !is_last;
+		return chain.constant_count > 1 && chain.last_constant != chain.constant_count - 1;
+	}
+	// DuckDB multiplies the numbers of a product first and moves a single number behind the other operands
+	bool is_last = chain.constant_count == 1 && chain.last_constant == chain.operand_count - 1;
+	return chain.constant_count > 0 && chain.operand_count > 2 && !is_last;
+}
+
+void PostgresSQLWriter::CollectOperation(const ParsedExpression &expr) {
+	PostgresOperationChain chain;
+	if (collected_operations.count(&expr) > 0 || !PostgresCollectOperation(expr, chain)) {
+		return;
+	}
+	collected_operations.insert(chain.operations.begin(), chain.operations.end());
+	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+	has_reordered_operation = has_reordered_operation || PostgresIsReordered(chain, name);
+}
+
+//! Whether an expression has a constant that DuckDB folded before, which has lost its type by that
+static bool PostgresHasFoldedConstant(const ParsedExpression &expr) {
+	bool result = false;
+	ParsedExpressionIterator::VisitExpression<ConstantExpression>(
+	    expr, [&](const ConstantExpression &constant) { result = result || PostgresIsFoldedConstant(constant); });
+	return result;
+}
+
+//! The operands of a sum or a product, each with its position in the alias of its bound expression
+struct PostgresBoundOperands {
+	vector<reference<const ParsedExpression>> operands;
+	case_insensitive_map_t<idx_t> positions;
+};
+
+//! Gives the bound operands of a sum or a product their alias, false when the expression is an operand itself
+static bool PostgresNameOperands(const ParsedExpression &expr, Expression &bound, const string &name,
+                                 PostgresBoundOperands &result) {
+	if (PostgresIsOperation(expr, name) && bound.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		auto &function = bound.Cast<BoundFunctionExpression>();
+		if (function.Function().GetName() == name && function.GetChildren().size() == 2) {
+			auto &arguments = expr.Cast<FunctionExpression>().GetArguments();
+			for (idx_t i = 0; i < arguments.size(); i++) {
+				auto &child = *function.GetChildrenMutable()[i];
+				PostgresNameOperands(arguments[i].GetExpression(), child, name, result);
+			}
+			return true;
+		}
+	}
+	Value value;
+	if (PostgresCapabilities::TryGetConstantValue(expr, value)) {
+		return false;
+	}
+	auto alias = "postgres_operand_" + to_string(result.operands.size());
+	bound.SetAlias(Identifier(alias));
+	result.positions[alias] = result.operands.size();
+	result.operands.push_back(expr);
+	return false;
+}
+
+//! Lists a sum or a product that DuckDB has rewritten, with each operation behind its two operands. False when it
+//! has another expression than the operands, numbers and operations of its kind
+static bool PostgresListOperands(const Expression &expr, const string &name, const PostgresBoundOperands &operands,
+                                 vector<PostgresOrderedOperand> &result) {
+	auto position = operands.positions.find(expr.GetAlias().GetIdentifierName());
+	if (position != operands.positions.end()) {
+		result.push_back(PostgresOrderedOperand {&operands.operands[position->second].get(), 0, false});
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+		if (value.IsNull()) {
+			return false;
+		}
+		result.push_back(PostgresOrderedOperand {nullptr, value.GetValue<int64_t>(), false});
+		return true;
+	}
+	// DuckDB cannot fold numbers that are out of range together, it raises the error for every row
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || expr.IsFoldable()) {
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	auto &children = function.GetChildren();
+	// DuckDB has x * 0 as constant_or_null(0, x)
+	bool is_zero = name == "*" && function.Function().GetName() == ConstantOrNullFun::Name;
+	if (children.size() != 2 || (!is_zero && function.Function().GetName() != name)) {
+		return false;
+	}
+	if (!PostgresListOperands(*children[is_zero ? 1 : 0], name, operands, result) ||
+	    !PostgresListOperands(*children[is_zero ? 0 : 1], name, operands, result)) {
+		return false;
+	}
+	result.push_back(PostgresOrderedOperand {nullptr, 0, true});
+	return true;
+}
+
+static GroupByNode PostgresResolveGroups(const SelectNode &node,
+                                         const std::function<bool(const ParsedExpression &key)> &is_column);
+
+bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const string &name) {
+	// DuckDB computes with a GROUP BY key of the query as one operand, but not in the arguments of an aggregate
+	GroupByNode groups;
+	if (key_operands && computed_node) {
+		groups = PostgresResolveGroups(computed_node->Cast<SelectNode>(), [&](const ParsedExpression &key) {
+			BoundStatement bound_key;
+			return TryBindProbe(key, bound_key);
+		});
+	}
+	BoundStatement bound;
+	optional_ptr<LogicalOperator> projection;
+	if (TryBindProbe(expr, bound, &groups)) {
+		projection = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_PROJECTION);
+	}
+	PostgresOperationOrder order;
+	PostgresBoundOperands operands;
+	bool ordered = false;
+	if (projection) {
+		auto &root = projection->expressions[0];
+		order.type = root->GetReturnType();
+		if (order.type.id() != LogicalTypeId::SMALLINT && order.type.id() != LogicalTypeId::INTEGER &&
+		    order.type.id() != LogicalTypeId::BIGINT) {
+			return false;
+		}
+		// only an operand has an alias, the rewriter gives an expression the alias of the one that it replaces
+		ExpressionIterator::EnumerateExpression(root, [](Expression &child) { child.ClearAlias(); });
+		ordered = PostgresNameOperands(expr, *root, name, operands);
+		if (ordered) {
+			auto binder = Binder::CreateBinder(context);
+			Optimizer optimizer(*binder, context);
+			optimizer.rewriter.VisitOperator(*bound.plan);
+			ordered = PostgresListOperands(*root, name, operands, order.operands);
+		}
+	}
+	// every operand once, DuckDB can fold an operand or find a sum of its own in it
+	idx_t operand_count = 0;
+	for (auto &operand : order.operands) {
+		operand_count += operand.expr ? 1 : 0;
+	}
+	if (!ordered || operand_count != operands.operands.size()) {
+		throw PostgresPushdownNotSupported("a sum or a product in an order of DuckDB that cannot be written");
+	}
+	reordered_operands[&expr] = std::move(order);
+	return true;
+}
+
+void PostgresSQLWriter::CollectReorderedOperations(const ParsedExpression &expr) {
+	PostgresOperationChain chain;
+	if (reordered_operations.count(&expr) > 0 || !PostgresCollectOperation(expr, chain)) {
+		return;
+	}
+	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+	bool reordered = PostgresIsReordered(chain, name);
+	reordered = reordered && !Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER);
+	if (reordered && unordered_operations.count(&expr) == 0) {
+		if (PostgresHasFoldedConstant(expr)) {
+			// the probe would bind the sum and its nested operations with other types than the statement had
+			unordered_operations.insert(chain.operations.begin(), chain.operations.end());
+		} else if (TryCollectOrder(expr, name)) {
+			return;
+		}
 	}
 	// DuckDB casts the result of a SMALLINT operation for a wider one, the wider one starts a sum of its own
 	if (reordered && !IsSmallint(expr)) {
 		return;
 	}
-	reordered = reordered && !Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER);
 	for (auto &operation : chain.operations) {
 		reordered_operations[operation] = reordered ? &expr : nullptr;
 	}
+}
+
+string PostgresSQLWriter::WriteReorderedOperation(const FunctionExpression &func, const PostgresOperationOrder &order) {
+	auto &name = func.FunctionName().GetIdentifierName();
+	vector<string> operands;
+	for (auto &operand : order.operands) {
+		if (operand.is_operation) {
+			auto right = std::move(operands.back());
+			operands.pop_back();
+			operands.back() = "(" + operands.back() + " " + name + " " + right + ")";
+			continue;
+		}
+		string operand_str;
+		bool typed;
+		if (operand.expr) {
+			operand_str = WriteTypedExpression(*operand.expr, &func);
+			// Postgres has the type of DuckDB for the column of a table
+			bool is_column = operand.expr->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			                 FindColumnTable(operand.expr->Cast<ColumnRefExpression>());
+			// a column on its own would be the name of a result in an ORDER BY
+			typed = !is_column || order.operands.size() == 1 || InferType(*operand.expr).id() != order.type.id();
+		} else {
+			operand_str = WriteConstant(Value::BIGINT(operand.number));
+			// Postgres reads a number as an INTEGER and the lowest INTEGER as a BIGINT
+			typed = order.type.id() != LogicalTypeId::INTEGER || operand.number == NumericLimits<int32_t>::Minimum();
+		}
+		operands.push_back(typed ? "CAST(" + operand_str + " AS " + WriteType(order.type) + ")" : operand_str);
+	}
+	return operands.back();
 }
 
 bool PostgresSQLWriter::IsSmallint(const ParsedExpression &expr) {
@@ -2368,6 +2572,8 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 
 string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const string &name) {
 	auto &children = func.GetArguments();
+	// the arguments are computed for every row, before the GROUP BY
+	PostgresFlagScope key_scope(key_operands, false);
 	bool has_order = func.OrderBy() && !func.OrderBy()->orders.empty();
 	// DuckDB drops the ORDER BY of an aggregate that takes its rows in any order
 	bool ordered = aggregate_numbers && has_order && (func.Distinct() || IsOrderedAggregate(func));
@@ -2519,6 +2725,10 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 						return PostgresIsIntegerType(InferType(expr)) ? PostgresFloat8(expr_str) : expr_str;
 					};
 					return "(" + operand(left_expr) + " " + name + " " + operand(right_expr) + ")";
+				}
+				auto reordered = reordered_operands.find(&func);
+				if (reordered != reordered_operands.end()) {
+					return WriteReorderedOperation(func, reordered->second);
 				}
 				return "(" + WriteTypedExpression(left_expr, &func) + " " + name + " " +
 				       WriteTypedExpression(right_expr, &func) + ")";
@@ -4585,9 +4795,25 @@ static bool PostgresHasPlainKeys(const SelectNode &node) {
 	return true;
 }
 
+//! The GROUP BY of a query for a probe, with the result that a position or a name that is no column stands for
+static GroupByNode PostgresResolveGroups(const SelectNode &node,
+                                         const std::function<bool(const ParsedExpression &key)> &is_column) {
+	GroupByNode result;
+	for (auto &key : node.groups.group_expressions) {
+		PostgresOrderedColumn column;
+		if (key->GetExpressionClass() == ExpressionClass::CONSTANT || !is_column(*key)) {
+			PostgresTryGetOrderedColumn(*key, node.select_list, column);
+		}
+		result.group_expressions.push_back(column.entry ? column.entry->Copy() : key->Copy());
+	}
+	result.grouping_sets = node.groups.grouping_sets;
+	return result;
+}
+
 string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
-	PostgresFlagScope aggregate_scope(aggregate_numbers, smallint_values && aggregate_node.get() == &node);
-	bool computed = smallint_values && computed_node.get() == &node && PostgresHasPlainKeys(node);
+	bool computed_values = smallint_values || has_reordered_operation;
+	PostgresFlagScope aggregate_scope(aggregate_numbers, computed_values && aggregate_node.get() == &node);
+	bool computed = computed_values && computed_node.get() == &node && PostgresHasPlainKeys(node);
 	string result = WriteCTEMap(node.cte_map);
 	table_scopes.emplace_back();
 	if (node.from_table) {
