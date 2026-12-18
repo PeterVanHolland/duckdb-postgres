@@ -8,10 +8,14 @@
 #include "storage/postgres_transaction.hpp"
 #include "postgres_scanner.hpp"
 #include "postgres_type_oids.hpp"
+#include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
 
 namespace duckdb {
+
+//! The property of the type of a type entry that holds the schema of the entry
+static constexpr const char *USER_TYPE_SCHEMA = "postgres_schema";
 
 mutex PostgresUtils::libpq_init_lock;
 bool PostgresUtils::libpq_connect_succeeded_at_least_once = false;
@@ -121,6 +125,13 @@ string PostgresUtils::TypeToString(const LogicalType &input) {
 		}
 	}
 	if (input.HasAlias()) {
+		auto extension_info = input.GetExtensionInfo();
+		if (extension_info) {
+			auto schema = extension_info->properties.find(USER_TYPE_SCHEMA);
+			if (schema != extension_info->properties.end()) {
+				return WriteIdentifier(StringValue::Get(schema->second)) + "." + WriteIdentifier(input.GetAlias());
+			}
+		}
 		return input.GetAlias();
 	}
 	switch (input.id()) {
@@ -147,6 +158,12 @@ string PostgresUtils::TypeToString(const LogicalType &input) {
 	default:
 		return input.ToString();
 	}
+}
+
+LogicalType PostgresUtils::UserType(const LogicalType &type, const string &schema_name, const string &type_name) {
+	auto extension_info = make_uniq<ExtensionTypeInfo>();
+	extension_info->properties[USER_TYPE_SCHEMA] = Value(schema_name);
+	return type.WithAlias(type_name).WithExtensionInfo(std::move(extension_info));
 }
 
 LogicalType PostgresUtils::RemoveAlias(const LogicalType &type) {
@@ -540,7 +557,9 @@ LogicalType PostgresUtils::ToPostgresType(const LogicalType &input) {
 			auto &type = StructType::GetChildType(input, c);
 			new_types.push_back(make_pair(name, ToPostgresType(type)));
 		}
-		return LogicalType::STRUCT(std::move(new_types)).WithAlias(input.GetAlias());
+		auto result = LogicalType::STRUCT(std::move(new_types)).WithAlias(input.GetAlias());
+		auto extension_info = input.GetExtensionInfo();
+		return extension_info ? result.WithExtensionInfo(make_uniq<ExtensionTypeInfo>(*extension_info)) : result;
 	}
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:

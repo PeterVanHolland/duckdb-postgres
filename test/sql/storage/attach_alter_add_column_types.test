@@ -1,0 +1,101 @@
+# name: test/sql/storage/attach_alter_add_column_types.test
+# description: ALTER TABLE ADD COLUMN creates the same Postgres types as CREATE TABLE, also when it is not pushed down
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS add_column_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS add_column_types_created')
+
+statement ok
+CREATE TABLE s.add_column_types (id INTEGER)
+
+statement ok
+INSERT INTO s.add_column_types VALUES (1)
+
+# with a default the statement is not pushed down
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN d DOUBLE DEFAULT 1.5
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN f FLOAT DEFAULT 2.5
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN t TINYINT DEFAULT 3
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN u UBIGINT DEFAULT 4
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN b BLOB DEFAULT NULL
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN dl DOUBLE[] DEFAULT NULL
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN ts TIMESTAMP_S DEFAULT NULL
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN v VARCHAR DEFAULT 'x'
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN h HUGEINT DEFAULT 5
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN ut UTINYINT DEFAULT 6
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN bt BIT DEFAULT '101010'
+
+statement ok
+ALTER TABLE s.add_column_types ADD COLUMN dc DECIMAL(10,2) DEFAULT 1.25
+
+query IRRIITRITR
+SELECT id, d, f, t, u, v, h, ut, bt, dc FROM s.add_column_types
+----
+1	1.5	2.5	3	4	x	5.0	6	101010	1.25
+
+# a type that a CREATE TABLE refuses is refused in the same way
+statement error
+ALTER TABLE s.add_column_types ADD COLUMN st STRUCT(a INTEGER) DEFAULT NULL
+----
+must be named
+
+statement ok
+CREATE TABLE s.add_column_types_created (id INTEGER, d DOUBLE, f FLOAT, t TINYINT, u UBIGINT, b BLOB, dl DOUBLE[],
+ts TIMESTAMP_S, v VARCHAR, h HUGEINT, ut UTINYINT, bt BIT, dc DECIMAL(10,2))
+
+# the types of both tables in Postgres
+query TTT
+SELECT * FROM postgres_query('s', 'SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS added,
+format_type(c.atttypid, c.atttypmod) AS created FROM pg_attribute a JOIN pg_attribute c ON c.attname = a.attname
+WHERE a.attrelid = ''add_column_types''::regclass AND c.attrelid = ''add_column_types_created''::regclass
+AND a.attnum > 0 ORDER BY a.attnum')
+----
+id	integer	integer
+d	double precision	double precision
+f	real	real
+t	smallint	smallint
+u	numeric(20,0)	numeric(20,0)
+b	bytea	bytea
+dl	double precision[]	double precision[]
+ts	timestamp without time zone	timestamp without time zone
+v	character varying	character varying
+h	double precision	double precision
+ut	bigint	bigint
+bt	character varying	character varying
+dc	numeric(10,2)	numeric(10,2)
+
+statement ok
+DROP TABLE s.add_column_types
+
+statement ok
+DROP TABLE s.add_column_types_created
