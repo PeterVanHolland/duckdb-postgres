@@ -122,6 +122,8 @@ public:
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) override;
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, unique_ptr<SQLStatement> statement) override;
 	unique_ptr<TableRef> RemoteExecute(ClientContext &context, const string &sql) override;
+	//! Whether DuckDB can execute the query in place of Postgres: it writes to a Postgres table through another path
+	bool CanExecuteLocally(const QueryNode &node);
 	string GetConnectDisplay() override;
 
 	//! Returns the ID of the pinned connection that runs the statements the client issues while CONNECT-ed to this
