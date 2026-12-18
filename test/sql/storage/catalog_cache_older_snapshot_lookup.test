@@ -520,6 +520,54 @@ COMMIT
 statement ok
 DROP SCHEMA s."OlderSnapPath" CASCADE
 
+# a partition that another connection has dropped is not loaded, a detached one keeps its name
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_snap_parted, older_snap_part1, older_snap_part2')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_part1 PARTITION OF older_snap_parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_part2 PARTITION OF older_snap_parted FOR VALUES FROM (10) TO (20)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.older_snap_part1
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_snap_parted DETACH PARTITION older_snap_part2')
+
+statement error con1
+DESCRIBE s.older_snap_part1
+----
+Table with name older_snap_part1 does not exist
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_snap_part2)
+----
+i
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_part1'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE older_snap_parted, older_snap_part2')
+
 statement ok
 DROP TABLE s.older_snap_other
 
