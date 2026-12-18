@@ -33,10 +33,6 @@ void PostgresCatalogSet::ShareDroppedNames(shared_ptr<PostgresDroppedNames> name
 	dropped_entries = std::move(names);
 }
 
-void PostgresCatalogSet::ShareDroppedNames(const PostgresCatalogSet &other) {
-	dropped_entries = other.dropped_entries;
-}
-
 optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const string &name, string &entry_name) {
 	entry_name = name;
 	auto entry = entries.find(name);
@@ -109,6 +105,14 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadMissingEntry(PostgresTransa
 	return entry;
 }
 
+optional_ptr<CatalogEntry> PostgresCatalogSet::LoadLostEntry(PostgresTransaction &transaction, const string &name) {
+	lock_guard<mutex> lock(load_lock);
+	LoadEntry(transaction, name);
+	lock_guard<mutex> l(entry_lock);
+	auto entry = entries.find(name);
+	return entry == entries.end() ? nullptr : transaction.ReferenceEntry(entry->second);
+}
+
 optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, PostgresTransaction &transaction,
                                                         const string &name) {
 	// remove the entry from the cache if it was changed in Postgres
@@ -127,7 +131,12 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	}
 	// entry not found
 	if (!SupportReload()) {
-		return GetOtherCaseOfDropped(transaction, name, entry_name);
+		auto entry = GetOtherCaseOfDropped(transaction, name, entry_name);
+		// a set with internal dependencies does not load one entry alone
+		if (entry || HasInternalDependencies() || !transaction.LostCatalogChanges()) {
+			return entry;
+		}
+		return LoadLostEntry(transaction, name);
 	}
 	auto mode = StalenessMode(context);
 	if (mode != PostgresStalenessMode::PER_ENTRY) {

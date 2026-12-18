@@ -82,7 +82,6 @@ void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
                                                             BoundCreateTableInfo &info) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	postgres_transaction.NoteCatalogChange();
 	auto &base_info = info.Base();
 	string table_name = base_info.GetTableName().GetIdentifierName();
 	if (base_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
@@ -146,14 +145,12 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 		}
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	postgres_transaction.NoteCatalogChange();
 	postgres_transaction.Query(PGGetCreateViewSQL(*this, info));
 	return tables.ReloadEntry(postgres_transaction, info.GetViewName().GetIdentifierName());
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	postgres_transaction.NoteCatalogChange();
 	NoteChange(postgres_transaction, CatalogType::TYPE_ENTRY, info.GetTypeName().GetIdentifierName());
 	auto type_name = info.GetTypeName();
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
@@ -193,7 +190,6 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 		throw BinderException("Only altering tables is supported for now");
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	postgres_transaction.NoteCatalogChange();
 	auto &alter = info.Cast<AlterTableInfo>();
 	auto &context = transaction.GetContext();
 	auto alter_type = alter.alter_table_type;
@@ -253,7 +249,6 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	auto entry_name = GetEntryName(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
-	transaction.NoteCatalogChange();
 	NoteChange(transaction, info.type, entry_name);
 	// Postgres drops the indexes of a table and its partitions (with their indexes) with it, and the indexes of
 	// the partitions with the index of a partitioned table: they are removed from the cache as well

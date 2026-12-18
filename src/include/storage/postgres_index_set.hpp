@@ -26,8 +26,8 @@ public:
 	PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result = nullptr);
 
 public:
-	//! table_condition is a condition on the pg_class and pg_namespace rows of the table of an index
-	static string GetInitializeQuery(const vector<string> &schemas, const string &table_condition = string());
+	//! row_condition is a condition on the rows that the query joins
+	static string GetInitializeQuery(const vector<string> &schemas, const string &row_condition = string());
 
 	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table);
@@ -46,6 +46,7 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void LoadEntry(PostgresTransaction &transaction, const string &name) override;
 	void EntriesCleared() override;
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                            const string &table_name,

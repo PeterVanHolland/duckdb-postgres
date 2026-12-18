@@ -71,6 +71,7 @@ public:
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	//! keep_names preserves the names in other cases
 	void ClearEntries(bool keep_names = false);
+	//! The number of times that all the entries were removed from the cache
 	idx_t Clears() const {
 		return clears;
 	}
@@ -78,7 +79,6 @@ public:
 	bool IsEmpty();
 	//! Uses the dropped names of the set that this one takes the place of
 	void ShareDroppedNames(shared_ptr<PostgresDroppedNames> names);
-	void ShareDroppedNames(const PostgresCatalogSet &other);
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
@@ -104,6 +104,9 @@ protected:
 		return false;
 	}
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
+	//! Loads the entry of this name that the transaction has written, with load_lock held
+	virtual void LoadEntry(PostgresTransaction &transaction, const string &name) {
+	}
 	//! The one name in a column of names that is equal to the name when case is ignored
 	static bool GetOnlyCaseInResult(PostgresResult &result, idx_t name_column, const string &name, string &only_name);
 	//! Whether or not the catalog set contains dependencies to itself that have
@@ -179,6 +182,8 @@ private:
 	                                                 const string &dropped_name);
 	//! Loads an entry that a lookup has not found in the cache. Must be called with load_lock held
 	optional_ptr<CatalogEntry> ReloadMissingEntry(PostgresTransaction &transaction, const string &name);
+	//! Loads an entry of the transaction that a clear has removed from the cache
+	optional_ptr<CatalogEntry> LoadLostEntry(PostgresTransaction &transaction, const string &name);
 	//! Must be called with entry_lock held
 	bool InvalidateEntryLocked(const string &name);
 	//! Makes sure that the cached entry reflects everything that was committed in Postgres before the current
