@@ -134,6 +134,12 @@ public:
 		return *connection_pool;
 	}
 
+	//! Whether information_schema.columns has the schema and the name of the type of every column in udt_schema and
+	//! udt_name, as it has in Postgres itself
+	bool InformationSchemaHasTypeNames() const {
+		return version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	}
+
 	shared_ptr<PostgresConnectionPool> GetConnectionPoolPtr() {
 		return connection_pool;
 	}
