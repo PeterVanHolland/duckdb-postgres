@@ -22,7 +22,10 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS cleared_committed, cleared_own, cleared_gone, cleared_kind_table')
 
 statement ok
-CALL postgres_execute('ext', 'DROP TABLE IF EXISTS cleared_typed')
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS cleared_typed, cleared_case, "Cleared_Case"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS cleared_names, "Cleared_Names" CASCADE')
 
 statement ok
 CALL postgres_execute('ext', 'DROP TYPE IF EXISTS cleared_type, cleared_kind_type')
@@ -660,6 +663,70 @@ WHERE database_name = 's' AND cleared_oids.oid IS NULL
 
 statement ok
 DROP TABLE cleared_oids
+
+# a name that the transaction has dropped does not find the entry in another case after the clear, nor after it
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_case (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Cleared_Case" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA cleared_names')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "Cleared_Names"')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.public."Cleared_Case"
+
+statement ok con1
+DROP SCHEMA s."Cleared_Names"
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok con1
+DROP TABLE IF EXISTS s.public."Cleared_Case"
+
+statement ok con1
+DROP SCHEMA IF EXISTS s."Cleared_Names"
+
+query II con1
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_class WHERE relname = ''cleared_case''),
+(SELECT count(*) FROM pg_namespace WHERE nspname = ''cleared_names'')')
+----
+1	1
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE IF EXISTS s.public."Cleared_Case"
+
+statement ok
+DROP SCHEMA IF EXISTS s."Cleared_Names"
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_class WHERE relname = ''cleared_case''),
+(SELECT count(*) FROM pg_namespace WHERE nspname = ''cleared_names'')')
+----
+1	1
+
+statement ok
+DROP TABLE s.cleared_case
+
+statement ok
+DROP SCHEMA s.cleared_names
 
 statement ok
 DETACH s

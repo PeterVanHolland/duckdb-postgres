@@ -78,6 +78,7 @@ public:
 	bool IsEmpty();
 	//! Uses the dropped names of the set that this one takes the place of
 	void ShareDroppedNames(shared_ptr<PostgresDroppedNames> names);
+	void ShareDroppedNames(const PostgresCatalogSet &other);
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.

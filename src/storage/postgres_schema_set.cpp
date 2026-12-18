@@ -16,7 +16,8 @@
 namespace duckdb {
 
 PostgresSchemaSet::PostgresSchemaSet(Catalog &catalog, vector<string> schemas_to_load_p)
-    : PostgresCatalogSet(catalog, false), schemas_to_load(std::move(schemas_to_load_p)) {
+    : PostgresCatalogSet(catalog, false), schemas_to_load(std::move(schemas_to_load_p)),
+      dropped_names(make_shared_ptr<PostgresSchemaSetDroppedNames>()) {
 }
 
 vector<unique_ptr<PostgresResultSlice>> SliceResult(PostgresResult &schemas, unique_ptr<PostgresResult> to_slice_ptr) {
@@ -152,7 +153,11 @@ void PostgresSchemaSet::OlderReadEnded() {
 }
 
 unique_ptr<PostgresSchemaSet> PostgresSchemaSet::CreateEmpty() const {
-	return make_uniq<PostgresSchemaSet>(catalog, schemas_to_load);
+	auto result = make_uniq<PostgresSchemaSet>(catalog, schemas_to_load);
+	// a name that a statement has dropped keeps its meaning for the transaction and after it
+	result->ShareDroppedNames(*this);
+	result->dropped_names = dropped_names;
+	return result;
 }
 
 void PostgresSchemaSet::EntriesCleared() {
@@ -288,8 +293,9 @@ void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
                                                           shared_ptr<CatalogEntry> entry) {
 	{
-		lock_guard<mutex> l(dropped_names_lock);
-		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(dropped_names[entry->name.GetIdentifierName()]);
+		lock_guard<mutex> l(dropped_names->lock);
+		auto &names = dropped_names->schemas[entry->name.GetIdentifierName()];
+		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(names);
 	}
 	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }

@@ -33,6 +33,10 @@ void PostgresCatalogSet::ShareDroppedNames(shared_ptr<PostgresDroppedNames> name
 	dropped_entries = std::move(names);
 }
 
+void PostgresCatalogSet::ShareDroppedNames(const PostgresCatalogSet &other) {
+	dropped_entries = other.dropped_entries;
+}
+
 optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const string &name, string &entry_name) {
 	entry_name = name;
 	auto entry = entries.find(name);
