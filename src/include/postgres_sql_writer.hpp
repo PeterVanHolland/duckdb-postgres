@@ -124,6 +124,12 @@ private:
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
 	void AddTableNames(TableCatalogEntry &table);
 	bool IsCTEReference(const BaseTableRef &ref);
+	//! Whether a name of a column reference is the name of a table at the current position in the query
+	bool IsTableBinding(const ColumnRefExpression &column_ref, idx_t name_index);
+	//! Whether DuckDB reads a column reference as a field of a column of the innermost query
+	bool IsFieldReference(const ColumnRefExpression &column_ref);
+	//! Whether DuckDB binds an expression with the tables of the innermost query alone
+	bool BindsInQuery(unique_ptr<ParsedExpression> expr);
 
 	void CollectResultNodes(const QueryNode &node);
 	string WriteResultCast(const string &expr, idx_t column_index);
@@ -254,6 +260,8 @@ private:
 	string on_conflict_binding;
 	//! The name of the target table in that clause, its alias if it has one
 	Identifier on_conflict_name;
+	//! Per query, by the first table of its scope, whether a name is a column of the query
+	unordered_map<const unique_ptr<TableRef> *, case_insensitive_map_t<bool>> scope_columns;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
 };
