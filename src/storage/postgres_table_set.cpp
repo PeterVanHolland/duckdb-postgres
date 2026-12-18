@@ -288,7 +288,7 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 }
 
 void PostgresTableSet::ReloadAtNextUse(changed_entries_t changed) {
-	ClearEntries(/*keep_dropped_names=*/true, /*keep_names=*/true);
+	ClearEntries(/*keep_names=*/true);
 }
 
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
@@ -725,6 +725,6 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 		                      "support RENAME TABLE, RENAME COLUMN, "
 		                      "ADD COLUMN and DROP COLUMN");
 	}
-	ClearEntries(/*keep_dropped_names=*/true);
+	ClearEntries();
 }
 } // namespace duckdb

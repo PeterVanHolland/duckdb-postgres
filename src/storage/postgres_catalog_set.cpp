@@ -24,11 +24,6 @@ void PostgresDroppedNames::Insert(const string &name) {
 	names.insert(name);
 }
 
-void PostgresDroppedNames::Clear() {
-	lock_guard<mutex> l(lock);
-	names.clear();
-}
-
 PostgresCatalogSet::PostgresCatalogSet(Catalog &catalog, bool is_loaded_p)
     : catalog(catalog), is_loaded(is_loaded_p), loading_thread(thread_id()),
       dropped_entries(make_shared_ptr<PostgresDroppedNames>()) {
@@ -509,7 +504,7 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 		}
 	}
 	if (reload) {
-		ClearEntriesLocked(/*keep_dropped_names=*/true);
+		ClearEntriesLocked();
 		LoadEntriesLocked(context, transaction);
 	}
 	if (mode == PostgresStalenessMode::WHOLE_SET) {
@@ -739,9 +734,9 @@ shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) 
 	return entry ? *entry : nullptr;
 }
 
-void PostgresCatalogSet::ClearEntries(bool keep_dropped_names, bool keep_names) {
+void PostgresCatalogSet::ClearEntries(bool keep_names) {
 	lock_guard<mutex> load_guard(load_lock);
-	ClearEntriesLocked(keep_dropped_names, keep_names);
+	ClearEntriesLocked(keep_names);
 }
 
 bool PostgresCatalogSet::IsEmpty() {
@@ -750,13 +745,10 @@ bool PostgresCatalogSet::IsEmpty() {
 	return entries.empty() && (is_loaded || PreloadedEntriesEmpty());
 }
 
-void PostgresCatalogSet::ClearEntriesLocked(bool keep_dropped_names, bool keep_names) {
+void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	if (!keep_names) {
 		entry_map.clear();
-	}
-	if (!keep_dropped_names) {
-		dropped_entries->Clear();
 	}
 	entries.clear();
 	invalidated_entries.clear();
