@@ -21,6 +21,13 @@ namespace duckdb {
 class PostgresTransaction;
 struct PostgresCacheInvalidation;
 
+//! The names that statements have dropped in the sets of a schema
+struct PostgresSchemaDroppedNames {
+	shared_ptr<PostgresDroppedNames> tables = make_shared_ptr<PostgresDroppedNames>();
+	shared_ptr<PostgresDroppedNames> indexes = make_shared_ptr<PostgresDroppedNames>();
+	shared_ptr<PostgresDroppedNames> types = make_shared_ptr<PostgresDroppedNames>();
+};
+
 class PostgresSchemaEntry : public SchemaCatalogEntry {
 public:
 	PostgresSchemaEntry(Catalog &catalog, CreateSchemaInfo &info);
@@ -49,6 +56,9 @@ public:
 	void DropEntry(ClientContext &context, DropInfo &info) override;
 	optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override;
 
+	//! Uses the dropped names of the schema entry that this one takes the place of
+	void ShareDroppedNames(const PostgresSchemaDroppedNames &names);
+
 	static bool SchemaIsInternal(const string &name);
 
 	//! Remove an entry from the cache - after it was modified by a statement that was executed in Postgres
@@ -59,6 +69,11 @@ public:
 	void InvalidateTables();
 	//! Loads the tables, types and indexes again at the next use, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
+	//! Remove the entries that Postgres changes together with a table or an index from the cache, when a DDL
+	//! statement on that entry is executed. DROP TABLE drops the indexes of the table, and the partitions (or
+	//! inheritance children) of the table with their indexes. CREATE INDEX / DROP INDEX on a partitioned table
+	//! create / drop the indexes of the partitions. The tables and / or the indexes of the schema are loaded again
+	void InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name);
 	//! Notes the columns of a table with cached indexes before a statement that drops or renames a column
 	void NoteIndexedColumns(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	//! Updates the indexes after a statement that can drop or rename indexes
@@ -75,6 +90,8 @@ private:
 	void NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
+	//! Whether the cached table has partitions or inheritance children
+	bool TableHasChildren(const string &table_name);
 
 private:
 	PostgresTableSet tables;
