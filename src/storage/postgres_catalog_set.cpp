@@ -591,6 +591,22 @@ shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) 
 	return entry ? *entry : nullptr;
 }
 
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name, bool &removed) {
+	// a reload that is running has taken the removed names and ends first
+	lock_guard<mutex> load_guard(load_lock);
+	lock_guard<mutex> l(entry_lock);
+	string entry_name;
+	auto entry = FindEntryLocked(name, entry_name);
+	if (entry && entry_name == name) {
+		removed = false;
+		return *entry;
+	}
+	// an entry of another spelling does not stand for the entry of this name that was removed
+	removed = invalidated_entries.find(name) != invalidated_entries.end() ||
+	          (!entry && invalidated_entries.find(entry_name) != invalidated_entries.end());
+	return entry && !removed ? *entry : nullptr;
+}
+
 void PostgresCatalogSet::InvalidateEntries(const std::function<bool(CatalogEntry &)> &match) {
 	// a load that is running adds its entries first
 	lock_guard<mutex> load_guard(load_lock);

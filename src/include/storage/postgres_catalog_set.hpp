@@ -61,6 +61,8 @@ public:
 	void ClearEntries();
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
+	//! GetCachedEntry after a load that is running, removed tells whether an invalidation has removed the entry
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name, bool &removed);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached
 	bool InvalidateEntry(const string &name);

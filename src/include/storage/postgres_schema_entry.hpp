@@ -74,7 +74,7 @@ private:
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
-	//! Whether the cached table has partitions or inheritance children
+	//! Whether the cached table has partitions or inheritance children, one that an invalidation has removed too
 	bool TableHasChildren(const string &table_name);
 
 private:

@@ -250,8 +250,13 @@ void PostgresSchemaEntry::InvalidateTables() {
 }
 
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
-	auto table = tables.GetCachedEntry(table_name);
-	return table && table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
+	bool removed;
+	auto table = tables.GetCachedEntry(table_name, removed);
+	if (!table) {
+		// not known for a table that an invalidation has removed from the cache
+		return removed;
+	}
+	return table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
 }
 
 void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name) {
@@ -260,8 +265,9 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		return;
 	}
 	switch (type) {
-	case CatalogType::TABLE_ENTRY:
-		if (!tables.GetCachedEntry(name)) {
+	case CatalogType::TABLE_ENTRY: {
+		bool removed;
+		if (!tables.GetCachedEntry(name, removed) && !removed) {
 			// a new table
 			break;
 		}
@@ -272,6 +278,7 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		// the indexes of the table (and of its partitions) are dropped with it
 		indexes.ClearEntries();
 		break;
+	}
 	case CatalogType::INDEX_ENTRY: {
 		auto index = indexes.GetCachedEntry(name);
 		if (index && TableHasChildren(index->Cast<PostgresIndexEntry>().table_name)) {

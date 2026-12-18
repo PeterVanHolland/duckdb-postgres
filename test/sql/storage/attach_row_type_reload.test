@@ -650,6 +650,42 @@ SELECT c FROM {db}.row_reload.t_user ORDER BY 1
 {'a': 7}
 
 
+# after an ALTER has removed a table with partitions from the cache its index still takes the partitions' indexes
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain.parted (a INTEGER, c row_reload_plain.t) PARTITION BY RANGE (a)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain.parted_1 PARTITION OF row_reload_plain.parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE INDEX parted_a_idx ON row_reload_plain.parted (a)')
+
+# a table without partitions that stays cached, its name differs only in case
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain."PARTED" (a INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM {db}.row_reload_plain.parted
+----
+0
+
+statement ok
+DROP INDEX IF EXISTS {db}.row_reload_plain.parted_none_idx
+
+statement ok
+ALTER TABLE {db}.row_reload.t ADD COLUMN z INTEGER
+
+statement ok
+DROP INDEX row_reload_plain.parted_a_idx
+
+statement error
+DROP INDEX row_reload_plain.parted_1_a_idx
+----
+Index with name parted_1_a_idx does not exist
+
 statement ok
 USE memory
 
