@@ -66,6 +66,18 @@ struct PostgresCacheInvalidation {
 	string name;
 	//! Remove all tables of the schema from the cache
 	bool all_tables = false;
+	//! The statement drops the entry
+	bool dropped = false;
+};
+
+//! The cache invalidations of a statement, attached to the call that executes it
+struct PostgresCacheInvalidations : public DependencyItem {
+	static constexpr const char *NAME = "postgres_cache_invalidations";
+
+	explicit PostgresCacheInvalidations(vector<PostgresCacheInvalidation> entries_p) : entries(std::move(entries_p)) {
+	}
+
+	vector<PostgresCacheInvalidation> entries;
 };
 
 //! The result of serializing a query or statement for Postgres

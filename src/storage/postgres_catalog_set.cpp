@@ -37,6 +37,63 @@ optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const
 	return &entry->second;
 }
 
+idx_t PostgresCatalogSet::FindOtherCaseLocked(const string &name, string &other_name) {
+	idx_t count = 0;
+	for (auto &cached : entries) {
+		if (cached.first != name && StringUtil::CIEquals(cached.first, name)) {
+			other_name = cached.first;
+			count++;
+		}
+	}
+	return count;
+}
+
+optional_ptr<CatalogEntry> PostgresCatalogSet::GetOtherCaseOfDropped(PostgresTransaction &transaction,
+                                                                     const string &name, const string &dropped_name) {
+	{
+		lock_guard<mutex> l(entry_lock);
+		// a name that was dropped itself keeps its meaning
+		if (dropped_entries.find(name) != dropped_entries.end() ||
+		    dropped_entries.find(dropped_name) == dropped_entries.end()) {
+			return nullptr;
+		}
+	}
+	// the cache does not tell which entries Postgres has (it can be stale, a table without columns is not loaded)
+	string other_name;
+	if (!GetOnlyCase(transaction, name, other_name)) {
+		return nullptr;
+	}
+	{
+		lock_guard<mutex> l(entry_lock);
+		auto entry = entries.find(other_name);
+		if (entry != entries.end()) {
+			auto result = transaction.ReferenceEntry(entry->second);
+			if (SupportReload()) {
+				transaction.RecordLookup(*this, other_name);
+			}
+			return result;
+		}
+	}
+	if (!SupportReload()) {
+		return nullptr;
+	}
+	lock_guard<mutex> lock(load_lock);
+	return ReloadMissingEntry(transaction, other_name);
+}
+
+optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadMissingEntry(PostgresTransaction &transaction,
+                                                                  const string &name) {
+	auto entry = ReloadEntry(transaction, name);
+	{
+		lock_guard<mutex> l(entry_lock);
+		invalidated_entries.erase(name);
+	}
+	if (entry) {
+		transaction.RecordLookup(*this, name);
+	}
+	return entry;
+}
+
 optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, PostgresTransaction &transaction,
                                                         const string &name) {
 	// remove the entry from the cache if it was changed in Postgres
@@ -55,22 +112,27 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	}
 	// entry not found
 	if (!SupportReload()) {
-		return nullptr;
+		return GetOtherCaseOfDropped(transaction, name, entry_name);
+	}
+	auto mode = StalenessMode(context);
+	if (mode != PostgresStalenessMode::PER_ENTRY) {
+		auto entry = GetOtherCaseOfDropped(transaction, name, entry_name);
+		if (entry) {
+			return entry;
+		}
 	}
 	{
 		lock_guard<mutex> lock(load_lock);
 		// try loading the entry again - maybe there has been a change remotely
-		auto entry = ReloadEntry(transaction, entry_name);
-		{
-			lock_guard<mutex> l(entry_lock);
-			invalidated_entries.erase(entry_name);
+		auto entry = ReloadMissingEntry(transaction, entry_name);
+		if (!entry && entry_name != name && mode != PostgresStalenessMode::PER_ENTRY) {
+			entry = ReloadMissingEntry(transaction, name);
 		}
 		if (entry) {
-			transaction.RecordLookup(*this, entry_name);
 			return entry;
 		}
 	}
-	if (StalenessMode(context) != PostgresStalenessMode::PER_ENTRY) {
+	if (mode != PostgresStalenessMode::PER_ENTRY) {
 		return nullptr;
 	}
 	// Postgres does not have an entry with this name. An entry that was created there since the entries were loaded
@@ -79,6 +141,11 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	ReloadInvalidatedEntries(context, transaction);
 	auto l = LoadEntriesForRead(context, transaction);
 	auto entry = FindEntryLocked(name, entry_name);
+	// without a marker Postgres has neither a table with the name nor the one that the name is mapped to
+	if (!entry && entry_staleness.find(name) == entry_staleness.end() &&
+	    entry_staleness.find(entry_name) == entry_staleness.end() && FindOtherCaseLocked(name, entry_name) == 1) {
+		entry = &entries.find(entry_name)->second;
+	}
 	if (!entry) {
 		return nullptr;
 	}
@@ -477,6 +544,23 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::ReloadEntry(PostgresTransaction &
 	throw InternalException("PostgresCatalogSet does not support ReloadEntry");
 }
 
+bool PostgresCatalogSet::GetOnlyCase(PostgresTransaction &transaction, const string &name, string &only_name) {
+	return false;
+}
+
+bool PostgresCatalogSet::GetOnlyCaseInResult(PostgresResult &result, idx_t name_column, const string &name,
+                                             string &only_name) {
+	idx_t count = 0;
+	for (idx_t row = 0; row < result.Count(); row++) {
+		auto result_name = result.GetString(row, name_column);
+		if (StringUtil::CIEquals(result_name, name)) {
+			only_name = std::move(result_name);
+			count++;
+		}
+	}
+	return count == 1;
+}
+
 void PostgresCatalogSet::EraseEntry(const string &name) {
 	lock_guard<mutex> l(entry_lock);
 	entries.erase(name);
@@ -540,6 +624,7 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 	{
 		lock_guard<mutex> l(entry_lock);
 		entries.erase(name);
+		dropped_entries.insert(name);
 	}
 	SetEntryModified(*transaction.GetContext(), transaction, name, /*dropped=*/true);
 }
@@ -577,10 +662,13 @@ bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
 	return entries.erase(name) > 0;
 }
 
-bool PostgresCatalogSet::InvalidateEntry(const string &name) {
+bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	lock_guard<mutex> l(entry_lock);
 	string entry_name;
 	FindEntryLocked(name, entry_name);
+	if (dropped) {
+		dropped_entries.insert(entry_name);
+	}
 	return InvalidateEntryLocked(entry_name);
 }
 
@@ -599,6 +687,7 @@ void PostgresCatalogSet::ClearEntries() {
 void PostgresCatalogSet::ClearEntriesLocked() {
 	lock_guard<mutex> entry_guard(entry_lock);
 	entry_map.clear();
+	dropped_entries.clear();
 	entries.clear();
 	invalidated_entries.clear();
 	entry_staleness.clear();
