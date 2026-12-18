@@ -706,23 +706,34 @@ bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
 
 bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	lock_guard<mutex> l(entry_lock);
-	string entry_name;
-	FindEntryLocked(name, entry_name);
+	string entry_name = name;
 	if (dropped) {
-		dropped_entries.insert(entry_name);
+		// the name that the DROP sends to Postgres, an entry in another case is not dropped
+		dropped_entries.insert(name);
+	} else {
+		FindEntryLocked(name, entry_name);
 	}
 	return InvalidateEntryLocked(entry_name);
 }
 
-void PostgresCatalogSet::ClearEntries() {
-	lock_guard<mutex> load_guard(load_lock);
-	ClearEntriesLocked();
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	string entry_name;
+	auto entry = FindEntryLocked(name, entry_name);
+	return entry ? *entry : nullptr;
 }
 
-void PostgresCatalogSet::ClearEntriesLocked() {
+void PostgresCatalogSet::ClearEntries(bool keep_dropped_names) {
+	lock_guard<mutex> load_guard(load_lock);
+	ClearEntriesLocked(keep_dropped_names);
+}
+
+void PostgresCatalogSet::ClearEntriesLocked(bool keep_dropped_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	entry_map.clear();
-	dropped_entries.clear();
+	if (!keep_dropped_names) {
+		dropped_entries.clear();
+	}
 	entries.clear();
 	invalidated_entries.clear();
 	entry_staleness.clear();
@@ -730,6 +741,7 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 	set_snapshot.clear();
 	set_checked_at = 0;
 	is_loaded = false;
+	EntriesCleared();
 }
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
