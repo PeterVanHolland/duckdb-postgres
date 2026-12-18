@@ -15,6 +15,9 @@ CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_idx_table, info_idx_rena
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Info_Idx_Case", "INFO_IDX_CASE", info_idx_case_renamed')
 
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_idx_parted, info_idx_parted_renamed')
+
 # the indexes are not read from Postgres in this mode, the cache has the ones that the session created
 statement ok
 SET pg_use_information_schema_introspection = true
@@ -260,6 +263,38 @@ DROP TABLE s.info_idx_other
 
 query I
 SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+0
+
+# a partitioned table that is renamed keeps its index, and takes it with it when it is dropped
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_idx_parted (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_idx_part PARTITION OF info_idx_parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE INDEX info_idx_parted_index ON s.info_idx_parted (j)
+
+statement ok
+ALTER TABLE s.info_idx_parted RENAME TO info_idx_parted_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_parted_index	info_idx_parted_renamed
+
+statement ok
+DROP TABLE s.info_idx_parted_renamed
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+0
+
+# as in Postgres, where the partition had an index of its own
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename LIKE ''info_idx_part%''')
 ----
 0
 
