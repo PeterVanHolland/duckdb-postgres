@@ -794,8 +794,10 @@ void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const stri
 	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
 	auto result = PostgresTransaction::Get(context, *this).Query(query);
 	for (idx_t row = 0; row < result->Count(); row++) {
-		auto schema = schemas.GetCachedEntry(result->GetString(row, 0));
-		if (schema) {
+		auto child_schema = result->GetString(row, 0);
+		// the name of a schema that is not cached can find one in another case
+		auto schema = schemas.GetCachedEntry(child_schema);
+		if (schema && schema->name.GetIdentifierName() == child_schema) {
 			schema->Cast<PostgresSchemaEntry>().ReloadIndexes(context);
 		}
 	}
