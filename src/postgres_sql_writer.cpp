@@ -424,6 +424,10 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	// bind a probe query that evaluates the expression over the FROM clause of the enclosing SELECT
 	auto probe = make_uniq<SelectNode>();
 	probe->select_list.push_back(expr.Copy());
+	if (on_conflict_target && query_depth == on_conflict_depth) {
+		// the excluded row has the same columns, a column without a table name would be ambiguous
+		QualifyOnConflictColumns(probe->select_list[0]);
+	}
 	if (!table_scopes.empty()) {
 		for (auto &table : table_scopes.back()) {
 			auto table_copy = table.get()->Copy();
@@ -482,6 +486,18 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 		// e.g. a correlated column reference
 		return vector<LogicalType>();
 	}
+}
+
+void PostgresSQLWriter::QualifyOnConflictColumns(unique_ptr<ParsedExpression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &names = expr->Cast<ColumnRefExpression>().ColumnNames();
+		if (names.size() == 1 && on_conflict_target->ColumnExists(names[0])) {
+			expr = make_uniq<ColumnRefExpression>(names[0], on_conflict_name);
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { QualifyOnConflictColumns(child); });
 }
 
 LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &column_ref) {
@@ -3459,6 +3475,8 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 	on_conflict_depth = query_depth;
 	on_conflict_binding = target_binding.empty() ? PostgresUtils::WriteIdentifier(table.name.GetIdentifierName())
 	                                             : WriteIdentifier(target_binding);
+	on_conflict_name = target_binding.empty() ? table.name : target_binding;
+	target_table->alias = target_binding;
 	result += " DO UPDATE SET " + WriteSetClause(*info.set_info, table, true);
 	if (info.set_info->condition) {
 		result += " WHERE " + WriteExpression(*info.set_info->condition);
