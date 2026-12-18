@@ -274,24 +274,25 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				                              "text protocol, use pg_query_mode = 'PLAIN_QUERY_TEXT'",
 				                              bind_data.table_name, bind_data.names[column_id]);
 			}
-			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-				col_names += "::VARCHAR";
+			// a cast to an array type casts the elements of every dimension
+			const_reference<LogicalType> type = bind_data.types[column_id];
+			const_reference<PostgresType> postgres_type = bind_data.postgres_types[column_id];
+			bool is_list = false;
+			while (type.get().id() == LogicalTypeId::LIST &&
+			       postgres_type.get().info == PostgresTypeAnnotation::STANDARD) {
+				type = ListType::GetChildType(type.get());
+				postgres_type = postgres_type.get().children[0];
+				is_list = true;
+			}
+			if (postgres_type.get().info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+				col_names += is_list ? "::VARCHAR[]" : "::VARCHAR";
 				col_names_required = true;
-			} else if (bind_data.types[column_id].id() == LogicalTypeId::LIST) {
-				if (bind_data.postgres_types[column_id].info != PostgresTypeAnnotation::STANDARD) {
-					continue;
-				}
-				if (bind_data.postgres_types[column_id].children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-					col_names += "::VARCHAR[]";
-					col_names_required = true;
-				}
-			} else {
-				if (ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
-					throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
-					                              "composite column \"%s\" (type %s)",
-					                              bind_data.table_name, bind_data.names[column_id],
-					                              bind_data.types[column_id].ToString());
-				}
+			} else if (ContainsCastToVarchar(postgres_type) && !(is_list && lstate.use_text_protocol)) {
+				// the text reader reads the fields of a composite in a list
+				throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
+				                              "composite column \"%s\" (type %s)",
+				                              bind_data.table_name, bind_data.names[column_id],
+				                              bind_data.types[column_id].ToString());
 			}
 		}
 	}
