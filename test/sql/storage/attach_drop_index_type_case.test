@@ -283,6 +283,23 @@ WHERE lower(typname) = ''case_exact_type'')')
 ----
 Case_Exact_Index	Case_Exact_Type
 
+# nor after the indexes of the schema were cleared with a dropped table
+statement ok
+CREATE OR REPLACE TABLE s.case_cleared_table (i INTEGER)
+
+statement ok
+DROP TABLE s.case_cleared_table
+
+statement error
+DROP INDEX s.case_exact_index
+----
+does not exist
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE lower(indexname) = ''case_exact_index''')
+----
+Case_Exact_Index
+
 statement ok
 CALL postgres_clear_cache()
 
