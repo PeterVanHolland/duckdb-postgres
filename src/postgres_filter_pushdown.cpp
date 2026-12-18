@@ -1,4 +1,5 @@
 #include "postgres_filter_pushdown.hpp"
+#include "postgres_utils.hpp"
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -111,7 +112,11 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		auto &filter = entry.Filter();
 		auto config = CreatePostgresConfig(instance_type);
 		string filter_text;
-		if (IsVirtualColumn(column_id)) {
+		if (column_id == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
+			// a system column of Postgres: unlike rowid (that is NULL in a scan with filters) it has a value
+			auto &expr = table_scan::FilterUtil::GetExpression(filter, "PostgresFilterPushdown::TransformFilters");
+			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, "tableoid", expr);
+		} else if (IsVirtualColumn(column_id)) {
 			filter_text = table_scan::FilterPushdown::TransformFilter(config, "ctid", filter, column_id);
 		} else {
 			auto column = PostgresUtils::WriteIdentifier(names[column_id]);
