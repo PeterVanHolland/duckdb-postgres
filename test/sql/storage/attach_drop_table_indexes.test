@@ -796,6 +796,24 @@ SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexna
 ----
 1
 
+# also after an ALTER TABLE has marked the indexes to be read again, pushed down or not
+statement ok
+ALTER TABLE s.drop_idx_other ADD COLUMN j INTEGER
+
+statement ok
+DROP INDEX IF EXISTS s.drop_idx_twin
+
+statement ok
+ALTER TABLE s.drop_idx_other ADD COLUMN k INTEGER DEFAULT 0
+
+statement ok
+DROP INDEX IF EXISTS s.drop_idx_twin
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''DROP_IDX_TWIN''')
+----
+1
+
 # the indexes of the partitions are listed with the index of their table and are gone after its rollback
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE drop_idx_parted (i INTEGER) PARTITION BY RANGE (i)')
