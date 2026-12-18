@@ -3685,7 +3685,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	bound_info.on_conflict = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT
 	                             ? OnCreateConflict::IGNORE_ON_CONFLICT
 	                             : OnCreateConflict::ERROR_ON_CONFLICT;
-	auto create_sql = GetPostgresCreateTable(bound_info);
+	auto create_sql = GetPostgresCreateTable(bound_info, create_table->schema.name.GetIdentifierName());
 	if (StringUtil::EndsWith(create_sql, ";")) {
 		create_sql = create_sql.substr(0, create_sql.size() - 1);
 	}
@@ -3779,6 +3779,10 @@ pair<string, string> PostgresSQLWriter::ResolveEntryName(const QualifiedName &na
 		auto default_schema = catalog.GetDefaultSchema();
 		schema_name = default_schema ? *default_schema : Identifier("public");
 	}
+	auto schema = Catalog::GetSchema(context, catalog.GetName(), schema_name, OnEntryNotFound::RETURN_NULL);
+	if (schema) {
+		schema_name = schema->name;
+	}
 	return make_pair(schema_name.GetIdentifierName(), name.Name().GetIdentifierName());
 }
 
@@ -3808,6 +3812,7 @@ string PostgresSQLWriter::WriteDrop(const DropInfo &info, PostgresWriterResult &
 	}
 	PostgresCacheInvalidation invalidation;
 	invalidation.type = info.type;
+	invalidation.dropped = true;
 	if (info.type == CatalogType::SCHEMA_ENTRY) {
 		invalidation.name = info.GetQualifiedName().Name().GetIdentifierName();
 	} else {
