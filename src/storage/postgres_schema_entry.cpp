@@ -283,6 +283,8 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 			break;
 		}
 		if (TableHasChildren(name)) {
+			// a rollback brings the partitions back, another transaction can load them before the commit
+			PostgresTransaction::Get(context, catalog).ReloadAtEnd(tables);
 			// the partitions (inheritance children) are dropped with the table
 			tables.ClearEntries(/*keep_dropped_names=*/true);
 		}

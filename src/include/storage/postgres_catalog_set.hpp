@@ -58,7 +58,7 @@ public:
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
-	//! keep_dropped_names: dropped names keep their meaning. keep_names: the names in other cases too
+	//! keep_dropped_names preserves the dropped names, keep_names the names in other cases as well
 	void ClearEntries(bool keep_dropped_names = false, bool keep_names = false);
 	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
 	bool IsEmpty();
