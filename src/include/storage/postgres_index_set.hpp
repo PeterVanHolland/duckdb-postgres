@@ -22,17 +22,21 @@ public:
 	PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result = nullptr);
 
 public:
-	static string GetInitializeQuery(const vector<string> &schemas);
+	//! table_condition is a condition on the pg_class and pg_namespace rows of the table of an index
+	static string GetInitializeQuery(const vector<string> &schemas, const string &table_condition = string());
 
 	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                       TableCatalogEntry &table);
+	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	void EntriesCleared() override;
 
 private:
-	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
+	//! retained: the cached indexes that stay. renamed: the definitions of cached indexes whose table was renamed
+	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end,
+	                   const unordered_set<string> &retained, unordered_map<string, unique_ptr<CreateInfo>> &renamed);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
