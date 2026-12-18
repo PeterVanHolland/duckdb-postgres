@@ -120,7 +120,39 @@ static string StripTrailingSemicolon(string sql) {
 	return sql;
 }
 
-static vector<Value> ExtractParams(TableFunctionBindInput &input) {
+//! Replaces the NULL bytes of the VARCHAR parameters as they are replaced in the values that are written to
+//! Postgres (pg_null_byte_replacement). Without a replacement the values stay as they are, and are refused
+static void ReplaceNullBytes(ClientContext &context, vector<Value> &params) {
+	PostgresCopyState state;
+	bool initialized = false;
+	for (auto &param : params) {
+		if (param.IsNull() || param.type().id() != LogicalTypeId::VARCHAR) {
+			continue;
+		}
+		auto &str = StringValue::Get(param);
+		if (str.find('\0') == string::npos) {
+			continue;
+		}
+		if (!initialized) {
+			state.Initialize(context);
+			initialized = true;
+		}
+		if (!state.has_null_byte_replacement) {
+			return;
+		}
+		string replaced;
+		for (auto c : str) {
+			if (c == '\0') {
+				replaced += state.null_byte_replacement;
+			} else {
+				replaced += c;
+			}
+		}
+		param = Value(std::move(replaced));
+	}
+}
+
+static vector<Value> ExtractParams(ClientContext &context, TableFunctionBindInput &input) {
 	auto params_it = input.named_parameters.find("params");
 	if (params_it != input.named_parameters.end()) {
 		Value &struct_val = params_it->second;
@@ -130,7 +162,9 @@ static vector<Value> ExtractParams(TableFunctionBindInput &input) {
 		if (struct_val.type().id() != LogicalTypeId::STRUCT && struct_val.type().id() != LogicalTypeId::TUPLE) {
 			throw BinderException("Query parameters must be specified in a STRUCT");
 		}
-		return StructValue::GetChildren(struct_val);
+		auto params = StructValue::GetChildren(struct_val);
+		ReplaceNullBytes(context, params);
+		return params;
 	}
 	return vector<Value>();
 }
@@ -192,7 +226,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	auto input_sql = input.inputs[1].GetValue<string>();
 	auto sql = StripTrailingSemicolon(std::move(input_sql));
 	bool use_transaction = ExtractFlag(input, "use_transaction", true);
-	vector<Value> param_values = ExtractParams(input);
+	vector<Value> param_values = ExtractParams(context, input);
 	vector<string> preliminary_queries = ExtractPreliminaryQueries(input);
 	uint64_t pinned_connection_id = ExtractPinnedConnId(input);
 
@@ -295,9 +329,10 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	}
 	int nfields = PQnfields(describe_prepared);
 	if (nfields <= 0) {
+		// built before the statement is handed over: the bind still closes the statement when a parameter is refused
+		PostgresParameters params(std::move(param_types), std::move(param_values));
 		return BindDML(context, input, return_types, names, catalog, con, std::move(preliminary_queries),
-		               std::move(sql), use_transaction, pinned_connection_id,
-		               PostgresParameters(std::move(param_types), std::move(param_values)), std::move(prepared));
+		               std::move(sql), use_transaction, pinned_connection_id, std::move(params), std::move(prepared));
 	}
 	auto result = make_uniq<PostgresBindData>(context, catalog.GetName());
 	result->pinned_connection_id = pinned_connection_id;

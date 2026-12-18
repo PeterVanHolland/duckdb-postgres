@@ -1,0 +1,52 @@
+# name: test/sql/scanner/postgres_query_params_null_byte_direct.test
+# description: A statement whose VARCHAR parameter is refused for a NULL byte does not stay prepared on a pinned connection
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a pooler keeps prepared statements of its own on the server
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS params_null_byte_pinned')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE params_null_byte_pinned(i INTEGER, v VARCHAR)')
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement error
+CALL postgres_execute('s', 'DELETE FROM params_null_byte_pinned WHERE v = $1', params=row('a' || chr(0) || 'x'), connection=getvariable('conn'))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+statement error
+FROM postgres_query('s', 'SELECT i FROM params_null_byte_pinned WHERE v = $1', params=row('a' || chr(0) || 'x'), connection=getvariable('conn'))
+----
+Attempting to send a VARCHAR parameter with a NULL-byte
+
+query I
+FROM postgres_query('s', 'SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE ''%params_null_byte_pinned WHERE v = $1''', connection=getvariable('conn'), query_mode='PLAIN_QUERY_TEXT')
+----
+0
+
+# a statement that is not refused is closed as before
+statement ok
+CALL postgres_execute('s', 'DELETE FROM params_null_byte_pinned WHERE v = $1', params=row('a'), connection=getvariable('conn'))
+
+query I
+FROM postgres_query('s', 'SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE ''%params_null_byte_pinned WHERE v = $1''', connection=getvariable('conn'), query_mode='PLAIN_QUERY_TEXT')
+----
+0
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE params_null_byte_pinned')
