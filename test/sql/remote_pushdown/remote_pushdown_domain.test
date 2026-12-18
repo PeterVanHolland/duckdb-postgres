@@ -13,6 +13,9 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_domain')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_domain_part')
+
+statement ok
 CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_domain_nested')
 
 statement ok
@@ -119,6 +122,61 @@ SELECT * FROM s.rp_domain ORDER BY id
 ----
 1	abcd	bcd	abc	111	7
 2	NULL	ab	NULL	NULL	NULL
+
+# a partitioned table: the row that tells that the table has partitions also has the base type of the domain
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_domain_part (d rp_domain_text, id INTEGER, v VARCHAR)
+PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_domain_part_1 PARTITION OF rp_domain_part FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_domain_part_2 PARTITION OF rp_domain_part FOR VALUES FROM (10) TO (20)')
+
+statement ok
+INSERT INTO s.rp_domain_part VALUES ('ab', 1, 'abcd'), ('ab', 11, 'abcd')
+
+# s has loaded the table alone, a new attach loads it with all the tables of the schema
+statement ok
+ATTACH 'dbname=postgresscanner' AS part (TYPE POSTGRES, SCHEMA 'public')
+
+foreach db s part
+
+query II
+EXPLAIN UPDATE {db}.rp_domain_part SET d = v
+----
+physical_plan	<REGEX>:.*SET "d" = CAST\("v" AS "pg_catalog"."varchar"\).*
+
+statement error
+UPDATE {db}.rp_domain_part SET d = v
+----
+value too long for type character varying(3)
+
+# the row id of a partitioned table has the OID of the partition
+query I
+SELECT count(DISTINCT tableoid) FROM {db}.rp_domain_part
+----
+2
+
+endloop
+
+statement ok
+DETACH part
+
+query I
+UPDATE s.rp_domain_part SET d = left(v, 3)
+----
+2
+
+query TIT
+SELECT * FROM s.rp_domain_part ORDER BY id
+----
+abc	1	abcd
+abc	11	abcd
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_domain_part')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE rp_domain')
