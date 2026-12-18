@@ -15,8 +15,7 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
                                          ClientContext &context)
     : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
       isolation_level(postgres_catalog.isolation_level) {
-	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
-	connection = postgres_catalog.GetConnectionPool().Acquire();
+	connection = postgres_catalog.GetConnectionPool().Acquire(context);
 }
 
 PostgresTransaction::~PostgresTransaction() = default;
@@ -202,7 +201,7 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	if (SeesCurrentCatalog() || HasWritten(context)) {
 		return ExecuteQueries(context, queries);
 	}
-	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
+	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire(context);
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 

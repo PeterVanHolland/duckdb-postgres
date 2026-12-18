@@ -118,7 +118,7 @@ PostgresStalenessCheck PostgresCatalogSet::RunStalenessCheck(ClientContext &cont
 	} else {
 		// a short-lived pooled connection, not the one of the transaction: it sees what a statement that starts
 		// now sees, and the transaction is not started (pinning a backend with transaction pooling) for the check
-		auto connection = pg_catalog.GetConnectionPool().Acquire();
+		auto connection = pg_catalog.GetConnectionPool().Acquire(context);
 		results = connection.GetConnection().ExecuteQueries(context, query);
 	}
 	idx_t result_idx = 0;
@@ -243,7 +243,7 @@ bool PostgresCatalogSet::SnapshotUnchanged(ClientContext &context, idx_t query_n
 			}
 		}
 		checked_at = DatabaseManager::Get(context).ActiveQueryNumber();
-		auto connection = pg_catalog.GetConnectionPool().Acquire();
+		auto connection = pg_catalog.GetConnectionPool().Acquire(context);
 		auto result = connection.GetConnection().Query(context, snapshot_query);
 		if (result->Count() != 1 || result->ColumnCount() != 1) {
 			throw InternalException("Failed to read the snapshot of the Postgres server");
