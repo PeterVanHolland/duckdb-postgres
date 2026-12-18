@@ -134,6 +134,11 @@ statement ok
 SET pg_enable_filter_pushdown=false
 
 query I
+SELECT id FROM s.public.filter_json_docs WHERE j = '1' ORDER BY id
+----
+2
+
+query I
 SELECT id FROM s.public.filter_json_docs WHERE j IS DISTINCT FROM '1' ORDER BY id
 ----
 1
