@@ -220,18 +220,6 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &, TableFunctionBindI
 	throw InternalException("PostgresBind");
 }
 
-static bool ContainsCastToVarchar(const PostgresType &type) {
-	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-		return true;
-	}
-	for (auto &child : type.children) {
-		if (ContainsCastToVarchar(child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector<column_t> &column_ids) {
 	for (auto column_id : column_ids) {
 		if (column_id < bind_data.postgres_types.size() &&
@@ -286,7 +274,7 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 					col_names_required = true;
 				}
 			} else {
-				if (ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
+				if (PostgresUtils::ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
 					throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
 					                              "composite column \"%s\" (type %s)",
 					                              bind_data.table_name, bind_data.names[column_id],

@@ -52,6 +52,18 @@ unordered_map<string, string> PostgresUtils::GetErrorInfo(PGresult *result) {
 	return info;
 }
 
+static constexpr const char *COMPOSITE_MISMATCH_INFO = "postgres_composite_mismatch";
+
+void PostgresUtils::ThrowCompositeMismatch(const string &message) {
+	unordered_map<string, string> info;
+	info[COMPOSITE_MISMATCH_INFO] = "true";
+	throw InvalidInputException(info, message);
+}
+
+bool PostgresUtils::IsCompositeMismatch(ErrorData &error) {
+	return error.ExtraInfo().count(COMPOSITE_MISMATCH_INFO) > 0;
+}
+
 PGconn *PostgresUtils::PGConnect(const string &dsn, const string &attach_path) {
 	bool lock_needed = true;
 	{
@@ -567,6 +579,18 @@ LogicalType PostgresUtils::ToPostgresType(const LogicalType &input) {
 	}
 }
 
+bool PostgresUtils::ContainsCastToVarchar(const PostgresType &type) {
+	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		return true;
+	}
+	for (auto &child : type.children) {
+		if (ContainsCastToVarchar(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 PostgresType PostgresUtils::CreateEmptyPostgresType(const LogicalType &type) {
 	PostgresType result;
 	switch (type.id()) {
@@ -575,16 +599,13 @@ PostgresType PostgresUtils::CreateEmptyPostgresType(const LogicalType &type) {
 			result.children.push_back(CreateEmptyPostgresType(child_type.second));
 		}
 		break;
-	case LogicalTypeId::LIST: {
-		auto child_pg_type = CreateEmptyPostgresType(ListType::GetChildType(type));
-		auto &child_type = ListType::GetChildType(type);
-		if (child_type.id() != LogicalTypeId::LIST && SupportedPostgresOid(child_type)) {
-			child_pg_type.oid = ToPostgresOid(child_type);
-		}
-		result.children.push_back(std::move(child_pg_type));
+	case LogicalTypeId::LIST:
+		result.children.push_back(CreateEmptyPostgresType(ListType::GetChildType(type)));
 		break;
-	}
 	default:
+		if (SupportedPostgresOid(type)) {
+			result.oid = ToPostgresOid(type);
+		}
 		break;
 	}
 	return result;
