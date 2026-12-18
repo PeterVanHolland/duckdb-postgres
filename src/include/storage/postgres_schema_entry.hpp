@@ -22,7 +22,8 @@ class PostgresTransaction;
 
 class PostgresSchemaEntry : public SchemaCatalogEntry {
 public:
-	PostgresSchemaEntry(Catalog &catalog, CreateSchemaInfo &info);
+	//! A schema without loaded entries introspects its tables, types and indexes when they are first used
+	PostgresSchemaEntry(Catalog &catalog, CreateSchemaInfo &info, bool entries_loaded = true);
 	PostgresSchemaEntry(Catalog &catalog, CreateSchemaInfo &info, unique_ptr<PostgresResultSlice> tables,
 	                    unique_ptr<PostgresResultSlice> enums, unique_ptr<PostgresResultSlice> composite_types,
 	                    unique_ptr<PostgresResultSlice> indexes);
@@ -69,7 +70,7 @@ private:
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
-	//! Whether the cached table has partitions or inheritance children
+	//! Whether the cached table has partitions or inheritance children, with LAZY_LOAD one that is not cached too
 	bool TableHasChildren(const string &table_name);
 
 private:

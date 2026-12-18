@@ -24,7 +24,8 @@ string GetPostgresCreateTable(CreateTableInfo &info);
 
 class PostgresTableSet : public PostgresInSchemaSet {
 public:
-	explicit PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> tables = nullptr);
+	explicit PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> tables = nullptr,
+	                          bool entries_loaded = true);
 
 public:
 	optional_ptr<CatalogEntry> CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info);
@@ -33,7 +34,8 @@ public:
 	                                                  const string &table_name);
 	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresConnection &connection,
 	                                                  const string &schema_name, const string &table_name);
-	optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &table_name) override;
+	optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &table_name,
+	                                       bool lazy_load = false) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
 
@@ -48,6 +50,7 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	vector<string> FindEntryNames(PostgresTransaction &transaction, const string &table_name) override;
 	bool SupportReload() const override {
 		return true;
 	}
