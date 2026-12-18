@@ -221,7 +221,11 @@ void PostgresSchemaEntry::InvalidateTables() {
 
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
 	auto table = tables.GetCachedEntry(table_name);
-	return table && table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
+	if (!table) {
+		// with LAZY_LOAD a table that is not cached can exist, or have existed, with children
+		return tables.LazyLoad() && !table_name.empty();
+	}
+	return table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
 }
 
 void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name) {
@@ -231,7 +235,7 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 	}
 	switch (type) {
 	case CatalogType::TABLE_ENTRY:
-		if (!tables.GetCachedEntry(name)) {
+		if (!tables.GetCachedEntry(name) && (!tables.LazyLoad() || name.empty())) {
 			// a new table
 			break;
 		}

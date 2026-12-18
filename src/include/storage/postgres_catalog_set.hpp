@@ -61,6 +61,8 @@ public:
 	void ClearEntries();
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
+	//! Whether the entries can be loaded one by one as they are looked up (LAZY_LOAD)
+	bool LazyLoad() const;
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached
 	bool InvalidateEntry(const string &name);
@@ -132,9 +134,7 @@ private:
 	void ClearEntriesLocked();
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
-	//! Whether the entries can be loaded one by one as they are looked up (LAZY_LOAD)
-	bool LazyLoad() const;
-	//! Whether they are, until all of them are loaded
+	//! Whether the entries are loaded one by one as they are looked up, until all of them are loaded
 	bool LoadsLazily() const;
 	//! Returns with entry_lock held, the entries of a set that loads lazily are not loaded
 	unique_lock<mutex> LoadEntriesForLookup(ClientContext &context, PostgresTransaction &transaction);

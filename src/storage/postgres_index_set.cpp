@@ -41,7 +41,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		index_result.reset();
 		return;
 	}
-	// Removed from the cache (ClearEntries) or not read with the schemas (LAZY_LOAD): read for this schema
+	// The indexes were removed from the cache (ClearEntries) or LAZY_LOAD has not read them yet
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 		// indexes are not read in this mode
 		return;

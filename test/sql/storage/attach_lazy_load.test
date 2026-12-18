@@ -540,6 +540,113 @@ SELECT * FROM s.public.lazy_load_missing
 ----
 does not exist
 
+# a table with partitions that is looked up alone has the table OID in its row id, 1 and 101 have one ctid, 2 and 102
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS lazy_load_parts CASCADE;
+CREATE SCHEMA lazy_load_parts;
+CREATE TABLE lazy_load_parts.t (id INTEGER, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE lazy_load_parts.t_1 PARTITION OF lazy_load_parts.t FOR VALUES FROM (1) TO (101);
+CREATE TABLE lazy_load_parts.t_2 PARTITION OF lazy_load_parts.t FOR VALUES FROM (101) TO (201);
+INSERT INTO lazy_load_parts.t VALUES (1, 'a'), (2, 'c'), (101, 'b'), (102, 'd');
+CREATE TABLE lazy_load_parts.u (id INTEGER, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE lazy_load_parts.u_1 PARTITION OF lazy_load_parts.u FOR VALUES FROM (1) TO (101);
+CREATE INDEX u_val_idx ON lazy_load_parts.u (val);
+CREATE TABLE lazy_load_parts.w (id INTEGER, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE lazy_load_parts.w_1 PARTITION OF lazy_load_parts.w FOR VALUES FROM (1) TO (101);
+CREATE INDEX w_val_idx ON lazy_load_parts.w (val);
+CREATE TABLE lazy_load_parts.x (id INTEGER, val TEXT) PARTITION BY RANGE (id);
+CREATE TABLE lazy_load_parts.x_1 PARTITION OF lazy_load_parts.x FOR VALUES FROM (1) TO (101);
+CREATE INDEX x_val_idx ON lazy_load_parts.x (val);
+$$, prepare = false)
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s3 (TYPE POSTGRES, LAZY_LOAD true)
+
+statement ok
+CREATE TABLE lazy_load_loc AS SELECT 1 AS id
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(DISTINCT tableoid) FROM s3.lazy_load_parts.t
+----
+2
+
+query I
+UPDATE s3.lazy_load_parts.t AS t SET val = 'updated' FROM lazy_load_loc WHERE t.id = lazy_load_loc.id
+----
+1
+
+query I
+DELETE FROM s3.lazy_load_parts.t AS t USING lazy_load_loc WHERE t.id = lazy_load_loc.id + 101
+----
+1
+
+query IT
+SELECT id, val FROM s3.lazy_load_parts.t ORDER BY id
+----
+1	updated
+2	c
+101	b
+
+# the partitions of a table that was not looked up lose their indexes with the index of the table
+statement ok
+DROP INDEX s3.lazy_load_parts.u_val_idx
+
+query I
+SELECT list_sort(list(regexp_extract(query, 'AND relname=''(\w+)''', 1)))
+FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%relpages%'
+----
+[t]
+
+statement error
+DROP INDEX s3.lazy_load_parts.u_1_val_idx
+----
+Index with name u_1_val_idx does not exist
+
+# and with the table, when a statement that is sent as a whole replaces it
+statement ok
+DROP INDEX IF EXISTS s3.lazy_load_parts.w_none_idx
+
+statement ok
+CREATE OR REPLACE TABLE s3.lazy_load_parts.w AS SELECT 1 AS id
+
+statement error
+DROP INDEX s3.lazy_load_parts.w_1_val_idx
+----
+Index with name w_1_val_idx does not exist
+
+# and of a table that was dropped outside of DuckDB, when a table of its name is created after a listing
+statement ok
+DROP INDEX IF EXISTS s3.lazy_load_parts.x_none_idx
+
+statement ok
+CALL postgres_execute('s3', 'DROP TABLE lazy_load_parts.x')
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's3' AND schema_name = 'lazy_load_parts' AND table_name = 'x_1'
+----
+0
+
+statement ok
+CREATE OR REPLACE TABLE s3.lazy_load_parts.x (id INTEGER)
+
+statement error
+DROP INDEX s3.lazy_load_parts.x_1_val_idx
+----
+Index with name x_1_val_idx does not exist
+
+statement ok
+DETACH s3
+
+statement ok
+DROP TABLE lazy_load_loc
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA lazy_load_parts CASCADE')
+
 statement ok
 CALL postgres_execute('s', 'DROP TABLE lazy_load_new')
 

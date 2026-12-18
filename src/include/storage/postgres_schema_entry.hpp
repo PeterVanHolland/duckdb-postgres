@@ -70,7 +70,7 @@ private:
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
-	//! Whether the cached table has partitions or inheritance children
+	//! Whether the cached table has partitions or inheritance children, with LAZY_LOAD one that is not cached too
 	bool TableHasChildren(const string &table_name);
 
 private:
