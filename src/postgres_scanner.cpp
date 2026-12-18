@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 #include "postgres_oauth.hpp"
 #include "postgres_filter_pushdown.hpp"
@@ -262,6 +263,9 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				col_names += "ctid";
 			}
 			col_names_required = true;
+		} else if (column_id == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
+			col_names += bind_data.table_name.empty() ? "NULL" : "tableoid::BIGINT";
+			col_names_required = true;
 		} else {
 			col_names += PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY &&
@@ -305,8 +309,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	                           (bind_data.text_protocol_fallback && RequiresTextProtocol(bind_data, lstate.column_ids));
 	bool col_names_required = false;
 	string col_names = WriteColumnNames(bind_data, lstate, col_names_required);
-	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data.names,
-	                                                                bind_data.instance_type);
+	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data);
 
 	string filter;
 
@@ -449,9 +452,11 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
 		vector<LogicalType> types;
 		for (auto column_id : input.column_ids) {
-			types.push_back(column_id == COLUMN_IDENTIFIER_ROW_ID ? LogicalType::BIGINT : bind_data.types[column_id]);
+			types.push_back(IsVirtualColumn(column_id) ? LogicalType::BIGINT : bind_data.types[column_id]);
 		}
-		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), types);
+		// the collection is allocated by the buffer manager: it is subject to the memory limit and can be spilled
+		// to disk
+		auto materialized = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), types);
 		DataChunk scan_chunk;
 		scan_chunk.Initialize(Allocator::Get(context), types);
 
@@ -460,6 +465,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		ColumnDataAppendState append_state;
 		materialized->InitializeAppend(append_state);
 		while (true) {
+			// the result is read in the initialization of the scan, the executor does not check for interrupts here
+			context.InterruptCheck();
 			scan_chunk.Reset();
 			lstate.ScanChunk(context, bind_data, *result, scan_chunk);
 			if (scan_chunk.size() == 0) {
@@ -606,7 +613,8 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		if (use_text_protocol) {
 			reader = make_uniq<PostgresTextReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		} else {
-			reader = make_uniq<PostgresBinaryReader>(GetConnection(), column_ids, bind_data, prepared_statement);
+			reader =
+			    make_uniq<PostgresBinaryReader>(context, GetConnection(), column_ids, bind_data, prepared_statement);
 		}
 	}
 	while (true) {

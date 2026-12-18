@@ -708,6 +708,8 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 		return;
 	}
 	auto &postgres_schema = schema->Cast<PostgresSchemaEntry>();
+	// Postgres changes the indexes of a table, its partitions and their indexes with it
+	postgres_schema.InvalidateDependentEntries(context, invalidation.type, invalidation.name);
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
 	} else {
@@ -717,6 +719,26 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 
 void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
+}
+
+void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {
+	lock_guard<mutex> l(staleness_snapshot_lock);
+	if (checked_at < staleness_snapshot_checked_at) {
+		return;
+	}
+	staleness_snapshot = snapshot;
+	staleness_snapshot_checked_at = checked_at;
+}
+
+bool PostgresCatalog::GetStalenessSnapshot(idx_t query_number, string &snapshot, idx_t &checked_at) {
+	lock_guard<mutex> l(staleness_snapshot_lock);
+	if (staleness_snapshot.empty() || staleness_snapshot_checked_at <= query_number) {
+		// not read yet, or read before the statement has started
+		return false;
+	}
+	snapshot = staleness_snapshot;
+	checked_at = staleness_snapshot_checked_at;
+	return true;
 }
 
 void PostgresCatalog::RegisterSecretStorage() {

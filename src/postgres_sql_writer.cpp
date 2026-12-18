@@ -553,8 +553,12 @@ void PostgresSQLWriter::AddCatalogName(const string &name) {
 }
 
 void PostgresSQLWriter::AddQueryName(const Identifier &name) {
+	// an absent name (e.g. the alias of an unaliased expression or table) is unset, it has no name to read
+	if (name.empty()) {
+		return;
+	}
 	auto &str = name.GetIdentifierName();
-	if (str.empty() || ambiguous_identifiers.count(str) > 0) {
+	if (ambiguous_identifiers.count(str) > 0) {
 		return;
 	}
 	// names defined in the query (aliases, CTE names, ...) never override catalog names - the first
@@ -2314,6 +2318,20 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			throw PostgresPushdownNotSupported("operands cannot be compared");
 		}
 	}
+	// Postgres ignores the trailing blanks when it compares a CHARACTER(n) column with a string constant, DuckDB
+	// reads the column without them and compares it as a string, so that it is never equal to a constant that
+	// ends with a blank. The operands that are compared with such a constant are cast to TEXT, that is the value
+	// DuckDB reads: the constant is compared as TEXT then (the cast of the constant is not enough for an IN list)
+	bool has_trailing_blanks = false;
+	if (target.id() == LogicalTypeId::VARCHAR) {
+		for (idx_t i = 0; i < operands.size(); i++) {
+			if (!is_constant[i] || values[i].IsNull() || values[i].type().id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
+			auto &str = StringValue::Get(values[i]);
+			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
+		}
+	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
 			if (values[i].type() == target || values[i].IsNull()) {
@@ -2328,7 +2346,12 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			result.push_back(types[i] == target ? expr_str : WriteCast(expr_str, types[i], target));
+			if (types[i] != target) {
+				expr_str = WriteCast(expr_str, types[i], target);
+			} else if (has_trailing_blanks) {
+				expr_str = "CAST(" + expr_str + " AS TEXT)";
+			}
+			result.push_back(std::move(expr_str));
 		}
 	}
 	if (pin_collation) {
