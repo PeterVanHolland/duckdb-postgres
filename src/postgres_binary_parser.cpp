@@ -462,12 +462,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			list_entry.length = 0;
 			return;
 		}
-		idx_t expected_dimensions = 0;
-		const_reference<LogicalType> current_type = type;
-		while (current_type.get().id() == LogicalTypeId::LIST) {
-			current_type = ListType::GetChildType(current_type.get());
-			expected_dimensions++;
-		}
+		auto expected_dimensions = PostgresUtils::ArrayDimensions(type);
 		if (expected_dimensions != array_dim) {
 			throw InvalidInputException(
 			    "Expected an array with %llu dimensions, but this array has %llu dimensions. The array stored in "

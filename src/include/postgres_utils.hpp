@@ -47,6 +47,11 @@ struct PostgresTypeData {
 	PostgresInstanceType instance_type = PostgresInstanceType::POSTGRES;
 };
 
+//! The array dimensions that the local bind of a pushed statement has for the columns of its result
+struct PostgresResultDimensions : public TableFunctionInfo {
+	vector<idx_t> dimensions;
+};
+
 struct PostgresTypeConfig {
 	bool array_as_varchar = false;
 	bool numeric_as_varchar = false;
@@ -129,6 +134,8 @@ public:
 	static uint32_t ToPostgresOid(const LogicalType &input);
 	static uint32_t TypeNameToPostgresOid(const string &type_name);
 	static bool SupportedPostgresOid(const LogicalType &input);
+	//! The number of dimensions that a list has as an array in Postgres
+	static idx_t ArrayDimensions(const LogicalType &type);
 	static LogicalType RemoveAlias(const LogicalType &type);
 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
 	static string QuotePostgresIdentifier(const string &text);
