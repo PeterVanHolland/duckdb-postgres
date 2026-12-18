@@ -1,0 +1,812 @@
+# name: test/sql/storage/attach_row_type_reload.test
+# description: The row type of a table follows a CREATE, ALTER or DROP of the table through the attachment, in every entry that holds its fields
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# one attachment sends the statements as a whole, the other does not
+statement ok
+ATTACH 'dbname=postgresscanner' AS pushed (TYPE POSTGRES)
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+foreach db pushed s
+
+statement ok
+CALL postgres_execute('{db}', 'DROP SCHEMA IF EXISTS row_reload, row_reload_other, row_reload_plain, row_reload_unvisited CASCADE')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE SCHEMA row_reload')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE SCHEMA row_reload_other')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE SCHEMA row_reload_plain')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE SCHEMA row_reload_unvisited')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload_other.chain_base AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload.chain_dep AS (r row_reload_other.chain_base)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload_other.chain_holder AS (r row_reload.chain_dep)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_other.chain_t (c row_reload_other.chain_holder)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.t (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.t VALUES (1, 2)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.child () INHERITS (row_reload.t)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.child VALUES (3, 4)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.v AS SELECT t FROM ONLY row_reload.t t')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.child_v AS SELECT c FROM row_reload.child c')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload_other.v AS SELECT t FROM ONLY row_reload.t t')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload.holder AS (r row_reload.t, n INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.holder_v AS SELECT ROW(t, 5)::row_reload.holder AS h FROM ONLY row_reload.t t')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload_other.holder AS (r row_reload.t)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload_other.holder_v AS SELECT ROW(t)::row_reload_other.holder AS h FROM ONLY row_reload.t t')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain.t (a INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE DOMAIN row_reload_plain.dom AS INTEGER')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload_plain.dom_holder AS (d row_reload_plain.dom)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload_other.base AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload.first AS (r row_reload_other.base)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload.later AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload_other.last AS (r row_reload.later)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.first_t (c row_reload.first)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_other.last_t (c row_reload_other.last)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.early (a INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload.late AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'ALTER TABLE row_reload.early ADD COLUMN l row_reload.late')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.early_v AS SELECT e FROM row_reload.early e')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.cased_early (a INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TYPE row_reload.cased AS ENUM (''x'')')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload."Cased" (a INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'ALTER TABLE row_reload.cased_early ADD COLUMN c row_reload."Cased"')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.cased_early_v AS SELECT e FROM row_reload.cased_early e')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.cased_user (c row_reload."Cased")')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.cased_user VALUES (ROW(1))')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload."Mixed" (a INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload."Mixed" VALUES (1)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.mixed_v AS SELECT m FROM row_reload."Mixed" m')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.part (a INTEGER, b INTEGER) PARTITION BY RANGE (a)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_other.part1 PARTITION OF row_reload.part FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.part VALUES (1, 2)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE VIEW row_reload.part1_v AS SELECT p FROM row_reload_other.part1 p')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'b': 2}
+
+
+query T
+SELECT * FROM {db}.row_reload.child_v
+----
+{'a': 3, 'b': 4}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.v
+----
+{'a': 1, 'b': 2}
+
+
+query T
+SELECT * FROM {db}.row_reload.holder_v
+----
+{'r': {'a': 1, 'b': 2}, 'n': 5}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.holder_v
+----
+{'r': {'a': 1, 'b': 2}}
+
+
+query T
+SELECT * FROM {db}.row_reload.mixed_v
+----
+{'a': 1}
+
+
+query T
+SELECT * FROM {db}.row_reload.cased_user
+----
+{'a': 1}
+
+
+query T
+SELECT * FROM {db}.row_reload.part1_v
+----
+{'a': 1, 'b': 2}
+
+
+# a type is needed before its turn, in its schema, in a schema that is read meanwhile and beside an enum of its name in another case
+query TT
+SELECT table_name, data_type FROM duckdb_columns() WHERE database_name = '{db}' AND table_name IN ('cased_early_v', 'chain_t', 'early_v', 'first_t', 'last_t') ORDER BY table_name
+----
+cased_early_v	STRUCT(a INTEGER, c STRUCT(a INTEGER))
+chain_t	STRUCT(r STRUCT(r STRUCT(x INTEGER)))
+early_v	STRUCT(a INTEGER, l STRUCT(x INTEGER))
+first_t	STRUCT(r STRUCT(x INTEGER))
+last_t	STRUCT(r STRUCT(x INTEGER))
+
+
+# the types of a schema are not read yet when its table is altered, one of them has a field of a type that is not found
+statement ok
+ALTER TABLE {db}.row_reload_plain.t ADD COLUMN b INTEGER
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain.u (c row_reload_plain.t)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload_plain.u VALUES (ROW(1, 2))')
+
+query T
+SELECT * FROM {db}.row_reload_plain.u
+----
+{'a': 1, 'b': 2}
+
+
+# the views of the schema and of another schema, the composite types and the child of the table hold the new column
+statement ok
+ALTER TABLE {db}.row_reload.t ADD COLUMN k INTEGER
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'b': 2, 'k': NULL}
+
+
+query T
+SELECT * FROM {db}.row_reload.child_v
+----
+{'a': 3, 'b': 4, 'k': NULL}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.v
+----
+{'a': 1, 'b': 2, 'k': NULL}
+
+
+query T
+SELECT * FROM {db}.row_reload.holder_v
+----
+{'r': {'a': 1, 'b': 2, 'k': NULL}, 'n': 5}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.holder_v
+----
+{'r': {'a': 1, 'b': 2, 'k': NULL}}
+
+
+query T
+SELECT t FROM {db}.row_reload.v ORDER BY 1
+----
+{'a': 1, 'b': 2, 'k': NULL}
+
+
+query TT
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = '{db}' AND schema_name = 'row_reload' AND table_name = 'v'
+----
+t	STRUCT(a INTEGER, b INTEGER, k INTEGER)
+
+
+query TT
+SELECT table_name, data_type FROM duckdb_columns() WHERE database_name = '{db}' AND table_name IN ('cased_early_v', 'chain_t', 'early_v', 'first_t', 'last_t') ORDER BY table_name
+----
+cased_early_v	STRUCT(a INTEGER, c STRUCT(a INTEGER))
+chain_t	STRUCT(r STRUCT(r STRUCT(x INTEGER)))
+early_v	STRUCT(a INTEGER, l STRUCT(x INTEGER))
+first_t	STRUCT(r STRUCT(x INTEGER))
+last_t	STRUCT(r STRUCT(x INTEGER))
+
+
+# the types of a schema that was read for a field of another schema are complete
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = '{db}' AND schema_name = 'row_reload_other' AND type_name IN ('chain_holder', 'last_t') ORDER BY 1
+----
+chain_holder
+last_t
+
+
+# a table with a name in mixed case, and the partition of a table in another schema
+statement ok
+ALTER TABLE {db}.row_reload."Mixed" ADD COLUMN b INTEGER
+
+query T
+SELECT * FROM {db}.row_reload.mixed_v
+----
+{'a': 1, 'b': NULL}
+
+
+statement ok
+ALTER TABLE {db}.row_reload.part ADD COLUMN k INTEGER
+
+query T
+SELECT * FROM {db}.row_reload.part1_v
+----
+{'a': 1, 'b': 2, 'k': NULL}
+
+
+# an enum whose name differs in case from a table is not the row type of that table
+query T
+SELECT * FROM {db}.row_reload.cased_user
+----
+{'a': 1}
+
+
+statement ok
+ALTER TABLE {db}.row_reload.t RENAME COLUMN b TO c
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'c': 2, 'k': NULL}
+
+
+query T
+SELECT * FROM {db}.row_reload.child_v
+----
+{'a': 3, 'c': 4, 'k': NULL}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.v
+----
+{'a': 1, 'c': 2, 'k': NULL}
+
+
+query T
+SELECT * FROM {db}.row_reload.holder_v
+----
+{'r': {'a': 1, 'c': 2, 'k': NULL}, 'n': 5}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.holder_v
+----
+{'r': {'a': 1, 'c': 2, 'k': NULL}}
+
+
+statement ok
+ALTER TABLE {db}.row_reload.t DROP COLUMN k
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'c': 2}
+
+
+query T
+SELECT * FROM {db}.row_reload.child_v
+----
+{'a': 3, 'c': 4}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.v
+----
+{'a': 1, 'c': 2}
+
+
+query T
+SELECT * FROM {db}.row_reload.holder_v
+----
+{'r': {'a': 1, 'c': 2}, 'n': 5}
+
+
+query T
+SELECT * FROM {db}.row_reload_other.holder_v
+----
+{'r': {'a': 1, 'c': 2}}
+
+
+# the statement and the read are in one transaction
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE {db}.row_reload.t ADD COLUMN k INTEGER
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'c': 2, 'k': NULL}
+
+
+statement ok
+COMMIT
+
+query T
+SELECT * FROM {db}.row_reload_other.holder_v
+----
+{'r': {'a': 1, 'c': 2, 'k': NULL}}
+
+
+statement ok
+ALTER TABLE {db}.row_reload.t DROP COLUMN k
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'c': 2}
+
+
+# the row type has the new name of the table, also for a table of a schema that was not read yet
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_unvisited.u (c row_reload.t)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload_unvisited.u VALUES (ROW(5, 6))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'c': 2}
+
+
+statement ok
+ALTER TABLE {db}.row_reload.t RENAME TO renamed
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = '{db}' AND schema_name = 'row_reload' AND type_name IN ('t', 'renamed')
+----
+renamed
+
+
+query T
+SELECT * FROM {db}.row_reload_unvisited.u
+----
+{'a': 5, 'c': 6}
+
+
+query T
+SELECT * FROM {db}.row_reload.v
+----
+{'a': 1, 'c': 2}
+
+
+# a transaction with an older snapshot reads a table and the types of its columns from one catalog
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM {db}.row_reload.cased_user
+----
+1
+
+
+statement ok
+ALTER TABLE {db}.row_reload.renamed RENAME TO renamed_again
+
+query T con1
+SELECT * FROM {db}.row_reload_unvisited.u
+----
+{'a': 5, 'c': 6}
+
+
+statement ok con1
+COMMIT
+
+# the cache holds what the older transaction has read
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+ALTER TABLE {db}.row_reload.renamed_again RENAME TO renamed
+
+query T
+SELECT * FROM {db}.row_reload_unvisited.u
+----
+{'a': 5, 'c': 6}
+
+
+# the row type of a view and of a table that are created, replaced or dropped, a DROP with two name parts is pushed
+statement ok
+USE {db}
+
+statement ok
+CREATE VIEW {db}.row_reload.made AS SELECT a FROM {db}.row_reload.renamed
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.made_user (c row_reload.made)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.made_user VALUES (ROW(8))')
+
+query T
+SELECT * FROM {db}.row_reload.made_user
+----
+{'a': 8}
+
+
+statement ok
+DROP TABLE row_reload.made_user
+
+statement ok
+CREATE OR REPLACE VIEW {db}.row_reload.made AS SELECT a, c FROM {db}.row_reload.renamed
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.made_user (c row_reload.made)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.made_user VALUES (ROW(8, 9))')
+
+query T
+SELECT * FROM {db}.row_reload.made_user
+----
+{'a': 8, 'c': 9}
+
+
+statement ok
+DROP TABLE row_reload.made_user
+
+statement ok
+DROP VIEW row_reload.made
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = '{db}' AND schema_name = 'row_reload' AND type_name = 'made'
+----
+
+
+statement ok
+CREATE TABLE {db}.row_reload.ctas AS SELECT 1 AS x
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.ctas_user (c row_reload.ctas)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.ctas_user VALUES (ROW(9))')
+
+query T
+SELECT * FROM {db}.row_reload.ctas_user
+----
+{'x': 9}
+
+
+statement ok
+DROP TABLE row_reload.ctas_user
+
+statement ok
+CREATE OR REPLACE TABLE {db}.row_reload.ctas AS SELECT 1 AS x, 2 AS y
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.ctas_user (c row_reload.ctas)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.ctas_user VALUES (ROW(9, 10))')
+
+query T
+SELECT * FROM {db}.row_reload.ctas_user
+----
+{'x': 9, 'y': 10}
+
+
+# a dropped table has no row type
+statement ok
+CALL postgres_execute('{db}', 'DROP SCHEMA row_reload_other, row_reload_unvisited CASCADE')
+
+statement ok
+CALL postgres_execute('{db}', 'DROP TABLE row_reload.ctas_user, row_reload.child, row_reload.part, row_reload.first_t, row_reload.early, row_reload.cased_user, row_reload.cased_early CASCADE')
+
+statement ok
+CALL postgres_execute('{db}', 'DROP VIEW row_reload.v, row_reload.holder_v')
+
+statement ok
+CALL postgres_execute('{db}', 'DROP TYPE row_reload.holder, row_reload.first, row_reload.later, row_reload.late')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = '{db}' AND schema_name = 'row_reload' AND type_name = 'renamed'
+----
+renamed
+
+
+statement ok
+DROP TABLE row_reload.renamed
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = '{db}' AND schema_name = 'row_reload' AND type_name = 'renamed'
+----
+
+
+# a table that is created again has the row type of its new columns
+statement ok
+CREATE TABLE {db}.row_reload.t (a INTEGER, b INTEGER)
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.t_user (c row_reload.t)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.t_user VALUES (ROW(6, 7))')
+
+query T
+SELECT * FROM {db}.row_reload.t_user
+----
+{'a': 6, 'b': 7}
+
+
+statement ok
+DROP TABLE row_reload.t_user
+
+statement ok
+CREATE OR REPLACE TABLE {db}.row_reload.t (a INTEGER)
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload.t_user (c row_reload.t)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_reload.t_user VALUES (ROW(7))')
+
+query T
+SELECT * FROM {db}.row_reload.t_user
+----
+{'a': 7}
+
+
+query T
+SELECT c FROM {db}.row_reload.t_user ORDER BY 1
+----
+{'a': 7}
+
+
+# after an ALTER has removed a table with partitions from the cache its index still takes the partitions' indexes
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain.parted (a INTEGER, c row_reload_plain.t) PARTITION BY RANGE (a)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain.parted_1 PARTITION OF row_reload_plain.parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE INDEX parted_a_idx ON row_reload_plain.parted (a)')
+
+# a table without partitions that stays cached, its name differs only in case
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_reload_plain."PARTED" (a INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM {db}.row_reload_plain.parted
+----
+0
+
+statement ok
+DROP INDEX IF EXISTS {db}.row_reload_plain.parted_none_idx
+
+statement ok
+ALTER TABLE {db}.row_reload.t ADD COLUMN z INTEGER
+
+statement ok
+DROP INDEX row_reload_plain.parted_a_idx
+
+statement error
+DROP INDEX row_reload_plain.parted_1_a_idx
+----
+Index with name parted_1_a_idx does not exist
+
+statement ok
+USE memory
+
+statement ok
+CALL postgres_execute('{db}', 'DROP SCHEMA row_reload, row_reload_plain CASCADE')
+
+endloop
+
+# with the staleness check the types are read like the tables
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA row_reload')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_reload.t (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO row_reload.t VALUES (1, 2)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW row_reload.v AS SELECT t FROM row_reload.t t')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_reload.other (a INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM s.row_reload.v
+----
+{'a': 1, 'b': 2}
+
+
+statement ok
+ALTER TABLE s.row_reload.t ADD COLUMN k INTEGER
+
+query T
+SELECT * FROM s.row_reload.v
+----
+{'a': 1, 'b': 2, 'k': NULL}
+
+
+# a transaction with an older snapshot reads the table and its types from the catalog as it is now
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.row_reload.other
+----
+0
+
+
+statement ok
+ALTER TABLE s.row_reload.t ADD COLUMN m INTEGER
+
+query T con1
+SELECT * FROM s.row_reload.v
+----
+{'a': 1, 'b': 2, 'k': NULL, 'm': NULL}
+
+
+statement ok con1
+COMMIT
+
+query T
+SELECT * FROM s.row_reload.v
+----
+{'a': 1, 'b': 2, 'k': NULL, 'm': NULL}
+
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA row_reload CASCADE')
+
+# the introspection through the information schema reads no types, a row is read as text
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA row_reload')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_reload.t (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO row_reload.t VALUES (1, 2)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW row_reload.v AS SELECT t FROM row_reload.t t')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM s.row_reload.v
+----
+(1,2)
+
+
+statement ok
+ALTER TABLE s.row_reload.t ADD COLUMN k INTEGER
+
+query T
+SELECT * FROM s.row_reload.v
+----
+(1,2,)
+
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND schema_name = 'row_reload'
+----
+0
+
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA row_reload CASCADE')

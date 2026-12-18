@@ -1,0 +1,90 @@
+# name: test/sql/storage/attach_row_type_reload_concurrent.test_slow
+# description: Table statements through the attachment beside lookups and listings of the types of two schemas whose composite types hold fields of each other
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS row_stress_a, row_stress_b CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA row_stress_a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA row_stress_b')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE row_stress_a.base AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE row_stress_b.base AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE row_stress_a.holder AS (r row_stress_b.base)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE row_stress_b.holder AS (r row_stress_a.base)')
+
+loop i 0 4
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_stress_a.t{i} (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_stress_b.u{i} (h row_stress_a.holder, g row_stress_b.holder)')
+
+endloop
+
+statement ok
+CALL postgres_clear_cache()
+
+# the statements can fail, they must not crash or hang
+concurrentloop i 0 4
+
+loop j 0 10
+
+statement maybe
+ALTER TABLE s.row_stress_a.t{i} ADD COLUMN c{j} INTEGER;
+----
+
+statement maybe
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's';
+----
+
+statement maybe
+SELECT * FROM s.row_stress_b.u{i};
+----
+
+statement maybe
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'row_stress_b';
+----
+
+statement maybe
+ALTER TABLE s.row_stress_a.t{i} DROP COLUMN c{j};
+----
+
+endloop
+
+endloop
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND schema_name IN ('row_stress_a', 'row_stress_b') AND type_name = 'holder'
+----
+2
+
+query TT
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 's' AND schema_name = 'row_stress_b' AND table_name = 'u0' ORDER BY column_index
+----
+h	STRUCT(r STRUCT(x INTEGER))
+g	STRUCT(r STRUCT(x INTEGER))
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA row_stress_a, row_stress_b CASCADE')

@@ -36,6 +36,8 @@ public:
 	optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &table_name) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
+	//! A table was altered, the tables with a struct column are read again
+	void InvalidateCompositeHolders();
 
 	static string GetInitializeQuery(PostgresVersion version, const string &schema, const string &table = string());
 	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
@@ -84,6 +86,8 @@ private:
 
 protected:
 	unique_ptr<PostgresResultSlice> table_result;
+	//! Whether the result of the schema load is older than a change of the types of its columns
+	atomic<bool> reload;
 };
 
 } // namespace duckdb
