@@ -19,7 +19,7 @@ statement ok
 CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "Ddl_Case_Schema" CASCADE')
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Case_Public"')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Ddl_Case_Public", "Ddl_Fold", "DDL_FOLD"')
 
 foreach leftover "Ddl_Twin_Schema" "DDL_TWIN_SCHEMA" "Ddl_Uncached_Schema"
 
@@ -137,6 +137,64 @@ WHERE nspname = ''Ddl_Case_Schema'' AND lower(relname) = ''ddl_twin''')
 ----
 0
 
+# the index of a table that is dropped by a name in a third case leaves the catalog with it
+statement ok
+CREATE TABLE s.ddl_case_schema."Ddl_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.ddl_case_schema."DDL_TWIN" (x INTEGER)
+
+statement ok
+CREATE INDEX ddl_twin_index ON s.ddl_case_schema."DDL_TWIN" (x)
+
+statement ok
+DROP TABLE s.ddl_case_schema."Ddl_Twin"
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ddl_twin_index'
+----
+ddl_twin_index
+
+statement ok
+DROP TABLE s.ddl_case_schema.ddl_twin
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ddl_twin_index'
+----
+0
+
+# a dropped name does not reach the table in another case after a table with partitions is dropped
+statement ok
+CREATE TABLE s.ddl_case_schema."Ddl_Twin" (x INTEGER)
+
+statement ok
+CREATE TABLE s.ddl_case_schema."DDL_TWIN" (x INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Ddl_Case_Schema".ddl_parted (x INTEGER) PARTITION BY RANGE (x)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Ddl_Case_Schema".ddl_parted_1 PARTITION OF "Ddl_Case_Schema".ddl_parted
+FOR VALUES FROM (0) TO (10)')
+
+statement ok
+DROP TABLE s.ddl_case_schema."Ddl_Twin"
+
+statement ok
+DROP TABLE s.ddl_case_schema.ddl_parted
+
+statement ok
+DROP TABLE IF EXISTS s.ddl_case_schema."Ddl_Twin"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class JOIN pg_namespace n ON n.oid = relnamespace
+WHERE nspname = ''Ddl_Case_Schema'' AND lower(relname) = ''ddl_twin''')
+----
+DDL_TWIN
+
+statement ok
+DROP TABLE s.ddl_case_schema."DDL_TWIN"
+
 # a table of the exact name that is not cached goes before a cached table in another case
 statement ok
 CREATE TABLE s.ddl_case_schema."Ddl_Exact" (x INTEGER)
@@ -216,6 +274,33 @@ query I
 SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_namespace WHERE lower(nspname) = ''ddl_twin_schema''')
 ----
 0
+
+# the name of a dropped table with partitions does not reach the table in another case, also after a pushed DROP
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "DDL_FOLD" (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Ddl_Fold" (x INTEGER) PARTITION BY RANGE (x)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE ddl_fold_1 PARTITION OF "Ddl_Fold" FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP TABLE s."Ddl_Fold"
+
+statement ok
+DROP TABLE IF EXISTS s.public."Ddl_Fold"
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT relname FROM pg_class WHERE lower(relname) = ''ddl_fold''')
+----
+DDL_FOLD
+
+statement ok
+DROP TABLE s."DDL_FOLD"
 
 # a schema that the cache does not have is not found by a name in another case, as in every other statement
 statement ok
