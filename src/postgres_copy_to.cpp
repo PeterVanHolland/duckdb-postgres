@@ -269,6 +269,9 @@ void CastToPostgresVarchar(ClientContext &context, Vector &input, Vector &result
 	case LogicalTypeId::GEOMETRY:
 		CastGeometryToPostgres(context, input, result, size);
 		break;
+	case LogicalTypeId::INTERVAL:
+		PostgresUtils::CastIntervalToVarchar(input, result, size);
+		break;
 	case LogicalTypeId::BLOB:
 		CastBlobToPostgres(context, input, result, size);
 		break;

@@ -841,6 +841,28 @@ string PostgresUtils::WriteIdentifier(const string &identifier) {
 	return QueryWriter::WriteQuotedAndEscaped(config, identifier);
 }
 
+string PostgresUtils::IntervalToString(const interval_t &interval) {
+	auto text = Interval::ToString(interval);
+	if (text.front() != '-') {
+		return text;
+	}
+	// with IntervalStyle sql_standard a leading minus holds for all fields unless a later field has a sign
+	string result;
+	for (idx_t i = 0; i < text.size(); i++) {
+		if (i > 0 && text[i - 1] == ' ' && StringUtil::CharacterIsDigit(text[i])) {
+			result += '+';
+		}
+		result += text[i];
+	}
+	return result;
+}
+
+void PostgresUtils::CastIntervalToVarchar(Vector &input, Vector &result, idx_t count) {
+	UnaryExecutor::Execute<interval_t, string_t>(input, result, count, [&](interval_t value) {
+		return StringVector::AddString(result, IntervalToString(value));
+	});
+}
+
 PostgresQueryMode PostgresUtils::ExtractQueryMode(ClientContext &ctx) {
 	Value val;
 	if (ctx.TryGetCurrentSetting("pg_query_mode", val)) {
