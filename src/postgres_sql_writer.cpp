@@ -440,12 +440,7 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	if (!probe->from_table) {
 		probe->from_table = make_uniq<EmptyTableRef>();
 	}
-	for (idx_t i = cte_scopes.size(); i > 0; i--) {
-		// inner CTEs shadow outer ones - insert those first
-		for (auto &cte : cte_scopes[i - 1].get().map) {
-			probe->cte_map.map.insert(cte.first, cte.second->Copy());
-		}
-	}
+	AddCTEScopes(*probe, cte_scopes.size());
 	QualifyTables(*probe, catalog.GetName());
 	LogicalType result = LogicalType::INVALID;
 	try {
@@ -464,15 +459,53 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	return result;
 }
 
+//! Makes the query the FROM clause of the SELECT node
+static void PostgresSelectFrom(SelectNode &select, unique_ptr<QueryNode> query) {
+	auto subquery = make_uniq<SelectStatement>();
+	subquery->node = std::move(query);
+	select.select_list.push_back(make_uniq<StarExpression>());
+	select.from_table = make_uniq<SubqueryRef>(std::move(subquery));
+}
+
+//! Puts a type probe into the first "scope_count" CTE scopes, so that it binds a name as the statement does
+void PostgresSQLWriter::AddCTEScopes(SelectNode &probe, idx_t scope_count) {
+	for (idx_t i = scope_count; i > 0; i--) {
+		auto &scope = cte_scopes[i - 1].get();
+		auto visible = VisibleCTECount(scope);
+		if (visible == 0) {
+			continue;
+		}
+		if (!probe.cte_map.map.empty()) {
+			// the scope around a query that has CTEs of its own
+			auto inner = make_uniq<SelectNode>();
+			std::swap(inner->select_list, probe.select_list);
+			std::swap(inner->from_table, probe.from_table);
+			std::swap(inner->cte_map.map, probe.cte_map.map);
+			PostgresSelectFrom(probe, std::move(inner));
+		}
+		idx_t index = 0;
+		for (auto &cte : scope.map) {
+			if (index++ == visible) {
+				break;
+			}
+			probe.cte_map.map.insert(cte.first, cte.second->Copy());
+		}
+	}
+}
+
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 	auto probe = node.Copy();
 	probe->modifiers.clear();
-	for (idx_t i = cte_scopes.size(); i > 0; i--) {
-		for (auto &cte : cte_scopes[i - 1].get().map) {
-			if (probe->cte_map.map.find(cte.first) == probe->cte_map.map.end()) {
-				probe->cte_map.map.insert(cte.first, cte.second->Copy());
-			}
-		}
+	// the scopes around the node - its own CTEs are part of the copy
+	auto scope_count = cte_scopes.size();
+	if (scope_count > 0 && &cte_scopes.back().get() == &node.cte_map) {
+		scope_count--;
+	}
+	if (scope_count > 0) {
+		auto scoped_probe = make_uniq<SelectNode>();
+		PostgresSelectFrom(*scoped_probe, std::move(probe));
+		AddCTEScopes(*scoped_probe, scope_count);
+		probe = std::move(scoped_probe);
 	}
 	QualifyTables(*probe, catalog.GetName());
 	try {
@@ -601,6 +634,49 @@ bool PostgresSQLWriter::IsCTEReference(const BaseTableRef &ref) {
 		}
 	}
 	return false;
+}
+
+idx_t PostgresSQLWriter::VisibleCTECount(const CommonTableExpressionMap &scope) {
+	// while the CTEs of a scope are written, only the first ones are visible
+	auto entry = visible_ctes.find(&scope);
+	return entry == visible_ctes.end() ? scope.map.size() : entry->second;
+}
+
+//! Whether the CTEs are written as WITH RECURSIVE
+static bool PostgresHasRecursiveCTE(const CommonTableExpressionMap &cte_map) {
+	for (auto &kv : cte_map.map) {
+		if (kv.second->query_node && kv.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void PostgresSQLWriter::VerifyCTEVisibility(const BaseTableRef &ref) {
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
+		auto &scope = cte_scopes[i - 1].get();
+		auto entry = scope.map.find(ref.Table());
+		if (entry == scope.map.end()) {
+			continue;
+		}
+		auto &name = ref.Table().GetIdentifierName();
+		if (NumericCast<idx_t>(entry - scope.map.begin()) < VisibleCTECount(scope)) {
+			for (auto &recursive : recursive_terms) {
+				if (&recursive.get().cte_map == &scope &&
+				    StringUtil::CIEquals(recursive.get().ctename.GetIdentifierName(), name)) {
+					// DuckDB reads the recursive CTE in its recursive term, Postgres the CTE of its inner WITH clause
+					throw PostgresPushdownNotSupported("reference to " + name +
+					                                   ", a recursive CTE with a CTE of that name");
+				}
+			}
+			return;
+		}
+		if (PostgresHasRecursiveCTE(scope)) {
+			// Postgres reads every CTE of a WITH RECURSIVE list, also the ones that DuckDB does not see yet
+			throw PostgresPushdownNotSupported("reference to " + name +
+			                                   ", a CTE of WITH RECURSIVE that is not visible yet");
+		}
+	}
 }
 
 void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
@@ -2503,6 +2579,7 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		auto &base = ref.Cast<BaseTableRef>();
 		string result;
 		if (IsCTEReference(base)) {
+			VerifyCTEVisibility(base);
 			result = WriteIdentifier(base.Table());
 		} else {
 			auto table = LookupTable(base);
@@ -3297,8 +3374,10 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 			}
 		}
 		auto &select = *node.select_statement->node;
-		auto source_types = PostgresBindQueryTypes(context, catalog.GetName(), select, node.cte_map,
-		                                           "cannot determine the types of the inserted values");
+		auto source_types = InferQueryTypes(select);
+		if (source_types.empty()) {
+			throw PostgresPushdownNotSupported("cannot determine the types of the inserted values");
+		}
 		if (source_types.size() != columns.size()) {
 			throw PostgresPushdownNotSupported("INSERT column count mismatch");
 		}
@@ -3934,23 +4013,19 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 	if (cte_map.map.empty()) {
 		return string();
 	}
-	bool has_recursive = false;
-	for (auto &kv : cte_map.map) {
-		if (kv.second->query_node && kv.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
-			has_recursive = true;
-			break;
-		}
-	}
 	string result = "WITH ";
-	if (has_recursive) {
+	if (PostgresHasRecursiveCTE(cte_map)) {
 		result += "RECURSIVE ";
 	}
 	bool first_cte = true;
+	idx_t cte_index = 0;
 	for (auto &kv : cte_map.map) {
 		if (!first_cte) {
 			result += ", ";
 		}
 		auto &cte = *kv.second;
+		// a CTE reads the ones in front of it
+		visible_ctes[&cte_map] = cte_index++;
 		result += WriteIdentifier(kv.first);
 		if (!cte.aliases.empty()) {
 			result += " (";
@@ -3976,6 +4051,7 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 		result += "(" + WriteQueryNode(*cte.query_node) + ")";
 		first_cte = false;
 	}
+	visible_ctes.erase(&cte_map);
 	result += " ";
 	return result;
 }
@@ -4140,7 +4216,17 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 	string result = WriteCTEMap(node.cte_map);
 	result += "(" + WriteQueryNode(*node.left) + ")";
 	result += node.union_all ? " UNION ALL " : " UNION ";
+	// the recursive term also reads the CTE itself, the next one of the scope whose CTEs are being written
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
+		auto entry = visible_ctes.find(&cte_scopes[i - 1].get());
+		if (entry != visible_ctes.end()) {
+			entry->second++;
+			break;
+		}
+	}
+	recursive_terms.push_back(node);
 	result += "(" + WriteQueryNode(*node.right) + ")";
+	recursive_terms.pop_back();
 	result += WriteResultModifiers(node);
 	return result;
 }
