@@ -1,0 +1,70 @@
+# name: test/sql/storage/attach_insert_not_finite.test
+# description: INSERT of FLOAT and DOUBLE values that are not finite with every query mode
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+CREATE TABLE local_values AS SELECT * FROM (VALUES (5, 'NaN'::FLOAT, 'NaN'::DOUBLE, 'NaN'::DOUBLE),
+(6, '-Infinity'::FLOAT, '-Infinity'::DOUBLE, '-Infinity'::DOUBLE), (7, 0.5::FLOAT, 0.25::DOUBLE, 0.125::DOUBLE),
+(8, -('NaN'::FLOAT), -('NaN'::DOUBLE), 'NaN'::DOUBLE))
+
+# with the remote pushdown an INSERT of constants is sent as a whole, the rows of a local table always go to the sink
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach mode AUTO COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS insert_not_finite')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE insert_not_finite (id INTEGER, f REAL, d DOUBLE PRECISION, n NUMERIC)')
+
+statement ok
+INSERT INTO s.insert_not_finite VALUES (1, 'NaN'::FLOAT, 'NaN'::DOUBLE, 'NaN'::DOUBLE)
+
+statement ok
+INSERT INTO s.insert_not_finite VALUES (2, 'Infinity'::FLOAT, 'Infinity'::DOUBLE, 'Infinity'::DOUBLE),
+(3, '-Infinity'::FLOAT, '-Infinity'::DOUBLE, '-Infinity'::DOUBLE), (4, 1.5, 2.5, 3.5)
+
+statement ok
+INSERT INTO s.insert_not_finite SELECT * FROM local_values
+
+query IRRR
+SELECT * FROM s.insert_not_finite ORDER BY id
+----
+1	nan	nan	nan
+2	inf	inf	inf
+3	-inf	-inf	-inf
+4	1.5	2.5	3.5
+5	nan	nan	nan
+6	-inf	-inf	-inf
+7	0.5	0.25	0.125
+8	nan	nan	nan
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE insert_not_finite')
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown

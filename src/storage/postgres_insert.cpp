@@ -302,6 +302,26 @@ static void PostgresCastBlob(const Vector &input, Vector &result, idx_t count) {
 	}
 }
 
+//! The literal for a FLOAT or DOUBLE that is not finite, empty for every other value
+static string PostgresNotFiniteLiteral(const Vector &vector, idx_t row) {
+	double value;
+	switch (vector.GetType().id()) {
+	case LogicalTypeId::FLOAT:
+		value = FlatVector::GetData<float>(vector)[row];
+		break;
+	case LogicalTypeId::DOUBLE:
+		value = FlatVector::GetData<double>(vector)[row];
+		break;
+	default:
+		return string();
+	}
+	if (Value::DoubleIsFinite(value)) {
+		return string();
+	}
+	// without quotes Postgres reads the text of such a value as a name
+	return Value::IsNan(value) ? "'NaN'" : value > 0 ? "'Infinity'" : "'-Infinity'";
+}
+
 SinkResultType PostgresInsert::SinkPlain(ClientContext &context, DataChunk &chunk, GlobalSinkState &gstate_p) const {
 	static constexpr const idx_t INSERT_FLUSH_SIZE = 8000;
 
@@ -399,7 +419,10 @@ SinkResultType PostgresInsert::SinkPlain(ClientContext &context, DataChunk &chun
 				gstate.insert_values += "NULL";
 			} else {
 				auto data = FlatVector::GetDataMutable<string_t>(gstate.varchar_chunk.data[c]);
-				if (add_quotes[c]) {
+				auto not_finite = PostgresNotFiniteLiteral(chunk.data[c], r);
+				if (!not_finite.empty()) {
+					gstate.insert_values += not_finite;
+				} else if (add_quotes[c]) {
 					gstate.insert_values += PostgresUtils::WriteLiteral(data[r].GetString());
 				} else {
 					gstate.insert_values += data[r].GetString();
