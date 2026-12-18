@@ -151,7 +151,7 @@ void PostgresSchemaSet::OlderReadEnded() {
 	SetNotLoaded();
 }
 
-void PostgresSchemaSet::ClearPreloadedEntries() {
+void PostgresSchemaSet::EntriesCleared() {
 	list_loaded = false;
 	older_entries.clear();
 }
@@ -276,6 +276,15 @@ void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 		}
 		CreateEntry(transaction, std::move(schema));
 	}
+}
+
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
+                                                          shared_ptr<CatalogEntry> entry) {
+	{
+		lock_guard<mutex> l(dropped_names_lock);
+		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(dropped_names[entry->name.GetIdentifierName()]);
+	}
+	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {

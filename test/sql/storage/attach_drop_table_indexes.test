@@ -11,7 +11,7 @@ ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_idx_table, drop_idx_other, drop_idx_renamed, drop_idx_gone,
-deferred_drop_idx')
+deferred_drop_idx, drop_idx_parted')
 
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE drop_idx_table (i INTEGER)')
@@ -822,6 +822,80 @@ query I
 SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''DROP_IDX_TWIN''')
 ----
 1
+
+# also after an ALTER TABLE has marked the indexes to be read again, pushed down or not
+statement ok
+ALTER TABLE s.drop_idx_other ADD COLUMN j INTEGER
+
+statement ok
+DROP INDEX IF EXISTS s.drop_idx_twin
+
+statement ok
+ALTER TABLE s.drop_idx_other ADD COLUMN k INTEGER DEFAULT 0
+
+statement ok
+DROP INDEX IF EXISTS s.drop_idx_twin
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''DROP_IDX_TWIN''')
+----
+1
+
+# the indexes of the partitions are listed with the index of their table and are gone after its rollback
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_idx_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_idx_parted_1 PARTITION OF drop_idx_parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX drop_idx_part_index ON s.drop_idx_parted (i)
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx_part%'
+ORDER BY 1
+----
+drop_idx_part_index	drop_idx_parted
+drop_idx_parted_1_i_idx	drop_idx_parted_1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx_part%'
+----
+0
+
+# a unique index of a partitioned table that a rolled back transaction has dropped is back as it was created
+statement ok
+CREATE UNIQUE INDEX drop_idx_part_unique ON s.drop_idx_parted (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.drop_idx_part_unique
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_idx_part%'
+----
+0
+
+statement ok
+ROLLBACK
+
+query TTT
+SELECT index_name, table_name, is_unique FROM duckdb_indexes() WHERE database_name = 's'
+AND index_name LIKE 'drop_idx_part%' ORDER BY 1
+----
+drop_idx_part_unique	drop_idx_parted	true
+drop_idx_parted_1_i_idx	drop_idx_parted_1	true
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE drop_idx_parted')
 
 statement ok
 DETACH s

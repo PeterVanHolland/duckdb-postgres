@@ -63,10 +63,9 @@ struct PostgresChangedIndex {
 	string predicate;
 };
 
-static vector<PostgresIndexRows> ReadIndexes(PostgresResultSlice &slice) {
-	auto &result = slice.GetResult();
+static vector<PostgresIndexRows> ReadIndexes(PostgresResult &result, idx_t start, idx_t end) {
 	vector<PostgresIndexRows> indexes;
-	for (idx_t row = slice.start; row < slice.end; row++) {
+	for (idx_t row = start; row < end; row++) {
 		auto index_name = result.GetString(row, 2);
 		if (indexes.empty() || indexes.back().index_name != index_name) {
 			PostgresIndexRows index;
@@ -261,10 +260,16 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		loads_ended = loads_started.load();
 		return;
 	}
-	bool reads_indexes = reload || !index_result;
-	bool current = true;
-	if (reads_indexes) {
-		// a transaction with an older snapshot does not see the change of the tables
+	unordered_set<string> retained;
+	unordered_map<string, unique_ptr<CreateInfo>> renamed;
+	if (index_result && !reload) {
+		// read together with the schemas
+		auto indexes = ReadIndexes(index_result->GetResult(), index_result->start, index_result->end);
+		CreateEntries(transaction, indexes, retained, renamed);
+	} else if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// The indexes were removed from the cache (ClearEntries) or the tables have changed: they are read again
+		// for this schema. A transaction with an older snapshot does not see the change of the tables
+		bool current;
 		// the indexes of a table whose name is gone are left out
 		auto query = GetInitializeQuery({schema.name.GetIdentifierName()},
 		                                PostgresTableSet::GetCurrentNameCondition(transaction, schema));
@@ -275,13 +280,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		if (!current) {
 			transaction.ReloadAtEnd(*this);
 		}
-		auto count = results[0]->Count();
-		index_result = make_uniq<PostgresResultSlice>(std::move(results[0]), 0, count);
-	}
-	auto indexes = ReadIndexes(*index_result);
-	unordered_set<string> retained;
-	unordered_map<string, unique_ptr<CreateInfo>> renamed;
-	if (reads_indexes) {
+		auto indexes = ReadIndexes(*results[0], 0, results[0]->Count());
 		// the definitions of the session stay, and the ones that Postgres has as they were read
 		unordered_map<string, reference<PostgresIndexRows>> read_indexes;
 		for (auto &index : indexes) {
@@ -310,7 +309,19 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		};
 		ReconcileEntries(transaction, current, stays);
 		reload = false;
+		CreateEntries(transaction, indexes, retained, renamed);
 	}
+	index_result.reset();
+	loads_ended = loads_started.load();
+}
+
+void PostgresIndexSet::EntriesCleared() {
+	index_result.reset();
+}
+
+void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, const vector<PostgresIndexRows> &indexes,
+                                     const unordered_set<string> &retained,
+                                     unordered_map<string, unique_ptr<CreateInfo>> &renamed) {
 	for (auto &index : indexes) {
 		if (retained.find(index.index_name) != retained.end()) {
 			continue;
@@ -328,8 +339,6 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		info.SetIndexName(Identifier(index.index_name));
 		CreateIndexEntry(transaction, info, index.table_name, vector<string>(), index.keys, index.predicate);
 	}
-	index_result.reset();
-	loads_ended = loads_started.load();
 }
 
 bool PostgresIndexSet::GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) {

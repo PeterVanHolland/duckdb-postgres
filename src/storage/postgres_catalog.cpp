@@ -771,9 +771,9 @@ void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
 		if (!before.exists || (after.exists && after.columns == before.columns)) {
 			continue;
 		}
-		// a schema that the statement dropped took its indexes with it
+		// a schema that the statement dropped took its indexes with it, its name can find one in another case
 		auto schema = schemas.GetCachedEntry(before.schema);
-		if (schema) {
+		if (schema && schema->name.GetIdentifierName() == before.schema) {
 			schema->Cast<PostgresSchemaEntry>().IndexedColumnsChanged(context, before, after, renamed);
 		}
 	}
@@ -794,8 +794,10 @@ void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const stri
 	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
 	auto result = PostgresTransaction::Get(context, *this).Query(query);
 	for (idx_t row = 0; row < result->Count(); row++) {
-		auto schema = schemas.GetCachedEntry(result->GetString(row, 0));
-		if (schema) {
+		auto child_schema = result->GetString(row, 0);
+		// the name of a schema that is not cached can find one in another case
+		auto schema = schemas.GetCachedEntry(child_schema);
+		if (schema && schema->name.GetIdentifierName() == child_schema) {
 			schema->Cast<PostgresSchemaEntry>().ReloadIndexes(context);
 		}
 	}
@@ -831,6 +833,8 @@ void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCach
 		return;
 	}
 	auto &postgres_schema = schema->Cast<PostgresSchemaEntry>();
+	// Postgres changes the indexes of a table, its partitions and their indexes with it
+	postgres_schema.InvalidateDependentEntries(context, invalidation.type, invalidation.name);
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
 	} else {

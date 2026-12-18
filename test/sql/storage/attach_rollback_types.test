@@ -620,6 +620,38 @@ SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE typname = 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE "RB_TYPE_TWIN"')
 
+# a replaced type is not kept as the entry from before of a type that is created in another case
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name ILIKE 'rb_type_twin'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rb_type_twin AS ENUM (''old'')')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.rb_type_twin AS ENUM ('new')
+
+statement ok
+CREATE TYPE s."RB_TYPE_TWIN" AS ENUM ('other')
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT type_name, labels FROM duckdb_types() WHERE database_name = 's' AND type_name ILIKE 'rb_type_twin'
+----
+rb_type_twin	[old]
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rb_type_twin')
+
 statement ok
 DETACH s
 
