@@ -1,0 +1,91 @@
+# name: test/sql/misc/postgres_binary_read_unsupported_type.test
+# description: A value of a column type that the reader of the postgres binary format cannot decode is a regular error
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+statement ok
+COPY (SELECT 1::INTEGER AS a, {'x': 1, 'y': 2} AS s, [1, 2] AS l) TO '{TEST_DIR}/unsupported_type.bin' (FORMAT postgres_binary);
+
+query III
+SELECT * FROM read_postgres_binary('{TEST_DIR}/unsupported_type.bin', columns={a: 'INTEGER', s: 'STRUCT(x INTEGER, y INTEGER)', l: 'INTEGER[]'});
+----
+1	{'x': 1, 'y': 2}	[1, 2]
+
+# the type of a column
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/unsupported_type.bin', columns={a: 'TINYINT', s: 'STRUCT(x INTEGER, y INTEGER)', l: 'INTEGER[]'});
+----
+Type "TINYINT" is not supported for Postgres binary copy
+
+# the database is still usable
+query I
+SELECT 42
+----
+42
+
+# the type of a field
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/unsupported_type.bin', columns={a: 'INTEGER', s: 'STRUCT(x INTEGER, y TINYINT)', l: 'INTEGER[]'});
+----
+Type "TINYINT" is not supported for Postgres binary copy
+
+query I
+SELECT 42
+----
+42
+
+# the type of the elements of a list
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/unsupported_type.bin', columns={a: 'INTEGER', s: 'STRUCT(x INTEGER, y INTEGER)', l: 'UBIGINT[]'});
+----
+Type "UBIGINT" is not supported for Postgres binary copy
+
+query I
+SELECT 42
+----
+42
+
+# COPY FROM
+statement ok
+CREATE TABLE unsupported_type_t (a UTINYINT, s STRUCT(x INTEGER, y INTEGER), l INTEGER[]);
+
+statement error
+COPY unsupported_type_t FROM '{TEST_DIR}/unsupported_type.bin' (FORMAT postgres_binary);
+----
+Type "UTINYINT" is not supported for Postgres binary copy
+
+query I
+SELECT count(*) FROM unsupported_type_t
+----
+0
+
+# other types without a reader
+foreach type TINYINT UTINYINT USMALLINT UBIGINT HUGEINT UHUGEINT TIMESTAMP_S TIMESTAMP_MS TIMESTAMP_NS TIME_NS BIT BIGNUM VARIANT MAP(INTEGER,INTEGER) INTEGER[2]
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/unsupported_type.bin', columns={a: '{type}', s: 'STRUCT(x INTEGER, y INTEGER)', l: 'INTEGER[]'});
+----
+is not supported for Postgres binary copy
+
+query I
+SELECT 42
+----
+42
+
+endloop
+
+# a NULL is read under every type, as before
+statement ok
+COPY (SELECT NULL::INTEGER AS a) TO '{TEST_DIR}/unsupported_type_null.bin' (FORMAT postgres_binary);
+
+query I
+SELECT * FROM read_postgres_binary('{TEST_DIR}/unsupported_type_null.bin', columns={a: 'TINYINT'});
+----
+NULL
