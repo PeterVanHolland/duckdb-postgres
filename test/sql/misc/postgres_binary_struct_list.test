@@ -4,6 +4,12 @@
 
 require postgres_scanner
 
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
 # the field of the record names integer[], the array in it names integer
 statement ok
 COPY (SELECT {'a': 1, 'l': [1, 2]} AS s) TO '{TEST_DIR}/pg_binary_struct_list.bin' (FORMAT postgres_binary)
