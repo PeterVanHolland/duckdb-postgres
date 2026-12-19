@@ -1,0 +1,338 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_schema_load.test
+# description: A transaction with an older snapshot that loads the schemas does not bring back what is gone
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_load_t, older_load_new, older_load_other, older_load_own')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_load_late')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS older_load_schema CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS older_load_empty CASCADE')
+
+statement ok
+CREATE TABLE s.older_load_other (i INTEGER)
+
+statement ok
+CREATE TABLE s.older_load_t (i INTEGER)
+
+statement ok
+CREATE SCHEMA s.older_load_schema
+
+# the first statement of the transaction takes its snapshot
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_load_other
+----
+0
+
+statement ok
+DROP TABLE s.older_load_t
+
+statement ok
+DROP SCHEMA s.older_load_schema
+
+statement ok
+CREATE TABLE s.older_load_new (i INTEGER)
+
+statement ok
+CALL postgres_clear_cache()
+
+# the transaction loads the schemas and their tables as they are now
+query I con1
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_new
+older_load_other
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'older_load_schema'
+----
+0
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_new
+older_load_other
+
+statement ok con1
+COMMIT
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_new
+older_load_other
+
+# a transaction that has written reads the catalog on its own connection, only that one sees its changes
+statement ok
+CREATE TABLE s.older_load_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.older_load_own (i INTEGER)
+
+statement ok
+DROP TABLE s.older_load_t
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_load_own'
+----
+1
+
+# what it has read is not kept after the transaction
+statement ok con1
+COMMIT
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_new
+older_load_other
+older_load_own
+
+# also after a rollback, and a schema that had no table yet has its first one then
+statement ok
+CREATE TABLE s.older_load_t (i INTEGER)
+
+statement ok
+CREATE SCHEMA s.older_load_empty
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_load_other VALUES (1)
+
+statement ok
+DROP TABLE s.older_load_t
+
+statement ok
+CREATE TABLE s.older_load_empty.older_load_first (i INTEGER)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_new
+older_load_other
+older_load_own
+older_load_t
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_first
+older_load_new
+older_load_other
+older_load_own
+
+statement ok
+DROP TABLE s.older_load_empty.older_load_first
+
+# a name that the session has dropped keeps its meaning when the transaction fills the cleared cache again
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS "Older_Load_Twin", "OLDER_LOAD_TWIN"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older_Load_Twin" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "OLDER_LOAD_TWIN" (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP TABLE s.public."Older_Load_Twin"
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_load_other
+----
+0
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'OLDER_LOAD_TWIN'
+----
+1
+
+statement ok con1
+DROP TABLE IF EXISTS s.public."Older_Load_Twin"
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_class WHERE relname = ''OLDER_LOAD_TWIN''')
+----
+1
+
+# also when the transaction has written and reads the catalog on its own connection
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_load_other VALUES (1)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'OLDER_LOAD_TWIN'
+----
+1
+
+statement ok con1
+DROP TABLE IF EXISTS s.public."Older_Load_Twin"
+
+query I con1
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_class WHERE relname = ''OLDER_LOAD_TWIN''')
+----
+1
+
+statement ok con1
+ROLLBACK
+
+statement ok
+DROP TABLE IF EXISTS s.public."Older_Load_Twin"
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_class WHERE relname = ''OLDER_LOAD_TWIN''')
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE "OLDER_LOAD_TWIN"')
+
+statement ok
+DETACH s
+
+# the information schema shows what the role of a connection may see, there the transaction reads on its own one
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok con1
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.older_load_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_load_other
+----
+0
+
+statement ok
+DROP TABLE s.older_load_t
+
+statement ok
+CREATE TABLE s.older_load_late (i INTEGER)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_new
+older_load_other
+older_load_own
+older_load_t
+
+# the view of the transaction is not kept after it
+statement ok con1
+COMMIT
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_late
+older_load_new
+older_load_other
+older_load_own
+
+# a role that may not see the tables
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_load_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%'
+----
+0
+
+statement ok con1
+ROLLBACK
+
+# the list of the schemas stays as the transaction has read it, until the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
+----
+older_load_late
+older_load_new
+older_load_other
+older_load_own
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE older_load_late, older_load_new, older_load_other, older_load_own')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA older_load_empty')
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok con1
+RESET pg_use_information_schema_introspection

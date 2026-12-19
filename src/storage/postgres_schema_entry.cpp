@@ -1,8 +1,10 @@
 #include "storage/postgres_schema_entry.hpp"
+#include "postgres_sql_writer.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "storage/postgres_catalog.hpp"
 #include "storage/postgres_index_entry.hpp"
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
@@ -37,6 +39,13 @@ bool PostgresSchemaEntry::SchemaIsInternal(const string &name) {
 	return false;
 }
 
+void PostgresSchemaEntry::ReloadContents(ClientContext &context) {
+	vector<reference<PostgresInSchemaSet>> sets {tables, types, indexes};
+	for (auto &set : sets) {
+		set.get().ReloadAtNextUse(context);
+	}
+}
+
 PostgresTransaction &GetPostgresTransaction(CatalogTransaction transaction) {
 	if (!transaction.transaction) {
 		throw InternalException("No transaction!?");
@@ -44,13 +53,30 @@ PostgresTransaction &GetPostgresTransaction(CatalogTransaction transaction) {
 	return transaction.transaction->Cast<PostgresTransaction>();
 }
 
-void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name) {
+void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &entry_name) {
 	DropInfo info;
 	info.type = catalog_type;
-	info.SetName(Identifier(name));
+	info.SetQualifiedName(Identifier(), name, Identifier(entry_name));
 	info.cascade = false;
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
-	DropEntry(context, info);
+	// the indexes and the partitions of a replaced table go with it
+	InvalidateDependentEntries(context, catalog_type, entry_name);
+	// a CREATE statement replaces the entry of its own name only
+	DropWithIndexes(context, info, entry_name);
+}
+
+void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info, const string &entry_name) {
+	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+	bool drops_table = info.type == CatalogType::TABLE_ENTRY;
+	vector<PostgresIndexedColumns> columns_before;
+	if (drops_table || info.cascade) {
+		columns_before = postgres_catalog.GetIndexedColumns(context);
+	}
+	GetCatalogSet(info.type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+	if (drops_table) {
+		indexes.TableChanged(context, entry_name);
+	}
+	postgres_catalog.IndexedColumnsChanged(context, columns_before, false);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
@@ -124,6 +150,7 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
+	NoteChange(postgres_transaction, CatalogType::TYPE_ENTRY, info.GetTypeName().GetIdentifierName());
 	auto type_name = info.GetTypeName();
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		// CREATE OR REPLACE - drop any existing entries first (if any)
@@ -163,7 +190,31 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &alter = info.Cast<AlterTableInfo>();
-	tables.AlterTable(transaction.GetContext(), postgres_transaction, alter);
+	auto &context = transaction.GetContext();
+	auto alter_type = alter.alter_table_type;
+	bool renames_column = alter_type == AlterTableType::RENAME_COLUMN;
+	bool changes_columns = alter_type == AlterTableType::REMOVE_COLUMN || renames_column;
+	string table_name, new_name;
+	vector<PostgresIndexedColumns> columns_before;
+	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+	if (alter_type == AlterTableType::RENAME_TABLE || changes_columns) {
+		auto table =
+		    tables.GetEntry(context, postgres_transaction, alter.GetQualifiedName().Name().GetIdentifierName());
+		table_name = table ? table->name.GetIdentifierName() : string();
+	}
+	if (alter_type == AlterTableType::RENAME_TABLE) {
+		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
+	} else if (changes_columns) {
+		columns_before = postgres_catalog.GetIndexedColumns(context, renames_column);
+	}
+	tables.AlterTable(context, postgres_transaction, alter);
+	if (changes_columns) {
+		indexes.ReloadFromPostgres(context);
+		postgres_catalog.IndexedColumnsChanged(context, columns_before, renames_column);
+		postgres_catalog.ReloadIndexesOfChildren(context, name.GetIdentifierName(), table_name);
+	} else {
+		indexes.TableChanged(context, table_name, new_name);
+	}
 }
 
 bool CatalogTypeIsSupported(CatalogType type) {
@@ -191,12 +242,25 @@ void PostgresSchemaEntry::Scan(CatalogType type, const std::function<void(Catalo
 }
 
 void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
-	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, info.GetQualifiedName().Name()));
-	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
+	// the statement finds its entry without regard to case, Postgres needs the name of the entry
+	auto entry_name = GetEntryName(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
+	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
+	auto &transaction = PostgresTransaction::Get(context, catalog);
+	NoteChange(transaction, info.type, entry_name);
 	// Postgres drops the indexes of a table and its partitions (with their indexes) with it, and the indexes of
 	// the partitions with the index of a partitioned table: they are removed from the cache as well
-	InvalidateDependentEntries(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
-	GetCatalogSet(info.type).DropEntry(postgres_transaction, info);
+	InvalidateDependentEntries(context, info.type, entry_name);
+	DropWithIndexes(context, info, entry_name);
+	if (info.cascade) {
+		ParentCatalog().Cast<PostgresCatalog>().InvalidateDependents(context);
+	}
+}
+
+string PostgresSchemaEntry::GetEntryName(ClientContext &context, CatalogType type, const string &name) {
+	if (!CatalogTypeIsSupported(type)) {
+		return name;
+	}
+	return GetCatalogSet(type).GetEntryName(context, PostgresTransaction::Get(context, catalog), name);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction transaction,
@@ -210,12 +274,59 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 	    .GetEntry(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
 }
 
-void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name) {
-	GetCatalogSet(type).InvalidateEntry(name);
+void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped) {
+	NoteChange(PostgresTransaction::Get(context, catalog), type, name);
+	GetCatalogSet(type).InvalidateEntry(name, dropped);
+}
+
+void PostgresSchemaEntry::NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name) {
+	if (type == CatalogType::INDEX_ENTRY) {
+		transaction.ReloadAtEnd(indexes, name);
+	} else if (type == CatalogType::TYPE_ENTRY) {
+		transaction.ReloadAtEnd(types, name);
+	}
 }
 
 void PostgresSchemaEntry::InvalidateTables() {
 	tables.ClearEntries();
+}
+
+void PostgresSchemaEntry::InvalidateDependents(ClientContext &context) {
+	vector<reference<PostgresInSchemaSet>> sets {tables, types, indexes};
+	for (auto &set : sets) {
+		// a set without entries has nothing that Postgres can have dropped
+		if (!set.get().IsEmpty()) {
+			set.get().ReloadAtNextUse(context);
+		}
+	}
+}
+
+void PostgresSchemaEntry::GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result) {
+	indexes.GetIndexedTables(context, result);
+}
+
+void PostgresSchemaEntry::IndexedColumnsChanged(ClientContext &context, const PostgresIndexedColumns &before,
+                                                const PostgresIndexedColumns &after, bool renamed) {
+	if (after.exists) {
+		indexes.ColumnsChanged(context, before.table, before.columns, after.columns, renamed);
+	} else {
+		indexes.TableChanged(context, before.table);
+	}
+}
+
+void PostgresSchemaEntry::ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
+	if (invalidation.drops_columns || invalidation.renames_column) {
+		indexes.ReloadFromPostgres(context);
+		// Postgres changes the column in the children of the table as well
+		auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+		postgres_catalog.ReloadIndexesOfChildren(context, name.GetIdentifierName(), invalidation.name);
+	} else {
+		indexes.TableChanged(context, invalidation.name, invalidation.renamed_to);
+	}
+}
+
+void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
+	indexes.ReloadFromPostgres(context);
 }
 
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
@@ -235,17 +346,25 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 			break;
 		}
 		if (TableHasChildren(name)) {
+			// a rollback brings the partitions back, another transaction can load them before the commit
+			PostgresTransaction::Get(context, catalog).ReloadAtEnd(tables);
 			// the partitions (inheritance children) are dropped with the table
 			tables.ClearEntries();
 		}
 		// the indexes of the table (and of its partitions) are dropped with it
-		indexes.ClearEntries();
+		indexes.ReloadAtNextUse(context);
 		break;
 	case CatalogType::INDEX_ENTRY: {
 		auto index = indexes.GetCachedEntry(name);
-		if (index && TableHasChildren(index->Cast<PostgresIndexEntry>().table_name)) {
+		if (!index) {
+			break;
+		}
+		const auto &table_name = index->Cast<PostgresIndexEntry>().table_name;
+		auto table = tables.GetCachedEntry(table_name);
+		// a table that is not cached under its name can have partitions
+		if (!table || table->name.GetIdentifierName() != table_name || TableHasChildren(table_name)) {
 			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
-			indexes.ClearEntries();
+			indexes.ReloadAtNextUse(context);
 		}
 		break;
 	}
@@ -266,6 +385,12 @@ PostgresCatalogSet &PostgresSchemaEntry::GetCatalogSet(CatalogType type) {
 	default:
 		throw InternalException("Type not supported for GetCatalogSet");
 	}
+}
+
+void PostgresSchemaEntry::ShareDroppedNames(const PostgresSchemaDroppedNames &names) {
+	tables.ShareDroppedNames(names.tables);
+	indexes.ShareDroppedNames(names.indexes);
+	types.ShareDroppedNames(names.types);
 }
 
 } // namespace duckdb
