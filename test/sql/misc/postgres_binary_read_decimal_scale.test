@@ -5,6 +5,12 @@
 require postgres_scanner
 
 statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+statement ok
 COPY (SELECT 1.5::DECIMAL(10,1) AS d, 123.45::DECIMAL(10,2) AS e, -0.05::DECIMAL(4,2) AS n) TO '{TEST_DIR}/decimal_scale.bin' (FORMAT postgres_binary);
 
 query III
