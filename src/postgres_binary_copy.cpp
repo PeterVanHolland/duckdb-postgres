@@ -102,6 +102,8 @@ struct PostgresBinaryReadBindData : public TableFunctionData {
 	vector<LogicalType> types;
 	vector<PostgresType> postgres_types;
 	idx_t buffer_size = PostgresBinaryFileReader::DEFAULT_BUFFER_SIZE;
+	//! Whether a value of a Postgres type that the scanner does not know is read as its declared type
+	bool unknown_types_as_declared = false;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<PostgresBinaryReadBindData>();
@@ -110,13 +112,27 @@ struct PostgresBinaryReadBindData : public TableFunctionData {
 		copy->types = types;
 		copy->postgres_types = postgres_types;
 		copy->buffer_size = buffer_size;
+		copy->unknown_types_as_declared = unknown_types_as_declared;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<PostgresBinaryReadBindData>();
-		return file_path == other.file_path && names == other.names;
+		return file_path == other.file_path && names == other.names &&
+		       unknown_types_as_declared == other.unknown_types_as_declared;
 	}
 };
+
+static constexpr const char *UNKNOWN_TYPES_AS_DECLARED = "unknown_types_as_declared";
+
+static bool ParseBooleanOption(const char *name, const vector<Value> &values) {
+	if (values.empty()) {
+		return true;
+	}
+	if (values.size() > 1 || values[0].IsNull()) {
+		throw BinderException("%s expects a single boolean value", name);
+	}
+	return BooleanValue::Get(values[0].DefaultCastAs(LogicalType::BOOLEAN));
+}
 
 struct PostgresBinaryReadGlobalState : public GlobalTableFunctionState {
 	unique_ptr<PostgresBinaryFileReader> reader;
@@ -134,6 +150,10 @@ unique_ptr<FunctionData> PostgresBinaryCopyFunction::PostgresBinaryReadBind(Clie
 	for (auto &type : expected_types) {
 		result->postgres_types.push_back(PostgresUtils::CreateEmptyPostgresType(type));
 	}
+	auto option = info.info.options.find(UNKNOWN_TYPES_AS_DECLARED);
+	if (option != info.info.options.end()) {
+		result->unknown_types_as_declared = ParseBooleanOption(UNKNOWN_TYPES_AS_DECLARED, option->second);
+	}
 	return std::move(result);
 }
 
@@ -142,8 +162,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresBinaryReadInitGlobal(ClientC
 	auto &bind_data = input.bind_data->Cast<PostgresBinaryReadBindData>();
 	auto result = make_uniq<PostgresBinaryReadGlobalState>();
 	PostgresTypeConfig type_config = PostgresTypeConfig::FromContext(context);
-	result->reader = make_uniq<PostgresBinaryFileReader>(context, bind_data.file_path, bind_data.types,
-	                                                     bind_data.postgres_types, type_config, bind_data.buffer_size);
+	result->reader =
+	    make_uniq<PostgresBinaryFileReader>(context, bind_data.file_path, bind_data.types, bind_data.postgres_types,
+	                                        type_config, bind_data.buffer_size, bind_data.unknown_types_as_declared);
 	return std::move(result);
 }
 
@@ -185,6 +206,10 @@ static unique_ptr<FunctionData> ReadPostgresBinaryBind(ClientContext &context, T
 	if (input.named_parameters.contains("buffer_size")) {
 		result->buffer_size = input.named_parameters.at("buffer_size").GetValue<uint64_t>();
 	}
+	if (input.named_parameters.contains(UNKNOWN_TYPES_AS_DECLARED)) {
+		result->unknown_types_as_declared =
+		    ParseBooleanOption(UNKNOWN_TYPES_AS_DECLARED, {input.named_parameters.at(UNKNOWN_TYPES_AS_DECLARED)});
+	}
 
 	return std::move(result);
 }
@@ -196,6 +221,7 @@ static void PostgresBinaryReadSerialize(Serializer &serializer, const optional_p
 	serializer.WriteProperty(101, "names", bind_data.names);
 	serializer.WriteProperty(102, "types", bind_data.types);
 	serializer.WriteProperty(103, "buffer_size", bind_data.buffer_size);
+	serializer.WritePropertyWithDefault(104, UNKNOWN_TYPES_AS_DECLARED, bind_data.unknown_types_as_declared, false);
 }
 
 static unique_ptr<FunctionData> PostgresBinaryReadDeserialize(Deserializer &deserializer,
@@ -205,6 +231,8 @@ static unique_ptr<FunctionData> PostgresBinaryReadDeserialize(Deserializer &dese
 	deserializer.ReadProperty(101, "names", result->names);
 	deserializer.ReadProperty(102, "types", result->types);
 	deserializer.ReadProperty(103, "buffer_size", result->buffer_size);
+	deserializer.ReadPropertyWithExplicitDefault(104, UNKNOWN_TYPES_AS_DECLARED, result->unknown_types_as_declared,
+	                                             false);
 	for (auto &type : result->types) {
 		result->postgres_types.push_back(PostgresUtils::CreateEmptyPostgresType(type));
 	}
@@ -226,7 +254,9 @@ PostgresBinaryCopyFunction::PostgresBinaryCopyFunction() : CopyFunction("postgre
 static FunctionSignature ReadPostgresBinarySignature() {
 	FunctionSignature signature;
 	signature.AddParameter("file_path", LogicalType::VARCHAR).WithTypedKwargs("options", [&](TypedKwargs &options) {
-		options.Add("columns", LogicalType::ANY).Add("buffer_size", LogicalType::UBIGINT);
+		options.Add("columns", LogicalType::ANY)
+		    .Add("buffer_size", LogicalType::UBIGINT)
+		    .Add(UNKNOWN_TYPES_AS_DECLARED, LogicalType::BOOLEAN);
 	});
 	return signature;
 }
