@@ -149,6 +149,18 @@ happy	{"a": 3}	{7,8}
 statement ok
 UPDATE s.update_native_types SET t = 'SAD' WHERE id = 1
 
+onlyif pushdown=true
+query II
+EXPLAIN UPDATE s.update_native_types SET pm = lower(t), arr = '{' || CAST(id + 8 AS VARCHAR) || '}' WHERE id = 1
+----
+physical_plan	<REGEX>:.*Postgres Query.*
+
+onlyif pushdown=false
+query II
+EXPLAIN UPDATE s.update_native_types SET pm = lower(t), arr = '{' || CAST(id + 8 AS VARCHAR) || '}' WHERE id = 1
+----
+physical_plan	<REGEX>:.*Pg Update.*
+
 statement ok
 UPDATE s.update_native_types SET pm = lower(t), arr = '{' || CAST(id + 8 AS VARCHAR) || '}' WHERE id = 1
 
