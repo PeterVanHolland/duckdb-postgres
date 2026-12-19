@@ -53,7 +53,11 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
 #include "postgres_utils.hpp"
@@ -68,8 +72,10 @@ PostgresSQLWriter::PostgresSQLWriter(ClientContext &context, PostgresCatalog &ca
 }
 
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
-                                                   optional_ptr<const vector<LogicalType>> result_types) {
+                                                   optional_ptr<const vector<LogicalType>> result_types,
+                                                   bool has_returning) {
 	PostgresSQLWriter writer(context, catalog);
+	writer.has_returning = has_returning;
 	writer.CollectNames(node);
 	writer.CollectResultNodes(node);
 	writer.result_types = result_types;
@@ -421,11 +427,41 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	if (entry != type_cache.end()) {
 		return entry->second;
 	}
+	LogicalType result = LogicalType::INVALID;
+	BoundStatement bound;
+	if (TryBindProbe(expr, false, bound) && bound.types.size() == 1) {
+		result = bound.types[0];
+	}
+	if (result.id() == LogicalTypeId::INVALID && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		result = InferOuterColumnType(expr.Cast<ColumnRefExpression>());
+	}
+	type_cache[&expr] = result;
+	return result;
+}
+
+bool PostgresSQLWriter::TryBindProbe(const ParsedExpression &expr, bool enclosing_queries, BoundStatement &bound) {
+	if (enclosing_queries) {
+		// the CTE scopes that the outermost query sees
+		idx_t outer_scopes = 0;
+		for (auto &node : node_scopes) {
+			if (node.first == 0) {
+				outer_scopes = node.second;
+			}
+		}
+		if (outer_scopes != cte_scopes.size()) {
+			// a table of an enclosing query would read a CTE of a subquery that has its name
+			return false;
+		}
+	}
 	// bind a probe query that evaluates the expression over the FROM clause of the enclosing SELECT
 	auto probe = make_uniq<SelectNode>();
 	probe->select_list.push_back(expr.Copy());
-	if (!table_scopes.empty()) {
-		for (auto &table : table_scopes.back()) {
+	idx_t first_scope = enclosing_queries || table_scopes.empty() ? 0 : table_scopes.size() - 1;
+	for (idx_t i = first_scope; i < table_scopes.size(); i++) {
+		for (auto &table : table_scopes[i]) {
+			if (!table.get()) {
+				continue;
+			}
 			auto table_copy = table.get()->Copy();
 			if (!probe->from_table) {
 				probe->from_table = std::move(table_copy);
@@ -442,20 +478,102 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	}
 	AddCTEScopes(*probe, cte_scopes.size());
 	QualifyTables(*probe, catalog.GetName());
-	LogicalType result = LogicalType::INVALID;
 	try {
 		auto binder = Binder::CreateBinder(context);
-		auto bound = binder->Bind(*probe);
-		if (bound.types.size() == 1) {
-			result = bound.types[0];
-		}
+		bound = binder->Bind(*probe);
+		return true;
 	} catch (std::exception &) {
 		// e.g. a correlated column reference or a reference to a select-list alias
+		return false;
 	}
-	if (result.id() == LogicalTypeId::INVALID && expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-		result = InferOuterColumnType(expr.Cast<ColumnRefExpression>());
+}
+
+vector<PostgresOperandType> PostgresSQLWriter::InferOperandTypes(const ParsedExpression &expr) {
+	vector<PostgresOperandType> result;
+	unique_ptr<ParsedExpression> results_only;
+	BoundStatement bound;
+	auto try_bind = [&](bool enclosing_queries) {
+		if (TryBindProbe(expr, enclosing_queries, bound)) {
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::CASE) {
+			return false;
+		}
+		if (!results_only) {
+			// a condition that cannot be bound on its own, e.g. with an aggregate, does not decide the types
+			results_only = expr.Copy();
+			for (auto &check : results_only->Cast<CaseExpression>().CaseChecksMutable()) {
+				check.when_expr = ConstantExpression::FromValue(Value::BOOLEAN(true));
+			}
+		}
+		return TryBindProbe(*results_only, enclosing_queries, bound);
+	};
+	if (!try_bind(false) && !(table_scopes.size() > 1 && try_bind(true))) {
+		return result;
 	}
-	type_cache[&expr] = result;
+	reference<LogicalOperator> plan = *bound.plan;
+	while (true) {
+		auto &op = plan.get();
+		if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			// the query stands behind the definition of the CTE
+			plan = *op.children[1];
+		} else if (op.type == LogicalOperatorType::LOGICAL_PROJECTION && op.expressions.size() == 1 &&
+		           op.expressions[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			// the star of a CTE scope around the probe
+			plan = *op.children[0];
+		} else {
+			break;
+		}
+	}
+	if (plan.get().type != LogicalOperatorType::LOGICAL_PROJECTION || plan.get().expressions.size() != 1) {
+		return result;
+	}
+	auto &root = *plan.get().expressions[0];
+	vector<reference<const Expression>> operands;
+	switch (root.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION:
+		if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return result;
+		}
+		for (auto &child : root.Cast<BoundFunctionExpression>().GetChildren()) {
+			operands.push_back(*child);
+		}
+		break;
+	case ExpressionClass::BOUND_OPERATOR:
+		if (root.GetExpressionType() != expr.GetExpressionType()) {
+			return result;
+		}
+		for (auto &child : root.Cast<BoundOperatorExpression>().GetChildren()) {
+			operands.push_back(*child);
+		}
+		break;
+	case ExpressionClass::BOUND_CASE: {
+		if (expr.GetExpressionClass() != ExpressionClass::CASE) {
+			return result;
+		}
+		auto &bound_case = root.Cast<BoundCaseExpression>();
+		for (auto &check : bound_case.CaseChecks()) {
+			operands.push_back(*check.then_expr);
+		}
+		operands.push_back(bound_case.Else());
+		break;
+	}
+	default:
+		return result;
+	}
+	auto written = PostgresCapabilities::Operands(expr);
+	for (idx_t i = 0; i < operands.size(); i++) {
+		auto &operand = operands[i].get();
+		PostgresOperandType types;
+		types.converted_type = operand.GetReturnType();
+		types.type = types.converted_type;
+		// a cast that is written is sent, it is no conversion of DuckDB
+		bool is_written = i < written.size() && written[i].get().GetExpressionClass() == ExpressionClass::CAST;
+		if (BoundCastExpression::IsCast(operand) && !is_written) {
+			types.type = BoundCastExpression::SourceType(operand.Cast<BoundFunctionExpression>());
+		}
+		result.push_back(std::move(types));
+	}
 	return result;
 }
 
@@ -2112,6 +2230,7 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 		return "(" + WriteStringOperand(children[0].GetExpression()) + (name == "~~" ? " LIKE " : " NOT LIKE ") +
 		       WriteStringOperand(children[1].GetExpression()) + " ESCAPE '')";
 	}
+	ConvertTextOperands(func);
 	static const case_insensitive_set_t OPERATOR_NAMES = {"+", "-", "*", "/", "%", "||"};
 	if (func.IsOperator() || OPERATOR_NAMES.count(name) > 0) {
 		if (children.size() == 1) {
@@ -2279,7 +2398,7 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 
 string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 	auto &children = op.GetChildren();
-	ConvertTextResults(op);
+	ConvertTextOperands(op);
 	switch (op.GetExpressionType()) {
 	case ExpressionType::OPERATOR_IS_NULL:
 		return "(" + WriteExpression(*children[0]) + " IS NULL)";
@@ -2318,7 +2437,7 @@ string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 }
 
 string PostgresSQLWriter::WriteCase(const CaseExpression &case_expr) {
-	ConvertTextResults(case_expr);
+	ConvertTextOperands(case_expr);
 	string result = "CASE";
 	for (auto &check : case_expr.CaseChecks()) {
 		result += " WHEN " + WriteExpression(*check.when_expr);
@@ -2329,33 +2448,84 @@ string PostgresSQLWriter::WriteCase(const CaseExpression &case_expr) {
 	return result;
 }
 
-void PostgresSQLWriter::ConvertTextResults(const ParsedExpression &expr) {
-	vector<reference<const ConstantExpression>> texts;
-	for (auto &result : PostgresCapabilities::ResultExpressions(expr)) {
-		if (result.get().GetExpressionClass() != ExpressionClass::CONSTANT) {
+//! Whether the expression is a text as it is written
+static bool PostgresIsText(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CONSTANT && PostgresCapabilities::IsStringLiteral(expr);
+}
+
+void PostgresSQLWriter::ConvertTextOperands(const ParsedExpression &expr) {
+	if (!PostgresCapabilities::HasTextBesideOther(expr)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// an aggregate has no such arguments, and a macro is bound as its body
+		EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, expr.Cast<FunctionExpression>().GetQualifiedName());
+		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
+			return;
+		}
+	}
+	auto operands = PostgresCapabilities::Operands(expr);
+	auto types = InferOperandTypes(expr);
+	if (types.size() != operands.size()) {
+		if (can_execute_locally && !has_returning) {
+			// Postgres can read the text as a value of another type than DuckDB does
+			throw PostgresPushdownNotSupported("text beside operands whose types cannot be determined");
+		}
+		return;
+	}
+	// the enums that DuckDB converts to a text beside a text
+	vector<idx_t> enums;
+	for (idx_t i = 0; i < operands.size(); i++) {
+		auto &operand = operands[i].get();
+		auto &type = types[i].converted_type;
+		bool stays_text = type.id() == LogicalTypeId::VARCHAR || type.id() == LogicalTypeId::STRING_LITERAL;
+		if (!PostgresIsText(operand)) {
+			if (stays_text && types[i].type.id() == LogicalTypeId::ENUM) {
+				enums.push_back(i);
+			}
 			continue;
 		}
-		auto &constant = result.get().Cast<ConstantExpression>();
-		if (constant.GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR) {
-			texts.push_back(constant);
+		if (stays_text) {
+			continue;
 		}
-	}
-	if (texts.empty()) {
-		return;
-	}
-	auto type = InferResultType(expr);
-	if (type.id() == LogicalTypeId::INVALID) {
-		// the texts stay as they are written
-		return;
-	}
-	for (auto &text : texts) {
-		auto value = text.get().GetLiteral().ToValue().TryCastAs(context, type);
+		auto value = operand.Cast<ConstantExpression>().GetLiteral().ToValue().TryCastAs(context, type);
 		if (value && PostgresCapabilities::SupportsValue(*value)) {
-			text_results[&text.get()] = WriteTextResult(*value);
+			text_values[&operand] = *value;
 		} else if (can_execute_locally) {
 			// DuckDB converts the text for a row that takes it
-			throw PostgresPushdownNotSupported("text result that cannot be sent as a value of the other results' type");
+			throw PostgresPushdownNotSupported("text that cannot be sent as a value of the type DuckDB converts it to");
 		}
+	}
+	if (enums.empty()) {
+		return;
+	}
+	// Postgres reads an enum beside nothing but its labels as the enum
+	auto &enum_type = types[enums[0]].type;
+	bool only_labels = true;
+	for (idx_t i = 0; i < operands.size() && only_labels; i++) {
+		Value constant;
+		if (PostgresCapabilities::TryGetConstantValue(operands[i].get(), constant)) {
+			only_labels = constant.IsNull() || constant.TryCastAs(context, enum_type).has_value();
+		} else {
+			only_labels = types[i].type == enum_type;
+		}
+	}
+	bool returns_enum = only_labels;
+	if (only_labels && expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+		returns_enum = StringUtil::CIEquals(name, "greatest") || StringUtil::CIEquals(name, "least");
+		if (returns_enum && can_execute_locally) {
+			// Postgres would compare by the order of the labels
+			throw PostgresPushdownNotSupported("greatest or least of an enum and its labels");
+		}
+	}
+	if (returns_enum) {
+		// the statement stays as it is written, what stands around the expression reads an enum
+		return;
+	}
+	for (auto &i : enums) {
+		text_casts[&operands[i].get()] = types[i].type;
 	}
 }
 
@@ -2370,19 +2540,6 @@ string PostgresSQLWriter::WriteTextResult(const Value &value) {
 	default:
 		return constant;
 	}
-}
-
-LogicalType PostgresSQLWriter::InferResultType(const ParsedExpression &expr) {
-	auto type = InferType(expr);
-	if (type.id() != LogicalTypeId::INVALID || expr.GetExpressionClass() != ExpressionClass::CASE) {
-		return type;
-	}
-	// a condition that cannot be bound on its own, e.g. with an aggregate, does not decide the type
-	result_probes.push_back(expr.Copy());
-	for (auto &check : result_probes.back()->Cast<CaseExpression>().CaseChecksMutable()) {
-		check.when_expr = ConstantExpression::FromValue(Value::BOOLEAN(true));
-	}
-	return InferType(*result_probes.back());
 }
 
 static string PostgresComparisonOperator(ExpressionType type) {
@@ -2513,7 +2670,13 @@ string PostgresSQLWriter::WriteOrderedExpression(const ParsedExpression &expr) {
 	if (catalog.HasBinaryCollation()) {
 		return expr_str;
 	}
-	return WriteOrderedOperand(expr_str, InferType(expr));
+	// an operand beside a text is ordered in the type it is sent in
+	auto text_value = text_values.find(&expr);
+	if (text_value != text_values.end()) {
+		return WriteOrderedOperand(expr_str, text_value->second.type());
+	}
+	bool is_text = text_casts.find(&expr) != text_casts.end();
+	return WriteOrderedOperand(expr_str, is_text ? LogicalType::VARCHAR : InferType(expr));
 }
 
 string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
@@ -2539,10 +2702,16 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 }
 
 string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
+	auto result = WriteExpressionInternal(expr);
+	auto text_cast = text_casts.find(&expr);
+	return text_cast == text_casts.end() ? result : WriteCast(result, text_cast->second, LogicalType::VARCHAR);
+}
+
+string PostgresSQLWriter::WriteExpressionInternal(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
-		if (text_results.find(&expr) != text_results.end()) {
-			return text_results[&expr];
+		if (text_values.find(&expr) != text_values.end()) {
+			return WriteTextResult(text_values[&expr]);
 		}
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
 	case ExpressionClass::COLUMN_REF:
@@ -4299,6 +4468,7 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 	if (has_ctes) {
 		cte_scopes.push_back(node.cte_map);
 	}
+	node_scopes.emplace_back(table_scopes.size(), cte_scopes.size());
 	string result;
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE:
@@ -4326,6 +4496,7 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 		throw InternalException("PostgresSQLWriter: unsupported query node type - should have been blocked by "
 		                        "SupportsPushdown");
 	}
+	node_scopes.pop_back();
 	if (has_ctes) {
 		cte_scopes.pop_back();
 	}

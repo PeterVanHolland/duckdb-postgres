@@ -62,10 +62,14 @@ public:
 	static bool TryGetIntervalLiteral(const ParsedExpression &expr, interval_t &result);
 	//! Whether a constant value can be serialized as a Postgres literal
 	static bool SupportsValue(const Value &value);
-	//! The results of a CASE or COALESCE, none for another expression
-	static vector<reference<const ParsedExpression>> ResultExpressions(const ParsedExpression &expr);
+	//! The results of a CASE or COALESCE and the arguments of a function, none for another expression
+	static vector<reference<const ParsedExpression>> Operands(const ParsedExpression &expr);
 	//! Get the value of a constant expression (or of a cast of a constant)
 	static bool TryGetConstantValue(const ParsedExpression &expr, Value &result);
+	//! Whether the expression is a constant text
+	static bool IsStringLiteral(const ParsedExpression &expr);
+	//! Whether a text stands beside an operand that is no text and no NULL without a type
+	static bool HasTextBesideOther(const ParsedExpression &expr);
 
 private:
 	bool SupportsFunction(const FunctionExpression &func);

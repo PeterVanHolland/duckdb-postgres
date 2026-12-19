@@ -21,6 +21,7 @@
 namespace duckdb {
 class BaseTableRef;
 class AlterInfo;
+struct BoundStatement;
 class ColumnDefinition;
 class CreateStatement;
 struct CreateViewInfo;
@@ -82,6 +83,12 @@ struct PostgresWriterResult {
 	vector<PostgresCacheInvalidation> invalidations;
 };
 
+//! The type of an operand and the type DuckDB converts it to
+struct PostgresOperandType {
+	LogicalType type;
+	LogicalType converted_type;
+};
+
 //! Serializes a parsed query tree into Postgres SQL.
 //! This mirrors the structure of the DuckDB ToString() methods, with Postgres-specific differences
 //! applied during serialization:
@@ -99,7 +106,7 @@ public:
 
 	//! Serialize a query node - result_types are the types DuckDB itself binds the query to (if known)
 	static PostgresWriterResult WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
-	                                       optional_ptr<const vector<LogicalType>> result_types);
+	                                       optional_ptr<const vector<LogicalType>> result_types, bool has_returning);
 
 	//! Serialize a (DDL) statement
 	static PostgresWriterResult WriteStatement(ClientContext &context, PostgresCatalog &catalog,
@@ -132,6 +139,8 @@ private:
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
+	//! Bind the expression over the tables of its query, with enclosing_queries also over those around it
+	bool TryBindProbe(const ParsedExpression &expr, bool enclosing_queries, BoundStatement &bound);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
@@ -195,6 +204,7 @@ private:
 	string WriteTableAlias(const TableRef &ref);
 
 	string WriteExpression(const ParsedExpression &expr);
+	string WriteExpressionInternal(const ParsedExpression &expr);
 	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ");
 	string WriteArgumentList(const vector<FunctionArgument> &arguments);
 	string WriteFunction(const FunctionExpression &func);
@@ -211,11 +221,11 @@ private:
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
-	//! Convert the texts among the results of a CASE or COALESCE to the type that DuckDB gives the expression
-	void ConvertTextResults(const ParsedExpression &expr);
+	//! Send the operands of a function, a CASE or a COALESCE that stand beside a text as DuckDB converts them
+	void ConvertTextOperands(const ParsedExpression &expr);
 	string WriteTextResult(const Value &value);
-	//! The type of a CASE or COALESCE, INVALID when it cannot be determined
-	LogicalType InferResultType(const ParsedExpression &expr);
+	//! The types of the operands of a function, a CASE or a COALESCE, none when they cannot be determined
+	vector<PostgresOperandType> InferOperandTypes(const ParsedExpression &expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
 	string WriteConstant(const Value &value);
@@ -262,17 +272,22 @@ private:
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
+	//! The number of table scopes and of CTE scopes at the start of each query node that is being written
+	vector<pair<idx_t, idx_t>> node_scopes;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
 	optional_ptr<TableCatalogEntry> on_conflict_target;
 	idx_t on_conflict_depth = 0;
 	string on_conflict_binding;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
-	unordered_map<const ParsedExpression *, string> text_results;
-	//! CASE expressions without their conditions, kept for the type cache
-	vector<unique_ptr<ParsedExpression>> result_probes;
+	//! Texts sent as the values DuckDB converts them to
+	unordered_map<const ParsedExpression *, Value> text_values;
+	//! Enum operands sent as texts, with their types
+	unordered_map<const ParsedExpression *, LogicalType> text_casts;
 	//! False for a statement, which DuckDB cannot execute itself
 	bool can_execute_locally = true;
+	//! Whether the query returns the rows it changes, DuckDB has no RETURNING for a Postgres table
+	bool has_returning = false;
 };
 
 } // namespace duckdb
