@@ -706,6 +706,13 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::CreateEntry(PostgresTransaction &
 	return result;
 }
 
+void PostgresCatalogSet::SetNotLoaded(atomic<bool> &reload) {
+	lock_guard<mutex> load_guard(load_lock);
+	// together, a load that ends in between does not take the flag away
+	reload = true;
+	is_loaded = false;
+}
+
 bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
 	entry_staleness.erase(name);
 	if (SupportReload()) {
@@ -765,9 +772,8 @@ PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_lo
 }
 
 void PostgresInSchemaSet::ReloadAtNextUse(ClientContext &context) {
-	if (PostgresTransaction::Get(context, catalog).ReloadAtEnd(*this)) {
-		ReloadAtNextUse();
-	}
+	PostgresTransaction::Get(context, catalog).ReloadAtEnd(*this);
+	ReloadAtNextUse();
 }
 
 void PostgresInSchemaSet::ReloadAtNextUse(changed_entries_t changed) {
@@ -781,8 +787,7 @@ void PostgresInSchemaSet::ReloadAtNextUse(changed_entries_t changed) {
 			changed_entries.insert(entry);
 		}
 	}
-	reload = true;
-	SetNotLoaded();
+	SetNotLoaded(reload);
 }
 
 shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &name) {
@@ -824,7 +829,45 @@ void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, boo
 	// the entries from before a transaction that did not commit
 	for (auto &entry : changed) {
 		if (entry.second && stays(*entry.second)) {
-			CreateEntry(transaction, entry.second);
+			PostgresCatalogSet::CreateEntry(transaction, entry.second);
+		}
+	}
+}
+
+bool PostgresInSchemaSet::RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
+	if (!reload || !PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return false;
+	}
+	ReconcileEntries(transaction, true, [](CatalogEntry &) { return true; });
+	reload = false;
+	loads_ended = loads_started.load();
+	return true;
+}
+
+void PostgresInSchemaSet::UndoChanges(PostgresTransaction &transaction, const changed_entries_t &removed,
+                                      const vector<shared_ptr<CatalogEntry>> &created) {
+	reference_set_t<CatalogEntry> own;
+	for (auto &entry : created) {
+		own.insert(*entry);
+	}
+	// held to the end, another rollback comes before or after all of this
+	lock_guard<mutex> l(changed_lock);
+	// the entries of other transactions stay
+	RetainEntries([&](CatalogEntry &entry) { return own.find(entry) == own.end(); });
+	// another transaction can have an entry of this one as its entry from before
+	auto expired = [](const weak_ptr<CatalogEntry> &entry) {
+		return entry.expired();
+	};
+	rolled_back.erase(std::remove_if(rolled_back.begin(), rolled_back.end(), expired), rolled_back.end());
+	rolled_back.insert(rolled_back.end(), created.begin(), created.end());
+	for (auto &entry : removed) {
+		auto &before = entry.second;
+		auto is_before = [&](const weak_ptr<CatalogEntry> &rolled) {
+			return rolled.lock() == before;
+		};
+		if (before && std::none_of(rolled_back.begin(), rolled_back.end(), is_before)) {
+			// not in place of an entry that another transaction has created since
+			PostgresCatalogSet::CreateEntry(transaction, before);
 		}
 	}
 }
@@ -866,6 +909,7 @@ bool PostgresInSchemaSet::GetOnlyCaseOfNames(PostgresTransaction &transaction, c
 optional_ptr<CatalogEntry> PostgresInSchemaSet::CreateEntry(PostgresTransaction &transaction,
                                                             shared_ptr<CatalogEntry> entry) {
 	entry->internal = schema.internal;
+	transaction.NoteCreated(*this, entry);
 	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 

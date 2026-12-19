@@ -94,7 +94,7 @@ private:
 	//! Drops the entry in Postgres, the cached indexes follow what goes with it
 	void DropWithIndexes(ClientContext &context, DropInfo &info, const string &entry_name);
 	//! Notes the indexes or the types for the end of the transaction, before a statement changes one of them
-	void NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name);
+	void NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name, bool removed = false);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
 	//! Whether the cached table has partitions or inheritance children

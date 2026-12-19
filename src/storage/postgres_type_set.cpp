@@ -157,6 +157,9 @@ void PostgresTypeSet::InitializeCompositeTypes(PostgresTransaction &transaction,
 
 void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	loads_started++;
+	if (RestoreWithInformationSchema(context, transaction)) {
+		return;
+	}
 	if (reload || !enum_result || !composite_type_result) {
 		vector<string> schemas {schema.name.GetIdentifierName()};
 		auto version = catalog.Cast<PostgresCatalog>().GetPostgresVersion();

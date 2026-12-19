@@ -229,11 +229,7 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 	return pool_connection.GetConnection().ExecuteQueries(context, begin + ";\n" + queries + "COMMIT;\n");
 }
 
-bool PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name) {
-	// the types are not read in this mode
-	if (!set.ReloadsWithInformationSchema() && PostgresUtils::UseInformationSchemaIntrospection(*GetContext())) {
-		return false;
-	}
+void PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name, bool removed) {
 	shared_ptr<CatalogEntry> before;
 	if (!changed_name.empty()) {
 		before = set.GetEntryFromBefore(changed_name);
@@ -243,8 +239,56 @@ bool PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &ch
 	if (!changed_name.empty()) {
 		// the entry from before the first change of the transaction
 		noted.changed.emplace(changed_name, std::move(before));
+		// the types and the indexes are not read with the information schema
+		noted.undo_at_once = PostgresUtils::UseInformationSchemaIntrospection(GetContext());
+		if (removed) {
+			noted.removed.insert(changed_name);
+		}
 	}
-	return true;
+}
+
+void PostgresTransaction::NoteRemoved(PostgresInSchemaSet &set, const string &name) {
+	lock_guard<mutex> l(referenced_entries_lock);
+	auto noted = reload_sets.find(set);
+	if (noted != reload_sets.end() && noted->second.changed.count(name) > 0) {
+		noted->second.removed.insert(name);
+	}
+}
+
+void PostgresTransaction::NoteCreated(PostgresInSchemaSet &set, const shared_ptr<CatalogEntry> &entry) {
+	auto name = entry->name.GetIdentifierName();
+	lock_guard<mutex> l(referenced_entries_lock);
+	auto noted = reload_sets.find(set);
+	if (noted != reload_sets.end() && noted->second.changed.count(name) > 0) {
+		noted->second.removed.insert(name);
+		noted->second.created.push_back(entry);
+	}
+}
+
+void PostgresTransaction::UndoChanges() {
+	for (auto &entry : reload_sets) {
+		auto &noted = entry.second;
+		if (!noted.undo_at_once) {
+			continue;
+		}
+		// only the entries that the transaction has taken out come back
+		changed_entries_t removed;
+		for (auto &name : noted.removed) {
+			removed.emplace(name, noted.changed.at(name));
+		}
+		entry.first.get().UndoChanges(*this, removed, noted.created);
+		noted.changed.clear();
+		noted.removed.clear();
+		noted.created.clear();
+	}
+}
+
+void PostgresTransaction::UndoChangesAfterError() {
+	// Postgres has taken the changes of the transaction back and other transactions can change the entries
+	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED &&
+	    GetConnectionRaw().InFailedTransaction()) {
+		UndoChanges();
+	}
 }
 
 void PostgresTransaction::ReloadAfterOlderSnapshot(PostgresInSchemaSet &set) {
@@ -255,16 +299,23 @@ void PostgresTransaction::ReloadAfterOlderSnapshot(PostgresInSchemaSet &set) {
 }
 
 void PostgresTransaction::ReloadAfterOlderRead(PostgresInSchemaSet &set) {
-	if (SeesCurrentCatalog() || !ReloadAtEnd(set)) {
+	if (SeesCurrentCatalog()) {
 		return;
 	}
+	ReloadAtEnd(set);
 	lock_guard<mutex> l(referenced_entries_lock);
 	reload_sets.at(set).older_read = true;
 }
 
 void PostgresTransaction::ReloadSets(bool committed) {
+	if (!committed) {
+		UndoChanges();
+	}
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
+		if (!committed && entry.second.undo_at_once) {
+			continue;
+		}
 		if (!committed) {
 			set.ReloadAtNextUse(std::move(entry.second.changed));
 		} else if (entry.second.older_read || set.LoadedSince(entry.second.load_count)) {

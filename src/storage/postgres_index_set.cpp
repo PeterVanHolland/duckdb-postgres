@@ -227,7 +227,7 @@ void PostgresIndexSet::ChangeIndexes(
 	});
 	for (auto &index : changed) {
 		// the entry comes back when the transaction does not commit
-		transaction.ReloadAtEnd(*this, index.first);
+		transaction.ReloadAtEnd(*this, index.first, /*removed=*/true);
 	}
 	RetainEntries([&](CatalogEntry &entry) { return changed.find(entry.name.GetIdentifierName()) == changed.end(); });
 	for (auto &index : changed) {
@@ -253,11 +253,7 @@ optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndexEntry(PostgresTransactio
 
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	loads_started++;
-	if (reload && PostgresUtils::UseInformationSchemaIntrospection(context)) {
-		// nothing is read in this mode, the indexes from before a transaction that did not commit come back
-		ReconcileEntries(transaction, true, [](CatalogEntry &) { return true; });
-		reload = false;
-		loads_ended = loads_started.load();
+	if (RestoreWithInformationSchema(context, transaction)) {
 		return;
 	}
 	unordered_set<string> retained;

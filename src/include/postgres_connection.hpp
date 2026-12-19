@@ -131,6 +131,8 @@ public:
 	//! Checks the connection without a round trip to the server: reads (without blocking) the data that is
 	//! already received, that detects the connection closed by the server (for example a terminated backend)
 	bool IsAliveNoRoundTrip();
+	//! Whether an error or the loss of the connection has ended its transaction
+	bool InFailedTransaction();
 	void Reset(const std::string &health_check_query);
 
 	string GetDSN() {

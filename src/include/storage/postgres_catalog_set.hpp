@@ -135,6 +135,8 @@ protected:
 	void EraseEntry(const string &name);
 	//! Runs LoadEntries again at the next use, the cached entries stay
 	void SetNotLoaded();
+	//! Runs LoadEntries again at the next use as a reload, the flag is set with the load lock held
+	void SetNotLoaded(atomic<bool> &reload);
 	//! Removes the cached entries that are not kept and returns them, their names can then mean entries in
 	//! another case
 	vector<shared_ptr<CatalogEntry>> RetainEntries(const std::function<bool(CatalogEntry &)> &keep);
@@ -224,10 +226,10 @@ public:
 	void ReloadAtNextUse(ClientContext &context);
 	//! Returns and removes the entry that is kept for the name, or returns the cached entry
 	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
-	//! Whether the set follows the end of a transaction when the information schema is used
-	virtual bool ReloadsWithInformationSchema() const {
-		return SupportReload();
-	}
+	//! Takes the entries that a transaction created out and puts the entries that it removed back, for a set that
+	//! is not read again
+	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &removed,
+	                 const vector<shared_ptr<CatalogEntry>> &created);
 	//! The number of loads that have ended
 	idx_t LoadCount() const {
 		return loads_ended;
@@ -247,6 +249,8 @@ protected:
 	//! reload with an older snapshot (not current) keeps these changes and what it removes for the next reload
 	void ReconcileEntries(PostgresTransaction &transaction, bool current,
 	                      const std::function<bool(CatalogEntry &)> &stays);
+	//! A reload with the information schema reads nothing, false when it is no such reload
+	bool RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction);
 
 protected:
 	PostgresSchemaEntry &schema;
@@ -260,6 +264,8 @@ private:
 	changed_entries_t changed_entries;
 	//! The names in changed_entries that a reload with an older snapshot has put there
 	unordered_set<string> removed_names;
+	//! The entries that UndoChanges took back
+	vector<weak_ptr<CatalogEntry>> rolled_back;
 };
 
 struct PostgresResultSlice {

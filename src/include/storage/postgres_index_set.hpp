@@ -40,9 +40,6 @@ public:
 	                    const vector<string> &columns_after, bool renamed);
 	//! Reads the indexes again at the next use, false with the information schema, which does not have them
 	bool ReloadFromPostgres(ClientContext &context);
-	bool ReloadsWithInformationSchema() const override {
-		return true;
-	}
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;

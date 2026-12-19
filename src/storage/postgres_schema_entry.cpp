@@ -72,7 +72,13 @@ void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info
 	if (drops_table || info.cascade) {
 		columns_before = postgres_catalog.GetIndexedColumns(context);
 	}
-	GetCatalogSet(info.type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+	auto &transaction = PostgresTransaction::Get(context, catalog);
+	GetCatalogSet(info.type).DropEntry(transaction, info);
+	if (info.type == CatalogType::INDEX_ENTRY) {
+		transaction.NoteRemoved(indexes, entry_name);
+	} else if (info.type == CatalogType::TYPE_ENTRY) {
+		transaction.NoteRemoved(types, entry_name);
+	}
 	if (drops_table) {
 		indexes.TableChanged(context, entry_name);
 	}
@@ -275,15 +281,16 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 }
 
 void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped) {
-	NoteChange(PostgresTransaction::Get(context, catalog), type, name);
+	NoteChange(PostgresTransaction::Get(context, catalog), type, name, /*removed=*/true);
 	GetCatalogSet(type).InvalidateEntry(name, dropped);
 }
 
-void PostgresSchemaEntry::NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name) {
+void PostgresSchemaEntry::NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name,
+                                     bool removed) {
 	if (type == CatalogType::INDEX_ENTRY) {
-		transaction.ReloadAtEnd(indexes, name);
+		transaction.ReloadAtEnd(indexes, name, removed);
 	} else if (type == CatalogType::TYPE_ENTRY) {
-		transaction.ReloadAtEnd(types, name);
+		transaction.ReloadAtEnd(types, name, removed);
 	}
 }
 

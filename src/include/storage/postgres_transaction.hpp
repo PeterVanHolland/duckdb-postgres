@@ -54,9 +54,14 @@ public:
 	//! transaction. Without use_pool the own connection reads, another one can have another role
 	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current,
 	                                                bool use_pool = true);
-	//! Notes a set that the transaction has changed (with the name of the entry) or read with its own view, it is
-	//! loaded again after the transaction. False for types with the information schema, they are not read then
-	bool ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name = string());
+	//! Notes a set that the transaction has changed or read with its own view, for the end of the transaction. A
+	//! changed name comes with whether its entry is out of the cache now
+	void ReloadAtEnd(PostgresInSchemaSet &set, const string &changed_name = string(), bool removed = false);
+	void NoteRemoved(PostgresInSchemaSet &set, const string &name);
+	void NoteCreated(PostgresInSchemaSet &set, const shared_ptr<CatalogEntry> &entry);
+	//! For the sets that are not read again, also when an error has ended the transaction in Postgres
+	void UndoChanges();
+	void UndoChangesAfterError();
 	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
 	void ReloadAfterOlderSnapshot(PostgresInSchemaSet &set);
 	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
@@ -118,6 +123,12 @@ private:
 	struct NotedSet {
 		idx_t load_count;
 		unordered_map<string, shared_ptr<CatalogEntry>> changed;
+		//! The changed names whose entry the transaction has taken out of the cache or replaced
+		unordered_set<string> removed;
+		//! The entries that the transaction has created under these names
+		vector<shared_ptr<CatalogEntry>> created;
+		//! Whether a rollback undoes the changes at once, the set is not read again
+		bool undo_at_once = false;
 		//! Whether an entry of the set was read alone with an older snapshot
 		bool older_read = false;
 	};
