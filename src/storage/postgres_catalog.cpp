@@ -160,6 +160,11 @@ vector<string> PostgresCatalog::GetRemotePushdownPreliminaryQueries(ClientContex
 	return result;
 }
 
+static bool PostgresIsConstant(const ParsedExpression &expr) {
+	Value value;
+	return PostgresCapabilities::TryGetConstantValue(expr, value);
+}
+
 static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONJUNCTION:
@@ -171,10 +176,10 @@ static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 		return true;
 	case ExpressionClass::COMPARISON: {
 		auto &comparison = expr.Cast<ComparisonExpression>();
-		auto left_class = comparison.Left().GetExpressionClass();
-		auto right_class = comparison.Right().GetExpressionClass();
-		return (left_class == ExpressionClass::COLUMN_REF && right_class == ExpressionClass::CONSTANT) ||
-		       (left_class == ExpressionClass::CONSTANT && right_class == ExpressionClass::COLUMN_REF);
+		auto &left = comparison.Left();
+		auto &right = comparison.Right();
+		return (left.GetExpressionClass() == ExpressionClass::COLUMN_REF && PostgresIsConstant(right)) ||
+		       (PostgresIsConstant(left) && right.GetExpressionClass() == ExpressionClass::COLUMN_REF);
 	}
 	case ExpressionClass::OPERATOR: {
 		auto &children = expr.Cast<OperatorExpression>().GetChildren();
@@ -187,7 +192,7 @@ static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 				return false;
 			}
 			for (idx_t i = 1; i < children.size(); i++) {
-				if (children[i]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+				if (!PostgresIsConstant(*children[i])) {
 					return false;
 				}
 			}
