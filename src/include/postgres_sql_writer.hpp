@@ -99,7 +99,7 @@ struct PostgresOrderedOperand {
 	bool is_operation;
 };
 
-//! A sum or a product in the order in which DuckDB computes it
+//! A sum or a product in the order in which DuckDB computes it, without operands it is a NULL
 struct PostgresOperationOrder {
 	LogicalType type;
 	vector<PostgresOrderedOperand> operands;
@@ -322,6 +322,10 @@ private:
 	unordered_set<const ParsedExpression *> collected_operations;
 	//! Whether the probe of a sum or a product is grouped like the query
 	bool key_operands = true;
+	//! Whether DuckDB has folded an aggregate of the computed query away
+	bool folded_aggregate = false;
+	//! Whether a sum that DuckDB folds is written
+	bool folded_sums = true;
 	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
 	bool smallint_numbers = false;
 	//! Whether a number takes the type of a SMALLINT beside it in the arguments of an aggregate
