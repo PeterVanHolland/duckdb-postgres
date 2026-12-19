@@ -1,0 +1,161 @@
+# name: test/sql/misc/postgres_binary_read_decimal_scale.test
+# description: A NUMERIC read as a DECIMAL of another scale or width is the same number or an error, not another number
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+COPY (SELECT 1.5::DECIMAL(10,1) AS d, 123.45::DECIMAL(10,2) AS e, -0.05::DECIMAL(4,2) AS n) TO '{TEST_DIR}/decimal_scale.bin' (FORMAT postgres_binary);
+
+query III
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_scale.bin', columns={d: 'DECIMAL(10,1)', e: 'DECIMAL(10,2)', n: 'DECIMAL(4,2)'});
+----
+1.5	123.45	-0.05
+
+# a larger scale holds the same numbers
+query III
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_scale.bin', columns={d: 'DECIMAL(18,3)', e: 'DECIMAL(10,4)', n: 'DECIMAL(38,20)'});
+----
+1.500	123.4500	-0.05000000000000000000
+
+# a smaller scale would lose decimal places
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_scale.bin', columns={d: 'DECIMAL(10,0)', e: 'DECIMAL(10,2)', n: 'DECIMAL(4,2)'});
+----
+cannot read a NUMERIC with scale 1 as DECIMAL(10,0) without losing decimal places
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_scale.bin', columns={d: 'DECIMAL(10,1)', e: 'DECIMAL(4,1)', n: 'DECIMAL(4,2)'});
+----
+cannot read a NUMERIC with scale 2 as DECIMAL(4,1) without losing decimal places
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_scale.bin', columns={d: 'DECIMAL(10,1)', e: 'DECIMAL(10,2)', n: 'DECIMAL(4,1)'});
+----
+cannot read a NUMERIC with scale 2 as DECIMAL(4,1) without losing decimal places
+
+# a smaller width does not hold the digits in front of the decimal point
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_scale.bin', columns={d: 'DECIMAL(10,1)', e: 'DECIMAL(4,2)', n: 'DECIMAL(4,2)'});
+----
+cannot read a NUMERIC with 3 digits before the decimal point as DECIMAL(4,2)
+
+# decimal places that are zero are not lost
+statement ok
+COPY (SELECT 1.50::DECIMAL(10,2) AS a, 20.000::DECIMAL(10,3) AS b, 0::DECIMAL(10,3) AS z, 1::DECIMAL(38,20) AS h) TO '{TEST_DIR}/decimal_zeros.bin' (FORMAT postgres_binary);
+
+query IIII
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_zeros.bin', columns={a: 'DECIMAL(10,1)', b: 'DECIMAL(4,0)', z: 'DECIMAL(1,0)', h: 'DECIMAL(18,0)'});
+----
+1.5	20	0	1
+
+# every storage size at its limits, read with its own type and with a larger one
+statement ok
+COPY (SELECT 9999::DECIMAL(4,0) AS a, -99.99::DECIMAL(4,2) AS b, 999999999::DECIMAL(9,0) AS c, -9.99999999::DECIMAL(9,8) AS d, 999999999999999999::DECIMAL(18,0) AS e, '-99.9999999999999999'::DECIMAL(18,16) AS f, '99999999999999999999999999999999999999'::DECIMAL(38,0) AS g, '-99.999999999999999999999999999999999999'::DECIMAL(38,36) AS h) TO '{TEST_DIR}/decimal_limits.bin' (FORMAT postgres_binary);
+
+query IIIIIIII
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+9999	-99.99	999999999	-9.99999999	999999999999999999	-99.9999999999999999	99999999999999999999999999999999999999	-99.999999999999999999999999999999999999
+
+query IIIIII
+SELECT a, b, c, d, e, f FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(9,2)', b: 'DECIMAL(9,4)', c: 'DECIMAL(18,3)', d: 'DECIMAL(18,12)', e: 'DECIMAL(38,5)', f: 'DECIMAL(38,20)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+9999.00	-99.9900	999999999.000	-9.999999990000	999999999999999999.00000	-99.99999999999999990000
+
+# one digit too many for the width or for the scale, in every storage size
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(3,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with 4 digits before the decimal point as DECIMAL(3,0)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,1)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with scale 2 as DECIMAL(4,1) without losing decimal places
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(8,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with 9 digits before the decimal point as DECIMAL(8,0)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,7)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with scale 8 as DECIMAL(9,7) without losing decimal places
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(17,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with 18 digits before the decimal point as DECIMAL(17,0)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,17)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with 2 digits before the decimal point as DECIMAL(18,17)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(37,0)', h: 'DECIMAL(38,36)'});
+----
+cannot read a NUMERIC with 38 digits before the decimal point as DECIMAL(37,0)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_limits.bin', columns={a: 'DECIMAL(4,0)', b: 'DECIMAL(4,2)', c: 'DECIMAL(9,0)', d: 'DECIMAL(9,8)', e: 'DECIMAL(18,0)', f: 'DECIMAL(18,16)', g: 'DECIMAL(38,0)', h: 'DECIMAL(38,35)'});
+----
+cannot read a NUMERIC with scale 36 as DECIMAL(38,35) without losing decimal places
+
+# a value that fits in no smaller storage size: the result was another number or an error that ends the database
+statement ok
+COPY (SELECT 2147483648::DECIMAL(10,0) AS a, 1.5::DECIMAL(38,20) AS b) TO '{TEST_DIR}/decimal_width.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_width.bin', columns={a: 'DECIMAL(9,0)', b: 'DECIMAL(38,20)'});
+----
+cannot read a NUMERIC with 10 digits before the decimal point as DECIMAL(9,0)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_width.bin', columns={a: 'DECIMAL(10,0)', b: 'DECIMAL(18,0)'});
+----
+cannot read a NUMERIC with scale 20 as DECIMAL(18,0) without losing decimal places
+
+query II
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_width.bin', columns={a: 'DECIMAL(10,0)', b: 'DECIMAL(18,1)'});
+----
+2147483648	1.5
+
+# a digit of a NUMERIC is below 10000: a file with the header, one row with one NUMERIC of one digit, and the trailer
+statement ok
+COPY (SELECT unhex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '0000000A' || '0001' || '0000' || '0000' || '0000' || '270F' || 'FFFF')) TO '{TEST_DIR}/decimal_digit.bin' (FORMAT BLOB);
+
+query I
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_digit.bin', columns={d: 'DECIMAL(4,0)'});
+----
+9999
+
+statement ok
+COPY (SELECT unhex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '0000000A' || '0001' || '0000' || '0000' || '0000' || 'FFFF' || 'FFFF')) TO '{TEST_DIR}/decimal_digit.bin' (FORMAT BLOB);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/decimal_digit.bin', columns={d: 'DECIMAL(4,0)'});
+----
+Invalid Postgres numeric digit: 65535
+
+# COPY FROM uses the same reader
+statement ok
+CREATE TABLE decimal_target (d DECIMAL(18,3), e DECIMAL(10,4), n DECIMAL(4,2));
+
+statement ok
+COPY decimal_target FROM '{TEST_DIR}/decimal_scale.bin' (FORMAT postgres_binary);
+
+query III
+SELECT * FROM decimal_target
+----
+1.500	123.4500	-0.05
+
+statement ok
+CREATE TABLE decimal_narrow (d DECIMAL(10,0), e DECIMAL(10,2), n DECIMAL(4,2));
+
+statement error
+COPY decimal_narrow FROM '{TEST_DIR}/decimal_scale.bin' (FORMAT postgres_binary);
+----
+cannot read a NUMERIC with scale 1 as DECIMAL(10,0) without losing decimal places

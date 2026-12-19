@@ -83,6 +83,24 @@ void PostgresBinaryParser::CheckHeader() {
 	// extension area length" do not contain anything interesting
 }
 
+void PostgresBinaryParser::ThrowNumericDigits(int32_t digits, const LogicalType &type) {
+	throw InvalidInputException(
+	    "Postgres binary reader - cannot read a NUMERIC with %d digits before the decimal point as %s", digits,
+	    type.ToString());
+}
+
+void PostgresBinaryParser::ThrowNumericScale(uint16_t scale, const LogicalType &type) {
+	throw InvalidInputException(
+	    "Postgres binary reader - cannot read a NUMERIC with scale %d as %s without losing decimal places", scale,
+	    type.ToString());
+}
+
+void PostgresBinaryParser::ThrowNumericType(const LogicalType &type) {
+	throw InvalidInputException(
+	    "Postgres binary reader - cannot read a NUMERIC as %s, the scale of the type is larger than its width",
+	    type.ToString());
+}
+
 PostgresDecimalConfig PostgresBinaryParser::ReadDecimalConfig() {
 	PostgresDecimalConfig config;
 	config.ndigits = ReadInteger<uint16_t>();
@@ -324,28 +342,28 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		switch (type.InternalType()) {
 		case PhysicalType::INT16: {
-			PostgresDecimal<int16_t> dec = ReadDecimal<int16_t>();
+			PostgresDecimal<int16_t> dec = ReadDecimal<int16_t>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<int16_t>(out_vec)[output_offset] = dec.value;
 			}
 			break;
 		}
 		case PhysicalType::INT32: {
-			PostgresDecimal<int32_t> dec = ReadDecimal<int32_t>();
+			PostgresDecimal<int32_t> dec = ReadDecimal<int32_t>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<int32_t>(out_vec)[output_offset] = dec.value;
 			}
 			break;
 		}
 		case PhysicalType::INT64: {
-			PostgresDecimal<int64_t> dec = ReadDecimal<int64_t>();
+			PostgresDecimal<int64_t> dec = ReadDecimal<int64_t>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<int64_t>(out_vec)[output_offset] = dec.value;
 			}
 			break;
 		}
 		case PhysicalType::INT128: {
-			PostgresDecimal<hugeint_t> dec = ReadDecimal<hugeint_t, DecimalConversionHugeint>();
+			PostgresDecimal<hugeint_t> dec = ReadDecimal<hugeint_t, DecimalConversionHugeint>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<hugeint_t>(out_vec)[output_offset] = dec.value;
 			}

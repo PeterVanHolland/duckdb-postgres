@@ -1,0 +1,306 @@
+# name: test/sql/storage/catalog_cache_external_decimal_scale.test
+# description: A NUMERIC of another scale or width than its cached DECIMAL type (the column was changed outside of DuckDB) is the same number or an error, not another number
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the tables are scanned, a statement that is pushed down is computed in Postgres
+statement ok
+SET pg_enable_remote_pushdown = false
+
+# the cached types are not compared with Postgres before a read
+statement ok
+SET GLOBAL pg_staleness_query_enabled = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database, the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS decimal_scale, decimal_scale_arr, decimal_scale_values, decimal_scale_sizes, decimal_scale_comp_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS decimal_scale_comp')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE decimal_scale (id INTEGER, d NUMERIC(10,1), note TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE decimal_scale_arr (arr NUMERIC(10,2)[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE decimal_scale_values (id INTEGER, n NUMERIC(30,5))')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE decimal_scale_sizes (s NUMERIC(4,2), m NUMERIC(9,4), l NUMERIC(18,6), h NUMERIC(38,10))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO decimal_scale VALUES (1, 1.5, NULL), (2, 20.0, NULL)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO decimal_scale_arr VALUES (ARRAY[1.50, 2.25, NULL])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO decimal_scale_values VALUES (1, 0), (2, 100000000), (3, 0.00001), (4, 1234567890123456789012345.12345), (5, -0.5), (6, 10000), (7, -1000000000000.1), (8, 0.0001), (9, 99999.99999), (10, 1.1), (11, NULL)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO decimal_scale_sizes VALUES (99.99, 99999.9999, 999999999999.999999, 9999999999999999999999999999.9999999999), (-0.01, -0.0001, -0.000001, -0.0000000001), (10, 10000, 100000000, 1000000000000)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# what Postgres sends for a NUMERIC of every storage size: without the digits that are zero at either end
+query IT
+SELECT * FROM s.decimal_scale_values ORDER BY id
+----
+1	0.00000
+2	100000000.00000
+3	0.00001
+4	1234567890123456789012345.12345
+5	-0.50000
+6	10000.00000
+7	-1000000000000.10000
+8	0.00010
+9	99999.99999
+10	1.10000
+11	NULL
+
+query TTTT
+SELECT * FROM s.decimal_scale_sizes ORDER BY s DESC
+----
+99.99	99999.9999	999999999999.999999	9999999999999999999999999999.9999999999
+10.00	10000.0000	100000000.000000	1000000000000.0000000000
+-0.01	-0.0001	-0.000001	-0.0000000001
+
+query ITT
+SELECT * FROM s.decimal_scale ORDER BY id
+----
+1	1.5	NULL
+2	20.0	NULL
+
+query T
+SELECT * FROM s.decimal_scale_arr
+----
+[1.50, 2.25, NULL]
+
+# the scale of the column grows outside: the numbers are the same, they were read as 150.0 and 2000.0
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale ALTER COLUMN d TYPE NUMERIC(10,3)')
+
+query TIT
+SELECT typeof(d), id, d FROM s.decimal_scale ORDER BY id
+----
+DECIMAL(10,1)	1	1.5
+DECIMAL(10,1)	2	20.0
+
+# an UPDATE and a DELETE that read the column act on these numbers
+statement ok
+UPDATE s.decimal_scale SET note = 'd=' || d
+
+statement ok
+DELETE FROM s.decimal_scale WHERE d + 0 > 100
+
+query ITT
+SELECT * FROM postgres_query('ext', 'SELECT id, d::TEXT, note FROM decimal_scale ORDER BY id')
+----
+1	1.500	d=1.5
+2	20.000	d=20.0
+
+# a number with more decimal places than the cached scale is not rounded
+statement ok
+CALL postgres_execute('ext', 'UPDATE decimal_scale SET d = 1.234 WHERE id = 1')
+
+statement error
+SELECT * FROM s.decimal_scale ORDER BY id
+----
+cannot read a NUMERIC with scale 3 as DECIMAL(10,1) without losing decimal places
+
+statement error
+UPDATE s.decimal_scale SET note = 'd=' || d
+----
+cannot read a NUMERIC with scale 3 as DECIMAL(10,1) without losing decimal places
+
+statement error
+DELETE FROM s.decimal_scale WHERE d + 0 > 1
+----
+cannot read a NUMERIC with scale 3 as DECIMAL(10,1) without losing decimal places
+
+query ITT
+SELECT * FROM postgres_query('ext', 'SELECT id, d::TEXT, note FROM decimal_scale ORDER BY id')
+----
+1	1.234	d=1.5
+2	20.000	d=20.0
+
+# a number with more digits in front of the decimal point than the cached width
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale ALTER COLUMN d TYPE NUMERIC(20,1) USING 12345678901.5')
+
+statement error
+SELECT * FROM s.decimal_scale ORDER BY id
+----
+cannot read a NUMERIC with 11 digits before the decimal point as DECIMAL(10,1)
+
+# the type is read again once the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query TIT
+SELECT typeof(d), id, d FROM s.decimal_scale ORDER BY id
+----
+DECIMAL(20,1)	1	12345678901.5
+DECIMAL(20,1)	2	12345678901.5
+
+# a NUMERIC without a scale of its own behind the cached type: every value has its own scale
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale ALTER COLUMN d TYPE NUMERIC')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE decimal_scale SET d = 2 WHERE id = 2')
+
+query II
+SELECT id, d FROM s.decimal_scale ORDER BY id
+----
+1	12345678901.5
+2	2.0
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE decimal_scale SET d = 2.25 WHERE id = 2')
+
+statement error
+SELECT id, d FROM s.decimal_scale ORDER BY id
+----
+cannot read a NUMERIC with scale 2 as DECIMAL(20,1) without losing decimal places
+
+# the elements of an array
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_arr ALTER COLUMN arr TYPE NUMERIC(10,4)[]')
+
+query T
+SELECT * FROM s.decimal_scale_arr
+----
+[1.50, 2.25, NULL]
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE decimal_scale_arr SET arr = ARRAY[1.5, 1.2345]')
+
+statement error
+SELECT * FROM s.decimal_scale_arr
+----
+cannot read a NUMERIC with scale 4 as DECIMAL(10,2) without losing decimal places
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_arr ALTER COLUMN arr TYPE NUMERIC(12,2)[] USING ARRAY[1234567890.25]')
+
+statement error
+SELECT * FROM s.decimal_scale_arr
+----
+cannot read a NUMERIC with 10 digits before the decimal point as DECIMAL(10,2)
+
+# a smaller storage size behind the cached one, and a larger one: the limits of each
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_sizes ALTER COLUMN h TYPE NUMERIC(18,6) USING l, ALTER COLUMN l TYPE NUMERIC(9,4) USING m, ALTER COLUMN m TYPE NUMERIC(4,2) USING s')
+
+query TTTT
+SELECT * FROM s.decimal_scale_sizes ORDER BY s DESC
+----
+99.99	99.9900	99999.999900	999999999999.9999990000
+10.00	10.0000	10000.000000	100000000.0000000000
+-0.01	-0.0100	-0.000100	-0.0000010000
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_sizes ALTER COLUMN s TYPE NUMERIC(9,4) USING 99999.9999')
+
+statement error
+SELECT s FROM s.decimal_scale_sizes
+----
+cannot read a NUMERIC with 5 digits before the decimal point as DECIMAL(4,2)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_sizes ALTER COLUMN m TYPE NUMERIC(18,6) USING 999999999999.999999')
+
+statement error
+SELECT m FROM s.decimal_scale_sizes
+----
+cannot read a NUMERIC with 12 digits before the decimal point as DECIMAL(9,4)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_sizes ALTER COLUMN l TYPE NUMERIC(38,10) USING 9999999999999999999999999999.9999999999')
+
+statement error
+SELECT l FROM s.decimal_scale_sizes
+----
+cannot read a NUMERIC with 28 digits before the decimal point as DECIMAL(18,6)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_sizes ALTER COLUMN h TYPE NUMERIC(38,0) USING 99999999999999999999999999999999999999')
+
+statement error
+SELECT h FROM s.decimal_scale_sizes
+----
+cannot read a NUMERIC with 38 digits before the decimal point as DECIMAL(38,10)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_sizes ALTER COLUMN h TYPE NUMERIC(38,30) USING 0.000000000000000000000000000001')
+
+statement error
+SELECT h FROM s.decimal_scale_sizes
+----
+cannot read a NUMERIC with scale 30 as DECIMAL(38,10) without losing decimal places
+
+# the field of a composite type that is created through DuckDB keeps the scale it was created with
+statement ok
+CREATE TYPE s.decimal_scale_comp AS STRUCT(a INTEGER, n DECIMAL(20,0))
+
+statement ok
+CREATE TABLE s.decimal_scale_comp_t (id INTEGER, c s.decimal_scale_comp)
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO decimal_scale_comp_t VALUES (1, ROW(1, 12))')
+
+query IT
+SELECT id, c FROM s.decimal_scale_comp_t
+----
+1	{'a': 1, 'n': 12}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE decimal_scale_comp DROP ATTRIBUTE n CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE decimal_scale_comp ADD ATTRIBUTE n NUMERIC(20,2) CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE decimal_scale_comp_t SET c = ROW(1, 12.00)')
+
+query IT
+SELECT id, c FROM s.decimal_scale_comp_t
+----
+1	{'a': 1, 'n': 12}
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE decimal_scale_comp_t SET c = ROW(1, 12.34)')
+
+statement error
+SELECT id, c FROM s.decimal_scale_comp_t
+----
+cannot read a NUMERIC with scale 2 as DECIMAL(20,0) without losing decimal places
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS decimal_scale, decimal_scale_arr, decimal_scale_values, decimal_scale_sizes, decimal_scale_comp_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS decimal_scale_comp')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
