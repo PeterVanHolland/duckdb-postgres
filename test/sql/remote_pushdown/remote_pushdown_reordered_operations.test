@@ -1,0 +1,868 @@
+# name: test/sql/remote_pushdown/remote_pushdown_reordered_operations.test
+# description: A sum or a product of integers with numbers is computed in the order of DuckDB
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered')
+
+statement ok
+CREATE TABLE s.rp_reordered (k INTEGER, a SMALLINT, b SMALLINT, c SMALLINT, i INTEGER, j INTEGER, l INTEGER,
+x BIGINT, y BIGINT)
+
+statement ok
+INSERT INTO s.rp_reordered VALUES
+(1, 30000, 30000, -30000, 2000000000, 2000000000, -2000000000, 9000000000000000000, 9000000000000000000),
+(2, 32767, -10, 1, 2147483647, -10, 1, 9223372036854775807, -10),
+(3, 1, 2, 3, 3, 4, 5, 5, 6),
+(4, 30000, -30000, -30000, 2000000000, -2000000000, -2000000000, 9000000000000000000, -9000000000000000000),
+(5, -32768, 1, 1, -2147483648, 1, 1, -9223372036854775808, 1)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_wide')
+
+statement ok
+CREATE TABLE s.rp_reordered_wide (k INTEGER, i INTEGER, j INTEGER, x BIGINT, y BIGINT, vc VARCHAR,
+postgres_operand_0 INTEGER)
+
+statement ok
+INSERT INTO s.rp_reordered_wide VALUES
+(1, 2000000000, 2000000000, 9000000000000000000, 9000000000000000000, 'abcdef', 10),
+(2, 2147483647, -10, 9223372036854775807, -10, 'abcdef', 10)
+
+# DuckDB adds the numbers of a sum first
+query III
+SELECT (a + b) + (-30000) + (-1), (i + j) + (-2000000000) + (-1), (x + y) + (-9000000000000000000) + (-1)
+FROM s.rp_reordered WHERE k = 1
+----
+29999	1999999999	8999999999999999999
+
+query II
+EXPLAIN SELECT (a + b) + (-30000) + (-1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(CAST\(\(-30001\) AS SMALLINT\) \+ "a"\) \+ "b"\) AS.*
+
+query II
+EXPLAIN SELECT (i + j) + (-2000000000) + (-1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\(-2000000001\) \+ "i"\) \+ "j"\) AS.*
+
+query II
+EXPLAIN SELECT (x + y) + (-9000000000000000000) + (-1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(CAST\(\(-9000000000000000001\) AS BIGINT\) \+ "x"\) \+ "y"\) AS.*
+
+# the sum of the numbers and the first column can be out of range
+statement error
+SELECT (a + 1) + 1 + b FROM s.rp_reordered WHERE k = 2
+----
+out of range
+
+statement error
+SELECT (i + 1) + 1 + j FROM s.rp_reordered WHERE k = 2
+----
+out of range
+
+statement error
+SELECT (x + 1) + 1 + y FROM s.rp_reordered WHERE k = 2
+----
+out of range
+
+# also where the sum is in range as it is written
+statement error
+SELECT (i - 1) + 1 + j + 1 FROM s.rp_reordered WHERE k = 2
+----
+out of range
+
+# in a statement without a SMALLINT as well
+query III
+SELECT (i + j) + (-2000000000) + (-1), (x + y) + (-9000000000000000000) + (-1), i * 1 FROM s.rp_reordered_wide
+WHERE k = 1
+----
+1999999999	8999999999999999999	2000000000
+
+statement error
+SELECT (i + 1) + 1 + j FROM s.rp_reordered_wide WHERE k = 2
+----
+out of range
+
+query II
+SELECT max(2 * i * (j - j)), max(2 * x * (y - y)) FROM s.rp_reordered_wide
+----
+0	0
+
+# a sum with one number is computed as it is written
+statement error
+SELECT (a + b) + (-30001) FROM s.rp_reordered WHERE k = 1
+----
+out of range
+
+# DuckDB drops numbers that come to 0
+query III
+SELECT a + 1 + b + (-1), i + 1 + j + (-1), x + 1 + y + (-1) FROM s.rp_reordered WHERE k = 2
+----
+32757	2147483637	9223372036854775797
+
+query II
+EXPLAIN SELECT a + 1 + b + (-1), i + 1 + j + (-1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \("a" \+ "b"\) AS .*, \("i" \+ "j"\) AS.*
+
+# a column that is left alone is still the column of the table, not a result with its name
+query I
+SELECT -i AS i FROM s.rp_reordered WHERE k IN (2, 3) ORDER BY i + 1 + (-1)
+----
+-3
+-2147483647
+
+query II
+EXPLAIN SELECT -i AS i FROM s.rp_reordered ORDER BY i + 1 + (-1)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("i" AS INTEGER\) ASC.*
+
+query I
+SELECT i + 1 + (-1) AS z FROM s.rp_reordered WHERE k = 2
+----
+2147483647
+
+# so it does with a 0, a number behind it stays where it is written
+query III
+SELECT 0 + a + b + 5 + c, a + 0 + b + 5 + c, 0 + i + j + 5 + l FROM s.rp_reordered WHERE k = 2
+----
+32763	32763	2147483643
+
+query II
+EXPLAIN SELECT 0 + a + b + 5 + c FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("a" \+ "b"\) \+ CAST\(5 AS SMALLINT\)\) \+ "c"\) AS.*
+
+query II
+SELECT a + 30000 + b + (-30000) + c + 30000, i + 2000000000 + j + (-2000000000) + l + 2000000000
+FROM s.rp_reordered WHERE k = 4
+----
+0	0
+
+query II
+EXPLAIN SELECT a + 30000 + b + (-30000) + c + 30000 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("a" \+ "b"\) \+ "c"\) \+ CAST\(30000 AS SMALLINT\)\) AS.*
+
+# a narrower operand has the type of the sum
+query II
+SELECT a + 100000 + (-100000) + b, i + y + 1 + 2 FROM s.rp_reordered WHERE k < 3 ORDER BY k
+----
+60000	9000000002000000003
+32757	2147483640
+
+query II
+EXPLAIN SELECT a + 100000 + (-100000) + b FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(CAST\("a" AS INTEGER\) \+ CAST\("b" AS INTEGER\)\) AS.*
+
+query II
+EXPLAIN SELECT i + y + 1 + 2 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(CAST\(3 AS BIGINT\) \+ CAST\("i" AS BIGINT\)\) \+ "y"\) AS.*
+
+# Postgres reads the lowest INTEGER as a BIGINT
+statement error
+SELECT (i - l) + (-2147483647) + l + (-1) FROM s.rp_reordered WHERE k = 3
+----
+out of range
+
+query II
+EXPLAIN SELECT (i - l) + (-2147483647) + l + (-1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(CAST\(\(-2147483648\) AS INTEGER\) \+ CAST\(\("i" - "l"\) AS INTEGER\)\) \+.*
+
+# a narrower sum is an operand of the wider one and is computed on its own
+statement error
+SELECT (a + b) + i + 1 + 2 FROM s.rp_reordered WHERE k = 1
+----
+out of range
+
+query I
+SELECT i + (a + b) + (-2000000000) + (-1) FROM s.rp_reordered WHERE k = 2
+----
+147516403
+
+# an operation in parentheses on the right has its operands in the sum, a subquery is an operand
+query I
+SELECT (i + j) + (l + (-2000000000)) + (-1) FROM s.rp_reordered WHERE k = 1
+----
+-1
+
+query II
+EXPLAIN SELECT i * (j * 2) * 3 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("i" \* "j"\) \* 6\) AS.*
+
+query II
+EXPLAIN SELECT i + 1 + (SELECT 2) + 3 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(4 \+ "i"\) \+ CAST\(\(SELECT 2 AS "2"\) AS INTEGER\)\) AS.*
+
+# DuckDB computes with a GROUP BY key as one operand
+query I
+SELECT (i + j) + 1 + 1 FROM s.rp_reordered WHERE k IN (3, 4) GROUP BY i + j ORDER BY 1
+----
+2
+9
+
+query I
+SELECT (i + j) + 5 + (-5) FROM s.rp_reordered WHERE k = 2 GROUP BY i + j
+----
+2147483637
+
+query II
+SELECT i + j, (i + j) + 1 + 1 FROM s.rp_reordered WHERE k IN (3, 4) GROUP BY 1 ORDER BY 1
+----
+0	2
+7	9
+
+query I
+SELECT i * (j * l) * 2 * 3 FROM s.rp_reordered WHERE k = 3 GROUP BY i, j * l
+----
+360
+
+query II
+EXPLAIN SELECT (i + j) + 1 + 1 FROM s.rp_reordered GROUP BY i + j
+----
+physical_plan	<REGEX>:(?s).*SELECT \(2 \+ CAST\(\("i" \+ "j"\) AS INTEGER\)\) AS .* GROUP BY \("i" \+ "j"\).*
+
+query II
+EXPLAIN SELECT i + j, (i + j) + 1 + 1 FROM s.rp_reordered GROUP BY 1
+----
+physical_plan	<REGEX>:(?s).*SELECT \("i" \+ "j"\) AS .*, \(2 \+ CAST\(\("i" \+ "j"\) AS INTEGER\)\) AS.*
+
+# also beside an aggregate
+query I
+SELECT count(*) + (i + j) + 1 + 2 FROM s.rp_reordered WHERE k IN (3, 4) GROUP BY i + j ORDER BY 1
+----
+4
+11
+
+# a name in a GROUP BY is a column of the table before it is a result
+statement error
+SELECT i + j AS i, (i + j) + 2 + (-1) FROM s.rp_reordered WHERE k = 2 GROUP BY i, j
+----
+out of range
+
+statement error
+SELECT i + j AS i, j AS g, (i + j) + 11 + (-9) FROM s.rp_reordered WHERE k = 2 GROUP BY i, g
+----
+out of range
+
+# a name that is no column is a result
+query II
+SELECT a AS g, a + 1 + (-1) FROM s.rp_reordered WHERE k = 2 GROUP BY g
+----
+32767	32767
+
+query II
+EXPLAIN SELECT a AS g, a + 1 + (-1) FROM s.rp_reordered GROUP BY g
+----
+physical_plan	<REGEX>:(?s).*SELECT "a" AS "g", CAST\("a" AS SMALLINT\) AS .* GROUP BY.*
+
+# another sum of the query has no such operand
+query II
+EXPLAIN SELECT count(*) + 1 + 1 FROM s.rp_reordered GROUP BY i + j
+----
+physical_plan	<REGEX>:(?s).*SELECT \(CAST\(2 AS BIGINT\) \+ CAST\(count\(\*\) AS BIGINT\)\) AS .* GROUP BY.*
+
+# the argument of an aggregate is computed for every row
+query I
+SELECT max((i + j) + (-2000000000) + (-1)) FROM s.rp_reordered WHERE k IN (3, 4) GROUP BY i + j ORDER BY 1
+----
+-2000000001
+-1999999994
+
+query II
+EXPLAIN SELECT max((i + j) + (-2000000000) + (-1)) FROM s.rp_reordered GROUP BY i + j
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT max\(\(\(\(-2000000001\) \+ "i"\) \+ "j"\)\) AS.*
+
+query II
+EXPLAIN SELECT (i + j) + 1 + 1, count(*) FROM s.rp_reordered GROUP BY i, j
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(2 \+ "i"\) \+ "j"\) AS .* GROUP BY "i", "j".*
+
+# DuckDB multiplies with the number of a product last
+query III
+SELECT 2 * a * (b - b), 2 * i * (j - j), 2 * x * (y - y) FROM s.rp_reordered WHERE k = 1
+----
+0	0	0
+
+query II
+EXPLAIN SELECT 2 * a * b, 2 * i * j FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*\(\("a" \* "b"\) \* CAST\(2 AS SMALLINT\)\) AS .*\(\("i" \* "j"\) \* 2\) AS.*
+
+query II
+EXPLAIN SELECT 2 * x * y FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("x" \* "y"\) \* CAST\(2 AS BIGINT\)\) AS.*
+
+query II
+SELECT a * 2 * b * 3 * c * 4, i * 2 * j * 3 * l * 4 FROM s.rp_reordered WHERE k = 3
+----
+144	1440
+
+query II
+EXPLAIN SELECT a * 2 * b * 3 * c * 4 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("a" \* "b"\) \* "c"\) \* CAST\(24 AS SMALLINT\)\) AS.*
+
+# and drops numbers that come to 1
+query III
+SELECT (-1) * a * (-1) * b, (-1) * i * (-1) * j, (-1) * x * (-1) * y FROM s.rp_reordered WHERE k = 5
+----
+-32768	-2147483648	-9223372036854775808
+
+query II
+EXPLAIN SELECT (-1) * i * (-1) * l, i * 1 * l, 1 * i * l FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \("i" \* "l"\) AS .*, \("i" \* "l"\) AS .*, \("i" \* "l"\) AS.*
+
+# numbers that come to 0 are multiplied with the first operand
+query III
+SELECT i * 3 * j * 0, i * j * 2 * 0, i * 2 * j * 0 * l FROM s.rp_reordered WHERE k = 1
+----
+0	0	0
+
+query II
+EXPLAIN SELECT i * j * 2 * 0, 0 * i * j * 3 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("i" \* 0\) \* "j"\) AS .*, \(\(\("i" \* 0\) \* "j"\) \* 3\) AS.*
+
+# a single 0 is multiplied with the operands in front of it
+statement error
+SELECT i * j * 0 * l * 5 * 0 FROM s.rp_reordered WHERE k = 1
+----
+out of range
+
+query II
+EXPLAIN SELECT i * j * 0 * l * 5 * 0 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\(\("i" \* "j"\) \* 0\) \* 0\) \* "l"\) AS.*
+
+# in the argument of an aggregate and of a function, in a CASE and in an ORDER BY
+query I
+SELECT max((i + j) + (-2000000000) + (-1)) FROM s.rp_reordered WHERE k = 1
+----
+1999999999
+
+query II
+SELECT abs((i + j) + (-2000000000) + (-1)), CASE WHEN k > 0 THEN (i + j) + (-2000000000) + (-1) END
+FROM s.rp_reordered WHERE k = 1
+----
+1999999999	1999999999
+
+query I
+SELECT k FROM s.rp_reordered WHERE k IN (1, 3, 4) ORDER BY (i + j) + (-2000000000) + (-1), k
+----
+4
+3
+1
+
+query II
+EXPLAIN SELECT max((i + j) + (-2000000000) + (-1)) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT max\(\(\(\(-2000000001\) \+ "i"\) \+ "j"\)\) AS.*
+
+query II
+EXPLAIN SELECT abs((i + j) + (-2000000000) + (-1)), CASE WHEN k > 0 THEN (i + j) + (-2000000000) + (-1) END
+FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*abs\(\(\(\(-2000000001\) \+ "i"\) \+ "j"\)\) AS .*THEN \(\(\(-2000000001\) \+ "i"\) \+.*
+
+query II
+EXPLAIN SELECT k FROM s.rp_reordered ORDER BY (i + j) + (-2000000000) + (-1), k
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY \(\(\(-2000000001\) \+ "i"\) \+ "j"\) ASC.*
+
+# an operand that is not the column of a table gets the type of the sum, Postgres has an INTEGER for a length
+query I
+SELECT DISTINCT (length(vc) + 2147483648 + (-2147483648)) * 2147483647 AS v FROM s.rp_reordered_wide
+ORDER BY (length(vc) + 2147483648 + (-2147483648)) * 2147483647
+----
+12884901882
+
+query II
+EXPLAIN SELECT DISTINCT (length(vc) + 2147483648 + (-2147483648)) * 2147483647 AS v FROM s.rp_reordered_wide
+ORDER BY (length(vc) + 2147483648 + (-2147483648)) * 2147483647
+----
+physical_plan	<REGEX>:(?s).*SELECT DISTINCT \(CAST\(length\("vc"\) AS BIGINT\) \* 2147483647\) AS.*
+
+query II
+EXPLAIN SELECT v + 1 + w + 2 FROM (SELECT i AS v, j AS w FROM s.rp_reordered) q
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(3 \+ CAST\("v" AS INTEGER\)\) \+ CAST\("w" AS INTEGER\)\) AS.*
+
+# DuckDB cannot add numbers that are out of range on their own and raises the error, it runs such a statement
+statement error
+SELECT i + 2000000000 + j + 2000000000 FROM s.rp_reordered WHERE k = 5
+----
+Overflow in addition of INT32
+
+statement error
+SELECT a * 200 * b * 200 FROM s.rp_reordered WHERE k = 3
+----
+Overflow in multiplication of INT16
+
+query II
+EXPLAIN SELECT i + 2000000000 + j + 2000000000 FROM s.rp_reordered
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT x * 4000000000 * y * 4000000000 * 0 FROM s.rp_reordered
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a sum with a constant that DuckDB folded before is sent as it is written, that constant has lost its type
+query I
+SELECT i + (b + (2 - 1)) + (-2) + 1 FROM s.rp_reordered WHERE k = 5
+----
+-2147483647
+
+query II
+EXPLAIN SELECT i + (b + (2 - 1)) + (-2) + 1 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("i" \+ \("b" \+ 1\)\) \+ \(-2\)\) \+ 1\) AS.*
+
+query II
+EXPLAIN SELECT i + 1 + j + 2 + (2 - 1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\(\("i" \+ 1\) \+ "j"\) \+ 2\) \+ 1\) AS.*
+
+query II
+EXPLAIN SELECT (i + j) + (2 - 1) + (-2000000001) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("i" \+ "j"\) \+ 1\) \+ \(-2000000001\)\) AS.*
+
+# its numbers stay INTEGER values beside a SMALLINT, as before
+query I
+SELECT CAST(l + (32763 - 1) AS SMALLINT) + 1 + (-1) FROM s.rp_reordered WHERE k = 3
+----
+32767
+
+query II
+EXPLAIN SELECT CAST(l + (32763 - 1) AS SMALLINT) + 1 + (-1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\(\(\(CAST\(\("l" \+ 32762\) AS SMALLINT\) \+ 1\) \+ \(-1\)\) AS SMALLINT\).*
+
+# DuckDB computes nothing for a sum with a NULL, it is sent as a NULL
+query II
+SELECT (i + j) + NULL + 1, (i + j) + CAST(NULL AS INTEGER) + 1 FROM s.rp_reordered WHERE k = 1
+----
+NULL	NULL
+
+query II
+EXPLAIN SELECT (i + j) + CAST(NULL AS INTEGER) + 1, a * NULL * 2 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT CAST\(NULL AS INTEGER\) AS .*, CAST\(NULL AS SMALLINT\) AS.*
+
+# a sum that DuckDB folds to one number is no position of a result in an ORDER BY
+query I
+SELECT k FROM s.rp_reordered WHERE k < 3 ORDER BY (CASE WHEN true THEN 1 ELSE i END) + 1 + 1, k
+----
+1
+2
+
+query II
+EXPLAIN SELECT k FROM s.rp_reordered ORDER BY (CASE WHEN true THEN 1 ELSE i END) + 1 + 1, k
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\(3 AS INTEGER\) ASC.*
+
+# also in a query with a GROUP BY
+query II
+EXPLAIN SELECT (CASE WHEN true THEN 1 ELSE i END) + 1 + j + 2 FROM s.rp_reordered GROUP BY i, j
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(4 \+ "j"\) AS .* GROUP BY.*
+
+query II
+EXPLAIN SELECT (CASE WHEN true THEN 1 ELSE i END) + 1 + j + 2 FROM s.rp_reordered GROUP BY i, j
+----
+physical_plan	<!REGEX>:(?s).*HAVING.*
+
+# DuckDB still reads the rows of a group for an aggregate that it folds away
+query II
+SELECT count(*) + NULL + 1, (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM s.rp_reordered
+----
+NULL	3
+
+query II
+EXPLAIN SELECT count(*) + NULL + 1 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\(NULL AS BIGINT\) AS .*"rp_reordered" HAVING count\(\*\) >= 0.*
+
+# also without a row
+query I
+SELECT (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM s.rp_reordered WHERE k > 100
+----
+3
+
+query II
+EXPLAIN SELECT (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM s.rp_reordered WHERE k > 100
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\(3 AS BIGINT\) AS .* WHERE \("k" > 100\) HAVING count\(\*\) >= 0.*
+
+# an aggregate that is written reads the rows itself
+query I
+SELECT min(i) + (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM s.rp_reordered WHERE k > 100
+----
+NULL
+
+query II
+EXPLAIN SELECT min(i) + (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM s.rp_reordered
+----
+physical_plan	<!REGEX>:(?s).*HAVING.*
+
+# a filter of the query raises its error
+statement error
+SELECT count(*) + NULL + 1 FROM s.rp_reordered_wide WHERE CAST(vc AS INTEGER) > 0
+----
+invalid input syntax
+
+# and in an ORDER BY, or below a subquery
+query I
+SELECT 7 FROM s.rp_reordered ORDER BY count(*) + NULL + 1
+----
+7
+
+query I
+SELECT count(*) + NULL + 1 FROM (SELECT k FROM s.rp_reordered WHERE k < 3) q
+----
+NULL
+
+# a query with a GROUP BY or a HAVING keeps its rows
+query I
+SELECT k + count(*) + NULL + 1 FROM s.rp_reordered WHERE k < 3 GROUP BY k
+----
+NULL
+NULL
+
+query I
+SELECT count(*) + NULL + 1 FROM s.rp_reordered HAVING count(*) > 5
+----
+
+query II
+EXPLAIN SELECT count(*) + NULL + 1 FROM s.rp_reordered HAVING count(*) > 5
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\(NULL AS BIGINT\) AS .* HAVING \(\(count\(\*\) > 5\)\) AND count\(\*\) >= 0.*
+
+# the aggregate of a subquery in the FROM is none of the query around it
+query I
+SELECT c + NULL + 1 FROM (SELECT k, count(*) AS c FROM s.rp_reordered WHERE k < 3 GROUP BY k) q
+----
+NULL
+NULL
+
+query II
+EXPLAIN SELECT c + NULL + 1 FROM (SELECT k, count(*) AS c FROM s.rp_reordered WHERE k < 3 GROUP BY k) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT CAST\(NULL AS BIGINT\) AS .* GROUP BY "k"\) AS "q".*
+
+query II
+EXPLAIN SELECT c + NULL + 1 FROM (SELECT k, count(*) AS c FROM s.rp_reordered WHERE k < 3 GROUP BY k) q
+----
+physical_plan	<!REGEX>:(?s).*HAVING.*
+
+# DuckDB computes an aggregate or a window that it folds away when it does not prune the columns of the query
+statement ok
+SET disabled_optimizers = 'unused_columns'
+
+query II
+EXPLAIN SELECT count(*) + NULL + 1 FROM s.rp_reordered
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT row_number() OVER (ORDER BY k) + NULL + 1 FROM s.rp_reordered
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+statement ok
+RESET disabled_optimizers
+
+# a subquery in the sum can hide an aggregate of the query, DuckDB runs the statement itself
+query I
+SELECT (SELECT count(t.i)) + NULL + 1 FROM s.rp_reordered t
+----
+NULL
+
+query II
+EXPLAIN SELECT (SELECT count(t.i)) + NULL + 1 FROM s.rp_reordered t
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT CAST(1 > ANY(SELECT i FROM s.rp_reordered) AS INTEGER) + NULL + 1 FROM s.rp_reordered WHERE false
+----
+
+# Postgres wants the keys of a DISTINCT aggregate among its arguments, a sum that DuckDB folds is none of them
+query III
+SELECT min(DISTINCT i ORDER BY i + NULL + 1), max(DISTINCT i ORDER BY (CASE WHEN true THEN 1 ELSE i END) + 1 + 1),
+sum(DISTINCT j ORDER BY j + CASE WHEN true THEN 1 ELSE j END + (-1) + 0) FROM s.rp_reordered WHERE k IN (3, 5)
+----
+-2147483648	3	5
+
+# nor is it one of the arguments for another key
+query I
+SELECT min(DISTINCT i + NULL + 1 ORDER BY i + NULL) FROM s.rp_reordered
+----
+NULL
+
+# nor is a sum behind a cast that DuckDB drops
+query I
+SELECT min(DISTINCT i ORDER BY CAST(i + 1 AS INTEGER) + 1 + 1) FROM s.rp_reordered WHERE k IN (3, 5)
+----
+-2147483648
+
+query II
+EXPLAIN SELECT min(DISTINCT i ORDER BY i + NULL + 1) FROM s.rp_reordered
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a key that is one of the arguments is written like it
+query II
+SELECT min(DISTINCT i + NULL + 1 ORDER BY i + NULL + 1),
+min(DISTINCT CAST(i + j AS INTEGER) + 0 + 0 ORDER BY CAST(i + j AS INTEGER) + 0 + 0) FROM s.rp_reordered WHERE k = 3
+----
+NULL	7
+
+query II
+EXPLAIN SELECT min(DISTINCT i + NULL + 1 ORDER BY i + NULL + 1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*min\(DISTINCT CAST\(NULL AS INTEGER\) ORDER BY CAST\(NULL AS INTEGER\) ASC.*
+
+# a number as a key orders nothing and is not written
+query II
+EXPLAIN SELECT min(DISTINCT i + NULL + 1 ORDER BY 1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*min\(DISTINCT CAST\(NULL AS INTEGER\)\) AS.*
+
+# it is a key of another aggregate
+query II
+EXPLAIN SELECT array_agg(i ORDER BY i + NULL + 1) FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*array_agg\("i" ORDER BY CAST\(NULL AS INTEGER\) ASC.*
+
+# also with an operand that Postgres would compute while it plans the statement
+query I
+SELECT i + abs((CASE WHEN true THEN 2147483647 ELSE j END) + 1) + NULL + 1 FROM s.rp_reordered WHERE k = 1
+----
+NULL
+
+# an operand that DuckDB folds is one of the numbers
+query I
+SELECT i + CASE WHEN true THEN 1 ELSE i END + (-1) + 0 FROM s.rp_reordered WHERE k IN (2, 5) ORDER BY k
+----
+2147483647
+-2147483648
+
+query II
+EXPLAIN SELECT i + CASE WHEN true THEN 1 ELSE i END + (-1) + 0 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT CAST\("i" AS INTEGER\) AS.*
+
+# a sum of another type, an integer sum inside it has its own order
+query I
+SELECT (i + j) + (-2000000000) + (-1) + CAST(l AS DOUBLE) FROM s.rp_reordered WHERE k = 1
+----
+-1.0
+
+query II
+EXPLAIN SELECT CAST(i AS DOUBLE) + 1 + j + 2 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\(CAST\("i" AS DOUBLE PRECISION\) \+ 1\) \+ "j"\) \+ 2\) AS.*
+
+# a sum behind a cast that DuckDB drops is a part of the sum around it, also when a column has the name of an operand
+query I
+SELECT CAST(postgres_operand_0 + 1 AS INTEGER) + 2 + 3 FROM s.rp_reordered_wide WHERE k = 1
+----
+16
+
+query II
+EXPLAIN SELECT CAST(postgres_operand_0 + 1 AS INTEGER) + 2 + 3 FROM s.rp_reordered_wide
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(6 \+ "postgres_operand_0"\) AS.*
+
+query I
+SELECT CAST(a + 1 AS SMALLINT) + (-1) + 0 FROM s.rp_reordered WHERE k = 2
+----
+32767
+
+query II
+EXPLAIN SELECT CAST(a + 1 AS SMALLINT) + (-1) + 0 FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT CAST\("a" AS SMALLINT\) AS.*
+
+# a statement beside a recursive CTE whose terms are written as they are
+query II
+EXPLAIN WITH RECURSIVE c(n) AS ((WITH w AS (SELECT 1 AS n) SELECT n FROM w) UNION ALL SELECT n + 1 FROM c WHERE n < 2)
+SELECT (i + j) + (-2000000000) + (-1) FROM s.rp_reordered, c WHERE n = 1
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("i" \+ "j"\) \+ \(-2000000000\)\) \+ \(-1\)\) AS.*
+
+# and a statement whose rows DuckDB does not all compute
+query II
+EXPLAIN SELECT (i + 1) + 1 + j FROM s.rp_reordered LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("i" \+ 1\) \+ 1\) \+ "j"\) AS.*
+
+# without its expression rewriter DuckDB computes a sum as it is written
+statement ok
+SET disabled_optimizers = 'expression_rewriter'
+
+query I
+SELECT (i + 1) + (-1) + j FROM s.rp_reordered WHERE k = 3
+----
+7
+
+statement error
+SELECT (i + j) + (-2000000000) + (-1) FROM s.rp_reordered WHERE k = 1
+----
+out of range
+
+query II
+EXPLAIN SELECT (i + 1) + (-1) + j FROM s.rp_reordered
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("i" \+ 1\) \+ \(-1\)\) \+ "j"\) AS.*
+
+statement ok
+SET disabled_optimizers = 'expression_rewriter,remote_pushdown'
+
+statement error
+SELECT (i + j) + (-2000000000) + (-1) FROM s.rp_reordered WHERE k = 1
+----
+Overflow in addition of INT32
+
+# DuckDB itself returns these values
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query III
+SELECT (a + b) + (-30000) + (-1), (i + j) + (-2000000000) + (-1), (x + y) + (-9000000000000000000) + (-1)
+FROM s.rp_reordered WHERE k = 1
+----
+29999	1999999999	8999999999999999999
+
+statement error
+SELECT (a + 1) + 1 + b FROM s.rp_reordered WHERE k = 2
+----
+Overflow in addition of INT16
+
+statement error
+SELECT (i + 1) + 1 + j FROM s.rp_reordered WHERE k = 2
+----
+Overflow in addition of INT32
+
+statement error
+SELECT (x + 1) + 1 + y FROM s.rp_reordered WHERE k = 2
+----
+Overflow in addition of INT64
+
+statement error
+SELECT (i - 1) + 1 + j + 1 FROM s.rp_reordered WHERE k = 2
+----
+Overflow in addition of INT32
+
+query III
+SELECT a + 1 + b + (-1), i + 1 + j + (-1), x + 1 + y + (-1) FROM s.rp_reordered WHERE k = 2
+----
+32757	2147483637	9223372036854775797
+
+query III
+SELECT 0 + a + b + 5 + c, a + 0 + b + 5 + c, 0 + i + j + 5 + l FROM s.rp_reordered WHERE k = 2
+----
+32763	32763	2147483643
+
+query II
+SELECT a + 30000 + b + (-30000) + c + 30000, i + 2000000000 + j + (-2000000000) + l + 2000000000
+FROM s.rp_reordered WHERE k = 4
+----
+0	0
+
+query II
+SELECT a + 100000 + (-100000) + b, i + y + 1 + 2 FROM s.rp_reordered WHERE k < 3 ORDER BY k
+----
+60000	9000000002000000003
+32757	2147483640
+
+statement error
+SELECT (a + b) + i + 1 + 2 FROM s.rp_reordered WHERE k = 1
+----
+Overflow in addition of INT16
+
+statement error
+SELECT i + j AS i, (i + j) + 2 + (-1) FROM s.rp_reordered WHERE k = 2 GROUP BY i, j
+----
+Overflow in addition of INT32
+
+statement error
+SELECT (i - l) + (-2147483647) + l + (-1) FROM s.rp_reordered WHERE k = 3
+----
+Overflow in addition of INT32
+
+query I
+SELECT CAST(postgres_operand_0 + 1 AS INTEGER) + 2 + 3 FROM s.rp_reordered_wide WHERE k = 1
+----
+16
+
+query I
+SELECT -i AS i FROM s.rp_reordered WHERE k IN (2, 3) ORDER BY i + 1 + (-1)
+----
+-3
+-2147483647
+
+query I
+SELECT (i + j) + (l + (-2000000000)) + (-1) FROM s.rp_reordered WHERE k = 1
+----
+-1
+
+query I
+SELECT i + CASE WHEN true THEN 1 ELSE i END + (-1) + 0 FROM s.rp_reordered WHERE k = 5
+----
+-2147483648
+
+query I
+SELECT i + (a + b) + (-2000000000) + (-1) FROM s.rp_reordered WHERE k = 2
+----
+147516403
+
+query III
+SELECT 2 * a * (b - b), 2 * i * (j - j), 2 * x * (y - y) FROM s.rp_reordered WHERE k = 1
+----
+0	0	0
+
+query III
+SELECT (-1) * a * (-1) * b, (-1) * i * (-1) * j, (-1) * x * (-1) * y FROM s.rp_reordered WHERE k = 5
+----
+-32768	-2147483648	-9223372036854775808
+
+query III
+SELECT i * 3 * j * 0, i * j * 2 * 0, i * 2 * j * 0 * l FROM s.rp_reordered WHERE k = 1
+----
+0	0	0
+
+statement error
+SELECT i * j * 0 * l * 5 * 0 FROM s.rp_reordered WHERE k = 1
+----
+Overflow in multiplication of INT32
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP TABLE s.rp_reordered
+
+statement ok
+DROP TABLE s.rp_reordered_wide

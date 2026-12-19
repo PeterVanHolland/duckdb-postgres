@@ -1,0 +1,744 @@
+# name: test/sql/remote_pushdown/remote_pushdown_smallint_places.test
+# description: A number beside a SMALLINT is a SMALLINT in aggregates, window functions, DISTINCT and ORDER BY
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_smallint_places')
+
+statement ok
+CREATE TABLE s.rp_smallint_places (sm SMALLINT, i INTEGER, g INTEGER)
+
+statement ok
+INSERT INTO s.rp_smallint_places VALUES (32767, 5, 1), (1, 6, 2)
+
+# DuckDB computes the argument of an aggregate for every row
+statement error
+SELECT max((sm + 1) - 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT g, min(sm * 2) FROM s.rp_smallint_places GROUP BY g
+----
+out of range
+
+query II
+EXPLAIN SELECT max((sm + 1) - 1) FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*max\(\(\("sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\)\).*
+
+query II
+EXPLAIN SELECT max(DISTINCT sm * 2) FILTER (WHERE CAST(sm - 1 AS BOOLEAN)) FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*\("sm" \* CAST\(2 AS SMALLINT\)\)\) FILTER \(WHERE \(\("sm" - CAST\(1 AS SMALLINT\)\) <> 0.*
+
+query I
+SELECT max(sm + 1) FROM s.rp_smallint_places WHERE i > 5
+----
+2
+
+# a plain sum without GROUP BY keys keeps its numbers, DuckDB sums x + 1 as the sum of x plus the count
+query II
+EXPLAIN SELECT sum((sm + 1) - 1) FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*sum\(\(\("sm" \+ 1\) - 1\)\).*
+
+query I
+SELECT sum(sm + 1) FROM s.rp_smallint_places GROUP BY ()
+----
+32770
+
+# DuckDB computes the argument of a sum with GROUP BY keys, with DISTINCT or with a FILTER
+statement error
+SELECT g, sum(sm + 1) FROM s.rp_smallint_places GROUP BY g
+----
+out of range
+
+statement error
+SELECT sum(DISTINCT sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT sum(sm + 1) FILTER (WHERE i < 6) FROM s.rp_smallint_places
+----
+out of range
+
+# DuckDB counts the rows for an argument that is never NULL, a count and an average keep its numbers
+query II
+SELECT count((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1),
+avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+2	32768.0
+
+query I
+SELECT count((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) OVER () FROM s.rp_smallint_places
+----
+2
+2
+
+# with a column of a table the argument can be NULL, DuckDB computes it
+statement error
+SELECT count(sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+# DuckDB computes the argument of a count with DISTINCT, of an average with DISTINCT or a FILTER and over a window
+statement error
+SELECT count(DISTINCT (CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) OVER () FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT avg(DISTINCT (CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FILTER (WHERE i > 5)
+FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT avg(sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+# DuckDB computes the filter of a count for every row
+statement error
+SELECT count(1) FILTER (WHERE CAST(sm + 1 AS BOOLEAN)) FROM s.rp_smallint_places
+----
+out of range
+
+# with GROUP BY keys DuckDB computes the argument of an average, and still counts the rows for a count
+statement error
+SELECT g, avg(coalesce(sm, 0) + 1) FROM s.rp_smallint_places GROUP BY g
+----
+out of range
+
+query II
+SELECT g, count((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+GROUP BY g ORDER BY g
+----
+1	1
+2	1
+
+statement error
+SELECT count(sm + 1) OVER () FROM s.rp_smallint_places
+----
+out of range
+
+# DuckDB drops the ORDER BY of an aggregate that takes its rows in any order, the key keeps its number
+query I
+SELECT max(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+6
+
+query III
+SELECT count(i ORDER BY sm + 1), sum(i ORDER BY sm + 1), median(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+2	11	5.5
+
+# DuckDB computes the keys of an aggregate that depends on the order of its rows
+statement error
+SELECT array_agg(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT string_agg(CAST(i AS VARCHAR), ',' ORDER BY (sm + 1) - 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT bit_or(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT avg(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+# and the argument of an average with such keys
+statement error
+SELECT avg(5 ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+# the aggregate of a CTE is another one
+query I
+WITH c AS MATERIALIZED (SELECT array_agg(i ORDER BY i) AS l FROM s.rp_smallint_places)
+SELECT max(i ORDER BY sm + 1) FROM c, s.rp_smallint_places
+----
+6
+
+statement error
+WITH c AS MATERIALIZED (SELECT max(sm) AS sm, max(i) AS i FROM s.rp_smallint_places)
+SELECT array_agg(i ORDER BY sm + 1) FROM c
+----
+out of range
+
+# Postgres reads a text of a COALESCE in the type of its other values, an aggregate beside it keeps its numbers
+query I
+SELECT coalesce(max(sm - 1), '40000') FROM s.rp_smallint_places
+----
+32766
+
+query II
+SELECT coalesce(abs(max(sm - 1)), '40000'), coalesce(max(sm - 1), '40000') > 5 FROM s.rp_smallint_places
+----
+32766	true
+
+# the key of a DISTINCT aggregate is one of its arguments
+query II
+SELECT array_agg(DISTINCT sm - 1 ORDER BY sm - 1), max(DISTINCT sm - 1 ORDER BY sm - 1) FROM s.rp_smallint_places
+----
+[0, 32766]	32766
+
+statement error
+SELECT array_agg(DISTINCT sm + 1 ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+# DuckDB filters the rows of a HAVING before the aggregation, Postgres keeps a HAVING above grouping sets
+query II
+SELECT g, max(sm + 1) FROM s.rp_smallint_places GROUP BY GROUPING SETS ((g), (g, i)) HAVING g = 2
+----
+2	2
+2	2
+
+# the arguments and the keys of a window function
+statement error
+SELECT first_value((sm + 1) - 1) OVER () FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT row_number() OVER (ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+query I
+SELECT count(*) OVER (PARTITION BY sm - 1) FROM s.rp_smallint_places
+----
+1
+1
+
+query II
+EXPLAIN SELECT sum(sm + 1) OVER (PARTITION BY sm - 1 ORDER BY sm * 2) FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*T\)\)\) OVER \(PARTITION BY \("sm" - CAST\(1 AS SMALLINT\)\) ORDER BY \("sm" \* CAST.*
+
+# the results of a DISTINCT and the keys of an ORDER BY
+statement error
+SELECT DISTINCT (sm + 1) - 1 FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT i FROM s.rp_smallint_places ORDER BY sm + 1
+----
+out of range
+
+query I
+SELECT DISTINCT sm - 1 FROM s.rp_smallint_places ORDER BY sm - 1
+----
+0
+32766
+
+query II
+EXPLAIN SELECT DISTINCT sm - 1 FROM s.rp_smallint_places ORDER BY sm - 1
+----
+physical_plan	<REGEX>:(?s).*DISTINCT \("sm" - CAST\(1 AS SMALLINT\)\) AS.*ORDER BY \("sm" - CAST\(1 AS SMALLINT\)\).*
+
+# the targets of a DISTINCT ON
+statement error
+SELECT DISTINCT ON (sm + 1) i FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT DISTINCT ON (i) (sm + 1) - 1 FROM s.rp_smallint_places
+----
+out of range
+
+query II
+EXPLAIN SELECT DISTINCT ON (sm - 1) sm - 1 FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*DISTINCT ON \(\("sm" - CAST\(1 AS SMALLINT\)\)\) \("sm" - CAST\(1 AS SMALLINT\)\) AS.*
+
+# DuckDB does not compute the operand of an IS NULL that is never NULL, in a key as in a result
+query I
+SELECT i FROM s.rp_smallint_places
+ORDER BY ((CASE WHEN i > 5 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) IS NOT NULL, i
+----
+5
+6
+
+# DuckDB moves the number of a comparison to the other side in a key as well
+query I
+SELECT i FROM s.rp_smallint_places ORDER BY sm + 1 > 5, i
+----
+6
+5
+
+# the results over the keys of a GROUP BY
+statement error
+SELECT (sm + 1) - 1, count(*) FROM s.rp_smallint_places GROUP BY sm
+----
+out of range
+
+statement error
+SELECT sm AS k, (sm + 1) - 1 FROM s.rp_smallint_places GROUP BY k
+----
+out of range
+
+statement error
+SELECT sm, (sm + 1) - 1 FROM s.rp_smallint_places GROUP BY 1
+----
+out of range
+
+# DuckDB drops a key of the ORDER BY behind the keys of the GROUP BY, such a key keeps its number
+query I
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY sm, sm + 1
+----
+1
+32767
+
+query I
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY sm, max(sm + 1)
+----
+1
+32767
+
+query I
+SELECT sm FROM (SELECT sm FROM s.rp_smallint_places GROUP BY sm) q ORDER BY sm, sm + 1
+----
+1
+32767
+
+# DuckDB always computes the first key
+statement error
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY sm + 1
+----
+out of range
+
+statement error
+SELECT sm FROM (SELECT sm FROM s.rp_smallint_places GROUP BY sm) q ORDER BY sm + 1, sm
+----
+out of range
+
+statement error
+SELECT g FROM s.rp_smallint_places GROUP BY g ORDER BY max(sm + 1)
+----
+out of range
+
+# and every key of a window function and of an ORDER BY over the rows of a table
+statement error
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY row_number() OVER (ORDER BY sm, sm + 1)
+----
+out of range
+
+statement error
+SELECT i FROM s.rp_smallint_places ORDER BY i, sm + 1
+----
+out of range
+
+# the keys of a DISTINCT are among its results and written like them
+query I
+SELECT DISTINCT sm - 1 FROM s.rp_smallint_places GROUP BY sm ORDER BY sm - 1
+----
+0
+32766
+
+query II
+SELECT DISTINCT sm - 1, i FROM s.rp_smallint_places GROUP BY sm, i ORDER BY i, sm - 1
+----
+32766	5
+0	6
+
+# so is an aggregate, also when a key of the GROUP BY holds a number
+query I
+SELECT DISTINCT max(sm - 1) FROM s.rp_smallint_places GROUP BY g + 0 ORDER BY max(sm - 1)
+----
+0
+32766
+
+query I
+SELECT (sm + 1) - 1 FROM s.rp_smallint_places GROUP BY sm HAVING max(i) > 5
+----
+1
+
+# a result that repeats a key with a number must be written as the key, such a SELECT keeps its numbers
+query II
+SELECT sm + 1 AS z, sm + 1 > 5 FROM s.rp_smallint_places WHERE i = 6 GROUP BY 1
+----
+2	false
+
+query II
+SELECT sm + 1 AS z, sm + 1 > 5 FROM s.rp_smallint_places WHERE i = 6 GROUP BY z
+----
+2	false
+
+query I
+SELECT sm + 1 > 5 FROM s.rp_smallint_places WHERE i = 6 GROUP BY sm + 1
+----
+false
+
+query II
+SELECT sm + 1, count(*) FROM s.rp_smallint_places WHERE i = 6 GROUP BY sm + 1
+----
+2	1
+
+query II
+SELECT sum(count(*)) OVER (ORDER BY sm + 1), first_value(sm + 1) OVER () FROM s.rp_smallint_places WHERE i = 6
+GROUP BY sm + 1
+----
+1	2
+
+query II
+EXPLAIN SELECT sm + 1 AS z, sm + 1 > 5 FROM s.rp_smallint_places GROUP BY 1
+----
+physical_plan	<REGEX>:(?s).*SELECT \("sm" \+ 1\) AS "z".*GROUP BY 1.*
+
+# a star hides which result a position of the GROUP BY stands for
+query II
+EXPLAIN SELECT *, (sm + 1) - 1 AS z FROM s.rp_smallint_places GROUP BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SELECT \*, \(\("sm" \+ 1\) - 1\) AS "z".*
+
+# a number beside a SMALLINT in a bitwise operation
+statement error
+SELECT ((sm & 32767) + 1) - 1 FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT (sm | 1) + 32767 FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT xor(1, sm) + 32767 FROM s.rp_smallint_places WHERE i = 5
+----
+out of range
+
+statement error
+SELECT ((sm & 32767::SMALLINT) + 1) - 1 FROM s.rp_smallint_places
+----
+out of range
+
+query II
+EXPLAIN SELECT (sm & 32767) + 1, (sm & 40000) + 1 FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*\("sm" & CAST\(32767 AS SMALLINT\)\) \+ CAST\(1 AS SMALLINT\)\).*\("sm" & 40000\) \+ 1\).*
+
+query II
+EXPLAIN SELECT (i & 7) + 1, (7 | sm) + 1 FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*\("i" & 7\) \+ 1\).*\(CAST\(7 AS SMALLINT\) \| "sm"\) \+ CAST\(1 AS SMALLINT\)\).*
+
+# a result that DuckDB need not compute keeps the number of a bitwise operation
+query II
+EXPLAIN SELECT (sm & 32767) + 1 FROM s.rp_smallint_places LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*\("sm" & 32767\) \+ 1\).*
+
+# DuckDB computes with a wider number and with an INTEGER as an INTEGER
+query II
+SELECT (sm & 40000) + 32767, (i & 7) + 1 FROM s.rp_smallint_places ORDER BY i
+----
+39999	6
+32767	7
+
+# a LIMIT and a subquery keep the numbers of their aggregates
+query II
+EXPLAIN SELECT max(sm + 1) FROM s.rp_smallint_places LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*max\(\("sm" \+ 1\)\).*
+
+query II
+EXPLAIN SELECT z FROM (SELECT max(sm + 1) AS z FROM s.rp_smallint_places) q
+----
+physical_plan	<REGEX>:(?s).*max\(\("sm" \+ 1\)\).*
+
+# a recursive CTE that gets no casts keeps the numbers of an aggregate as well
+query II
+EXPLAIN WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM s.rp_smallint_places UNION ALL
+SELECT DISTINCT n + 1, k + 1 FROM c WHERE k < 2) SELECT max(sm - 1) FROM c, s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*max\(\("sm" - 1\)\).*
+
+# without its aggregate rewriter DuckDB computes the argument of a plain sum and of a plain average
+statement ok
+SET disabled_optimizers = 'aggregate_function_rewriter'
+
+statement error
+SELECT sum(sm + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement error
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+out of range
+
+statement ok
+SET disabled_optimizers = 'aggregate_function_rewriter,remote_pushdown'
+
+statement error
+SELECT sum(sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+# DuckDB itself raises the errors, filters the rows of the HAVING and leaves out what it need not compute
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement error
+SELECT max((sm + 1) - 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT first_value((sm + 1) - 1) OVER () FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT DISTINCT (sm + 1) - 1 FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT i FROM s.rp_smallint_places ORDER BY sm + 1
+----
+Overflow in addition of INT16
+
+statement error
+SELECT (sm + 1) - 1, count(*) FROM s.rp_smallint_places GROUP BY sm
+----
+Overflow in addition of INT16
+
+statement error
+SELECT ((sm & 32767) + 1) - 1 FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+query II
+SELECT g, max(sm + 1) FROM s.rp_smallint_places GROUP BY GROUPING SETS ((g), (g, i)) HAVING g = 2
+----
+2	2
+2	2
+
+query II
+SELECT count((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1), max(i ORDER BY sm + 1)
+FROM s.rp_smallint_places
+----
+2	6
+
+query I
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+32768.0
+
+query I
+SELECT count((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) OVER () FROM s.rp_smallint_places
+----
+2
+2
+
+statement error
+SELECT count(sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg(sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT count(sm + 1) OVER () FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT count(DISTINCT (CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) OVER () FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg(DISTINCT (CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FILTER (WHERE i > 5)
+FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT array_agg(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+query I
+SELECT coalesce(max(sm - 1), '40000') FROM s.rp_smallint_places
+----
+32766
+
+query I
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY sm, sm + 1
+----
+1
+32767
+
+query I
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY sm, max(sm + 1)
+----
+1
+32767
+
+query I
+SELECT sm FROM (SELECT sm FROM s.rp_smallint_places GROUP BY sm) q ORDER BY sm, sm + 1
+----
+1
+32767
+
+statement error
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY sm + 1
+----
+Overflow in addition of INT16
+
+statement error
+SELECT sm FROM (SELECT sm FROM s.rp_smallint_places GROUP BY sm) q ORDER BY sm + 1, sm
+----
+Overflow in addition of INT16
+
+statement error
+SELECT g FROM s.rp_smallint_places GROUP BY g ORDER BY max(sm + 1)
+----
+Overflow in addition of INT16
+
+statement error
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY row_number() OVER (ORDER BY sm, sm + 1)
+----
+Overflow in addition of INT16
+
+statement error
+SELECT i FROM s.rp_smallint_places ORDER BY i, sm + 1
+----
+Overflow in addition of INT16
+
+query II
+SELECT DISTINCT sm - 1, i FROM s.rp_smallint_places GROUP BY sm, i ORDER BY i, sm - 1
+----
+32766	5
+0	6
+
+query I
+SELECT DISTINCT max(sm - 1) FROM s.rp_smallint_places GROUP BY g + 0 ORDER BY max(sm - 1)
+----
+0
+32766
+
+query I
+SELECT sum(sm + 1) FROM s.rp_smallint_places GROUP BY ()
+----
+32770
+
+statement error
+SELECT g, sum(sm + 1) FROM s.rp_smallint_places GROUP BY g
+----
+Overflow in addition of INT16
+
+statement error
+SELECT sum(DISTINCT sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT sum(sm + 1) FILTER (WHERE i < 6) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT g, avg(coalesce(sm, 0) + 1) FROM s.rp_smallint_places GROUP BY g
+----
+Overflow in addition of INT16
+
+query II
+SELECT g, count((CASE WHEN i > 0 THEN 32767::SMALLINT ELSE 0::SMALLINT END) + 1) FROM s.rp_smallint_places
+GROUP BY g ORDER BY g
+----
+1	1
+2	1
+
+query III
+SELECT count(i ORDER BY sm + 1), sum(i ORDER BY sm + 1), median(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+2	11	5.5
+
+statement error
+SELECT count(1) FILTER (WHERE CAST(sm + 1 AS BOOLEAN)) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT bit_or(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg(i ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+statement error
+SELECT avg(5 ORDER BY sm + 1) FROM s.rp_smallint_places
+----
+Overflow in addition of INT16
+
+query I
+WITH c AS MATERIALIZED (SELECT array_agg(i ORDER BY i) AS l FROM s.rp_smallint_places)
+SELECT max(i ORDER BY sm + 1) FROM c, s.rp_smallint_places
+----
+6
+
+statement error
+WITH c AS MATERIALIZED (SELECT max(sm) AS sm, max(i) AS i FROM s.rp_smallint_places)
+SELECT array_agg(i ORDER BY sm + 1) FROM c
+----
+Overflow in addition of INT16
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP TABLE s.rp_smallint_places
