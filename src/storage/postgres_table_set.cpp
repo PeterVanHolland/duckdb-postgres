@@ -326,6 +326,26 @@ PostgresStalenessMode PostgresTableSet::StalenessMode(ClientContext &context) co
 	                                                               : PostgresStalenessMode::WHOLE_SET;
 }
 
+bool PostgresTableSet::HasNoColumns(ClientContext &context, PostgresTransaction &transaction,
+                                    const string &table_name) {
+	auto schema_literal = PostgresUtils::WriteLiteral(schema.name.GetIdentifierName());
+	auto table_literal = PostgresUtils::WriteLiteral(table_name);
+	string query;
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		query = "SELECT 1 FROM information_schema.tables AS t WHERE t.table_schema = " + schema_literal +
+		        " AND t.table_name = " + table_literal +
+		        " AND NOT EXISTS (SELECT 1 FROM information_schema.columns AS c "
+		        "WHERE c.table_schema = t.table_schema AND c.table_name = t.table_name)";
+	} else {
+		query = "SELECT 1 FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace WHERE nspname = " +
+		        schema_literal + " AND relname = " + table_literal +
+		        " AND NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = pg_class.oid AND attnum > 0 "
+		        "AND NOT attisdropped)";
+	}
+	// on the connection that loads the tables
+	return RunLoadQuery(context, transaction, query)->Count() > 0;
+}
+
 string PostgresTableSet::GetStalenessQuery(ClientContext &context, const string &table_name) const {
 	auto custom_query = PostgresUtils::GetCustomStalenessQuery(context);
 	if (!custom_query.empty()) {

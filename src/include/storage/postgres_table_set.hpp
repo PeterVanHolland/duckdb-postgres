@@ -28,6 +28,8 @@ public:
 
 public:
 	optional_ptr<CatalogEntry> CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info);
+	//! Whether Postgres has the table without a column, such a table has no entry
+	bool HasNoColumns(ClientContext &context, PostgresTransaction &transaction, const string &table_name);
 
 	static unique_ptr<PostgresTableInfo> GetTableInfo(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
 	                                                  const string &table_name);

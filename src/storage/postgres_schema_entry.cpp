@@ -178,9 +178,29 @@ bool CatalogTypeIsSupported(CatalogType type) {
 	}
 }
 
+//! DuckDB looks up the table of every index that it lists, the indexes of a table without columns are left out
+static void ScanListedIndexes(ClientContext &context, PostgresTransaction &transaction, PostgresIndexSet &indexes,
+                              PostgresTableSet &tables, const std::function<void(CatalogEntry &)> &callback) {
+	vector<reference<CatalogEntry>> index_entries;
+	indexes.Scan(context, transaction, [&](CatalogEntry &entry) { index_entries.push_back(entry); });
+	for (auto &entry : index_entries) {
+		auto &table_name = entry.get().Cast<PostgresIndexEntry>().table_name;
+		// the lookup can find a table whose name differs in case
+		auto table = tables.GetEntry(context, transaction, table_name);
+		bool has_entry = table && table->name.GetIdentifierName() == table_name;
+		if (has_entry || !tables.HasNoColumns(context, transaction, table_name)) {
+			callback(entry.get());
+		}
+	}
+}
+
 void PostgresSchemaEntry::Scan(ClientContext &context, CatalogType type,
                                const std::function<void(CatalogEntry &)> &callback) {
 	if (!CatalogTypeIsSupported(type)) {
+		return;
+	}
+	if (type == CatalogType::INDEX_ENTRY) {
+		ScanListedIndexes(context, PostgresTransaction::Get(context, catalog), indexes, tables, callback);
 		return;
 	}
 	auto &postgres_transaction = PostgresTransaction::Get(context, catalog);
