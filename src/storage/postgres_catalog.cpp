@@ -655,7 +655,7 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	info.SetName(Identifier(schema_name));
 	vector<PostgresIndexedColumns> columns_before;
 	if (info.cascade) {
-		columns_before = GetIndexedColumns(context);
+		columns_before = GetIndexedColumns(context, /*changes_columns=*/true);
 	}
 	schemas.DropEntry(postgres_transaction, info);
 	if (info.cascade) {
@@ -711,9 +711,9 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	return size;
 }
 
-vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext &context, bool renames_column) {
+vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext &context, bool changes_columns) {
 	vector<PostgresIndexedColumns> result;
-	if (!PostgresUtils::UseInformationSchemaIntrospection(context) && !renames_column) {
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context) && !changes_columns) {
 		// the indexes are read from Postgres again, the definitions that the session gave them are not
 		return result;
 	}
@@ -727,6 +727,17 @@ vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext 
 void PostgresCatalog::ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables) {
 	// a query with very many conditions can exceed the stack depth of Postgres
 	static constexpr idx_t TABLES_PER_QUERY = 50;
+	// the information schema has no materialized views
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
+	string schema_name = information_schema ? "table_schema" : "nspname";
+	string table_name = information_schema ? "table_name" : "relname";
+	string from_tables = information_schema ? "information_schema.tables"
+	                                        : "pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace";
+	string from_columns = information_schema
+	                          ? ", column_name, ordinal_position FROM information_schema.columns WHERE "
+	                          : ", attname, attnum FROM pg_attribute JOIN pg_class ON pg_class.oid = attrelid "
+	                            "JOIN pg_namespace ON pg_namespace.oid = relnamespace "
+	                            "WHERE attnum > 0 AND NOT attisdropped AND ";
 	for (idx_t start = 0; start < tables.size(); start += TABLES_PER_QUERY) {
 		// the server tells which tables a row belongs to. It can cut a long name, two cached names can be one table
 		string table_indexes;
@@ -735,19 +746,16 @@ void PostgresCatalog::ReadIndexedColumns(ClientContext &context, vector<Postgres
 			auto &table = tables[i];
 			table.exists = false;
 			table.columns.clear();
-			auto is_table = "table_schema = " + PostgresUtils::WriteLiteral(table.schema) +
-			                " AND table_name = " + PostgresUtils::WriteLiteral(table.table);
+			auto is_table = schema_name + " = " + PostgresUtils::WriteLiteral(table.schema) + " AND " + table_name +
+			                " = " + PostgresUtils::WriteLiteral(table.table);
 			table_indexes += i == start ? "" : " || ";
 			table_indexes += "CASE WHEN " + is_table + " THEN '" + to_string(i) + ",' ELSE '' END";
 			condition += (i == start ? "(" : " OR (") + is_table + ")";
 		}
 		// a row for every table that Postgres has, and one for each of its columns
-		auto query = "SELECT " + table_indexes +
-		             " AS table_indexes, NULL AS column_name, 0 AS ordinal_position "
-		             "FROM information_schema.tables WHERE " +
-		             condition + " UNION ALL SELECT " + table_indexes +
-		             ", column_name, ordinal_position FROM information_schema.columns WHERE " + condition +
-		             " ORDER BY ordinal_position";
+		auto query = "SELECT " + table_indexes + " AS table_indexes, NULL AS column_name, 0 AS ordinal_position FROM " +
+		             from_tables + " WHERE " + condition + " UNION ALL SELECT " + table_indexes + from_columns + "(" +
+		             condition + ") ORDER BY ordinal_position";
 		auto result = PostgresTransaction::Get(context, *this).Query(query);
 		for (idx_t row = 0; row < result->Count(); row++) {
 			for (auto &table_index : StringUtil::Split(result->GetString(row, 0), ',')) {
@@ -807,7 +815,8 @@ void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheI
 	// a table that is dropped, replaced or changed in its columns
 	bool changes_table = invalidation.indexes && !invalidation.name.empty() && invalidation.renamed_to.empty();
 	if (changes_table || invalidation.cascade) {
-		invalidation.indexed_columns = GetIndexedColumns(context, invalidation.renames_column);
+		invalidation.indexed_columns = GetIndexedColumns(
+		    context, invalidation.renames_column || invalidation.drops_columns || invalidation.cascade);
 	}
 }
 

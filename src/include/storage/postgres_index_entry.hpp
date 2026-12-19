@@ -24,13 +24,20 @@ struct PostgresIndexKey {
 	}
 };
 
+//! A column that an index of the session uses
+struct PostgresIndexColumn {
+	//! The name in Postgres, as the session has it
+	string name;
+	//! The name in the definition of the index
+	string definition_name;
+};
+
 class PostgresIndexEntry : public IndexCatalogEntry {
 public:
 	PostgresIndexEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateIndexInfo &info, string table_name);
 
 	string table_name;
-	//! The columns in Postgres that an index of the session uses
-	vector<string> column_names;
+	vector<PostgresIndexColumn> columns;
 	//! The keys of an index in Postgres, none for an index of the session
 	vector<PostgresIndexKey> keys;
 	//! The text of the predicate of a partial index that was read from Postgres

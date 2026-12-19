@@ -132,6 +132,10 @@ public:
 	static LogicalType RemoveAlias(const LogicalType &type);
 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
 	static string QuotePostgresIdentifier(const string &text);
+	//! Postgres cuts an identifier after this many bytes
+	static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
+	//! The name cut to the length in bytes, never inside a character
+	static string CutIdentifier(const string &name, idx_t length = MAX_IDENTIFIER_LENGTH);
 
 	static PostgresVersion ExtractPostgresVersion(const string &version);
 

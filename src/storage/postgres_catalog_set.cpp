@@ -807,6 +807,11 @@ shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &n
 	return entry && entry->name.GetIdentifierName() == name ? entry : nullptr;
 }
 
+bool PostgresInSchemaSet::HasKeptEntries() {
+	lock_guard<mutex> l(changed_lock);
+	return !changed_entries.empty();
+}
+
 void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, bool current,
                                            const std::function<bool(CatalogEntry &)> &stays) {
 	// held to the end, a change of a name by another connection comes before or after all of this

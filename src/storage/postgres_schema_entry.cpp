@@ -70,7 +70,8 @@ void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info
 	bool drops_table = info.type == CatalogType::TABLE_ENTRY;
 	vector<PostgresIndexedColumns> columns_before;
 	if (drops_table || info.cascade) {
-		columns_before = postgres_catalog.GetIndexedColumns(context);
+		// a CASCADE can drop columns
+		columns_before = postgres_catalog.GetIndexedColumns(context, info.cascade);
 	}
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	GetCatalogSet(info.type).DropEntry(transaction, info);
@@ -211,7 +212,7 @@ void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info)
 	if (alter_type == AlterTableType::RENAME_TABLE) {
 		new_name = alter.Cast<RenameTableInfo>().new_table_name.GetIdentifierName();
 	} else if (changes_columns) {
-		columns_before = postgres_catalog.GetIndexedColumns(context, renames_column);
+		columns_before = postgres_catalog.GetIndexedColumns(context, /*changes_columns=*/true);
 	}
 	tables.AlterTable(context, postgres_transaction, alter);
 	if (changes_columns) {

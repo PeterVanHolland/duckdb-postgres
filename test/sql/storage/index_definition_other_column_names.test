@@ -1,0 +1,505 @@
+# name: test/sql/storage/index_definition_other_column_names.test
+# description: The definition of an index of the session follows a column whose name Postgres has cut, a column
+#              that DuckDB names anew when another one is dropped, and a column of a materialized view
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW IF EXISTS idx_other_mv')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_mv_t, idx_other_long, idx_other_case')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_twin, idx_other_moved, idx_other_swap')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_moving, idx_other_alias, idx_other_only')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS idx_other_enum')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_other_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP FUNCTION IF EXISTS idx_other_first(integer, integer)')
+
+statement ok
+DETACH ext
+
+# with the information schema the cache has the indexes of the session only
+foreach information_schema true false
+
+statement ok
+SET pg_use_information_schema_introspection = {information_schema}
+
+# the settings are read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# Postgres keeps 63 bytes of the two long names, the indexes are created with all 66
+statement ok
+CREATE TABLE s.idx_other_long (
+	a INTEGER,
+	yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy INTEGER,
+	b INTEGER,
+	zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz INTEGER
+)
+
+statement ok
+CREATE INDEX idx_other_long_y ON s.idx_other_long (yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy)
+
+statement ok
+CREATE INDEX idx_other_long_sum
+ON s.idx_other_long ((yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy + b))
+
+statement ok
+CREATE INDEX idx_other_long_z ON s.idx_other_long (zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz)
+
+statement ok
+ALTER TABLE s.idx_other_long RENAME COLUMN yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy TO d
+
+query TTT
+SELECT index_name, expressions, sql FROM duckdb_indexes() WHERE index_name ~ 'idx_other_long_(y|sum)' ORDER BY 1
+----
+idx_other_long_sum	['((d + b))']	CREATE INDEX idx_other_long_sum ON public.idx_other_long(((d + b)));
+idx_other_long_y	[d]	CREATE INDEX idx_other_long_y ON public.idx_other_long(d);
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes
+WHERE indexname ~ ''idx_other_long_(y|sum)'' ORDER BY 1')
+----
+CREATE INDEX idx_other_long_sum ON public.idx_other_long USING btree (((d + b)))
+CREATE INDEX idx_other_long_y ON public.idx_other_long USING btree (d)
+
+# the index of another long column has the name that Postgres kept from now on
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_long_z'
+----
+[zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz]
+
+# a rollback brings the name back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.idx_other_long RENAME COLUMN d TO e
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_long_(y|sum)' ORDER BY 1
+----
+idx_other_long_sum	['((e + b))']
+idx_other_long_y	[e]
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_long_(y|sum)' ORDER BY 1
+----
+idx_other_long_sum	['((d + b))']
+idx_other_long_y	[d]
+
+# the index of the other long column goes with its column
+statement ok
+ALTER TABLE s.idx_other_long DROP COLUMN zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE index_name ~ 'idx_other_long' ORDER BY 1
+----
+idx_other_long_sum
+idx_other_long_y
+
+statement ok
+DROP TABLE s.idx_other_long
+
+# Postgres does not cut a character in half, this long name has 62 bytes there. The table is renamed first
+statement ok
+CREATE TABLE s.idx_other_moving (a INTEGER, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxézz" INTEGER)
+
+statement ok
+CREATE INDEX idx_other_moving_x
+ON s.idx_other_moving ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxézz")
+
+statement ok
+ALTER TABLE s.idx_other_moving RENAME TO idx_other_moved
+
+statement ok
+ALTER TABLE s.idx_other_moved RENAME COLUMN xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx TO g
+
+query TT
+SELECT expressions, sql FROM duckdb_indexes() WHERE index_name = 'idx_other_moving_x'
+----
+[g]	CREATE INDEX idx_other_moving_x ON public.idx_other_moved(g);
+
+statement ok
+DROP TABLE s.idx_other_moved
+
+# the only index of the session comes back with a rollback and follows a rename right after it
+statement ok
+CREATE TABLE s.idx_other_only (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX idx_other_only_b ON s.idx_other_only (b)
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.idx_other_only_b
+
+statement ok
+ROLLBACK
+
+statement ok
+ALTER TABLE s.idx_other_only RENAME COLUMN b TO c
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_only_b'
+----
+[c]
+
+statement ok
+DROP TABLE s.idx_other_only
+
+# the definition finds its columns after they have swapped a name
+statement ok
+CREATE TABLE s.idx_other_swap (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX idx_other_swap_ab ON s.idx_other_swap (a, b)
+
+# the macro reads its first argument only, the index does not use the second column
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION idx_other_first(x integer, y integer) RETURNS integer
+AS ''SELECT x'' LANGUAGE sql IMMUTABLE')
+
+statement ok
+CREATE OR REPLACE MACRO idx_other_first(x, y) AS x
+
+statement ok
+CREATE INDEX idx_other_swap_first ON s.idx_other_swap (idx_other_first(a, b))
+
+statement ok
+ALTER TABLE s.idx_other_swap RENAME COLUMN a TO z
+
+statement ok
+ALTER TABLE s.idx_other_swap RENAME COLUMN b TO a
+
+statement ok
+ALTER TABLE s.idx_other_swap RENAME COLUMN a TO c
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_swap' ORDER BY 1
+----
+idx_other_swap_ab	[z, c]
+idx_other_swap_first	['(idx_other_first(z, c))']
+
+# a new name that differs from the old one only in case
+statement ok
+ALTER TABLE s.idx_other_swap RENAME COLUMN c TO "C"
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_swap_ab'
+----
+[z, C]
+
+statement ok
+DROP TABLE s.idx_other_swap
+
+statement ok
+CALL postgres_execute('s', 'DROP FUNCTION idx_other_first(integer, integer)')
+
+# A column gets a name that differs only in case from the 63 bytes that Postgres kept of a long one. The long
+# name ends like the name that DuckDB then makes for the renamed column
+statement ok
+CREATE TABLE s.idx_other_twin (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww_1 INTEGER, x INTEGER)
+
+statement ok
+CREATE INDEX idx_other_twin_a ON s.idx_other_twin (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww_1)
+
+statement ok
+CREATE INDEX idx_other_twin_b ON s.idx_other_twin (x)
+
+statement ok
+CREATE INDEX idx_other_twin_c
+ON s.idx_other_twin (wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww_1, x)
+
+statement ok
+ALTER TABLE s.idx_other_twin RENAME COLUMN x TO "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"
+
+query TT
+SELECT index_name, string_split(expressions, ', ')[1] FROM duckdb_indexes()
+WHERE index_name ~ 'idx_other_twin' ORDER BY 1
+----
+idx_other_twin_a	[wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww]
+idx_other_twin_b	[WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW_1]
+idx_other_twin_c	[wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
+
+query T
+SELECT string_split(expressions, ', ')[2] FROM duckdb_indexes() WHERE index_name = 'idx_other_twin_c'
+----
+WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW_1]
+
+statement ok
+ALTER TABLE s.idx_other_twin RENAME COLUMN wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww TO q
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_twin' ORDER BY 1
+----
+idx_other_twin_a	[q]
+idx_other_twin_b	[WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW]
+idx_other_twin_c	[q, WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW]
+
+query TT
+SELECT * FROM postgres_query('s', 'SELECT pg_class.relname, attname FROM pg_index
+JOIN pg_class ON pg_class.oid = indexrelid JOIN pg_attribute ON attrelid = indrelid AND attnum = ANY (indkey)
+WHERE pg_class.relname ~ ''idx_other_twin'' ORDER BY 1, attnum')
+----
+idx_other_twin_a	q
+idx_other_twin_b	WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW
+idx_other_twin_c	q
+idx_other_twin_c	WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW
+
+statement ok
+DROP TABLE s.idx_other_twin
+
+# DuckDB calls the second of two columns that differ only in case A_1
+statement ok
+CREATE TABLE s.idx_other_case (a INTEGER, b INTEGER, c INTEGER, e INTEGER)
+
+statement ok
+CREATE INDEX idx_other_case_b ON s.idx_other_case (b)
+
+statement ok
+CREATE INDEX idx_other_case_sum ON s.idx_other_case ((b + c))
+
+statement ok
+CREATE INDEX idx_other_case_e ON s.idx_other_case (e)
+
+statement ok
+ALTER TABLE s.idx_other_case RENAME COLUMN b TO "A"
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_case' ORDER BY 1
+----
+idx_other_case_b	[A_1]
+idx_other_case_e	[e]
+idx_other_case_sum	['((A_1 + c))']
+
+# and A when the first one is dropped, the definitions follow
+statement ok
+ALTER TABLE s.idx_other_case DROP COLUMN a
+
+query T
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.idx_other_case)
+----
+A,c,e
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_case' ORDER BY 1
+----
+idx_other_case_b	[A]
+idx_other_case_e	[e]
+idx_other_case_sum	['((A + c))']
+
+# a column that is dropped in a transaction that is rolled back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.idx_other_case DROP COLUMN e
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_case' ORDER BY 1
+----
+idx_other_case_b	[A]
+idx_other_case_sum	['((A + c))']
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_case' ORDER BY 1
+----
+idx_other_case_b	[A]
+idx_other_case_e	[e]
+idx_other_case_sum	['((A + c))']
+
+# a later rename finds the column under its new name
+statement ok
+ALTER TABLE s.idx_other_case RENAME COLUMN "A" TO f
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_case' ORDER BY 1
+----
+idx_other_case_b	[f]
+idx_other_case_e	[e]
+idx_other_case_sum	['((f + c))']
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes
+WHERE indexname ~ ''idx_other_case_(b|sum)'' ORDER BY 1')
+----
+CREATE INDEX idx_other_case_b ON public.idx_other_case USING btree (f)
+CREATE INDEX idx_other_case_sum ON public.idx_other_case USING btree (((f + c)))
+
+statement ok
+DROP TABLE s.idx_other_case
+
+# a DROP with CASCADE takes the first of the two columns away as well
+statement ok
+CREATE TYPE s.idx_other_enum AS ENUM ('x')
+
+statement ok
+CREATE TABLE s.idx_other_case (a s.idx_other_enum, b INTEGER)
+
+statement ok
+CREATE INDEX idx_other_case_b ON s.idx_other_case (b)
+
+statement ok
+ALTER TABLE s.idx_other_case RENAME COLUMN b TO "A"
+
+statement ok
+DROP TYPE s.idx_other_enum CASCADE
+
+query T
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.idx_other_case)
+----
+A
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_case_b'
+----
+[A]
+
+statement ok
+DROP TABLE s.idx_other_case
+
+# and so does a schema that is dropped with the type of the column
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA idx_other_schema')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE idx_other_schema.idx_other_enum AS ENUM (''x'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE idx_other_case (a idx_other_schema.idx_other_enum, b INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE INDEX idx_other_case_b ON s.public.idx_other_case (b)
+
+statement ok
+ALTER TABLE s.public.idx_other_case RENAME COLUMN b TO "A"
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_case_b'
+----
+[A_1]
+
+statement ok
+DROP SCHEMA s.idx_other_schema CASCADE
+
+query T
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.public.idx_other_case)
+----
+A
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_case_b'
+----
+[A]
+
+statement ok
+DROP TABLE s.public.idx_other_case
+
+statement ok
+DETACH s
+
+endloop
+
+endloop
+
+# the information schema has no materialized views, they are known with the default settings
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE idx_other_mv_t (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE MATERIALIZED VIEW idx_other_mv AS SELECT a, b FROM idx_other_mv_t')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE INDEX idx_other_mv_b ON s.idx_other_mv (b)
+
+statement ok
+ALTER TABLE s.idx_other_mv RENAME COLUMN b TO c
+
+query TT
+SELECT expressions, sql FROM duckdb_indexes() WHERE index_name = 'idx_other_mv_b'
+----
+[c]	CREATE INDEX idx_other_mv_b ON public.idx_other_mv(c);
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes WHERE indexname = ''idx_other_mv_b''')
+----
+CREATE INDEX idx_other_mv_b ON public.idx_other_mv USING btree (c)
+
+statement ok
+CALL postgres_execute('s', 'DROP MATERIALIZED VIEW idx_other_mv')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE idx_other_mv_t')
+
+statement ok
+DETACH s
+
+endloop
+
+# the alias of a long expression in a statement that is pushed down is cut by the same rule, its number fits
+statement ok
+SET pg_enable_remote_pushdown = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.public.idx_other_alias (ii INTEGER)
+
+query II
+EXPLAIN SELECT
+ii + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 1,
+ii + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 2
+FROM s.public.idx_other_alias
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\+_0".*\+_1".*
+
+statement ok
+DROP TABLE s.public.idx_other_alias
+
+statement ok
+DETACH s

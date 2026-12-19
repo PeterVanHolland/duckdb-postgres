@@ -58,7 +58,7 @@ struct PostgresIndexRows {
 
 struct PostgresChangedIndex {
 	unique_ptr<CreateInfo> info;
-	vector<string> column_names;
+	vector<PostgresIndexColumn> columns;
 	vector<PostgresIndexKey> keys;
 	string predicate;
 };
@@ -97,7 +97,8 @@ void PostgresIndexSet::TableChanged(ClientContext &context, const string &table_
 		return;
 	}
 	auto change = new_name.empty() ? PostgresIndexChange::DROPPED : PostgresIndexChange::CHANGED;
-	ChangeIndexes(context, table_name, new_name, [&](CreateIndexInfo &, vector<string> &) { return change; });
+	ChangeIndexes(context, table_name, new_name,
+	              [&](CreateIndexInfo &, vector<PostgresIndexColumn> &) { return change; });
 }
 
 //! The names that DuckDB gives columns of Postgres, the second of two that differ only in case gets another one
@@ -110,6 +111,15 @@ static vector<string> GetDuckDBColumnNames(const vector<string> &postgres_names)
 }
 
 void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result) {
+	// only an index of the session has a definition, the cache tells without a load whether there is one
+	bool has_definition = false;
+	RetainEntries([&](CatalogEntry &entry) {
+		has_definition = has_definition || entry.Cast<PostgresIndexEntry>().keys.empty();
+		return true;
+	});
+	if (!has_definition && !HasKeptEntries()) {
+		return;
+	}
 	set<string> table_names;
 	Scan(context, PostgresTransaction::Get(context, catalog), [&](CatalogEntry &entry) {
 		auto &index = entry.Cast<PostgresIndexEntry>();
@@ -136,19 +146,24 @@ bool PostgresIndexSet::ReloadFromPostgres(ClientContext &context) {
 void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &table_name,
                                       const vector<string> &columns_before, const vector<string> &columns_after,
                                       bool renamed) {
+	unordered_map<string, idx_t> positions_before, positions_after;
+	for (idx_t i = 0; i < columns_before.size(); i++) {
+		positions_before[columns_before[i]] = i;
+	}
+	for (idx_t i = 0; i < columns_after.size(); i++) {
+		positions_after[columns_after[i]] = i;
+	}
 	// the names that the columns have after the statement, none for a column that is gone
 	unordered_map<string, string> new_names;
 	if (!columns_before.empty()) {
-		unordered_set<string> before(columns_before.begin(), columns_before.end());
-		unordered_set<string> after(columns_after.begin(), columns_after.end());
 		vector<string> gone, added;
 		for (auto &column : columns_before) {
-			if (after.find(column) == after.end()) {
+			if (positions_after.count(column) == 0) {
 				gone.push_back(column);
 			}
 		}
 		for (auto &column : columns_after) {
-			if (before.find(column) == before.end()) {
+			if (positions_before.count(column) == 0) {
 				added.push_back(column);
 			}
 		}
@@ -160,36 +175,55 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 			new_names[gone[0]] = added[0];
 		}
 	}
-	// the definition of an index has the names of DuckDB, a rename keeps the columns where they are
-	case_insensitive_map_t<string> new_definition_names;
-	if (columns_before.size() == columns_after.size()) {
-		auto names_before = GetDuckDBColumnNames(columns_before);
-		auto names_after = GetDuckDBColumnNames(columns_after);
-		for (idx_t i = 0; i < names_before.size(); i++) {
-			if (names_before[i] != names_after[i]) {
-				new_definition_names[names_before[i]] = names_after[i];
-			}
+	// the definition of an index has the names of DuckDB, which depend on the other columns of the table
+	auto names_before = GetDuckDBColumnNames(columns_before);
+	auto names_after = GetDuckDBColumnNames(columns_after);
+	vector<string> definition_names;
+	// the names that changed, for a column that the definition names and the index does not use
+	case_insensitive_map_t<string> changed_names;
+	for (idx_t i = 0; i < names_before.size(); i++) {
+		auto new_name = new_names.find(columns_before[i]);
+		auto column = positions_after.find(new_name == new_names.end() ? columns_before[i] : new_name->second);
+		definition_names.push_back(column == positions_after.end() ? string() : names_after[column->second]);
+		if (!definition_names[i].empty() && names_before[i] != definition_names[i]) {
+			changed_names[names_before[i]] = definition_names[i];
 		}
 	}
-	ChangeIndexes(context, table_name, table_name, [&](CreateIndexInfo &info, vector<string> &column_names) {
+	ChangeIndexes(context, table_name, table_name, [&](CreateIndexInfo &info, vector<PostgresIndexColumn> &columns) {
 		auto change = PostgresIndexChange::NONE;
-		for (auto &column_name : column_names) {
-			auto new_name = new_names.find(column_name);
+		case_insensitive_map_t<string> index_names;
+		for (auto &column : columns) {
+			// a name that Postgres does not have is one that it has cut
+			auto server_name =
+			    positions_before.count(column.name) > 0 ? column.name : PostgresUtils::CutIdentifier(column.name);
+			auto &index_name = index_names[column.definition_name];
+			auto position = positions_before.find(server_name);
+			if (position != positions_before.end()) {
+				auto &definition_name = definition_names[position->second];
+				if (!definition_name.empty() && column.definition_name != definition_name) {
+					index_name = definition_name;
+					column.definition_name = definition_name;
+				}
+			}
+			auto new_name = new_names.find(server_name);
 			if (new_name == new_names.end()) {
 				continue;
 			}
 			if (new_name->second.empty()) {
 				return PostgresIndexChange::DROPPED;
 			}
-			column_name = new_name->second;
+			column.name = new_name->second;
 			change = PostgresIndexChange::CHANGED;
 		}
 		for (auto &expression : info.parsed_expressions) {
 			ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(
 			    *expression, [&](ColumnRefExpression &colref) {
 				    // the references have no table in front of the column
-				    auto new_name = new_definition_names.find(colref.ColumnNames().back().GetIdentifierName());
-				    if (new_name != new_definition_names.end()) {
+				    auto &name = colref.ColumnNames().back().GetIdentifierName();
+				    auto index_name = index_names.find(name);
+				    auto &names = index_name == index_names.end() ? changed_names : index_names;
+				    auto new_name = names.find(name);
+				    if (new_name != names.end() && !new_name->second.empty()) {
 					    colref.ColumnNamesMutable().back() = Identifier(new_name->second);
 					    change = PostgresIndexChange::CHANGED;
 				    }
@@ -201,7 +235,7 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 
 void PostgresIndexSet::ChangeIndexes(
     ClientContext &context, const string &table_name, const string &new_table_name,
-    const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change) {
+    const std::function<PostgresIndexChange(CreateIndexInfo &, vector<PostgresIndexColumn> &)> &change) {
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	// the changed indexes with the columns that they use now, a dropped one has no definition
 	unordered_map<string, PostgresChangedIndex> changed;
@@ -212,15 +246,15 @@ void PostgresIndexSet::ChangeIndexes(
 		}
 		// an index that was read from Postgres keeps its keys, they are read again
 		auto info = index.keys.empty() ? index.GetInfo() : index.IndexCatalogEntry::GetInfo();
-		auto column_names = index.column_names;
-		auto index_change = change(info->Cast<CreateIndexInfo>(), column_names);
+		auto columns = index.columns;
+		auto index_change = change(info->Cast<CreateIndexInfo>(), columns);
 		if (index_change == PostgresIndexChange::NONE) {
 			return;
 		}
 		auto &definition = changed[entry.name.GetIdentifierName()];
 		if (index_change == PostgresIndexChange::CHANGED) {
 			definition.info = std::move(info);
-			definition.column_names = std::move(column_names);
+			definition.columns = std::move(columns);
 			definition.keys = index.keys;
 			definition.predicate = index.predicate;
 		}
@@ -233,19 +267,19 @@ void PostgresIndexSet::ChangeIndexes(
 	for (auto &index : changed) {
 		auto &definition = index.second;
 		if (definition.info) {
-			CreateIndexEntry(transaction, definition.info->Cast<CreateIndexInfo>(), new_table_name,
-			                 definition.column_names, definition.keys, definition.predicate);
+			CreateIndexEntry(transaction, definition.info->Cast<CreateIndexInfo>(), new_table_name, definition.columns,
+			                 definition.keys, definition.predicate);
 		}
 	}
 }
 
 optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
                                                               const string &table_name,
-                                                              const vector<string> &column_names,
+                                                              const vector<PostgresIndexColumn> &columns,
                                                               const vector<PostgresIndexKey> &keys,
                                                               const string &predicate) {
 	auto entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, info, table_name);
-	entry->column_names = column_names;
+	entry->columns = columns;
 	entry->keys = keys;
 	entry->predicate = predicate;
 	return CreateEntry(transaction, std::move(entry));
@@ -257,7 +291,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		return;
 	}
 	unordered_set<string> retained;
-	unordered_map<string, unique_ptr<CreateInfo>> renamed;
+	unordered_map<string, PostgresChangedIndex> renamed;
 	if (index_result && !reload) {
 		// read together with the schemas
 		auto indexes = ReadIndexes(index_result->GetResult(), index_result->start, index_result->end);
@@ -297,7 +331,8 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 					return false;
 				}
 			} else if (read.table_name != index.table_name) {
-				renamed[index_name] = index.GetInfo();
+				renamed[index_name].info = index.GetInfo();
+				renamed[index_name].columns = index.columns;
 				return false;
 			}
 			retained.insert(index_name);
@@ -317,14 +352,16 @@ void PostgresIndexSet::EntriesCleared() {
 
 void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, const vector<PostgresIndexRows> &indexes,
                                      const unordered_set<string> &retained,
-                                     unordered_map<string, unique_ptr<CreateInfo>> &renamed) {
+                                     unordered_map<string, PostgresChangedIndex> &renamed) {
 	for (auto &index : indexes) {
 		if (retained.find(index.index_name) != retained.end()) {
 			continue;
 		}
 		auto renamed_index = renamed.find(index.index_name);
 		if (renamed_index != renamed.end()) {
-			CreateIndexEntry(transaction, renamed_index->second->Cast<CreateIndexInfo>(), index.table_name);
+			auto &definition = renamed_index->second;
+			CreateIndexEntry(transaction, definition.info->Cast<CreateIndexInfo>(), index.table_name,
+			                 definition.columns);
 			continue;
 		}
 		CreateIndexInfo info;
@@ -333,7 +370,7 @@ void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, const vec
 		info.SetQualifiedName(
 		    QualifiedName(info.GetQualifiedName().Catalog(), schema.name, info.GetQualifiedName().Name()));
 		info.SetIndexName(Identifier(index.index_name));
-		CreateIndexEntry(transaction, info, index.table_name, vector<string>(), index.keys, index.predicate);
+		CreateIndexEntry(transaction, info, index.table_name, {}, index.keys, index.predicate);
 	}
 }
 
@@ -383,11 +420,14 @@ optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(PostgresTransaction &tr
                                                          TableCatalogEntry &table) {
 	transaction.ReloadAtEnd(*this, info.GetIndexName().GetIdentifierName());
 	transaction.Query(PGGetCreateIndexSQL(info, table));
-	vector<string> column_names;
+	vector<PostgresIndexColumn> columns;
 	for (auto &column_id : info.column_ids) {
-		column_names.push_back(table.Cast<PostgresTableEntry>().postgres_names[column_id]);
+		PostgresIndexColumn column;
+		column.name = table.Cast<PostgresTableEntry>().postgres_names[column_id];
+		column.definition_name = table.GetColumn(LogicalIndex(column_id)).Name().GetIdentifierName();
+		columns.push_back(std::move(column));
 	}
-	return CreateIndexEntry(transaction, info, table.name.GetIdentifierName(), column_names);
+	return CreateIndexEntry(transaction, info, table.name.GetIdentifierName(), columns);
 }
 
 } // namespace duckdb

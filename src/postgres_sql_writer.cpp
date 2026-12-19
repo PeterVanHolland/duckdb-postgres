@@ -2938,17 +2938,11 @@ string PostgresSQLWriter::WriteResultModifiers(const QueryNode &node,
 //===--------------------------------------------------------------------===//
 //! Postgres truncates identifiers to 63 bytes - longer names are made unique instead
 static string PostgresColumnAlias(const string &name, idx_t index) {
-	static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
-	if (name.size() <= MAX_IDENTIFIER_LENGTH) {
+	if (name.size() <= PostgresUtils::MAX_IDENTIFIER_LENGTH) {
 		return name;
 	}
 	auto suffix = "_" + to_string(index);
-	idx_t length = MAX_IDENTIFIER_LENGTH - suffix.size();
-	// do not cut a UTF-8 sequence in half
-	while (length > 0 && (static_cast<uint8_t>(name[length]) & 0xC0) == 0x80) {
-		length--;
-	}
-	return name.substr(0, length) + suffix;
+	return PostgresUtils::CutIdentifier(name, PostgresUtils::MAX_IDENTIFIER_LENGTH - suffix.size()) + suffix;
 }
 
 //! The Postgres type of a column, if DuckDB reads it with a type that does not correspond to its Postgres type

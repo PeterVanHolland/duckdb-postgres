@@ -18,6 +18,7 @@ class PostgresSchemaEntry;
 class TableCatalogEntry;
 struct PostgresIndexedColumns;
 struct PostgresIndexRows;
+struct PostgresChangedIndex;
 
 enum class PostgresIndexChange : uint8_t { NONE, CHANGED, DROPPED };
 
@@ -46,17 +47,18 @@ protected:
 	void EntriesCleared() override;
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                            const string &table_name,
-	                                            const vector<string> &column_names = vector<string>(),
+	                                            const vector<PostgresIndexColumn> &columns = {},
 	                                            const vector<PostgresIndexKey> &keys = vector<PostgresIndexKey>(),
 	                                            const string &predicate = string());
 	//! Replaces the changed indexes of a table, a rollback brings the old ones back
-	void ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
-	                   const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change);
+	void
+	ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
+	              const std::function<PostgresIndexChange(CreateIndexInfo &, vector<PostgresIndexColumn> &)> &change);
 
 private:
-	//! retained: the cached indexes that stay. renamed: the definitions of cached indexes whose table was renamed
+	//! The retained indexes stay as they are cached, the ones of a renamed table keep their definitions
 	void CreateEntries(PostgresTransaction &transaction, const vector<PostgresIndexRows> &indexes,
-	                   const unordered_set<string> &retained, unordered_map<string, unique_ptr<CreateInfo>> &renamed);
+	                   const unordered_set<string> &retained, unordered_map<string, PostgresChangedIndex> &renamed);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;

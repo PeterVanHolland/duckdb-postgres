@@ -226,6 +226,8 @@ public:
 	void ReloadAtNextUse(ClientContext &context);
 	//! Returns and removes the entry that is kept for the name, or returns the cached entry
 	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
+	//! Whether entries of transactions that did not commit are kept for the next load
+	bool HasKeptEntries();
 	//! Takes the entries that a transaction created out and puts the entries that it removed back, for a set that
 	//! is not read again
 	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &removed,

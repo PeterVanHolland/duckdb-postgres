@@ -146,8 +146,8 @@ public:
 	void InvalidateDependents(ClientContext &context);
 	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
 	//! renames. Partitions and children follow their table, a CASCADE reaches columns of other tables. Without the
-	//! information schema only a RENAME COLUMN needs them, for the definitions of the indexes
-	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context, bool renames_column = false);
+	//! information schema only a statement that changes columns needs them, for the definitions of the indexes
+	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context, bool changes_columns = false);
 	void IndexedColumnsChanged(ClientContext &context, const vector<PostgresIndexedColumns> &columns_before,
 	                           bool renamed);
 	//! Reads the indexes of the descendants of a table again after a column of the table is renamed
@@ -184,7 +184,7 @@ private:
 	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
 	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
-	//! Reads from the information schema whether Postgres has the tables, and their columns
+	//! Reads whether Postgres has the tables, and their columns
 	void ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables);
 	//! The schemas as a list, a load of one of their sets must not run inside a scan of the schemas
 	vector<reference<PostgresSchemaEntry>> GetSchemaEntries(ClientContext &context);
