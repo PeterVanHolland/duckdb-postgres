@@ -11,14 +11,14 @@ CREATE TABLE local_values AS SELECT * FROM (VALUES (5, 'NaN'::FLOAT, 'NaN'::DOUB
 (6, '-Infinity'::FLOAT, '-Infinity'::DOUBLE, '-Infinity'::DOUBLE), (7, 0.5::FLOAT, 0.25::DOUBLE, 0.125::DOUBLE),
 (8, -('NaN'::FLOAT), -('NaN'::DOUBLE), 'NaN'::DOUBLE))
 
-# with the remote pushdown an INSERT of constants is sent as a whole, the rows of a local table always go to the sink
+# with the remote pushdown the first INSERT is sent as a whole, a DECIMAL for NUMERIC and local rows go to the sink
 foreach pushdown true false
 
 statement ok
 SET pg_enable_remote_pushdown = {pushdown}
 
 statement ok
-ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
 
 foreach mode AUTO COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
 
