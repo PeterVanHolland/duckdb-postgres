@@ -82,6 +82,8 @@ enum class PostgresTypeAnnotation {
 struct PostgresType {
 	idx_t oid = 0;
 	PostgresTypeAnnotation info = PostgresTypeAnnotation::STANDARD;
+	//! Whether Postgres sends a value of the type as its text in the binary format
+	bool binary_is_text = false;
 	vector<PostgresType> children;
 };
 
