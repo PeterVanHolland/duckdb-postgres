@@ -31,6 +31,19 @@ CALL postgres_execute('s', 'DROP TABLE IF EXISTS insert_not_finite')
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE insert_not_finite (id INTEGER, f REAL, d DOUBLE PRECISION, n NUMERIC)')
 
+# the first INSERT is sent as a whole only in the iteration with the remote pushdown
+onlyif pushdown=true
+query II
+EXPLAIN INSERT INTO s.insert_not_finite VALUES (1, 'NaN'::FLOAT, 'NaN'::DOUBLE, 'NaN'::DOUBLE)
+----
+physical_plan	<REGEX>:.*Postgres Query.*
+
+onlyif pushdown=false
+query II
+EXPLAIN INSERT INTO s.insert_not_finite VALUES (1, 'NaN'::FLOAT, 'NaN'::DOUBLE, 'NaN'::DOUBLE)
+----
+physical_plan	<REGEX>:.*Pg Insert.*
+
 statement ok
 INSERT INTO s.insert_not_finite VALUES (1, 'NaN'::FLOAT, 'NaN'::DOUBLE, 'NaN'::DOUBLE)
 
