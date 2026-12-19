@@ -1,0 +1,571 @@
+# name: test/sql/remote_pushdown/remote_pushdown_text_operands.test
+# description: A text among the arguments of a function and an enum beside a text are sent as DuckDB converts them
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_text_operand_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_text_operand_macro_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_text_operand_cte_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_text_operand_enum_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_operands')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_operands_copy')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_operands_key')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_enum')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_text_mood')
+
+statement ok
+CREATE TABLE s.rp_text_operands (id INTEGER, sm SMALLINT, i INTEGER, d DATE, dc DECIMAL(10,2))
+
+statement ok
+INSERT INTO s.rp_text_operands VALUES (1, NULL, NULL, NULL, NULL), (2, 7, 5, DATE '2020-02-02', 2.25)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_text_mood AS ENUM (''sad'', ''ok'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_text_enum (id INTEGER, e rp_text_mood, f rp_text_mood)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_text_enum VALUES (1, NULL, ''sad''), (2, ''ok'', ''ok'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a text that is no SMALLINT fails only for a row that takes it
+query II
+SELECT CASE WHEN id = 2 THEN sm ELSE greatest(sm, '40000') END, CASE WHEN id = 2 THEN sm ELSE sm + '40000' END
+FROM s.rp_text_operands WHERE id = 2
+----
+7	7
+
+query I
+SELECT least(sm, 'abc') FROM s.rp_text_operands WHERE id = 3
+----
+
+statement error
+SELECT greatest(sm, '40000') FROM s.rp_text_operands WHERE id = 2
+----
+Could not convert string '40000' to INT16
+
+# a text is sent as the value that DuckDB converts it to
+query IIII
+SELECT greatest(sm, '4.5'), sm + '4.5', '3' - sm, sm * '2' FROM s.rp_text_operands ORDER BY id
+----
+5	NULL	NULL	NULL
+7	12	-4	14
+
+query II
+EXPLAIN SELECT sm + '4.5' FROM s.rp_text_operands
+----
+physical_plan	<REGEX>:(?s).*"sm" \+ CAST\(5 AS SMALLINT\).*
+
+query II
+SELECT greatest(i, '5.7'), least(d, '2019-01-01') FROM s.rp_text_operands WHERE id = 2
+----
+6	2019-01-01
+
+# DuckDB reads an enum beside a text as a text
+query IIII
+SELECT coalesce(e, 'nope'), CASE WHEN id = 2 THEN e ELSE 'nope' END, greatest(e, 'nope'), starts_with(e, 'o')
+FROM s.rp_text_enum ORDER BY id
+----
+nope	nope	nope	NULL
+ok	ok	ok	true
+
+query II
+EXPLAIN SELECT coalesce(e, 'nope'), CASE WHEN id = 2 THEN e ELSE 'nope' END, greatest(e, 'nope'), starts_with(e, 'o')
+FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), 'nope'\).*THEN CAST\("e" AS TEXT\).*greatest\(CAST\(.*
+
+query II
+EXPLAIN SELECT starts_with(e, 'o') FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*SQL.*CAST\("e" AS TEXT\).*
+
+# a label in another function and an operand that is no enum leave the enum a text
+query II
+EXPLAIN SELECT starts_with(e, 'ok') FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*SQL.*CAST\("e" AS TEXT\).*
+
+query I
+SELECT coalesce(e, CAST(id AS VARCHAR), 'ok') FROM s.rp_text_enum ORDER BY id
+----
+1
+ok
+
+# a cast of the enum that is written is sent, greatest compares texts in Postgres too
+query I
+SELECT greatest(CAST(e AS VARCHAR), 'sad') FROM s.rp_text_enum ORDER BY id
+----
+sad
+sad
+
+query II
+EXPLAIN SELECT greatest(CAST(e AS VARCHAR), 'sad') FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*SQL.*greatest\(.*"e".*'sad'.*
+
+# a COALESCE of an enum and its labels stays as it is written, an enum beside it is read as before
+query II
+EXPLAIN SELECT coalesce(e, 'ok') = f FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("e", 'ok'\) = "f".*
+
+query III
+SELECT coalesce(coalesce(e, 'ok'), f), coalesce(e, 'ok') = f, coalesce(e, 'ok') IN (SELECT f FROM s.rp_text_enum)
+FROM s.rp_text_enum ORDER BY id
+----
+ok	false	true
+ok	true	true
+
+query I
+SELECT count(*) FROM (SELECT e FROM s.rp_text_enum UNION ALL SELECT coalesce(e, 'ok') FROM s.rp_text_enum)
+----
+4
+
+# DuckDB runs greatest or least of an enum and its labels, Postgres would compare by the order of the labels
+query II
+SELECT greatest(e, 'sad'), greatest(e, 'sad') = f FROM s.rp_text_enum ORDER BY id
+----
+sad	true
+sad	false
+
+query II
+EXPLAIN SELECT greatest(e, 'sad') FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*Table: rp_text_enum.*
+
+query I
+SELECT least(f, 'ok') FROM s.rp_text_enum ORDER BY id
+----
+ok
+ok
+
+query II
+EXPLAIN SELECT least(f, 'ok') FROM s.rp_text_enum
+----
+physical_plan	<REGEX>:(?s).*Table: rp_text_enum.*
+
+# a NULL beside the enum and its labels changes nothing
+query I
+SELECT coalesce(e, NULL, 'ok') = f FROM s.rp_text_enum ORDER BY id
+----
+false
+true
+
+# with RETURNING the statement is not sent either, Postgres would change other rows
+statement error
+UPDATE s.rp_text_enum SET id = id + 10 WHERE greatest(e, 'sad') = 'ok' RETURNING id
+----
+RETURNING clause not yet supported for updates of a Postgres table
+
+query I
+SELECT id FROM s.rp_text_enum ORDER BY id
+----
+1
+2
+
+# the query of a view cannot be left to DuckDB, it stays as it is written
+statement ok
+CREATE VIEW s.rp_text_operand_enum_view AS SELECT id, greatest(e, 'ok') AS z FROM s.rp_text_enum
+
+query I
+SELECT z FROM s.rp_text_operand_enum_view ORDER BY id
+----
+ok
+ok
+
+statement ok
+DROP VIEW s.rp_text_operand_enum_view
+
+# a column of an outer query
+query II
+SELECT (SELECT coalesce(t.sm, '40000')), (SELECT CASE WHEN t.id = 2 THEN t.sm ELSE 'abc' END)
+FROM s.rp_text_operands t WHERE id = 2
+----
+7	7
+
+statement error
+SELECT (SELECT coalesce(t.sm, '40000')) FROM s.rp_text_operands t WHERE id = 1
+----
+Could not convert string '40000' to INT16
+
+query II
+SELECT (SELECT coalesce(t.sm, '4.5')), (SELECT greatest(sm, '8.5')) FROM s.rp_text_operands t ORDER BY id
+----
+5	9
+7	9
+
+query II
+EXPLAIN SELECT (SELECT coalesce(t.sm, '4.5')), (SELECT greatest(sm, '8.5')) FROM s.rp_text_operands t
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("t"."sm", CAST\(5 AS SMALLINT\)\).*greatest\("sm", CAST\(9 AS SMALLINT\)\).*
+
+# a column of a CTE
+query I
+WITH c AS (SELECT * FROM s.rp_text_operands) SELECT greatest(sm, '8.5') FROM c ORDER BY id
+----
+9
+9
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.rp_text_operands) SELECT greatest(sm, '8.5') FROM c
+----
+physical_plan	<REGEX>:(?s).*greatest\("sm", CAST\(9 AS SMALLINT\)\).*
+
+# a CTE of an enclosing query is not read as the CTE of the same name in the subquery, DuckDB runs the statement
+query I
+WITH c AS (SELECT id, dc AS x FROM s.rp_text_operands)
+SELECT (WITH c AS (SELECT i AS x FROM s.rp_text_operands) SELECT coalesce(t.x, '1.2')) FROM c t ORDER BY id
+----
+1.20
+2.25
+
+query I
+WITH c AS (SELECT id, dc AS x FROM s.rp_text_operands)
+SELECT (WITH c AS (SELECT i AS x FROM s.rp_text_operands) SELECT coalesce(t.x, 'abc')) FROM c t WHERE id = 2
+----
+2.25
+
+# DuckDB has no RETURNING for a Postgres table, a text beside a column that cannot be bound stays as it is written
+statement ok
+CREATE TABLE s.rp_text_operands_key (id INTEGER PRIMARY KEY, active BOOLEAN, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_text_operands_key VALUES (1, true, 'a')
+
+query I
+INSERT INTO s.rp_text_operands_key VALUES (1, false, 'b') ON CONFLICT (id) DO UPDATE SET vc = excluded.vc
+WHERE coalesce(active, 'false') RETURNING id
+----
+1
+
+query I
+SELECT vc FROM s.rp_text_operands_key
+----
+b
+
+# without RETURNING DuckDB runs such an upsert
+statement ok
+INSERT INTO s.rp_text_operands_key VALUES (1, false, 'bb') ON CONFLICT (id) DO UPDATE SET vc = excluded.vc
+WHERE coalesce(active, 'false')
+
+query I
+SELECT vc FROM s.rp_text_operands_key
+----
+bb
+
+# a text that DuckDB cannot convert is not left to Postgres, which reads this one as a BOOLEAN
+statement ok
+INSERT INTO s.rp_text_operands_key VALUES (2, NULL, 'c')
+
+statement error
+UPDATE s.rp_text_operands_key SET active = coalesce(active, 'on') WHERE id = 2 RETURNING id
+----
+RETURNING clause not yet supported for updates of a Postgres table
+
+query I
+SELECT active IS NULL FROM s.rp_text_operands_key WHERE id = 2
+----
+true
+
+# the arguments of an aggregate are not those of a scalar function
+query II
+EXPLAIN SELECT string_agg(vc, ',') FROM s.rp_text_operands_key
+----
+physical_plan	<REGEX>:(?s).*string_agg\("vc", ','\).*
+
+# a CREATE TABLE AS with a text among the arguments of another function stays one statement
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT replace(vc, 'a', 'x') AS z FROM s.rp_text_operands_key
+----
+physical_plan	<REGEX>:(?s).*INSERT INTO.*replace\("vc", 'a', 'x'\).*
+
+# the types are read at the expression and not below it in a derived table
+query I
+SELECT greatest(v, '9') FROM (SELECT left(vc, 1) AS v FROM s.rp_text_operands_key) q ORDER BY 1
+----
+b
+c
+
+query II
+EXPLAIN SELECT greatest(v, '9') FROM (SELECT left(vc, 1) AS v FROM s.rp_text_operands_key) q
+----
+physical_plan	<REGEX>:(?s).*SQL.*greatest\(.*'9'.*
+
+# a CTE of the subquery hides the one that a CTE of the enclosing query reads
+query I
+WITH a AS (SELECT id, dc AS x FROM s.rp_text_operands), c AS (SELECT * FROM a)
+SELECT (WITH a AS (SELECT i AS x FROM s.rp_text_operands) SELECT coalesce(t.x, '1.2')) FROM c t ORDER BY id
+----
+1.20
+2.25
+
+query I
+WITH a AS (SELECT dc AS x FROM s.rp_text_operands), c AS (SELECT x FROM a)
+SELECT (WITH a AS (SELECT i AS x FROM s.rp_text_operands) SELECT least(max(x), '1.2') FROM c)
+----
+1.20
+
+# DuckDB fills the table of a CREATE TABLE AS itself, Postgres would read the text
+statement ok
+CREATE TABLE s.rp_text_operands_copy AS SELECT sm + '40000' AS z FROM s.rp_text_operands WHERE id = 3
+
+query I
+SELECT count(*) FROM s.rp_text_operands_copy
+----
+0
+
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT sm - '1' AS z FROM s.rp_text_operands
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT sm * '2' AS z FROM s.rp_text_operands
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT greatest(sm, '8') AS z FROM s.rp_text_operands
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT least(sm, '8') AS z FROM s.rp_text_operands
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+# the query of a view holds the converted value
+statement ok
+CREATE VIEW s.rp_text_operand_view AS SELECT id, sm + '4.5' AS z FROM s.rp_text_operands
+
+query I
+SELECT z FROM s.rp_text_operand_view ORDER BY id
+----
+NULL
+12
+
+# a macro is bound as its body, whose types are not those of the arguments
+statement ok
+CREATE MACRO least(a, b) AS b - a
+
+statement error
+CREATE VIEW s.rp_text_operand_macro_view AS SELECT least(sm, '4.5') AS z FROM s.rp_text_operands
+----
+invalid input syntax for type smallint: "4.5"
+
+statement ok
+DROP MACRO least
+
+# the query reads a CTE and, through another CTE, the CTE of the same name that it hides
+query I
+WITH a AS (SELECT dc AS x FROM s.rp_text_operands), c AS (SELECT x FROM a)
+SELECT (WITH a AS (SELECT i AS x FROM s.rp_text_operands WHERE id = 2) SELECT max(a.x * '1.4') FROM c, a)
+----
+5
+
+# the text is converted to the type of the CTE that the query reads, not of the one that another CTE reads
+query I
+WITH a AS (SELECT dc AS x FROM s.rp_text_operands), c AS (SELECT x FROM a)
+SELECT (WITH a AS (SELECT i AS x FROM s.rp_text_operands) SELECT sum(coalesce(a.x, '1.4') * 10) FROM c, a)
+----
+120
+
+# a recursive CTE reads itself and not the CTE of its name around it
+query I
+WITH r AS (SELECT dc AS x FROM s.rp_text_operands)
+SELECT (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3)
+	SELECT max(coalesce(x, '4.5')) FROM r) FROM r
+----
+3
+3
+
+query II
+EXPLAIN WITH r AS (SELECT dc AS x FROM s.rp_text_operands)
+SELECT (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3)
+	SELECT max(coalesce(x, '4.5')) FROM r) FROM r
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("x", CAST\(5 AS INTEGER\)\).*
+
+# a subquery in a CTE that has CTEs of its own reads the column of the query around it
+query II
+EXPLAIN WITH c AS (WITH d AS (SELECT 1 AS q) SELECT (SELECT coalesce(t.sm, '5')) AS z FROM s.rp_text_operands t)
+SELECT z FROM c
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("t"."sm", CAST\(5 AS SMALLINT\)\).*
+
+# the types of a query with CTEs of its own are read for a position in its ORDER BY
+query I
+WITH c AS (SELECT CASE WHEN id = 1 THEN 'B' ELSE 'a' END AS v FROM s.rp_text_operands) SELECT * FROM c ORDER BY 1
+----
+B
+a
+
+# a CTE that the query does not read does not count
+statement ok
+CREATE VIEW s.rp_text_operand_cte_view AS WITH a AS (SELECT sm FROM s.rp_text_operands), c AS (SELECT * FROM a)
+SELECT (WITH a AS (SELECT 1 AS x) SELECT coalesce(sm, '4.5') FROM s.rp_text_operands WHERE id = 1) AS z FROM c
+
+query I
+SELECT DISTINCT z FROM s.rp_text_operand_cte_view
+----
+5
+
+statement ok
+DROP VIEW s.rp_text_operand_cte_view
+
+# DuckDB gives the same answers
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query II
+SELECT CASE WHEN id = 2 THEN sm ELSE greatest(sm, '40000') END, CASE WHEN id = 2 THEN sm ELSE sm + '40000' END
+FROM s.rp_text_operands WHERE id = 2
+----
+7	7
+
+query IIII
+SELECT greatest(sm, '4.5'), sm + '4.5', '3' - sm, sm * '2' FROM s.rp_text_operands ORDER BY id
+----
+5	NULL	NULL	NULL
+7	12	-4	14
+
+query II
+SELECT greatest(i, '5.7'), least(d, '2019-01-01') FROM s.rp_text_operands WHERE id = 2
+----
+6	2019-01-01
+
+query IIII
+SELECT coalesce(e, 'nope'), CASE WHEN id = 2 THEN e ELSE 'nope' END, greatest(e, 'nope'), starts_with(e, 'o')
+FROM s.rp_text_enum ORDER BY id
+----
+nope	nope	nope	NULL
+ok	ok	ok	true
+
+query I
+SELECT greatest(CAST(e AS VARCHAR), 'sad') FROM s.rp_text_enum ORDER BY id
+----
+sad
+sad
+
+query III
+SELECT coalesce(coalesce(e, 'ok'), f), coalesce(e, 'ok') = f, coalesce(e, 'ok') IN (SELECT f FROM s.rp_text_enum)
+FROM s.rp_text_enum ORDER BY id
+----
+ok	false	true
+ok	true	true
+
+query I
+SELECT count(*) FROM (SELECT e FROM s.rp_text_enum UNION ALL SELECT coalesce(e, 'ok') FROM s.rp_text_enum)
+----
+4
+
+query II
+SELECT greatest(e, 'sad'), greatest(e, 'sad') = f FROM s.rp_text_enum ORDER BY id
+----
+sad	true
+sad	false
+
+query II
+SELECT least(f, 'ok'), coalesce(e, NULL, 'ok') = f FROM s.rp_text_enum ORDER BY id
+----
+ok	false
+ok	true
+
+query II
+SELECT (SELECT coalesce(t.sm, '40000')), (SELECT CASE WHEN t.id = 2 THEN t.sm ELSE 'abc' END)
+FROM s.rp_text_operands t WHERE id = 2
+----
+7	7
+
+query II
+SELECT (SELECT coalesce(t.sm, '4.5')), (SELECT greatest(sm, '8.5')) FROM s.rp_text_operands t ORDER BY id
+----
+5	9
+7	9
+
+query I
+WITH c AS (SELECT * FROM s.rp_text_operands) SELECT greatest(sm, '8.5') FROM c ORDER BY id
+----
+9
+9
+
+query I
+WITH c AS (SELECT id, dc AS x FROM s.rp_text_operands)
+SELECT (WITH c AS (SELECT i AS x FROM s.rp_text_operands) SELECT coalesce(t.x, '1.2')) FROM c t ORDER BY id
+----
+1.20
+2.25
+
+query I
+WITH c AS (SELECT id, dc AS x FROM s.rp_text_operands)
+SELECT (WITH c AS (SELECT i AS x FROM s.rp_text_operands) SELECT coalesce(t.x, 'abc')) FROM c t WHERE id = 2
+----
+2.25
+
+query I
+WITH a AS (SELECT dc AS x FROM s.rp_text_operands), c AS (SELECT x FROM a)
+SELECT (WITH a AS (SELECT i AS x FROM s.rp_text_operands WHERE id = 2) SELECT max(a.x * '1.4') FROM c, a)
+----
+5
+
+query I
+WITH a AS (SELECT dc AS x FROM s.rp_text_operands), c AS (SELECT x FROM a)
+SELECT (WITH a AS (SELECT i AS x FROM s.rp_text_operands) SELECT sum(coalesce(a.x, '1.4') * 10) FROM c, a)
+----
+120
+
+query I
+WITH r AS (SELECT dc AS x FROM s.rp_text_operands)
+SELECT (WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 3)
+	SELECT max(coalesce(x, '4.5')) FROM r) FROM r
+----
+3
+3
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP VIEW s.rp_text_operand_view
+
+statement ok
+DROP TABLE s.rp_text_operands_copy
+
+statement ok
+DROP TABLE s.rp_text_operands_key
+
+statement ok
+DROP TABLE s.rp_text_operands
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_text_enum')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_text_mood')

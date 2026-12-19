@@ -1,0 +1,316 @@
+# name: test/sql/remote_pushdown/remote_pushdown_cte_scope_types.test
+# description: Test that the pushdown reads a name as a CTE only where DuckDB does, in its type probes and in the SQL
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_cte_scope_values (id INTEGER, d DOUBLE, n VARCHAR, t VARCHAR)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_cte_scope_other (i INTEGER, v VARCHAR)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_cte_scope_target (v VARCHAR, k INTEGER)
+
+statement ok
+INSERT INTO s.rp_cte_scope_values VALUES (1, 2.5, '7', 'a'), (2, 1e10, '8', 'B')
+
+statement ok
+INSERT INTO s.rp_cte_scope_other VALUES (40, 'x')
+
+# a CTE of an inner query reads a CTE of the outer query that has the name of a table
+query I
+WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM c) q
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM c) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+query I
+WITH rp_cte_scope_other AS (SELECT n AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM c) q
+----
+8
+
+# also for the order of strings, which a database with another collation than C gets a COLLATE for
+query T
+WITH rp_cte_scope_other AS (SELECT t AS i FROM s.rp_cte_scope_values) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT i FROM c ORDER BY 1 LIMIT 1) q
+----
+B
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT t AS i FROM s.rp_cte_scope_values) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT i FROM c ORDER BY 1 LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*ORDER BY (1|CAST\(\\"i\\" AS TEXT\) COLLATE \\"C\\") ASC.*
+
+query TT
+WITH rp_cte_scope_other AS (SELECT t AS i FROM s.rp_cte_scope_values) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT min(i) AS a, max(i) AS b FROM c) q
+----
+B	a
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT t AS i FROM s.rp_cte_scope_values) SELECT * FROM (WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT min(i) AS a, max(i) AS b FROM c) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*min\((\\"i\\"|CAST\(\\"i\\" AS TEXT\) COLLATE \\"C\\")\) AS \\"a\\".*
+
+# the inner CTE has the name of the outer one that it reads, on two and on three levels
+query I
+WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other) q
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+query I
+WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other) SELECT * FROM (WITH rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other) q1) q2
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other) SELECT * FROM (WITH rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other) SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other) q1) q2
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+# a CTE reads the CTEs in front of it
+query I
+WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1), c AS (SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other) SELECT z FROM c
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1), c AS (SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other) SELECT z FROM c
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+# here the one of the outer query, not the later one of its own query
+query I
+WITH o AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH c AS (SELECT CAST(i AS INTEGER) + 1 AS z FROM o), o AS (SELECT id AS i FROM s.rp_cte_scope_values) SELECT z FROM c) q
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH o AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH c AS (SELECT CAST(i AS INTEGER) + 1 AS z FROM o), o AS (SELECT id AS i FROM s.rp_cte_scope_values) SELECT z FROM c) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+# a recursive CTE reads itself in its recursive term
+query IR
+WITH RECURSIVE rp_cte_scope_other(k, i) AS (SELECT 1, d FROM s.rp_cte_scope_values WHERE id = 1 UNION ALL SELECT k + 1, CAST(i AS INTEGER) + 1 FROM rp_cte_scope_other WHERE k < 2) SELECT k, i FROM rp_cte_scope_other ORDER BY k
+----
+1	2.5
+2	3.0
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE rp_cte_scope_other(k, i) AS (SELECT 1, d FROM s.rp_cte_scope_values WHERE id = 1 UNION ALL SELECT k + 1, CAST(i AS INTEGER) + 1 FROM rp_cte_scope_other WHERE k < 2) SELECT k, i FROM rp_cte_scope_other ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+# also the CTEs behind a recursive one
+query I
+WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r WHERE k < 2), c AS (SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other, r) SELECT max(z) FROM c) q
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT d AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH RECURSIVE r(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM r WHERE k < 2), c AS (SELECT CAST(i AS INTEGER) + 1 AS z FROM rp_cte_scope_other, r) SELECT max(z) FROM c) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"i\\" AS INTEGER\) \+ 1\).*
+
+# Postgres reads every CTE of a WITH RECURSIVE list, DuckDB the ones in front: a later CTE with the name of one
+# that is read is not pushed down
+query I
+WITH o AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH RECURSIVE r(i) AS (SELECT i FROM o UNION SELECT i FROM r), o AS (SELECT id + 10 AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT i FROM r) q
+----
+1
+
+query II
+EXPLAIN (FORMAT JSON) WITH o AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH RECURSIVE r(i) AS (SELECT i FROM o UNION SELECT i FROM r), o AS (SELECT id + 10 AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT i FROM r) q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+WITH o AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH RECURSIVE o AS (SELECT id + 10 AS i FROM s.rp_cte_scope_values WHERE id = 1), r(i) AS (SELECT i FROM o UNION SELECT i FROM r) SELECT i FROM r) q
+----
+11
+
+query II
+EXPLAIN (FORMAT JSON) WITH o AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT * FROM (WITH RECURSIVE o AS (SELECT id + 10 AS i FROM s.rp_cte_scope_values WHERE id = 1), r(i) AS (SELECT i FROM o UNION SELECT i FROM r) SELECT i FROM r) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WITH RECURSIVE \\"o\\".*
+
+# a CTE inside a recursive CTE with the name of that CTE: Postgres reads it in the recursive term too
+query I
+WITH RECURSIVE r(i) AS (WITH r AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT i FROM r UNION ALL SELECT i + 1 FROM r WHERE i < 3) SELECT i FROM r ORDER BY i
+----
+1
+2
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE r(i) AS (WITH r AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT i FROM r UNION ALL SELECT i + 1 FROM r WHERE i < 3) SELECT i FROM r ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+WITH RECURSIVE r(i) AS (WITH r AS (SELECT id AS i FROM s.rp_cte_scope_values) SELECT i FROM r UNION ALL SELECT 3) SELECT i FROM r ORDER BY i
+----
+1
+2
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE r(i) AS (WITH r AS (SELECT id AS i FROM s.rp_cte_scope_values) SELECT i FROM r UNION ALL SELECT 3) SELECT i FROM r ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WITH RECURSIVE \\"r\\".*
+
+# a CTE of the inner WITH clause with another name is read in both terms, not a later one of the list around it
+query I
+WITH RECURSIVE r(i) AS (WITH h AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT i FROM h UNION ALL SELECT r.i + h.i FROM r, h WHERE r.i < 3), h AS (SELECT 99 AS i) SELECT i FROM r ORDER BY i
+----
+1
+2
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE r(i) AS (WITH h AS (SELECT id AS i FROM s.rp_cte_scope_values WHERE id = 1) SELECT i FROM h UNION ALL SELECT r.i + h.i FROM r, h WHERE r.i < 3), h AS (SELECT 99 AS i) SELECT i FROM r ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WITH RECURSIVE \\"r\\".*
+
+# the values of an INSERT are converted from the type of the CTE
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT d AS v FROM s.rp_cte_scope_values) INSERT INTO s.rp_cte_scope_target (v) WITH c AS (SELECT v FROM rp_cte_scope_other) SELECT v FROM c
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+
+statement ok
+WITH rp_cte_scope_other AS (SELECT d AS v FROM s.rp_cte_scope_values) INSERT INTO s.rp_cte_scope_target (v) WITH c AS (SELECT v FROM rp_cte_scope_other) SELECT v FROM c
+
+query T
+SELECT v FROM s.rp_cte_scope_target ORDER BY v
+----
+10000000000.0
+2.5
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT n AS i FROM s.rp_cte_scope_values) INSERT INTO s.rp_cte_scope_target (k) WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT i FROM c
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*INSERT INTO \\"public\\".\\"rp_cte_scope_target\\" \(\\"k\\"\) SELECT CAST\(\\"c0\\" AS INTEGER\).*
+
+statement ok
+WITH rp_cte_scope_other AS (SELECT n AS i FROM s.rp_cte_scope_values) INSERT INTO s.rp_cte_scope_target (k) WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT i FROM c
+
+query I
+SELECT k FROM s.rp_cte_scope_target WHERE k IS NOT NULL ORDER BY k
+----
+7
+8
+
+# and its ORDER BY is the order of strings of DuckDB
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_other AS (SELECT t AS i FROM s.rp_cte_scope_values) INSERT INTO s.rp_cte_scope_target (v) WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT i FROM c ORDER BY 1 LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*INSERT INTO \\"public\\".\\"rp_cte_scope_target\\" \(\\"v\\"\).*ORDER BY (1|CAST\(\\"i\\" AS TEXT\) COLLATE \\"C\\") ASC.*
+
+statement ok
+WITH rp_cte_scope_other AS (SELECT t AS i FROM s.rp_cte_scope_values) INSERT INTO s.rp_cte_scope_target (v) WITH c AS (SELECT i FROM rp_cte_scope_other) SELECT i FROM c ORDER BY 1 LIMIT 1
+
+query T
+SELECT v FROM s.rp_cte_scope_target WHERE v IN ('a', 'B')
+----
+B
+
+# a CTE of the SELECT of an INSERT reads a data-modifying CTE of the INSERT
+statement ok
+WITH gone AS (DELETE FROM s.rp_cte_scope_target WHERE k = 7 RETURNING k) INSERT INTO s.rp_cte_scope_target (k) WITH c AS (SELECT k + 10 AS k FROM gone) SELECT k FROM c
+
+query I
+SELECT k FROM s.rp_cte_scope_target WHERE k IS NOT NULL ORDER BY k
+----
+8
+17
+
+# a data-modifying CTE stays at the top level when the types of its query are bound
+query T
+WITH gone AS (DELETE FROM s.rp_cte_scope_other WHERE i = 0 RETURNING i) SELECT max(t) || t AS x FROM s.rp_cte_scope_values GROUP BY t ORDER BY 1 LIMIT 1
+----
+BB
+
+# a CTE does not read a CTE behind it or itself: the name is the table
+statement ok
+USE s
+
+query I
+WITH a AS (SELECT CAST(d AS INTEGER) + 1 AS z FROM rp_cte_scope_values WHERE id = 1), rp_cte_scope_values AS (SELECT 1 AS d, 2 AS id) SELECT z FROM a
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH a AS (SELECT CAST(d AS INTEGER) + 1 AS z FROM rp_cte_scope_values WHERE id = 1), rp_cte_scope_values AS (SELECT 1 AS d, 2 AS id) SELECT z FROM a
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"d\\" AS INTEGER\) \+ 1\) AS \\"z\\".*
+
+query I
+WITH rp_cte_scope_values AS (SELECT CAST(d AS INTEGER) + 1 AS d, id FROM rp_cte_scope_values WHERE id = 1) SELECT d FROM rp_cte_scope_values
+----
+3
+
+query II
+EXPLAIN (FORMAT JSON) WITH rp_cte_scope_values AS (SELECT CAST(d AS INTEGER) + 1 AS d, id FROM rp_cte_scope_values WHERE id = 1) SELECT d FROM rp_cte_scope_values
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"d\\" AS INTEGER\) \+ 1\) AS \\"d\\".*
+
+# in a WITH RECURSIVE list and in the first term of a recursive CTE Postgres reads the CTE: not pushed down
+query II
+WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM rp_cte_scope_other UNION ALL SELECT n + 1, k + 1 FROM c WHERE k < 2), rp_cte_scope_other AS (SELECT CAST(1 AS SMALLINT) AS i) SELECT max(n), count(*) FROM c
+----
+41	2
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM rp_cte_scope_other UNION ALL SELECT n + 1, k + 1 FROM c WHERE k < 2), rp_cte_scope_other AS (SELECT CAST(1 AS SMALLINT) AS i) SELECT max(n), count(*) FROM c
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+WITH RECURSIVE rp_cte_scope_other(i) AS (SELECT i FROM rp_cte_scope_other UNION ALL SELECT i + 1 FROM rp_cte_scope_other WHERE i < 41) SELECT i FROM rp_cte_scope_other ORDER BY i
+----
+40
+41
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE rp_cte_scope_other(i) AS (SELECT i FROM rp_cte_scope_other UNION ALL SELECT i + 1 FROM rp_cte_scope_other WHERE i < 41) SELECT i FROM rp_cte_scope_other ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+WITH RECURSIVE rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other), r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) SELECT i FROM rp_cte_scope_other
+----
+40
+
+query II
+EXPLAIN (FORMAT JSON) WITH RECURSIVE rp_cte_scope_other AS (SELECT i FROM rp_cte_scope_other), r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2) SELECT i FROM rp_cte_scope_other
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+USE memory
+
+statement ok
+DROP TABLE s.rp_cte_scope_target
+
+statement ok
+DROP TABLE s.rp_cte_scope_other
+
+statement ok
+DROP TABLE s.rp_cte_scope_values
