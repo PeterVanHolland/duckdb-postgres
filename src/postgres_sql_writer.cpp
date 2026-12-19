@@ -3886,6 +3886,7 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 	invalidation.type = CatalogType::TABLE_ENTRY;
 	invalidation.schema = ResolveEntryName(alter_info.GetQualifiedName()).first;
 	invalidation.all_tables = true;
+	invalidation.altered = true;
 	write_result.invalidations.push_back(std::move(invalidation));
 	auto table = LookupTable(alter_info.GetQualifiedName());
 	auto column_name = [&](const Identifier &name) {

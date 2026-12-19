@@ -1,3 +1,4 @@
+#include "duckdb/common/type_visitor.hpp"
 #include "storage/postgres_table_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -22,7 +23,7 @@
 namespace duckdb {
 
 PostgresTableSet::PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> table_result_p)
-    : PostgresInSchemaSet(schema, !table_result_p), table_result(std::move(table_result_p)) {
+    : PostgresInSchemaSet(schema, !table_result_p), table_result(std::move(table_result_p)), reload(false) {
 }
 
 string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const string &schema, const string &table) {
@@ -287,9 +288,152 @@ void PostgresTableSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 	}
 }
 
+void PostgresTableSet::InvalidateCompositeHolders() {
+	// the columns of the schema load can name a type that the table statement has renamed
+	reload = true;
+	InvalidateEntries([](CatalogEntry &entry) {
+		for (auto &column : entry.Cast<TableCatalogEntry>().GetColumns().Logical()) {
+			if (TypeVisitor::Contains(column.Type(), LogicalTypeId::STRUCT)) {
+				return true;
+			}
+		}
+		return false;
+	});
+}
+
+//! The oids of the types that the type part of a marker names, as a list for SQL
+static string GetColumnTypeOids(const string &marker) {
+	string result;
+	for (auto &type_rows : StringUtil::Split(marker, ';')) {
+		auto oid = type_rows.substr(0, type_rows.find('.'));
+		if (oid.empty() || !std::all_of(oid.begin(), oid.end(), StringUtil::CharacterIsDigit)) {
+			throw InternalException("Unexpected type in the revision marker of a table: %s", type_rows);
+		}
+		result += (result.empty() ? "" : ", ") + oid;
+	}
+	return result;
+}
+
+//! Whether this part of a marker stands for a type of a schema that is not attached
+static bool IsOutsideColumnType(const string &rows) {
+	return rows.substr(rows.find('.') + 1) == PostgresTypeSet::OUTSIDE_TYPE_ROWS;
+}
+
+bool PostgresTableSet::ComparesColumnTypes(ClientContext &context) const {
+	auto &postgres_catalog = catalog.Cast<PostgresCatalog>();
+	auto version = postgres_catalog.GetPostgresVersion();
+	if (PostgresTypeSet::ChecksColumnTypes(context, version)) {
+		postgres_catalog.SetFollowsColumnTypes();
+		return true;
+	}
+	// A session with the information schema reads no types. Its check must not load the tables of a session that
+	// does again, so it compares the same markers once such a session has checked tables of the attachment
+	return postgres_catalog.FollowsColumnTypes() &&
+	       PostgresTypeSet::ChecksColumnTypes(context, version, /*reads_types=*/false);
+}
+
+void PostgresTableSet::SetColumnTypeMarker(const string &table_name, const PostgresStalenessCheck &check,
+                                           unordered_map<string, string> &type_rows) {
+	lock_guard<mutex> l(column_type_lock);
+	column_type_markers.erase(table_name);
+	tables_without_column_types.erase(table_name);
+	tables_with_unverified_types.erase(table_name);
+	auto signature = check.signatures.find(table_name);
+	if (signature == check.signatures.end()) {
+		return;
+	}
+	auto position = signature->second.rfind(COLUMN_TYPE_MARKER_SEPARATOR);
+	auto detail = check.details.find(table_name);
+	if (position == string::npos) {
+		// only a check that has searched for such types knows that the table has none
+		if (detail != check.details.end()) {
+			tables_without_column_types.insert(table_name);
+		}
+		return;
+	}
+	auto marker = signature->second.substr(position + 1);
+	// the row of a type itself is no part of the marker: a table is not read again for a type with a new name
+	auto names = StringUtil::Split(detail == check.details.end() ? string() : detail->second, ';');
+	idx_t type_index = 0;
+	for (auto &rows : StringUtil::Split(marker, ';')) {
+		auto oid = rows.substr(0, rows.find('.'));
+		if (IsOutsideColumnType(rows)) {
+			type_rows[oid] = PostgresTypeSet::OUTSIDE_TYPE_ROWS;
+		} else {
+			type_rows[oid] = type_index < names.size() ? rows + " " + names[type_index] : rows;
+		}
+		type_index++;
+	}
+	column_type_markers[table_name] = std::move(marker);
+}
+
+unique_lock<std::recursive_mutex> PostgresTableSet::VerifyColumnTypes(ClientContext &context,
+                                                                      PostgresTransaction &transaction,
+                                                                      unordered_map<string, string> &type_rows,
+                                                                      bool &verified) {
+	auto &postgres_catalog = catalog.Cast<PostgresCatalog>();
+	unique_lock<std::recursive_mutex> types_guard(postgres_catalog.GetTypesLock(), std::defer_lock);
+	verified = true;
+	// not in a session that reads such columns as VARCHAR (the information schema)
+	if (!type_rows.empty() && PostgresTypeSet::ChecksColumnTypes(context, postgres_catalog.GetPostgresVersion())) {
+		types_guard.lock();
+		verified = postgres_catalog.VerifyTypes(context, transaction, type_rows);
+	}
+	return types_guard;
+}
+
+bool PostgresTableSet::ColumnTypesStayVerified(ClientContext &context, unordered_map<string, string> &type_rows,
+                                               bool verified) {
+	auto &postgres_catalog = catalog.Cast<PostgresCatalog>();
+	if (verified && !type_rows.empty() &&
+	    PostgresTypeSet::ChecksColumnTypes(context, postgres_catalog.GetPostgresVersion())) {
+		verified = postgres_catalog.TypeRowsAreCurrent(type_rows);
+	}
+	type_rows.clear();
+	return verified;
+}
+
+void PostgresTableSet::SetColumnTypesUnverified(PostgresStalenessCheck &check) {
+	lock_guard<mutex> l(column_type_lock);
+	for (auto &signature : check.signatures) {
+		// no check returns a marker that ends with the separator
+		if (signature.second.find(COLUMN_TYPE_MARKER_SEPARATOR) != string::npos) {
+			signature.second += COLUMN_TYPE_MARKER_SEPARATOR;
+			tables_with_unverified_types.insert(signature.first);
+		}
+	}
+	check.snapshot.clear();
+}
+
+void PostgresTableSet::VerifyLoadedEntries(PostgresStalenessCheck &check) {
+	if (column_types_unverified) {
+		column_types_unverified = false;
+		SetColumnTypesUnverified(check);
+	}
+}
+
+void PostgresTableSet::VerifyCheckedEntry(const string &table_name, const PostgresStalenessCheck &check) {
+	auto signature = check.signatures.find(table_name);
+	if (signature == check.signatures.end() || check.details.find(table_name) == check.details.end()) {
+		return;
+	}
+	// a search that has found no such types: the next check of the table does not search
+	lock_guard<mutex> l(column_type_lock);
+	if (signature->second.find(COLUMN_TYPE_MARKER_SEPARATOR) == string::npos &&
+	    column_type_markers.find(table_name) == column_type_markers.end()) {
+		tables_without_column_types.insert(table_name);
+	}
+}
+
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
+	if (reload.exchange(false)) {
+		table_result.reset();
+	}
 	if (table_result) {
+		bool verified;
+		auto types_guard = VerifyColumnTypes(context, transaction, column_type_rows, verified);
 		CreateEntries(transaction, table_result->GetResult(), table_result->start, table_result->end);
+		column_types_unverified = !ColumnTypesStayVerified(context, column_type_rows, verified);
 		table_result.reset();
 	} else {
 		auto query = PostgresUtils::UseInformationSchemaIntrospection(context)
@@ -300,7 +444,10 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		auto result = RunLoadQuery(context, transaction, query);
 		auto rows = result->Count();
 
+		bool verified;
+		auto types_guard = VerifyColumnTypes(context, transaction, column_type_rows, verified);
 		CreateEntries(transaction, *result, 0, rows);
+		column_types_unverified = !ColumnTypesStayVerified(context, column_type_rows, verified);
 	}
 }
 
@@ -344,12 +491,90 @@ SELECT pg_class.oid, relname, pg_class.xmin::text
     || ':' || COALESCE((SELECT string_agg(pg_constraint.oid::text || '.' || pg_constraint.xmin::text, ','
         ORDER BY pg_constraint.oid) FROM pg_constraint WHERE conrelid = pg_class.oid AND contype IN ('p', 'u')), '')
     || ':' || COALESCE((SELECT string_agg(objsubid::text || '.' || pg_description.xmin::text, ',' ORDER BY objsubid)
-        FROM pg_description WHERE objoid = pg_class.oid AND classoid = 'pg_class'::regclass), '')
+        FROM pg_description WHERE objoid = pg_class.oid AND classoid = 'pg_class'::regclass), '')${TYPE_MARKER}${TYPE_NAMES}
 FROM pg_class
-JOIN pg_namespace ON relnamespace = pg_namespace.oid
+JOIN pg_namespace ON relnamespace = pg_namespace.oid${TYPE_MARKER_JOIN}
 WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
 ORDER BY pg_class.oid;
 )";
+	// The enum and composite types of the columns are not rows of the table: their rows follow the marker, for the
+	// types of the columns and the types below them (elements of arrays, fields). A domain is read as VARCHAR
+	string type_query = R"(
+WITH RECURSIVE used(relid, typid) AS (
+    SELECT attrelid, atttypid
+    FROM pg_class
+    JOIN pg_namespace ON relnamespace = pg_namespace.oid
+    JOIN pg_attribute ON attrelid = pg_class.oid AND attnum > 0 AND NOT attisdropped
+    JOIN pg_type ON pg_type.oid = atttypid AND (pg_type.typtype <> 'b' OR pg_type.typelem <> 0)
+    WHERE relkind IN ('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = ${SCHEMA}${CONDITION}
+    UNION
+    SELECT used.relid, dep.typid
+    FROM used JOIN pg_type ON pg_type.oid = used.typid, LATERAL (
+        SELECT pg_type.typelem AS typid WHERE pg_type.typelem <> 0
+        UNION ALL
+        SELECT atttypid FROM pg_attribute
+        WHERE pg_type.typrelid <> 0 AND attrelid = pg_type.typrelid AND attnum > 0 AND NOT attisdropped) dep
+), type_markers AS (
+    SELECT used.relid, ${TYPE_ROWS} AS marker,
+        string_agg(${TYPE_NAME_ROWS}, ';' ORDER BY pg_type.oid) AS names
+    FROM used
+    JOIN pg_type ON pg_type.oid = used.typid
+    JOIN pg_namespace ON pg_namespace.oid = pg_type.typnamespace
+    WHERE pg_type.typtype IN ('c', 'e')
+    GROUP BY used.relid
+))";
+	bool search_types = ComparesColumnTypes(context);
+	string type_oids;
+	if (search_types && !table_name.empty()) {
+		// The check of a cached table does not search: a table without such types gets them with a change of its
+		// own rows, and the types below a column change with the rows of the types that the stored marker names
+		lock_guard<mutex> l(column_type_lock);
+		auto known = column_type_markers.find(table_name);
+		if (known != column_type_markers.end()) {
+			type_oids = GetColumnTypeOids(known->second);
+			search_types = false;
+		} else if (tables_without_column_types.find(table_name) != tables_without_column_types.end()) {
+			search_types = false;
+		}
+	}
+	string separator = string("'") + COLUMN_TYPE_MARKER_SEPARATOR + "'";
+	if (search_types) {
+		base_query = type_query + base_query;
+		base_query = StringUtil::Replace(base_query, "${TYPE_MARKER}",
+		                                 "\n    || COALESCE(" + separator + " || type_markers.marker, '')");
+		base_query = StringUtil::Replace(base_query, "${TYPE_MARKER_JOIN}",
+		                                 "\nLEFT JOIN type_markers ON type_markers.relid = pg_class.oid");
+	} else if (!type_oids.empty()) {
+		base_query = StringUtil::Replace(base_query, "${TYPE_MARKER}",
+		                                 "\n    || COALESCE(" + separator +
+		                                     " || (SELECT ${TYPE_ROWS} FROM pg_type${TYPE_SCHEMA_JOIN}"
+		                                     " WHERE pg_type.oid IN (" +
+		                                     type_oids + ") AND pg_type.typtype IN ('c', 'e')), '')");
+		base_query = StringUtil::Replace(base_query, "${TYPE_MARKER_JOIN}", string());
+	} else {
+		base_query = StringUtil::Replace(base_query, "${TYPE_MARKER}", string());
+		base_query = StringUtil::Replace(base_query, "${TYPE_MARKER_JOIN}", string());
+	}
+	// The revisions of the types, in the order of their oids. A type of a schema that is not attached is read as
+	// VARCHAR: the marker says no more than that, and a table follows a type that enters or leaves these schemas
+	string type_rows = PostgresTypeSet::GetTypeRows();
+	auto type_schemas = catalog.Cast<PostgresCatalog>().GetTypeSchemas(context);
+	string type_schema_join;
+	if (!type_schemas.empty()) {
+		// chr(36) for a dollar sign: a name must not be read as a placeholder of this query
+		auto schema_names = PostgresUtils::WriteLiteralsCommaSeparated(type_schemas);
+		type_schema_join = " JOIN pg_namespace ON pg_namespace.oid = pg_type.typnamespace";
+		type_rows = "CASE WHEN pg_namespace.nspname IN (" +
+		            StringUtil::Replace(schema_names, "$", "' || chr(36) || '") + ") THEN " + type_rows +
+		            " ELSE pg_type.oid::text || '." + PostgresTypeSet::OUTSIDE_TYPE_ROWS + "' END";
+	}
+	base_query =
+	    StringUtil::Replace(base_query, "${TYPE_ROWS}", "string_agg(" + type_rows + ", ';' ORDER BY pg_type.oid)");
+	base_query = StringUtil::Replace(base_query, "${TYPE_NAME_ROWS}", PostgresTypeSet::GetTypeNameRows());
+	base_query = StringUtil::Replace(base_query, "${TYPE_SCHEMA_JOIN}", type_schema_join);
+	// what gives the types their names is no part of the marker: a table is not loaded again for a renamed type
+	base_query = StringUtil::Replace(base_query, "${TYPE_NAMES}",
+	                                 search_types ? ",\n    COALESCE(type_markers.names, '')" : string());
 	string condition;
 	if (!table_name.empty()) {
 		condition = " AND relname = " + PostgresUtils::WriteLiteral(table_name);
@@ -373,6 +598,13 @@ string PostgresTableSet::GetSnapshotQuery(ClientContext &context, PostgresVersio
 }
 
 string PostgresTableSet::GetSnapshotQuery(ClientContext &context) const {
+	{
+		// a table with unverified types must not be accepted because the snapshot is still the same
+		lock_guard<mutex> l(column_type_lock);
+		if (!tables_with_unverified_types.empty()) {
+			return string();
+		}
+	}
 	return GetSnapshotQuery(context, catalog.Cast<PostgresCatalog>().GetPostgresVersion());
 }
 
@@ -381,6 +613,22 @@ void PostgresTableSet::VerifyPreloadedEntries(const PostgresStalenessCheck &chec
 	// committed in Postgres in between, or when that is not known (no snapshot - custom staleness query)
 	if (table_result && table_result->snapshot != check.snapshot) {
 		table_result.reset();
+	}
+	// the types of the columns are compared with the cached types when the tables are loaded
+	column_type_rows.clear();
+	for (auto &signature : check.signatures) {
+		SetColumnTypeMarker(signature.first, check, column_type_rows);
+	}
+	// all tables are loaded: what is kept for a table that is gone retires
+	lock_guard<mutex> l(column_type_lock);
+	for (auto kept = column_type_markers.begin(); kept != column_type_markers.end();) {
+		kept = check.signatures.count(kept->first) ? std::next(kept) : column_type_markers.erase(kept);
+	}
+	for (auto kept = tables_without_column_types.begin(); kept != tables_without_column_types.end();) {
+		kept = check.signatures.count(*kept) ? std::next(kept) : tables_without_column_types.erase(kept);
+	}
+	for (auto kept = tables_with_unverified_types.begin(); kept != tables_with_unverified_types.end();) {
+		kept = check.signatures.count(*kept) ? std::next(kept) : tables_with_unverified_types.erase(kept);
 	}
 }
 
@@ -451,10 +699,24 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(PostgresTransaction &tr
 	PostgresStalenessCheck check;
 	if (mode == PostgresStalenessMode::PER_ENTRY) {
 		// the marker of the table is read right before the table, in the same round trip
+		unordered_map<string, string> type_rows;
+		{
+			// the check searches for the types of the columns, the table can have got others
+			lock_guard<mutex> l(column_type_lock);
+			column_type_markers.erase(table_name);
+			tables_without_column_types.erase(table_name);
+		}
 		unique_ptr<PostgresResult> result;
 		check =
 		    RunStalenessCheck(context, transaction, table_name, /*use_transaction_connection=*/true, query, &result);
+		SetColumnTypeMarker(table_name, check, type_rows);
+		bool verified;
+		auto types_guard = VerifyColumnTypes(context, transaction, type_rows, verified);
 		table_info = GetTableInfo(transaction, schema, table_name, *result);
+		if (!ColumnTypesStayVerified(context, type_rows, verified)) {
+			SetColumnTypesUnverified(check);
+			ResetSnapshot();
+		}
 	} else {
 		auto result = RunLoadQuery(context, transaction, query);
 		table_info = GetTableInfo(transaction, schema, table_name, *result);

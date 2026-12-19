@@ -142,6 +142,42 @@ public:
 
 	void ClearCache();
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
+	//! A table was altered, the row types of every schema and the entries that hold their fields are read again
+	void InvalidateRowTypes(ClientContext &context);
+	//! Keeps the revisions of the types that are read (the result of PostgresTypeSet::GetTypeRowsQuery for these
+	//! schemas), all_schemas: with the first load of the schemas, not for the types of single schemas
+	void SetTypeRows(PostgresResult &result, const vector<string> &schemas, bool all_schemas);
+	//! Whether the cached types have these revisions (by OID). A type outside of the attached schemas must not be
+	//! a cached type
+	bool TypeRowsAreCurrent(const unordered_map<string, string> &column_type_rows);
+	//! The types of these schemas (of all schemas) were read without their revisions: what was kept is dropped
+	void DropTypeRows(const vector<string> &schemas, bool all_schemas);
+	//! A session that reads enum and composite types has checked tables of the attachment. From then on a session
+	//! with the information schema compares the same markers and does not load the tables of the other again
+	void SetFollowsColumnTypes() {
+		follows_column_types = true;
+	}
+	bool FollowsColumnTypes() const {
+		return follows_column_types;
+	}
+	//! The schemas whose types the attachment reads: empty for all schemas, otherwise the ones of the ATTACH option
+	//! and the ones that were created through the attachment
+	vector<string> GetTypeSchemas(ClientContext &context);
+	//! The types of every schema are read again when one of these revisions, by OID, is not the one of the cached
+	//! types (someone else has created or changed an enum or composite type in Postgres), or when a load of the
+	//! types of one schema has found such a change since. Not for a transaction that reads the catalog of an older
+	//! snapshot: what it would read is older than the cached types. Returns false for that transaction and when a
+	//! type changed during the read. The caller compares the revisions again behind the columns
+	bool VerifyTypes(ClientContext &context, PostgresTransaction &transaction,
+	                 const unordered_map<string, string> &column_type_rows);
+	//! Held while the types of a schema are looked up, listed or read from Postgres, and while a table statement
+	//! removes them from the cache
+	std::recursive_mutex &GetTypesLock() {
+		return types_lock;
+	}
+	PostgresTypeLoad &GetTypeLoad() {
+		return type_load;
+	}
 
 	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
 	//! PostgresStalenessCheck::checked_at of that check. Only the latest one is kept
@@ -184,6 +220,15 @@ private:
 	//! The Postgres session time zone at attach time
 	string remote_time_zone;
 	PostgresSchemaSet schemas;
+	std::recursive_mutex types_lock;
+	//! The revisions of the cached enum and composite types, by OID
+	unordered_map<string, PostgresTypeRows> type_rows;
+	//! Whether a load of the types of one schema has not read what was kept for it: the cached types of other
+	//! schemas can have an older type as a field
+	bool type_rows_changed = false;
+	atomic<bool> follows_column_types {false};
+	mutex type_rows_lock;
+	PostgresTypeLoad type_load;
 	shared_ptr<PostgresConnectionPool> connection_pool;
 	Identifier default_schema;
 	SecretStorageTable secret_storage_table;

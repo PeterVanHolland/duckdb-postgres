@@ -44,6 +44,8 @@ struct PostgresStalenessCheck {
 	string snapshot;
 	//! PER_ENTRY: entry name -> identity and revision marker
 	unordered_map<string, string> signatures;
+	//! PER_ENTRY: entry name -> the fourth column of the staleness query, if it has one. Not compared
+	unordered_map<string, string> details;
 	//! WHOLE_SET: the result of the staleness query
 	string set_signature;
 };
@@ -61,9 +63,13 @@ public:
 	void ClearEntries();
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
+	//! GetCachedEntry after a load that is running, removed tells whether an invalidation has removed the entry
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name, bool &removed);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached
 	bool InvalidateEntry(const string &name);
+	//! InvalidateEntry for the cached entries that match, after a load that is running
+	void InvalidateEntries(const std::function<bool(CatalogEntry &)> &match);
 	virtual bool SupportReload() const {
 		return false;
 	}
@@ -91,6 +97,12 @@ protected:
 	//! advance must not be used when something could have changed since then
 	virtual void VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
 	}
+	//! Called after LoadEntries with the markers that are kept for the loaded entries
+	virtual void VerifyLoadedEntries(PostgresStalenessCheck &check) {
+	}
+	//! Called when the check of one entry has returned the marker that is kept for it
+	virtual void VerifyCheckedEntry(const string &entry_name, const PostgresStalenessCheck &check) {
+	}
 	//! Called with load_lock held when all the entries are removed from the cache: entries that were read from
 	//! Postgres in advance are older than what has made the cache invalid
 	virtual void EntriesCleared() {
@@ -110,6 +122,8 @@ protected:
 	//! An entry was created or dropped in Postgres by this transaction: the markers that are stored for it (or for
 	//! the set) do not describe it any more
 	void SetEntryModified(ClientContext &context, PostgresTransaction &transaction, const string &name, bool dropped);
+	//! The next check of the set compares its markers, also when the snapshot of the server is still the same
+	void ResetSnapshot();
 
 private:
 	//! The staleness state of a cached entry (PER_ENTRY)

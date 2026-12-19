@@ -104,6 +104,7 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 	auto full_query = schema_query + tables_query + enum_types_query + composite_types_query + index_query;
 
 	auto results = transaction.ExecuteQueries(context, full_query);
+	catalog.Cast<PostgresCatalog>().DropTypeRows(schemas_to_load, true);
 	auto result = std::move(results[0]);
 	results.erase(results.begin());
 	auto rows = result->Count();
@@ -123,6 +124,60 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 	}
 }
 
+//! Whether two results of PostgresTypeSet::GetTypeRowsQuery are the same
+static bool TypeRowsAreEqual(PostgresResult &left, PostgresResult &right) {
+	if (left.Count() != right.Count()) {
+		return false;
+	}
+	for (idx_t row = 0; row < left.Count(); row++) {
+		for (idx_t column = 0; column < 3; column++) {
+			if (left.GetString(row, column) != right.GetString(row, column)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool PostgresSchemaSet::ReloadTypes(ClientContext &context, PostgresTransaction &transaction) {
+	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
+	auto pg_version = pg_catalog.GetPostgresVersion();
+	auto type_schemas = pg_catalog.GetTypeSchemas(context);
+	auto type_rows_query = PostgresTypeSet::GetTypeRowsQuery(context, pg_version, type_schemas);
+	if (type_rows_query.empty()) {
+		return false;
+	}
+	// The revisions first, as in LoadEntries, and once more at the end: with READ COMMITTED or without a
+	// transaction every query of the round trip has a snapshot of its own
+	auto query = type_rows_query + GetInitializeQuery(type_schemas) +
+	             PostgresTypeSet::GetInitializeEnumsQuery(pg_version, type_schemas) +
+	             PostgresTypeSet::GetInitializeCompositesQuery(type_schemas) + type_rows_query;
+	auto results = transaction.ExecuteCatalogQueries(context, query);
+	if (results.size() != 5) {
+		throw InternalException("PostgresSchemaSet: expected five results for the queries that load types");
+	}
+	bool unchanged = TypeRowsAreEqual(*results[0], *results[4]);
+	auto &schema_result = *results[1];
+	auto enums = SliceResult(schema_result, std::move(results[2]));
+	auto composite_types = SliceResult(schema_result, std::move(results[3]));
+	unordered_map<string, idx_t> schema_rows;
+	for (idx_t row = 0; row < schema_result.Count(); row++) {
+		schema_rows[schema_result.GetString(row, 1)] = row;
+	}
+	for (auto &schema : catalog.GetSchemas(context)) {
+		auto row = schema_rows.find(schema.get().name.GetIdentifierName());
+		auto &schema_entry = schema.get().Cast<PostgresSchemaEntry>();
+		if (row == schema_rows.end()) {
+			schema_entry.SetTypeResults(nullptr, nullptr);
+		} else {
+			schema_entry.SetTypeResults(std::move(enums[row->second]), std::move(composite_types[row->second]));
+		}
+	}
+	// last: the kept revisions are older than the types when a schema was not reached
+	pg_catalog.SetTypeRows(*results[0], type_schemas, true);
+	return unchanged;
+}
+
 void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 		LoadEntriesInformationSchema(context, transaction);
@@ -140,13 +195,22 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	// Each schema turns its tables into catalog entries later, when it is used the first time
 	string snapshot_query = PostgresTableSet::GetSnapshotQuery(context, pg_version);
 
-	auto full_query =
-	    snapshot_query + schema_query + tables_query + enum_types_query + composite_types_query + index_query;
+	// the revisions of the types that are read here, for the check of the types of the columns of a table
+	string type_rows_query = PostgresTypeSet::GetTypeRowsQuery(context, pg_version, schemas_to_load);
+
+	auto full_query = snapshot_query + type_rows_query + schema_query + tables_query + enum_types_query +
+	                  composite_types_query + index_query;
 
 	auto results = transaction.ExecuteQueries(context, full_query);
 	string snapshot;
 	if (!snapshot_query.empty()) {
 		snapshot = results[0]->GetString(0, 0);
+		results.erase(results.begin());
+	}
+	if (type_rows_query.empty()) {
+		pg_catalog.DropTypeRows(schemas_to_load, true);
+	} else {
+		pg_catalog.SetTypeRows(*results[0], schemas_to_load, true);
 		results.erase(results.begin());
 	}
 	auto result = std::move(results[0]);

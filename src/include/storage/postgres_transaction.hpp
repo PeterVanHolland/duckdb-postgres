@@ -48,6 +48,8 @@ public:
 	//! now. Such a transaction reads the catalog on another connection - unless it has changed something itself:
 	//! only its own connection sees that
 	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries);
+	//! Whether ExecuteCatalogQueries reads the catalog as it was when the transaction took its snapshot
+	bool ReadsOlderCatalog(ClientContext &context);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
 	static string GetBeginTransactionQuery(PostgresIsolationLevel isolation_level, AccessMode access_mode);
 
