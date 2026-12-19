@@ -1,0 +1,238 @@
+# name: test/sql/storage/attach_create_table_composite_types.test
+# description: A table that is created through the attachment reads and writes a composite column like a table that is loaded
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the statements are not sent to Postgres as a whole, the rows go through COPY
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_numeric_t, created_text_t, created_array_t, created_outer_t, created_mixed_t, created_rollback_t, created_domain_t, created_domain_array_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS created_outer, created_numeric, created_text, created_domain_type, created_domain_numeric')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_numeric AS (a INTEGER, n NUMERIC(10,2))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_text AS (a INTEGER, c CHAR(5), jb JSONB)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_outer AS (id INTEGER, i created_numeric)')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS created_domain')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN created_domain AS TEXT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_domain_type AS (t created_domain)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_domain_numeric AS (t created_domain, n NUMERIC(10,2))')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE s.created_numeric_t (v s.created_numeric)
+
+statement ok
+CREATE TABLE s.created_text_t (v s.created_text)
+
+# a NUMERIC field is written as a NUMERIC and read as one
+statement ok
+INSERT INTO s.created_numeric_t VALUES ({'a': 1, 'n': 1.25})
+
+query I
+SELECT * FROM s.created_numeric_t
+----
+{'a': 1, 'n': 1.25}
+
+# a CHAR field is read without its padding, a JSONB field as its text
+statement ok
+INSERT INTO s.created_text_t VALUES ({'a': 1, 'c': 'ab', 'jb': '{"k": 1}'})
+
+query TII
+SELECT v.c || '|', length(v.jb), v.jb FROM s.created_text_t
+----
+ab|	8	{"k": 1}
+
+# an array of the composite type
+statement ok
+CREATE TABLE s.created_array_t (id INTEGER, l s.created_text[])
+
+statement ok
+INSERT INTO s.created_array_t VALUES (1, [{'a': 1, 'c': 'ab', 'jb': '{"k": 1}'}, {'a': 2, 'c': 'cd', 'jb': '[2]'}])
+
+query II
+SELECT id, l FROM s.created_array_t
+----
+1	[{'a': 1, 'c': ab, 'jb': '{"k": 1}'}, {'a': 2, 'c': cd, 'jb': '[2]'}]
+
+# an UPDATE of the array names the type of its elements for Postgres
+statement ok
+UPDATE s.created_array_t SET l = [{'a': 3, 'c': 'ef', 'jb': '{"k": 3}'}, {'a': 2, 'c': 'cd', 'jb': '[2]'}]
+
+query II
+SELECT id, l FROM s.created_array_t
+----
+1	[{'a': 3, 'c': ef, 'jb': '{"k": 3}'}, {'a': 2, 'c': cd, 'jb': '[2]'}]
+
+# a composite type inside a composite type
+statement ok
+CREATE TABLE s.created_outer_t (v s.created_outer)
+
+statement ok
+INSERT INTO s.created_outer_t VALUES ({'id': 1, 'i': {'a': 2, 'n': 2.5}})
+
+query I
+SELECT * FROM s.created_outer_t
+----
+{'id': 1, 'i': {'a': 2, 'n': 2.5}}
+
+# the other columns keep the types of the statement, an array next to the composite column keeps the text NULL
+statement ok
+CREATE TABLE s.created_mixed_t (t VARCHAR, v s.created_numeric, l INTEGER[], d DECIMAL(10,2), xs VARCHAR[])
+
+statement ok
+INSERT INTO s.created_mixed_t VALUES ('x', {'a': 1, 'n': 1.25}, [1, 2], 1.5, ['NULL', 'null']), ('y', NULL, NULL, NULL, ['NuLl', NULL])
+
+query TTTTTTTTT
+SELECT typeof(t), t, typeof(v), v, typeof(l), l, typeof(d), d, xs FROM s.created_mixed_t ORDER BY t
+----
+VARCHAR	x	STRUCT(a INTEGER, n DOUBLE)	{'a': 1, 'n': 1.25}	INTEGER[]	[1, 2]	DECIMAL(10,2)	1.50	['NULL', 'null']
+VARCHAR	y	STRUCT(a INTEGER, n DOUBLE)	NULL	INTEGER[]	NULL	DECIMAL(10,2)	NULL	['NuLl', NULL]
+
+# a field of a domain over TEXT is read as on a table of the statement: a scan refuses the loaded type
+statement ok
+CREATE TABLE s.created_domain_t (v s.created_domain_type)
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO created_domain_t VALUES (ROW(''hello'')::created_domain_type)', clear_catalog_cache=false)
+
+query I
+SELECT v.t FROM s.created_domain_t
+----
+hello
+
+# in an array a field of a domain over TEXT is read, and the NUMERIC field beside it as a NUMERIC
+statement ok
+CREATE TABLE s.created_domain_array_t (l s.created_domain_numeric[])
+
+statement ok
+INSERT INTO s.created_domain_array_t VALUES ([{'t': 'hello', 'n': 1.25}])
+
+query I
+SELECT l FROM s.created_domain_array_t
+----
+[{'t': hello, 'n': 1.25}]
+
+# a table of a transaction that is rolled back, and of one that is committed
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.created_rollback_t (v s.created_numeric)
+
+statement ok
+INSERT INTO s.created_rollback_t VALUES ({'a': 1, 'n': 1.25})
+
+query I
+SELECT * FROM s.created_rollback_t
+----
+{'a': 1, 'n': 1.25}
+
+statement ok
+ROLLBACK
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_tables WHERE tablename = ''created_rollback_t''')
+----
+0
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE s.created_rollback_t (v s.created_numeric)
+
+statement ok
+INSERT INTO s.created_rollback_t VALUES ({'a': 2, 'n': 2.5})
+
+statement ok
+COMMIT
+
+query I
+SELECT * FROM s.created_rollback_t
+----
+{'a': 2, 'n': 2.5}
+
+# rows from a local table
+statement ok
+CREATE TABLE local_rows AS SELECT {'a': 3, 'c': 'ef', 'jb': '{"k": 3}'} AS v
+
+statement ok
+INSERT INTO s.created_text_t SELECT v FROM local_rows
+
+query TII
+SELECT v.c || '|', length(v.jb), v.jb FROM s.created_text_t ORDER BY v.a
+----
+ab|	8	{"k": 1}
+ef|	8	{"k": 3}
+
+# the same values once the tables are loaded from Postgres
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT * FROM s.created_numeric_t
+----
+{'a': 1, 'n': 1.25}
+
+query TII
+SELECT v.c || '|', length(v.jb), v.jb FROM s.created_text_t ORDER BY v.a
+----
+ab|	8	{"k": 1}
+ef|	8	{"k": 3}
+
+query II
+SELECT id, l FROM s.created_array_t
+----
+1	[{'a': 3, 'c': ef, 'jb': '{"k": 3}'}, {'a': 2, 'c': cd, 'jb': '[2]'}]
+
+query I
+SELECT l FROM s.created_domain_array_t
+----
+[{'t': hello, 'n': 1.25}]
+
+query I
+SELECT * FROM s.created_outer_t
+----
+{'id': 1, 'i': {'a': 2, 'n': 2.5}}
+
+query I
+SELECT * FROM s.created_rollback_t
+----
+{'a': 2, 'n': 2.5}
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_numeric_t, created_text_t, created_array_t, created_outer_t, created_mixed_t, created_rollback_t, created_domain_t, created_domain_array_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS created_outer, created_numeric, created_text, created_domain_type, created_domain_numeric')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS created_domain')

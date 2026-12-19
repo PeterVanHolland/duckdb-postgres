@@ -10,6 +10,7 @@
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "duckdb/common/type_visitor.hpp"
 
 namespace duckdb {
 
@@ -44,6 +45,40 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 	}
 	approx_num_pages.store(info.approx_num_pages, std::memory_order_release);
 	has_children = info.has_children;
+}
+
+static LogicalType RemoveAliases(const LogicalType &type) {
+	return TypeVisitor::VisitReplace(type,
+	                                 [](const LogicalType &t) { return t.HasAlias() ? t.WithAlias(string()) : t; });
+}
+
+bool PostgresTableEntry::HasCompositeColumn() const {
+	for (auto &col : columns.Logical()) {
+		if (TypeVisitor::Contains(col.GetType(), LogicalTypeId::STRUCT)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void PostgresTableEntry::SetCompositePostgresTypes(PostgresTableInfo &info) {
+	auto &loaded_columns = info.create_info->columns;
+	if (loaded_columns.LogicalColumnCount() != columns.LogicalColumnCount()) {
+		return;
+	}
+	for (idx_t c = 0; c < columns.LogicalColumnCount(); c++) {
+		const auto &type = columns.GetColumn(LogicalIndex(c)).GetType();
+		const auto &loaded_type = loaded_columns.GetColumn(LogicalIndex(c)).GetType();
+		// the type of the statement has the names of its types below the first level, a loaded type has none
+		if (!TypeVisitor::Contains(type, LogicalTypeId::STRUCT) || RemoveAliases(type) != RemoveAliases(loaded_type)) {
+			continue;
+		}
+		if (type.id() != LogicalTypeId::LIST && PostgresUtils::ContainsCastToVarchar(info.postgres_types[c])) {
+			// a scan refuses this composite type once it is loaded, with the type of the statement it can be read
+			continue;
+		}
+		postgres_types[c] = std::move(info.postgres_types[c]);
+	}
 }
 
 const ColumnList &PostgresTableEntry::GetColumns() const {

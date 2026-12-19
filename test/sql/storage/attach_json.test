@@ -18,3 +18,33 @@ query II
 SELECT json_col, typeof(json_col) FROM postgres_db.json_tbl
 ----
 {"a": 42}	JSON
+
+# a JSON column keeps its type next to a composite column, whose fields are read from Postgres
+statement ok
+CALL postgres_execute('postgres_db', 'DROP TABLE IF EXISTS json_composite_tbl')
+
+statement ok
+CALL postgres_execute('postgres_db', 'DROP TYPE IF EXISTS json_composite')
+
+statement ok
+CALL postgres_execute('postgres_db', 'CREATE TYPE json_composite AS (a INTEGER, n NUMERIC(10,2))')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE postgres_db.json_composite_tbl (j JSON, v postgres_db.json_composite)
+
+statement ok
+INSERT INTO postgres_db.json_composite_tbl VALUES ('{"a": 42}', {'a': 1, 'n': 1.25})
+
+query TTT
+SELECT j, typeof(j), v FROM postgres_db.json_composite_tbl
+----
+{"a": 42}	JSON	{'a': 1, 'n': 1.25}
+
+statement ok
+CALL postgres_execute('postgres_db', 'DROP TABLE IF EXISTS json_composite_tbl')
+
+statement ok
+CALL postgres_execute('postgres_db', 'DROP TYPE IF EXISTS json_composite')
