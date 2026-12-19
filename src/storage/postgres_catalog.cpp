@@ -26,7 +26,10 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/optimizer/limit_pushdown.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -233,31 +236,62 @@ static bool PostgresIsTrivialQuery(const QueryNode &node) {
 	return !select.where_clause || PostgresIsSimpleFilter(*select.where_clause);
 }
 
-//! Whether Postgres would compute results of a table scan for the rows that its OFFSET skips
-static bool PostgresComputesSkippedRows(LogicalOperator &op) {
-	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		return PostgresComputesSkippedRows(*op.children[0]);
+//! The operator below the results of a LIMIT, DuckDB can read a CTE in the place of its reference
+static LogicalOperator &PostgresFindResultSource(LogicalOperator &op, vector<reference<LogicalOperator>> &ctes,
+                                                 bool &computed) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		ctes.push_back(op);
+		return PostgresFindResultSource(*op.children[1], ctes, computed);
 	}
-	if (op.type != LogicalOperatorType::LOGICAL_LIMIT) {
-		return false;
-	}
-	// the table scan takes a LIMIT above its projections, DuckDB computes them behind the scan
-	bool computed = false;
-	reference<LogicalOperator> child = *op.children[0];
-	while (child.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
-		for (auto &expr : child.get().expressions) {
-			auto expr_class = expr->GetExpressionClass();
-			if (expr_class != ExpressionClass::BOUND_COLUMN_REF && expr_class != ExpressionClass::BOUND_CONSTANT) {
-				computed = true;
+	if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+		for (auto &cte : ctes) {
+			auto &definition = cte.get().Cast<LogicalMaterializedCTE>();
+			bool inlined = definition.materialize != CTEMaterialize::CTE_MATERIALIZE_ALWAYS;
+			if (inlined && definition.table_index == op.Cast<LogicalCTERef>().cte_index) {
+				return PostgresFindResultSource(*cte.get().children[0], ctes, computed);
 			}
 		}
-		child = *child.get().children[0];
+		return op;
 	}
-	if (child.get().type != LogicalOperatorType::LOGICAL_GET) {
-		return PostgresComputesSkippedRows(*op.children[0]);
+	bool is_filter = op.type == LogicalOperatorType::LOGICAL_FILTER;
+	if (op.type != LogicalOperatorType::LOGICAL_PROJECTION && !is_filter) {
+		return op;
 	}
-	auto &offset = op.Cast<LogicalLimit>().offset_val;
-	return computed && offset.Type() == LimitNodeType::CONSTANT_VALUE && offset.GetConstantValue() > 0;
+	for (auto &expr : op.expressions) {
+		auto expr_class = expr->GetExpressionClass();
+		bool is_value =
+		    expr_class == ExpressionClass::BOUND_COLUMN_REF || expr_class == ExpressionClass::BOUND_CONSTANT;
+		computed = computed || !(is_filter || is_value);
+	}
+	return PostgresFindResultSource(*op.children[0], ctes, computed);
+}
+
+//! Whether Postgres would compute results for rows that an OFFSET skips and that DuckDB does not compute
+static bool PostgresComputesSkippedRows(LogicalOperator &op, vector<reference<LogicalOperator>> &ctes) {
+	if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+		ctes.push_back(op);
+	}
+	if (op.type == LogicalOperatorType::LOGICAL_LIMIT) {
+		auto &offset = op.Cast<LogicalLimit>().offset_val;
+		bool skips = offset.Type() != LimitNodeType::UNSET;
+		if (offset.Type() == LimitNodeType::CONSTANT_VALUE) {
+			skips = offset.GetConstantValue() > 0;
+		}
+		bool computed = false;
+		auto &source = PostgresFindResultSource(*op.children[0], ctes, computed);
+		// DuckDB computes the results behind a LIMIT that it moves below them, and behind an OFFSET that a table
+		// scan takes
+		bool is_scan = source.type == LogicalOperatorType::LOGICAL_GET;
+		if (skips && computed && (LimitPushdown::CanOptimize(op) || is_scan)) {
+			return true;
+		}
+	}
+	for (auto &child : op.children) {
+		if (PostgresComputesSkippedRows(*child, ctes)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool PostgresIsDML(const QueryNode &node) {
@@ -319,7 +353,15 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
-	if (PostgresComputesSkippedRows(*bound.plan)) {
+	// DuckDB runs no RETURNING list and no CTE that changes a table itself, and its UPDATE sets no default of Postgres
+	bool is_insert = node->type == QueryNodeType::INSERT_QUERY_NODE && PostgresIsDMLWithoutReturning(*node) &&
+	                 !node->Cast<InsertQueryNode>().on_conflict_info;
+	bool has_fallback = !PostgresIsDML(*node) || is_insert;
+	for (auto &cte : node->cte_map.map) {
+		has_fallback = has_fallback && !(cte.second->query_node && PostgresIsDML(*cte.second->query_node));
+	}
+	vector<reference<LogicalOperator>> ctes;
+	if (has_fallback && PostgresComputesSkippedRows(*bound.plan, ctes)) {
 		return PostgresExecuteLocally(std::move(local_node));
 	}
 
