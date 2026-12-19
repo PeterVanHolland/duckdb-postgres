@@ -6,14 +6,14 @@ require postgres_scanner
 
 require-env POSTGRES_TEST_DATABASE_AVAILABLE
 
-# with the remote pushdown the statement is sent as a whole, without it the values go through a temporary table
+# the remote pushdown sends a statement as a whole if it can, otherwise the values go through a temporary table
 foreach pushdown true false
 
 statement ok
 SET pg_enable_remote_pushdown = {pushdown}
 
 statement ok
-ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS update_native_types')
