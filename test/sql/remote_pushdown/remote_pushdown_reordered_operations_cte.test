@@ -1,0 +1,144 @@
+# name: test/sql/remote_pushdown/remote_pushdown_reordered_operations_cte.test
+# description: A sum that DuckDB folds does not end the pushdown of a statement that DuckDB cannot run itself
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_cte')
+
+statement ok
+CREATE TABLE s.rp_reordered_cte (k INTEGER, i INTEGER, j INTEGER)
+
+statement ok
+INSERT INTO s.rp_reordered_cte VALUES (1, 2147483646, -1), (2, 5, 5)
+
+# a statement with a CTE that changes a table of Postgres can only run in Postgres
+query I
+WITH u AS (UPDATE s.rp_reordered_cte SET k = k RETURNING i) SELECT i + NULL + 1 FROM u
+----
+NULL
+NULL
+
+query II
+EXPLAIN WITH u AS (UPDATE s.rp_reordered_cte SET k = k RETURNING i) SELECT i + NULL + 1 FROM u
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT CAST\(NULL AS INTEGER\) AS.*
+
+# an operand that DuckDB folds is one of the numbers
+statement error
+WITH u AS (UPDATE s.rp_reordered_cte SET j = 0 WHERE k = 1 RETURNING i, j)
+SELECT i + 1 + j + 1 + CASE WHEN true THEN 0 ELSE j END FROM u
+----
+out of range
+
+query I
+SELECT j FROM s.rp_reordered_cte WHERE k = 1
+----
+-1
+
+query I
+WITH u AS (UPDATE s.rp_reordered_cte SET k = k WHERE k = 1 RETURNING i, j)
+SELECT i + 1 + j + 1 + CASE WHEN true THEN -1 ELSE j END FROM u
+----
+2147483646
+
+# an aggregate that DuckDB folds away still makes one row
+query II
+WITH u AS (UPDATE s.rp_reordered_cte SET k = k RETURNING i)
+SELECT count(*) + NULL + 1, (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM u
+----
+NULL	3
+
+# the key of a DISTINCT aggregate that is its argument is written like it
+query I
+WITH u AS (UPDATE s.rp_reordered_cte SET k = k RETURNING i, j)
+SELECT min(DISTINCT CAST(i + j AS INTEGER) + 0 + 0 ORDER BY CAST(i + j AS INTEGER) + 0 + 0) FROM u
+----
+10
+
+# numbers that DuckDB cannot add still end the pushdown
+statement error
+WITH u AS (UPDATE s.rp_reordered_cte SET j = 0 WHERE k = 2 RETURNING i, j)
+SELECT i + 2000000000 + j + 2000000000 FROM u
+----
+data-modifying statement
+
+query I
+SELECT j FROM s.rp_reordered_cte WHERE k = 2
+----
+5
+
+# a sum whose order can be written has the order of DuckDB
+statement error
+WITH u AS (UPDATE s.rp_reordered_cte SET k = k WHERE k = 1 RETURNING i, j) SELECT i + 1 + j + 1 FROM u
+----
+out of range
+
+query II
+EXPLAIN WITH u AS (UPDATE s.rp_reordered_cte SET k = k WHERE k = 1 RETURNING i, j) SELECT i + 1 + j + 1 FROM u
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(2 \+ CAST\("i" AS INTEGER\)\) \+ CAST\("j" AS INTEGER\)\) AS.*
+
+# without such a CTE DuckDB runs the statement
+query II
+EXPLAIN SELECT i + 2000000000 + j + 2000000000 FROM s.rp_reordered_cte
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# DuckDB itself returns these values for a table of its own
+statement ok
+CREATE TABLE rp_reordered_local AS SELECT * FROM s.rp_reordered_cte
+
+query I
+WITH u AS (UPDATE rp_reordered_local SET k = k RETURNING i) SELECT i + NULL + 1 FROM u
+----
+NULL
+NULL
+
+statement error
+WITH u AS (UPDATE rp_reordered_local SET j = 0 WHERE k = 1 RETURNING i, j)
+SELECT i + 1 + j + 1 + CASE WHEN true THEN 0 ELSE j END FROM u
+----
+Overflow in addition of INT32
+
+query I
+SELECT j FROM rp_reordered_local WHERE k = 1
+----
+-1
+
+query I
+WITH u AS (UPDATE rp_reordered_local SET k = k WHERE k = 1 RETURNING i, j)
+SELECT i + 1 + j + 1 + CASE WHEN true THEN -1 ELSE j END FROM u
+----
+2147483646
+
+query II
+WITH u AS (UPDATE rp_reordered_local SET k = k RETURNING i)
+SELECT count(*) + NULL + 1, (CASE WHEN true THEN 1 ELSE count(*) END) + 1 + 1 FROM u
+----
+NULL	3
+
+statement error
+WITH u AS (UPDATE rp_reordered_local SET k = k WHERE k = 1 RETURNING i, j) SELECT i + 1 + j + 1 FROM u
+----
+Overflow in addition of INT32
+
+statement error
+WITH u AS (UPDATE rp_reordered_local SET j = 0 WHERE k = 2 RETURNING i, j)
+SELECT i + 2000000000 + j + 2000000000 FROM u
+----
+Overflow in addition of INT32
+
+query I
+SELECT j FROM rp_reordered_local WHERE k = 2
+----
+5
+
+statement ok
+DROP TABLE s.rp_reordered_cte

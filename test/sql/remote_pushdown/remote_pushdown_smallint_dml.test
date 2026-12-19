@@ -1,0 +1,253 @@
+# name: test/sql/remote_pushdown/remote_pushdown_smallint_dml.test
+# description: A number keeps the type of DuckDB in the SET of an UPDATE and in a RETURNING list
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_smallint_dml')
+
+statement ok
+CREATE TABLE s.rp_smallint_dml (k INTEGER PRIMARY KEY, sm SMALLINT, i INTEGER, j INTEGER)
+
+statement ok
+INSERT INTO s.rp_smallint_dml VALUES (1, 32767, 5, 2000000000), (2, 7, 5, 5), (3, 3, 5, 5)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_smallint_dml_wide')
+
+statement ok
+CREATE TABLE s.rp_smallint_dml_wide (k INTEGER, i INTEGER, j INTEGER)
+
+statement ok
+INSERT INTO s.rp_smallint_dml_wide VALUES (1, 5, 2000000000)
+
+# DuckDB computes the value of a SET for every row that it updates
+statement error
+UPDATE s.rp_smallint_dml SET sm = (sm + 1) - 1 WHERE k = 1
+----
+out of range
+
+statement error
+UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1 WHERE k = 1
+----
+out of range
+
+statement error
+UPDATE s.rp_smallint_dml SET i = sm * 2 WHERE k = 1
+----
+out of range
+
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1, j = sm * 2 WHERE k = 1
+----
+physical_plan	<REGEX>:(?s).*"i" = CAST\(\(\("sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\) AS INTEGER\).*
+
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1, j = sm * 2 WHERE k = 1
+----
+physical_plan	<REGEX>:(?s).*"j" = CAST\(\("sm" \* CAST\(2 AS SMALLINT\)\) AS INTEGER\) WHERE.*
+
+# a row in range is updated
+statement ok
+UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1, j = sm * 2 WHERE k > 1
+
+query IIII
+SELECT * FROM s.rp_smallint_dml ORDER BY k
+----
+1	32767	5	2000000000
+2	7	7	14
+3	3	3	6
+
+# the number of a filter stays as it is, DuckDB does not compute it for every row
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET i = 0 WHERE (sm + 1) - 1 > 5
+----
+physical_plan	<REGEX>:(?s).*WHERE \(CAST\(\(\("sm" \+ 1\) - 1\) AS INTEGER\) > 5\).*
+
+# DuckDB adds the numbers of a sum first
+statement ok
+UPDATE s.rp_smallint_dml SET sm = (sm + 1) + (-1), i = (j + j) + (-2000000000) + (-1) WHERE k = 1
+
+query IIII
+SELECT * FROM s.rp_smallint_dml WHERE k = 1
+----
+1	32767	1999999999	2000000000
+
+# also in a statement without a SMALLINT
+query I
+UPDATE s.rp_smallint_dml_wide SET i = (j + j) + (-2000000000) + (-1) RETURNING (i + j) + (-2000000000) + (-1)
+----
+1999999998
+
+# and in an UPDATE of a CTE, the GROUP BY of the query around it is not the one of its sums
+query II
+WITH u AS (UPDATE s.rp_smallint_dml SET i = (j + j) + (-2000000000) + (-1) WHERE k = 1 RETURNING k, i)
+SELECT k, max(i) FROM u GROUP BY k
+----
+1	1999999999
+
+statement error
+WITH u AS (UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1 WHERE k = 1 RETURNING k) SELECT k FROM u
+----
+out of range
+
+# the results of a RETURNING list are computed for every row of the statement
+statement error
+INSERT INTO s.rp_smallint_dml VALUES (4, 32767, 6, 6) RETURNING (sm + 1) - 1
+----
+out of range
+
+statement error
+UPDATE s.rp_smallint_dml SET j = 7 WHERE k = 1 RETURNING (sm + 1) - 1
+----
+out of range
+
+statement error
+DELETE FROM s.rp_smallint_dml WHERE k = 1 RETURNING sm * 2
+----
+out of range
+
+query II
+EXPLAIN DELETE FROM s.rp_smallint_dml WHERE k = 1 RETURNING (sm + 1) - 1 AS z
+----
+physical_plan	<REGEX>:(?s).*RETURNING \(\("sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\) AS "z".*
+
+# the statement has changed nothing
+query IIII
+SELECT * FROM s.rp_smallint_dml ORDER BY k
+----
+1	32767	1999999999	2000000000
+2	7	7	14
+3	3	3	6
+
+query II
+INSERT INTO s.rp_smallint_dml VALUES (4, 7, 6, 6) RETURNING (sm + 1) - 1, (j + j) + (-5) + (-1)
+----
+7	6
+
+query I
+UPDATE s.rp_smallint_dml SET i = 8 WHERE k = 1 RETURNING (sm + 1) + (-1)
+----
+32767
+
+query I
+DELETE FROM s.rp_smallint_dml WHERE k = 4 RETURNING (sm + 1) - 1
+----
+7
+
+# DuckDB does not compute a result of a CTE that the query around it does not read
+query I
+WITH u AS (UPDATE s.rp_smallint_dml SET i = i WHERE k = 1 RETURNING k, (sm + 1) - 1 AS unused) SELECT k FROM u
+----
+1
+
+query II
+EXPLAIN WITH u AS (UPDATE s.rp_smallint_dml SET i = i WHERE k = 1 RETURNING k, (sm + 1) - 1 AS unused)
+SELECT k FROM u
+----
+physical_plan	<REGEX>:(?s).*RETURNING "k", \(\("sm" \+ 1\) - 1\) AS "unused".*
+
+# an expression with more than columns, whole numbers, sums, differences and products stays as it is written
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET i = abs((sm + 1) - 1) WHERE k = 1 RETURNING CASE WHEN k > 0 THEN sm + 1 END
+----
+physical_plan	<REGEX>:(?s).*"i" = CAST\(abs\(\(\("sm" \+ 1\) - 1\)\) AS INTEGER\).*THEN \("sm" \+ 1\) ELSE NULL END.*
+
+query I
+UPDATE s.rp_smallint_dml SET i = i WHERE k = 2 RETURNING CAST(sm + 32767 AS SMALLINT) + (-32767)
+----
+7
+
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1.5 WHERE k = 2
+----
+physical_plan	<REGEX>:(?s).*\(\("sm" \+ 1\) - CAST\('1\.5' AS NUMERIC\(2,1\)\)\).*
+
+# also with the column of a subquery, Postgres can compute with it while it plans the statement
+statement ok
+UPDATE s.rp_smallint_dml SET i = q.sm + 1 + 1 FROM (SELECT CAST(32767 AS SMALLINT) AS sm) q WHERE false
+
+# so does the SET of an ON CONFLICT clause
+query II
+EXPLAIN INSERT INTO s.rp_smallint_dml VALUES (2, 1, 1, 1) ON CONFLICT (k) DO UPDATE SET i = (excluded.sm + 1) - 1
+----
+physical_plan	<REGEX>:(?s).*DO UPDATE SET "i" = CAST\(\(\("excluded"\."sm" \+ 1\) - 1\) AS INTEGER\).*
+
+# DuckDB cannot run a statement with a RETURNING list itself, a sum whose order cannot be written is sent as before
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET j = i + 1 + j + 1 + 2000000000 + 2000000000 WHERE k = 2 RETURNING j
+----
+physical_plan	<REGEX>:(?s).*SET "j" = \(\(\(\(\("i" \+ 1\) \+ "j"\) \+ 1\) \+ 2000000000\) \+ 2000000000\) WHERE.*
+
+query I
+UPDATE s.rp_smallint_dml SET i = i WHERE k = 99 RETURNING i + 2000000000 + j + 2000000000
+----
+
+# so is the SET of an UPDATE in a CTE, also without a RETURNING list
+query II
+EXPLAIN WITH u AS (UPDATE s.rp_smallint_dml SET j = i + 2000000000 + j + 2000000000 WHERE k = 2) SELECT 7
+----
+physical_plan	<REGEX>:(?s).*SET "j" = \(\(\("i" \+ 2000000000\) \+ "j"\) \+ 2000000000\) WHERE.*
+
+# and the SET of an UPDATE with a CTE, which can change a table
+query II
+EXPLAIN WITH d AS (DELETE FROM s.rp_smallint_dml_wide WHERE k = 99 RETURNING k)
+UPDATE s.rp_smallint_dml SET j = i + 2000000000 + j + 2000000000 WHERE k = 2
+----
+physical_plan	<REGEX>:(?s).*SET "j" = \(\(\("i" \+ 2000000000\) \+ "j"\) \+ 2000000000\) WHERE.*
+
+# DuckDB runs an UPDATE without a RETURNING list itself
+query II
+EXPLAIN UPDATE s.rp_smallint_dml SET j = i + 2000000000 + j + 2000000000 WHERE k = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+statement error
+UPDATE s.rp_smallint_dml SET j = i + 2000000000 + j + 2000000000 WHERE k = 2
+----
+Overflow in addition of INT32
+
+statement ok
+UPDATE s.rp_smallint_dml SET j = i + 2000000000 + j + 2000000000 WHERE k = 99
+
+# DuckDB itself raises these errors for an UPDATE
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement error
+UPDATE s.rp_smallint_dml SET sm = (sm + 1) - 1 WHERE k = 1
+----
+Overflow in addition of INT16
+
+statement error
+UPDATE s.rp_smallint_dml SET i = (sm + 1) - 1 WHERE k = 1
+----
+Overflow in addition of INT16
+
+statement error
+UPDATE s.rp_smallint_dml SET i = sm * 2 WHERE k = 1
+----
+Overflow in multiplication of INT16
+
+statement ok
+UPDATE s.rp_smallint_dml SET sm = (sm + 1) + (-1), i = (j + j) + (-2000000000) + (-1) WHERE k = 1
+
+query IIII
+SELECT * FROM s.rp_smallint_dml WHERE k = 1
+----
+1	32767	1999999999	2000000000
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP TABLE s.rp_smallint_dml
+
+statement ok
+DROP TABLE s.rp_smallint_dml_wide

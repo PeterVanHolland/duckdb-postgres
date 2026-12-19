@@ -1,0 +1,187 @@
+# name: test/sql/remote_pushdown/remote_pushdown_recursive_wrapped_terms.test
+# description: A select around the first term of a recursive CTE casts its results when its select list cannot
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rec_wrap, rp_rec_wrap_copy')
+
+statement ok
+CREATE TABLE s.rp_rec_wrap (i INTEGER, b BIGINT, d DOUBLE, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_rec_wrap VALUES (1, 5, 1.5, 'abc')
+
+# a first term with DISTINCT beside a wider term, Postgres wants equal types
+query II
+WITH RECURSIVE c(n) AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL SELECT b FROM s.rp_rec_wrap, c WHERE n < 5)
+SELECT count(*), max(n) FROM c
+----
+2	5
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(SELECT CAST\("c0" AS INTEGER\) FROM \(SELECT DISTINCT "i" FROM [^)]*\) AS "term_values".*
+
+# a first term with an ORDER BY and a LIMIT, with a GROUP BY, with a star, and one that is a set operation
+query II
+WITH RECURSIVE c(n) AS ((SELECT i FROM s.rp_rec_wrap ORDER BY i LIMIT 1) UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+2	5
+
+query II
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap GROUP BY 1 UNION ALL SELECT b FROM s.rp_rec_wrap, c WHERE n < 5)
+SELECT count(*), max(n) FROM c
+----
+2	5
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap GROUP BY 1 UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+physical_plan	<REGEX>:(?s).*CAST\("c0" AS INTEGER\) FROM \(SELECT "i" FROM [^)]* GROUP BY 1\) AS "term_values".*
+
+query II
+WITH RECURSIVE c(n) AS (SELECT * FROM (SELECT i FROM s.rp_rec_wrap) q UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+2	5
+
+query II
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL SELECT i FROM s.rp_rec_wrap UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+4	5
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL SELECT i FROM s.rp_rec_wrap UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+physical_plan	<REGEX>:(?s).*FROM \(\(SELECT "i" FROM [^)]*\) UNION ALL \(SELECT "i" FROM [^)]*\)\) AS "term_values".*
+
+# a number that DuckDB and Postgres type differently is cast in the select around the term
+query II
+WITH RECURSIVE c(n) AS ((SELECT DISTINCT length(vc) FROM s.rp_rec_wrap ORDER BY length(vc) LIMIT 1) UNION ALL
+SELECT n + 4294967296 FROM c WHERE n < 5) SELECT count(*), max(n) FROM c
+----
+2	4294967299
+
+# the SELECTs of a first term can differ in their numbers
+query II
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL SELECT b FROM s.rp_rec_wrap UNION ALL
+SELECT n + d FROM c, s.rp_rec_wrap WHERE n < 4) SELECT count(*), max(n) FROM c
+----
+4	5
+
+# with the casts a constant keeps its type, the sum is a BIGINT
+query I
+WITH RECURSIVE c(n) AS (SELECT DISTINCT CAST(2147483647 AS BIGINT) FROM s.rp_rec_wrap UNION ALL
+SELECT n + 2147483647 + i FROM s.rp_rec_wrap, c WHERE n < 3000000000) SELECT max(n) FROM c
+----
+4294967295
+
+query II
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL SELECT i FROM s.rp_rec_wrap UNION ALL
+SELECT n + CAST(1 AS BIGINT) FROM c WHERE n < 3), e(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL
+SELECT i FROM s.rp_rec_wrap UNION ALL SELECT n + CAST(1 AS UHUGEINT) FROM e WHERE n < 3)
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM e)
+----
+6	6
+
+# a column that is no number is written as it is when the other term has its type
+query III
+WITH RECURSIVE c(n, k) AS (SELECT vc, i FROM s.rp_rec_wrap UNION ALL SELECT vc, i FROM s.rp_rec_wrap UNION ALL
+SELECT n || 'x', k + b FROM c, s.rp_rec_wrap WHERE k < 9) SELECT count(*), max(n), max(k) FROM c
+----
+6	abcxx	11
+
+# Postgres reads the text beside the number as a number, the CTE is written as before
+query I
+WITH RECURSIVE c(n, k) AS (SELECT '1', 1 FROM s.rp_rec_wrap UNION ALL SELECT i, 1 FROM s.rp_rec_wrap UNION ALL
+SELECT i, k + 1 FROM c, s.rp_rec_wrap WHERE k < 2) SELECT count(*) FROM c
+----
+4
+
+query I
+WITH RECURSIVE c(n, k) AS (SELECT DISTINCT x, 1 FROM (SELECT '1' AS x FROM s.rp_rec_wrap UNION ALL
+SELECT i FROM s.rp_rec_wrap) q UNION ALL SELECT i, k + 1 FROM c, s.rp_rec_wrap WHERE k < 2) SELECT count(*) FROM c
+----
+2
+
+# a CTE takes the names that its column list leaves out from its first term, it is written as before
+query II
+WITH RECURSIVE c AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL
+SELECT c.i + CAST(1 AS BIGINT) FROM c WHERE c.i < 3) SELECT count(*), max(i) FROM c
+----
+3	3
+
+query II
+EXPLAIN WITH RECURSIVE c AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL
+SELECT c.i + CAST(1 AS BIGINT) FROM c WHERE c.i < 3) SELECT count(*), max(i) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(\(SELECT DISTINCT "i" FROM [^)]*\) UNION ALL \(SELECT \("c"\."i" \+ 1\) AS.*
+
+query III
+WITH RECURSIVE c(n) AS (SELECT DISTINCT i, vc FROM s.rp_rec_wrap UNION ALL
+SELECT n + CAST(1 AS BIGINT), vc || 'x' FROM c WHERE n < 3) SELECT count(*), max(n), max(vc) FROM c
+----
+3	3	abcxx
+
+# in a select around the other term Postgres would read a text as a text, the CTE is written as before
+query II
+WITH RECURSIVE c(n, k) AS (SELECT INTERVAL '1 day', 1 FROM s.rp_rec_wrap UNION ALL
+(SELECT '2 days', k + 1 FROM c WHERE k < 2 LIMIT 1)) SELECT n, k FROM c ORDER BY k
+----
+1 day	1
+2 days	2
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL
+SELECT DISTINCT n + CAST(1 AS BIGINT) FROM c WHERE n < 3) SELECT count(*) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(\(SELECT DISTINCT "i" FROM [^)]*\) UNION ALL \(SELECT DISTINCT \("n" \+ 1\) AS.*
+
+# a term with a column of an outer query has no types of its own and is written as before
+query I
+SELECT (WITH RECURSIVE c(n, again) AS (SELECT DISTINCT t.i, true UNION ALL
+SELECT n + CAST(1 AS BIGINT), false FROM c WHERE again) SELECT count(*) FROM c) FROM s.rp_rec_wrap t
+----
+2
+
+query II
+EXPLAIN SELECT (WITH RECURSIVE c(n, again) AS (SELECT DISTINCT t.i, true UNION ALL
+SELECT n + CAST(1 AS BIGINT), false FROM c WHERE again) SELECT count(*) FROM c) FROM s.rp_rec_wrap t
+----
+physical_plan	<REGEX>:(?s).*\(SELECT DISTINCT "t"\."i", TRUE AS [^)]*\) UNION ALL \(SELECT \("n" \+ 1\) AS.*
+
+# an INSERT and a CREATE TABLE AS read a recursive CTE with such a term
+statement ok
+CREATE TABLE s.rp_rec_wrap_copy AS WITH RECURSIVE c(n) AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL
+SELECT b FROM s.rp_rec_wrap, c WHERE n < 5) SELECT n FROM c
+
+statement ok
+INSERT INTO s.rp_rec_wrap_copy WITH RECURSIVE c(n) AS (SELECT DISTINCT i FROM s.rp_rec_wrap UNION ALL
+SELECT b + 1 FROM s.rp_rec_wrap, c WHERE n < 5) SELECT n FROM c
+
+query I
+SELECT n FROM s.rp_rec_wrap_copy ORDER BY n
+----
+1
+1
+5
+6
+
+statement ok
+DROP TABLE s.rp_rec_wrap_copy
+
+statement ok
+DROP TABLE s.rp_rec_wrap
