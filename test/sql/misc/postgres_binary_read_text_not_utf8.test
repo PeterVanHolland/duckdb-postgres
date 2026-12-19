@@ -4,6 +4,12 @@
 
 require postgres_scanner
 
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
 # the bytes FF 61, written as a BLOB
 statement ok
 COPY (SELECT 1 AS k, '\xFFa'::BLOB AS s, ['ok'::BLOB, '\xC3'::BLOB] AS l UNION ALL SELECT 2, '\xC3\xA9'::BLOB, ['\xC3\xA9'::BLOB]) TO '{TEST_DIR}/text_not_utf8.bin' (FORMAT postgres_binary)
