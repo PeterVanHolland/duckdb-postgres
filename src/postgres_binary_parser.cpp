@@ -280,6 +280,48 @@ void PostgresBinaryParser::CheckFieldOid(uint32_t value_oid, const LogicalType &
 	accepted_field_oids[field_postgres_type] = value_oid;
 }
 
+bool PostgresBinaryParser::HasNonNullElement(uint32_t element_count) const {
+	// an element that is NULL is only its length of -1
+	auto element_ptr = buffer_ptr;
+	for (uint32_t i = 0; i < element_count && element_ptr + sizeof(int32_t) <= end; i++) {
+		if (Load<int32_t>(element_ptr) != -1) {
+			return true;
+		}
+		element_ptr += sizeof(int32_t);
+	}
+	return false;
+}
+
+void PostgresBinaryParser::CheckElementOid(uint32_t value_oid, const LogicalType &type,
+                                           const PostgresType &postgres_type, uint32_t element_count) {
+	auto accepted = accepted_element_oids.find(postgres_type);
+	if (accepted != accepted_element_oids.end() && accepted->second == value_oid) {
+		return;
+	}
+	if (!HasNonNullElement(element_count)) {
+		// an array without a value in it has nothing that could be read as another type
+		return;
+	}
+	// every dimension of the array has the one element type of its header
+	const_reference<LogicalType> element_type = type;
+	const_reference<PostgresType> element_postgres_type = postgres_type;
+	while (element_type.get().id() == LogicalTypeId::LIST &&
+	       element_postgres_type.get().info == PostgresTypeAnnotation::STANDARD) {
+		element_type = ListType::GetChildType(element_type.get());
+		element_postgres_type = element_postgres_type.get().children[0];
+	}
+	// elements that are cast to VARCHAR in Postgres are read as a VARCHAR, whatever their type is
+	PostgresType varchar_type;
+	auto cast_to_varchar = element_postgres_type.get().info == PostgresTypeAnnotation::CAST_TO_VARCHAR;
+	auto &read_postgres_type = cast_to_varchar ? varchar_type : element_postgres_type.get();
+	if (!ReadsOidAsType(value_oid, element_type, read_postgres_type, reads_file, postgres_type.element_oid != 0)) {
+		throw InvalidInputException("Postgres binary reader - expected an array with elements of type %s, got an "
+		                            "array with elements of the Postgres type with OID %u",
+		                            element_type.get().ToString(), value_oid);
+	}
+	accepted_element_oids[postgres_type] = value_oid;
+}
+
 void PostgresBinaryParser::ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec,
                                      idx_t output_offset) {
 	auto value_len = ReadInteger<int32_t>();
@@ -520,7 +562,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		auto array_dim = ReadInteger<uint32_t>();
 		auto array_has_null = ReadInteger<uint32_t>(); // whether or not the array has nulls - ignore
-		auto value_oid = ReadInteger<uint32_t>();      // value_oid - not necessary
+		auto value_oid = ReadInteger<uint32_t>();
 		if (array_dim == 0) {
 			list_entry.offset = child_offset;
 			list_entry.length = 0;
@@ -541,9 +583,14 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			    expected_dimensions, array_dim);
 		}
 		auto dimensions = unique_ptr<uint32_t[]>(new uint32_t[array_dim]);
+		uint32_t element_count = 1;
 		for (idx_t d = 0; d < array_dim; d++) {
 			dimensions[d] = ReadInteger<uint32_t>();
+			element_count *= dimensions[d];
 			auto lb = ReadInteger<uint32_t>(); // index lower bounds for each dimension -- we don't need them
+		}
+		if (value_oid != postgres_type.element_oid && value_oid != postgres_type.children[0].oid) {
+			CheckElementOid(value_oid, type, postgres_type, element_count);
 		}
 		ReadArray(type, postgres_type, out_vec, output_offset, 1, dimensions.get(), array_dim);
 		break;

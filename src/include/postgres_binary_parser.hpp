@@ -53,6 +53,8 @@ private:
 	bool reads_file;
 	//! The type OID that was last accepted for a field of a composite type
 	reference_map_t<const PostgresType, uint32_t> accepted_field_oids;
+	//! The type OID that was last accepted for the elements of an array type
+	reference_map_t<const PostgresType, uint32_t> accepted_element_oids;
 
 private:
 	template <class T>
@@ -249,6 +251,9 @@ private:
 
 	void ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec, idx_t output_offset);
 	void CheckFieldOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type, idx_t field);
+	void CheckElementOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type,
+	                     uint32_t element_count);
+	bool HasNonNullElement(uint32_t element_count) const;
 
 	bool CheckDecimalKindSetNull(Vector &out_vec, idx_t output_offset, PostgresDecimalKind dec_kind);
 };

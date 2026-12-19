@@ -378,6 +378,7 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 		}
 		auto result = LogicalType::LIST(child_type);
 		postgres_type.children.push_back(std::move(child_pg_type));
+		postgres_type.element_oid = type_info.element_oid;
 		return result;
 	}
 

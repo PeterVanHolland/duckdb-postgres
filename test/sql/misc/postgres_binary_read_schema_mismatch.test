@@ -116,3 +116,86 @@ SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_enum.bin', columns={
 ----
 {'e': abcd}
 {'e': efgh}
+
+# an array read with elements of another type
+statement ok
+COPY (SELECT [1, 2] AS l, ['abcd', 'efgh'] AS t, [[1, 2], [3, 4]] AS m, []::INTEGER[] AS e) TO '{TEST_DIR}/array_element_mismatch.bin' (FORMAT postgres_binary);
+
+query IIII
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_mismatch.bin', columns={l: 'INTEGER[]', t: 'VARCHAR[]', m: 'INTEGER[][]', e: 'INTEGER[]'});
+----
+[1, 2]	[abcd, efgh]	[[1, 2], [3, 4]]	[]
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_mismatch.bin', columns={l: 'FLOAT[]', t: 'VARCHAR[]', m: 'INTEGER[][]', e: 'INTEGER[]'});
+----
+expected an array with elements of type FLOAT, got an array with elements of the Postgres type with OID 23
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_mismatch.bin', columns={l: 'INTEGER[]', t: 'INTEGER[]', m: 'INTEGER[][]', e: 'INTEGER[]'});
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 1043
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_mismatch.bin', columns={l: 'INTEGER[]', t: 'VARCHAR[]', m: 'FLOAT[][]', e: 'INTEGER[]'});
+----
+expected an array with elements of type FLOAT, got an array with elements of the Postgres type with OID 23
+
+# an array without elements has no element that could be read wrong
+query I
+SELECT e FROM read_postgres_binary('{TEST_DIR}/array_element_mismatch.bin', columns={l: 'INTEGER[]', t: 'VARCHAR[]', m: 'INTEGER[][]', e: 'VARCHAR[]'});
+----
+[]
+
+# an array whose inner arrays have no elements is read like an array without elements, also in front of a value
+statement ok
+COPY (SELECT [[]]::INTEGER[][] AS a, 42 AS b) TO '{TEST_DIR}/array_element_empty_inner.bin' (FORMAT postgres_binary);
+
+query II
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_empty_inner.bin', columns={a: 'FLOAT[][]', b: 'INTEGER'});
+----
+[[]]	42
+
+# an array of NULL elements has no element that could be read wrong, an element behind a NULL has
+statement ok
+COPY (SELECT [NULL]::INTEGER[] AS a, [[NULL, NULL]]::INTEGER[][] AS m, [NULL, 1] AS v, [[NULL, NULL], [NULL, 1]] AS w) TO '{TEST_DIR}/array_element_null.bin' (FORMAT postgres_binary);
+
+query IIII
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_null.bin', columns={a: 'FLOAT[]', m: 'FLOAT[][]', v: 'INTEGER[]', w: 'INTEGER[][]'});
+----
+[NULL]	[[NULL, NULL]]	[NULL, 1]	[[NULL, NULL], [NULL, 1]]
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_null.bin', columns={a: 'FLOAT[]', m: 'FLOAT[][]', v: 'FLOAT[]', w: 'INTEGER[][]'});
+----
+expected an array with elements of type FLOAT, got an array with elements of the Postgres type with OID 23
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_null.bin', columns={a: 'FLOAT[]', m: 'FLOAT[][]', v: 'INTEGER[]', w: 'FLOAT[][]'});
+----
+expected an array with elements of type FLOAT, got an array with elements of the Postgres type with OID 23
+
+# an element type that was accepted for one row is not accepted for the other element type of the next row:
+# the rows of two files in one file, the first file without its trailer and the second without its header
+statement ok
+COPY (SELECT [[1]]::INTEGER[][] AS a) TO '{TEST_DIR}/array_element_row_integer.bin' (FORMAT postgres_binary);
+
+statement ok
+COPY (SELECT [[1.5]]::FLOAT[][] AS a) TO '{TEST_DIR}/array_element_row_float.bin' (FORMAT postgres_binary);
+
+statement ok
+COPY (SELECT unhex(substr(hex(i.content), 1, length(hex(i.content)) - 4) || substr(hex(f.content), 39)) FROM read_blob('{TEST_DIR}/array_element_row_integer.bin') AS i, read_blob('{TEST_DIR}/array_element_row_float.bin') AS f) TO '{TEST_DIR}/array_element_rows.bin' (FORMAT BLOB);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_rows.bin', columns={a: 'INTEGER[][]'});
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
+
+# every element type the writer supports is read back
+statement ok
+COPY (SELECT [true] AS b, [1::SMALLINT] AS i2, [2] AS i4, [3::BIGINT] AS i8, [1.5::FLOAT] AS f4, [2.5::DOUBLE] AS f8, ['v'] AS v, ['\x01'::BLOB] AS bl, [DATE '2020-01-02'] AS d, [TIMESTAMP '2020-01-02 03:04:05'] AS ts, [TIME '01:02:03'] AS ti, [TIMETZ '01:02:03+01'] AS tz, [TIMESTAMPTZ '2020-01-02 03:04:05+00'] AS tsz, [INTERVAL 1 DAY] AS iv, ['00000000-0000-0000-0000-000000000001'::UUID] AS u) TO '{TEST_DIR}/array_element_types.bin' (FORMAT postgres_binary);
+
+query IIIIIIIIIIIIIII
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_element_types.bin', columns={b: 'BOOLEAN[]', i2: 'SMALLINT[]', i4: 'INTEGER[]', i8: 'BIGINT[]', f4: 'FLOAT[]', f8: 'DOUBLE[]', v: 'VARCHAR[]', bl: 'BLOB[]', d: 'DATE[]', ts: 'TIMESTAMP[]', ti: 'TIME[]', tz: 'TIMETZ[]', tsz: 'TIMESTAMPTZ[]', iv: 'INTERVAL[]', u: 'UUID[]'});
+----
+[true]	[1]	[2]	[3]	[1.5]	[2.5]	[v]	['\\x01']	[2020-01-02]	['2020-01-02 03:04:05']	['01:02:03']	['01:02:03+01']	['2020-01-02 03:04:05+00']	[1 day]	[00000000-0000-0000-0000-000000000001]
