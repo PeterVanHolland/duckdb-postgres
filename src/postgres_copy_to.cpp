@@ -116,6 +116,10 @@ bool NeedsQuotes(const string &to_quote, idx_t size) {
 		// The string ends with whitespace, we need to preserve it
 		return true;
 	}
+	if (size == 4 && StringUtil::CIEquals(to_quote, "NULL")) {
+		// Without quotes this is the NULL value of an array element
+		return true;
+	}
 	for (idx_t c = 0; c < size; c++) {
 		switch (to_quote[c]) {
 		case '"':
