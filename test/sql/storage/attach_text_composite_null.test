@@ -1,0 +1,283 @@
+# name: test/sql/storage/attach_text_composite_null.test
+# description: Composite values with NULL fields, NULL composite values and quoted fields are read in text form as in binary form
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_composite_null_t, text_composite_null_one, text_composite_null_nested, text_composite_null_list, text_composite_null_shift, text_composite_null_mixed_t, text_composite_null_brace, text_composite_null_empty_t, text_composite_null_grow_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS text_composite_null_outer, text_composite_null_inner, text_composite_null_single, text_composite_null_pair, text_composite_null_mixed, text_composite_null_empty, text_composite_null_grow')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_composite_null_inner AS (a integer, t text, u text)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_composite_null_single AS (x integer)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_composite_null_outer AS (p text_composite_null_inner, n integer, s text_composite_null_single)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_composite_null_pair AS (t text, u text)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_t (id integer, c text_composite_null_inner)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_t VALUES (1, ROW(1,''x'',''y'')), (2, ROW(1,NULL,''y'')), (3, ROW(NULL,NULL,NULL)), (4, NULL), (5, ROW(2,''NULL'',''y'')), (6, ROW(3,'''',''y'')), (7, ROW(4,''a b'','''')), (8, ROW(5,''a,b'',NULL)), (9, ROW(6,''q"q'',NULL)), (10, NULL), (11, ROW(7,''z'',''w'')), (12, ROW(8,''back\slash'',''(p)'')), (13, ROW(9,NULL,NULL)), (14, ROW(NULL,''only'',NULL))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_one (id integer, c text_composite_null_single)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_one VALUES (1, ROW(1)), (2, ROW(NULL)), (3, NULL), (4, ROW(4))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_nested (id integer, c text_composite_null_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_nested VALUES (1, ROW(ROW(1,''x'',''y''), 5, ROW(1))), (2, ROW(ROW(1,NULL,''y''), NULL, ROW(NULL))), (3, ROW(NULL, 5, NULL)), (4, NULL), (5, ROW(ROW(NULL,NULL,NULL), 6, ROW(2))), (6, ROW(ROW(2,''a b'',''''), 7, NULL))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_list (id integer, c text_composite_null_inner[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_list VALUES (1, ARRAY[ROW(1,''x'',''y'')::text_composite_null_inner]), (2, ARRAY[ROW(1,NULL,''y'')::text_composite_null_inner, NULL, ROW(2,''NULL'','''')::text_composite_null_inner]), (3, NULL), (4, ARRAY[NULL::text_composite_null_inner, ROW(3,''z'',NULL)::text_composite_null_inner]), (5, ARRAY[]::text_composite_null_inner[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_shift (id integer, c text_composite_null_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_shift VALUES (1, NULL), (2, ROW(''a'',''b'')), (3, ROW(''c'',''d'')), (4, NULL), (5, ROW(''e'',''f''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_brace (id integer, c text_composite_null_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_brace VALUES (1, ROW(''}'', ''ok'')), (2, ROW(''{'', ''}'')), (3, ROW(''{a,b}'', NULL))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_composite_null_mixed AS (i integer, arr text[], j json)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_mixed_t (id integer, c text_composite_null_mixed)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_mixed_t VALUES (1, ROW(1, ARRAY[''a,b'',''c''], ''{"k": "v"}'')), (2, ROW(2, ARRAY[NULL,''x y'',''''], NULL)), (3, ROW(NULL, ARRAY[]::text[], ''"s"'')), (4, NULL), (5, ROW(5, ARRAY[''NULL'',''q"q'',''{b}''], ''null''))')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+# a NULL field, a field with the text NULL, an empty text, quoted texts, and NULL values between other values
+query IT
+SELECT id, c FROM s.public.text_composite_null_t ORDER BY id
+----
+1	{'a': 1, 't': x, 'u': y}
+2	{'a': 1, 't': NULL, 'u': y}
+3	{'a': NULL, 't': NULL, 'u': NULL}
+4	NULL
+5	{'a': 2, 't': 'NULL', 'u': y}
+6	{'a': 3, 't': '', 'u': y}
+7	{'a': 4, 't': a b, 'u': ''}
+8	{'a': 5, 't': 'a,b', 'u': NULL}
+9	{'a': 6, 't': 'q"q', 'u': NULL}
+10	NULL
+11	{'a': 7, 't': z, 'u': w}
+12	{'a': 8, 't': 'back\\slash', 'u': '(p)'}
+13	{'a': 9, 't': NULL, 'u': NULL}
+14	{'a': NULL, 't': only, 'u': NULL}
+
+query I
+SELECT c.t IS NULL FROM s.public.text_composite_null_t WHERE id IN (2, 5, 6) ORDER BY id
+----
+true
+false
+false
+
+# a type with one field
+query IT
+SELECT id, c FROM s.public.text_composite_null_one ORDER BY id
+----
+1	{'x': 1}
+2	{'x': NULL}
+3	NULL
+4	{'x': 4}
+
+# a composite value as a field
+query IT
+SELECT id, c FROM s.public.text_composite_null_nested ORDER BY id
+----
+1	{'p': {'a': 1, 't': x, 'u': y}, 'n': 5, 's': {'x': 1}}
+2	{'p': {'a': 1, 't': NULL, 'u': y}, 'n': NULL, 's': {'x': NULL}}
+3	{'p': NULL, 'n': 5, 's': NULL}
+4	NULL
+5	{'p': {'a': NULL, 't': NULL, 'u': NULL}, 'n': 6, 's': {'x': 2}}
+6	{'p': {'a': 2, 't': a b, 'u': ''}, 'n': 7, 's': NULL}
+
+# composite values as the elements of an array
+query IT
+SELECT id, c FROM s.public.text_composite_null_list ORDER BY id
+----
+1	[{'a': 1, 't': x, 'u': y}]
+2	[{'a': 1, 't': NULL, 'u': y}, NULL, {'a': 2, 't': 'NULL', 'u': ''}]
+3	NULL
+4	[NULL, {'a': 3, 't': z, 'u': NULL}]
+5	[]
+
+# an array and a json value as fields: their quotes are doubled inside the quoted field
+query IT
+SELECT id, c FROM s.public.text_composite_null_mixed_t ORDER BY id
+----
+1	{'i': 1, 'arr': ['a,b', c], 'j': '{"k": "v"}'}
+2	{'i': 2, 'arr': [NULL, x y, ''], 'j': NULL}
+3	{'i': NULL, 'arr': [], 'j': '"s"'}
+4	NULL
+5	{'i': 5, 'arr': ['NULL', 'q"q', '{b}'], 'j': 'null'}
+
+query I
+SELECT len(c.arr) FROM s.public.text_composite_null_mixed_t WHERE id = 1
+----
+2
+
+# a brace in a field is a character of the text
+query IT
+SELECT id, c FROM s.public.text_composite_null_brace ORDER BY id
+----
+1	{'t': '}', 'u': ok}
+2	{'t': '{', 'u': '}'}
+3	{'t': '{a,b}', 'u': NULL}
+
+# a NULL value does not move the values behind it
+query IT
+SELECT id, c FROM s.public.text_composite_null_shift ORDER BY id
+----
+1	NULL
+2	{'t': a, 'u': b}
+3	{'t': c, 'u': d}
+4	NULL
+5	{'t': e, 'u': f}
+
+query I
+SELECT id FROM s.public.text_composite_null_shift WHERE lower(c.t) = 'c'
+----
+3
+
+endloop
+
+# a DELETE finds its row through the text form
+statement ok
+DELETE FROM s.public.text_composite_null_shift WHERE lower(c.t) = 'c'
+
+query I
+SELECT id FROM s.public.text_composite_null_shift ORDER BY id
+----
+1
+2
+4
+5
+
+# a type without fields, created here: its value () has no field
+statement ok
+USE s.public
+
+statement ok
+CREATE TYPE text_composite_null_empty AS STRUCT
+
+statement ok
+CREATE TABLE text_composite_null_empty_t (id INTEGER, c text_composite_null_empty)
+
+statement ok
+USE memory.main
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_composite_null_empty_t VALUES (1, ROW()::text_composite_null_empty), (2, NULL)')
+
+query IT
+SELECT id, c FROM s.public.text_composite_null_empty_t ORDER BY id
+----
+1	{}
+2	NULL
+
+# a value with more fields than the cached type is an error, also when a field is NULL
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_composite_null_grow AS (a integer, b integer)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_composite_null_grow_t AS SELECT 1 AS id, ROW(1, 2)::text_composite_null_grow AS c')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT id, c FROM s.public.text_composite_null_grow_t
+----
+1	{'a': 1, 'b': 2}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('other', 'ALTER TYPE text_composite_null_grow ADD ATTRIBUTE z integer CASCADE')
+
+statement ok
+CALL postgres_execute('other', 'UPDATE text_composite_null_grow_t SET c = ROW(1, NULL, 3)')
+
+statement error
+SELECT id, c FROM s.public.text_composite_null_grow_t
+----
+Too many columns in data for parsing struct
+
+statement ok
+RESET pg_query_mode
+
+# the same values through an attachment with the text protocol
+statement ok
+ATTACH 'dbname=postgresscanner' AS t (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
+
+query IT
+SELECT id, c FROM t.public.text_composite_null_t ORDER BY id
+----
+1	{'a': 1, 't': x, 'u': y}
+2	{'a': 1, 't': NULL, 'u': y}
+3	{'a': NULL, 't': NULL, 'u': NULL}
+4	NULL
+5	{'a': 2, 't': 'NULL', 'u': y}
+6	{'a': 3, 't': '', 'u': y}
+7	{'a': 4, 't': a b, 'u': ''}
+8	{'a': 5, 't': 'a,b', 'u': NULL}
+9	{'a': 6, 't': 'q"q', 'u': NULL}
+10	NULL
+11	{'a': 7, 't': z, 'u': w}
+12	{'a': 8, 't': 'back\\slash', 'u': '(p)'}
+13	{'a': 9, 't': NULL, 'u': NULL}
+14	{'a': NULL, 't': only, 'u': NULL}
+
+query IT
+SELECT id, c FROM t.public.text_composite_null_mixed_t ORDER BY id
+----
+1	{'i': 1, 'arr': ['a,b', c], 'j': '{"k": "v"}'}
+2	{'i': 2, 'arr': [NULL, x y, ''], 'j': NULL}
+3	{'i': NULL, 'arr': [], 'j': '"s"'}
+4	NULL
+5	{'i': 5, 'arr': ['NULL', 'q"q', '{b}'], 'j': 'null'}
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE text_composite_null_t, text_composite_null_one, text_composite_null_nested, text_composite_null_list, text_composite_null_shift, text_composite_null_mixed_t, text_composite_null_brace, text_composite_null_empty_t, text_composite_null_grow_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE text_composite_null_outer, text_composite_null_inner, text_composite_null_single, text_composite_null_pair, text_composite_null_mixed, text_composite_null_empty, text_composite_null_grow')
