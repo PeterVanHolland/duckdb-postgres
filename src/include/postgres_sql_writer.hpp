@@ -156,13 +156,20 @@ private:
 	//! Collect the types of the terms of a recursive CTE, false when the terms cannot be cast
 	bool CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names);
 	string WriteTermCast(const string &expr_str, const LogicalType &source_type, const LogicalType &type);
+	//! Whether the statement has a number or a sum that is written as DuckDB computes it
+	bool HasComputedValues() const {
+		return smallint_values || has_reordered_operation;
+	}
+	//! Whether an expression has only columns of tables, whole numbers and sums, differences and products of them
+	bool IsPlainArithmetic(const ParsedExpression &expr);
 	//! Whether DuckDB binds an expression as a SMALLINT
 	bool IsSmallint(const ParsedExpression &expr);
 	bool IsSmallintInternal(const ParsedExpression &expr);
 	//! Sums and products in the order in which DuckDB computes them, read from its rewrite of a probe
 	void CollectOperation(const ParsedExpression &expr);
 	void CollectReorderedOperations(const ParsedExpression &expr);
-	bool TryCollectOrder(const ParsedExpression &expr, const string &name);
+	bool TryCollectOrder(const ParsedExpression &expr, const string &name,
+	                     const vector<const ParsedExpression *> &operations);
 	string WriteReorderedOperation(const FunctionExpression &func, const PostgresOperationOrder &order);
 	//! Whether the operations of an expression make it NULL when a column of a table is NULL
 	bool IsNullWithColumn(const ParsedExpression &expr);
@@ -326,6 +333,10 @@ private:
 	bool folded_aggregate = false;
 	//! Whether a sum that DuckDB folds is written
 	bool folded_sums = true;
+	//! Whether a sum or a product whose order cannot be written ends the pushdown of the statement
+	bool order_required = true;
+	//! Whether DuckDB can run the UPDATE that is written itself
+	bool has_local_fallback = false;
 	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
 	bool smallint_numbers = false;
 	//! Whether a number takes the type of a SMALLINT beside it in the arguments of an aggregate

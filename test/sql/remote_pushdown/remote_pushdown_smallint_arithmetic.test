@@ -323,16 +323,16 @@ SELECT (CAST(i + CAST(1 AS INTEGER) AS SMALLINT) + 32767) - 32767 FROM s.rp_smal
 ----
 out of range
 
-# a RETURNING list and an UPDATE keep their numbers
+# the numbers of a RETURNING list and of an UPDATE take the type too
 query II
 EXPLAIN INSERT INTO s.rp_smallint VALUES (32767, 6) RETURNING (sm + 1) - 1
 ----
-physical_plan	<REGEX>:(?s).*RETURNING \(\("sm" \+ 1\) - 1\) AS.*
+physical_plan	<REGEX>:(?s).*RETURNING \(\("sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\) AS.*
 
 query II
 EXPLAIN UPDATE s.rp_smallint SET sm = (sm + 2) - 3 WHERE i = 5
 ----
-physical_plan	<REGEX>:(?s).*SET "sm" = \(\("sm" \+ 2\) - 3\) WHERE.*
+physical_plan	<REGEX>:(?s).*SET "sm" = \(\("sm" \+ CAST\(2 AS SMALLINT\)\) - CAST\(3 AS SMALLINT\)\) WHERE.*
 
 # a cast to SMALLINT in a statement without a SMALLINT column
 statement ok

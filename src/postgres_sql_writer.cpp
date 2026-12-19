@@ -1177,7 +1177,8 @@ static bool PostgresHasAggregate(const ParsedExpression &expr) {
 static GroupByNode PostgresResolveGroups(const SelectNode &node,
                                          const std::function<bool(const ParsedExpression &key)> &is_column);
 
-bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const string &name) {
+bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const string &name,
+                                        const vector<const ParsedExpression *> &operations) {
 	// DuckDB computes with a GROUP BY key of the query as one operand, but not in the arguments of an aggregate
 	GroupByNode groups;
 	if (key_operands && computed_node) {
@@ -1236,7 +1237,12 @@ bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const stri
 		folded_aggregate = folded_aggregate || has_aggregate;
 	}
 	if (!ordered) {
-		throw PostgresPushdownNotSupported("a sum or a product in an order of DuckDB that cannot be written");
+		if (order_required) {
+			throw PostgresPushdownNotSupported("a sum or a product in an order of DuckDB that cannot be written");
+		}
+		// the sum and the operations in it keep the order in which they are written
+		unordered_operations.insert(operations.begin(), operations.end());
+		return false;
 	}
 	reordered_operands[&expr] = std::move(order);
 	return true;
@@ -1254,7 +1260,7 @@ void PostgresSQLWriter::CollectReorderedOperations(const ParsedExpression &expr)
 		if (PostgresHasFoldedConstant(expr)) {
 			// the probe would bind the sum and its nested operations with other types than the statement had
 			unordered_operations.insert(chain.operations.begin(), chain.operations.end());
-		} else if (TryCollectOrder(expr, name)) {
+		} else if (TryCollectOrder(expr, name, chain.operations)) {
 			return;
 		}
 	}
@@ -1298,6 +1304,29 @@ string PostgresSQLWriter::WriteReorderedOperation(const FunctionExpression &func
 		operands.push_back(typed ? "CAST(" + operand_str + " AS " + WriteType(order.type) + ")" : operand_str);
 	}
 	return operands.back();
+}
+
+bool PostgresSQLWriter::IsPlainArithmetic(const ParsedExpression &expr) {
+	Value value;
+	if (PostgresCapabilities::TryGetConstantValue(expr, value)) {
+		return !value.IsNull() && value.type().IsIntegral();
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		// Postgres can compute with the column of a subquery while it plans the statement
+		return expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		       FindColumnTable(expr.Cast<ColumnRefExpression>());
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto &name = func.FunctionName().GetIdentifierName();
+	if (name != "+" && name != "-" && name != "*") {
+		return false;
+	}
+	for (auto &argument : func.GetArguments()) {
+		if (!IsPlainArithmetic(argument.GetExpression())) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool PostgresSQLWriter::IsSmallint(const ParsedExpression &expr) {
@@ -3909,12 +3938,17 @@ string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpre
 	}
 	// a NUMERIC result without a cast is read as a DOUBLE
 	PostgresFlagScope value_scope(typed_values, cast_results);
+	// DuckDB computes the results of a statement for every row, it can drop a result of a CTE that is not read
+	bool computed = query_depth == 1 && HasComputedValues();
+	// DuckDB cannot run a statement with a RETURNING list itself
+	PostgresFlagScope order_scope(order_required, false);
 	string result = " RETURNING ";
 	for (idx_t i = 0; i < returning_list.size(); i++) {
 		if (i > 0) {
 			result += ", ";
 		}
 		auto &expr = *returning_list[i];
+		PostgresFlagScope number_scope(smallint_numbers, computed && IsPlainArithmetic(expr));
 		auto expr_str = WriteExpression(expr);
 		result += cast_results ? WriteResultCast(expr_str, i) : expr_str;
 		if (!expr.GetAlias().empty()) {
@@ -3959,6 +3993,12 @@ string PostgresSQLWriter::WriteSetClause(const UpdateSetInfo &set_info, TableCat
 				source_type = &table.GetColumn(names[1]).Type();
 			}
 		}
+		// DuckDB computes the value for every row that it updates, without the GROUP BY of a query around it
+		bool computed = !on_conflict && HasComputedValues() && IsPlainArithmetic(expr);
+		PostgresFlagScope number_scope(smallint_numbers, computed);
+		PostgresFlagScope key_scope(key_operands, false);
+		// DuckDB cannot run every statement with an UPDATE itself
+		PostgresFlagScope order_scope(order_required, has_local_fallback);
 		result += WriteColumnName(table, column) + " = " + WriteAssignment(expr, table, column, source_type);
 	}
 	return result;
@@ -3973,6 +4013,9 @@ string PostgresSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 		table_scopes.back().push_back(node.from_table);
 	}
 	result += "UPDATE " + WriteTableRef(*node.table);
+	// DuckDB can run an UPDATE that is the statement itself, without a RETURNING list and without a CTE
+	bool is_statement = query_depth == 1 && node.returning_list.empty() && node.cte_map.map.empty();
+	PostgresFlagScope fallback_scope(has_local_fallback, is_statement);
 	result += " SET " + WriteSetClause(*node.set_info, table, false);
 	if (node.from_table) {
 		result += " FROM " + WriteTableRef(*node.from_table);
@@ -4867,7 +4910,7 @@ static GroupByNode PostgresResolveGroups(const SelectNode &node,
 }
 
 string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
-	bool computed_values = smallint_values || has_reordered_operation;
+	bool computed_values = HasComputedValues();
 	PostgresFlagScope aggregate_scope(aggregate_numbers, computed_values && aggregate_node.get() == &node);
 	bool computed = computed_values && computed_node.get() == &node && PostgresHasPlainKeys(node);
 	string result = WriteCTEMap(node.cte_map);
