@@ -123,6 +123,7 @@ private:
 	optional_ptr<TableCatalogEntry> LookupTable(const BaseTableRef &ref);
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
 	void AddTableNames(TableCatalogEntry &table);
+	//! Whether the name of the reference is a CTE of a query around the current position, visible there or not
 	bool IsCTEReference(const BaseTableRef &ref);
 
 	void CollectResultNodes(const QueryNode &node);
@@ -180,6 +181,11 @@ private:
 	string WriteReturningList(const vector<unique_ptr<ParsedExpression>> &returning_list);
 	TableCatalogEntry &GetTargetTable(const TableRef &ref);
 	string WriteCTEMap(const CommonTableExpressionMap &cte_map);
+	idx_t VisibleCTECount(const CommonTableExpressionMap &scope);
+	//! Throws if Postgres reads another CTE for the name than DuckDB: DuckDB reads the CTEs in front of the current
+	//! one and a CTE itself in its recursive term, Postgres every CTE of a WITH RECURSIVE list
+	void VerifyCTEVisibility(const BaseTableRef &ref);
+	void AddCTEScopes(SelectNode &probe, idx_t scope_count);
 	string WriteResultModifiers(const QueryNode &node,
 	                            optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
 	//! "node" - the query whose result is ordered, nullptr for the ORDER BY of a window / aggregate
@@ -234,8 +240,13 @@ private:
 	case_insensitive_set_t table_bindings;
 	//! Identifiers which have multiple spellings in the Postgres catalog - written as specified in the query
 	case_insensitive_set_t ambiguous_identifiers;
-	//! The CTE names visible at the current position in the query
+	//! The CTEs of the queries around the current position in the query, the outermost first
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
+	//! The number of visible CTEs of a scope whose CTEs are being written - the ones in front of the current CTE, and
+	//! the CTE itself in its recursive term
+	unordered_map<const CommonTableExpressionMap *, idx_t> visible_ctes;
+	//! The recursive CTEs whose recursive term is being written
+	vector<reference<const RecursiveCTENode>> recursive_terms;
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT,
 	//! or the target and FROM clause of an UPDATE)
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
