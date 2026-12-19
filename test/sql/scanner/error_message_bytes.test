@@ -1,0 +1,175 @@
+# name: test/sql/scanner/error_message_bytes.test
+# description: A message of Postgres with bytes that are not valid UTF-8 is escaped
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS error_message_bytes')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE error_message_bytes (i INTEGER CHECK (i > 0), d TEXT DEFAULT chr(233))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO error_message_bytes VALUES (1)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the error of a prepared statement, in the client encoding of the session
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT * FROM U&"missing_\00E9"')
+----
+Failed to prepare query: ERROR:  relation "missing_\xE9" does not exist
+
+statement ok
+ROLLBACK
+
+# bytes that are valid UTF-8 stay as they are, two and four bytes beside a byte that is not
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT * FROM U&"\00E9_\00C3\00A9_\00F0\009F\0098\0080_\00E9"')
+----
+relation "\xE9_é_😀_\xE9" does not exist
+
+statement ok
+ROLLBACK
+
+# a byte as the last character of an error
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+CALL postgres_execute('s', 'DO ''BEGIN RAISE EXCEPTION USING MESSAGE = chr(233); END''')
+----
+ERROR:  \xE9
+
+statement ok
+ROLLBACK
+
+# the error of a constant and of a row
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT (chr(233) || ''x'')::int')
+----
+invalid input syntax for type integer: "\xE9x"
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT (d || ''x'')::int FROM error_message_bytes')
+----
+invalid input syntax for type integer: "\xE9x"
+
+statement ok
+ROLLBACK
+
+# of a statement that is pushed down
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+SELECT CAST(d || 'x' AS INTEGER) FROM s.error_message_bytes
+----
+invalid input syntax for type integer: "\xE9x"
+
+statement ok
+ROLLBACK
+
+# the detail of an error, for an INSERT and an UPDATE
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+INSERT INTO s.error_message_bytes (i) VALUES (-1)
+----
+Failing row contains (-1, \xE9).
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+UPDATE s.error_message_bytes SET i = -1
+----
+Failing row contains (-1, \xE9).
+
+statement ok
+ROLLBACK
+
+# and for rows that are sent as a COPY
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL client_encoding = LATIN1')
+
+statement error
+INSERT INTO s.error_message_bytes (i) VALUES (-1)
+----
+Failing row contains (-1, \xE9).
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET disabled_optimizers
+
+# a message in UTF-8 is not changed
+statement error
+SELECT * FROM postgres_query('s', 'SELECT * FROM U&"missing_\00E9"')
+----
+Failed to prepare query: ERROR:  relation "missing_é" does not exist
+
+statement error
+INSERT INTO s.error_message_bytes (i) VALUES (-1)
+----
+Failing row contains (-1, é).
+
+statement ok
+DROP TABLE s.error_message_bytes
