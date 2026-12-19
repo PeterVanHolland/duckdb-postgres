@@ -101,9 +101,15 @@ SELECT * FROM postgres_query('s', 'SELECT id, (tz AT TIME ZONE ''UTC'')::VARCHAR
 12	2024-03-04 05:06:07.123456
 13	1800-01-01 00:00:00
 
-# a constant that is not pushed down takes the same way
+# a constant takes the same way when the database is attached without the remote pushdown
+statement ok
+DETACH s
+
 statement ok
 SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
 
 statement ok
 BEGIN
