@@ -599,7 +599,7 @@ optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(ClientContext &context,
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	if (tbl_entry->HasCompositeColumn()) {
 		// how Postgres reads and writes the fields of a composite type is not in the statement
-		auto table_info = GetTableInfo(transaction, schema, tbl_entry->name.GetIdentifierName());
+		auto table_info = GetTableInfo(context, transaction, schema, tbl_entry->name.GetIdentifierName());
 		if (table_info) {
 			tbl_entry->SetCompositePostgresTypes(*table_info);
 		}
