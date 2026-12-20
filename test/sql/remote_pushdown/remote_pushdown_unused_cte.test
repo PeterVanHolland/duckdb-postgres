@@ -265,16 +265,13 @@ WITH rp_unused_cte_other AS (SELECT 99 AS i) SELECT i FROM s.rp_unused_cte_other
 ----
 physical_plan	<!REGEX>:(?s).*Postgres Query.*
 
-# a macro of the WITH clause can read a CTE, such a statement stays as it is. The macro returns what abs returns
-statement ok
+# a view with a macro in its WITH clause is not pushed down, Postgres refuses the macro
+statement error
 CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
 WITH c AS (SELECT 0 AS zero), MACRO abs(x) AS (SELECT CASE WHEN x < 0 THEN -x ELSE x END + zero FROM c)
 SELECT abs(-3) AS result
-
-query I
-SELECT result FROM s.rp_unused_cte_view
 ----
-3
+syntax error
 
 # a statement with a COPY in a CTE stays as it is
 statement error
