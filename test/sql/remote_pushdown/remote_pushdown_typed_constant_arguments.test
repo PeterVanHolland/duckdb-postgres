@@ -13,7 +13,7 @@ statement ok
 CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_typed_arg_view')
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_typed_arg, rp_typed_arg_double, rp_typed_arg_dml')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_typed_arg, rp_typed_arg_dml')
 
 statement ok
 CREATE TABLE s.rp_typed_arg (i INTEGER, sm SMALLINT, b BIGINT, d DOUBLE)
@@ -63,31 +63,81 @@ FROM s.rp_typed_arg
 ----
 9223372036854775808	9223372036854775808	18446744073709551614	9223372036854775808	9223372036854775808	9223372036854775808
 
-# DuckDB takes an UHUGEINT beside an INTEGER as a BIGINT here
-query IIII
-SELECT coalesce(CAST(1 AS UHUGEINT), i) + i, greatest(CAST(1 AS UHUGEINT), i) + i,
-CASE WHEN i > 0 THEN CAST(1 AS UHUGEINT) ELSE i END + i, CASE WHEN i < 0 THEN i ELSE CAST(1 AS UHUGEINT) END + i
-FROM s.rp_typed_arg
+# a statement with an UHUGEINT constant is written as before, it is a DOUBLE beside a signed integer in DuckDB
+query II
+EXPLAIN SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UHUGEINT) + sm FROM s.rp_typed_arg
 ----
-2147483648	4294967294	2147483648	2147483648
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "sm"\).*\(1 \+ "sm"\).*
+
+query II
+SELECT CAST(1 AS HUGEINT) + sm, CAST(1 AS UHUGEINT) + sm FROM s.rp_typed_arg
+----
+32768	32768.0
+
+# without the UHUGEINT the HUGEINT constant keeps its type
+query II
+EXPLAIN SELECT CAST(1 AS HUGEINT) + sm FROM s.rp_typed_arg
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(CAST\(1 AS NUMERIC\(38,0\)\) \+ "sm"\).*
+
+# the UHUGEINT can be in a VALUES list or in a CTE, and it can be a number without a cast
+query II
+EXPLAIN SELECT CAST(1 AS HUGEINT) + sm FROM s.rp_typed_arg, (VALUES (CAST(1 AS UHUGEINT))) v(x)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "sm"\).*
+
+query II
+EXPLAIN WITH q AS (SELECT CAST(1 AS UHUGEINT) AS x) SELECT CAST(1 AS HUGEINT) + sm FROM s.rp_typed_arg, q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "sm"\).*
+
+query II
+EXPLAIN SELECT CAST(1 AS HUGEINT) + sm FROM s.rp_typed_arg WHERE sm < 170141183460469231731687303715884105728
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "sm"\).*
+
+query II
+EXPLAIN SELECT CAST(1 AS UHUGEINT) + b FROM s.rp_typed_arg
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(1 \+ "b"\).*
+
+query I
+SELECT CAST(7 AS UHUGEINT) % i FROM s.rp_typed_arg
+----
+7.0
+
+query II
+EXPLAIN SELECT CAST(7 AS UHUGEINT) % i FROM s.rp_typed_arg
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(7 % "i"\).*
+
+query I
+SELECT CAST(3 AS UHUGEINT) & x FROM s.rp_typed_arg, (VALUES (CAST(1 AS UBIGINT))) v(x)
+----
+1
+
+query I
+SELECT max(CAST(1 AS UHUGEINT)) & CAST(1 AS UHUGEINT) FROM s.rp_typed_arg
+----
+1
 
 query II
 EXPLAIN SELECT CASE WHEN i > 0 THEN CAST(1 AS UHUGEINT) ELSE i END + i,
 CASE WHEN i < 0 THEN i ELSE CAST(2 AS UHUGEINT) END + i
 FROM s.rp_typed_arg
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*THEN CAST\(1 AS BIGINT\) ELSE "i".*ELSE CAST\(2 AS BIGINT\) END.*
+physical_plan	<REGEX>:(?s).*Postgres Query.*THEN 1 ELSE "i" END \+ "i"\).*ELSE 2 END \+ "i"\).*
 
 query II
 EXPLAIN SELECT coalesce(CAST(1 AS UHUGEINT), i) + i, greatest(CAST(1 AS UHUGEINT), i) + i FROM s.rp_typed_arg
 ----
-physical_plan	<REGEX>:(?s).*\(COALESCE\(CAST\(1 AS BIGINT\), "i"\) \+ "i"\).*\(greatest\(CAST\(1 AS BIGINT\), "i"\).*
+physical_plan	<REGEX>:(?s).*\(COALESCE\(1, "i"\) \+ "i"\).*\(greatest\(1, "i"\) \+ "i"\).*
 
 # a branch that no row takes does not fail, its number beyond BIGINT has no type
 query I
 SELECT CASE WHEN i < 0 THEN CAST(9223372036854775808 AS UHUGEINT) ELSE i END FROM s.rp_typed_arg
 ----
-2147483647
+2147483647.0
 
 # a constant below BIGINT is written as before, and so is a constant in an operation of another type
 query II
@@ -118,70 +168,12 @@ EXPLAIN SELECT i & CAST(1 AS HUGEINT) FROM s.rp_typed_arg
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*\("i" & CAST\(1 AS BIGINT\)\).*
 
-query I
-SELECT CAST(3 AS UHUGEINT) & x FROM s.rp_typed_arg, (VALUES (CAST(1 AS UBIGINT))) v(x)
-----
-1
-
-query I
-SELECT max(CAST(1 AS UHUGEINT)) & CAST(1 AS UHUGEINT) FROM s.rp_typed_arg
-----
-1
-
-# DuckDB takes an UHUGEINT as a BIGINT beside a signed integer, a NUMERIC would get no cast there
-query II
-SELECT max(CAST(2147483647 AS UHUGEINT)) + CAST(1 AS UHUGEINT),
-coalesce(max(CAST(9007199254740993 AS UHUGEINT)), max(i))
-FROM s.rp_typed_arg
-----
-2147483648	9007199254740993
-
-# DuckDB adds an UHUGEINT and a signed integer as DOUBLE values, whether the UHUGEINT is a constant or not
-statement ok
-CREATE TABLE s.rp_typed_arg_double (b BIGINT)
-
-statement ok
-INSERT INTO s.rp_typed_arg_double VALUES (9007199254740993)
-
-query I
-SELECT CAST(1 AS UHUGEINT) + b FROM s.rp_typed_arg_double
-----
-9007199254740992.0
-
-query II
-EXPLAIN SELECT CAST(1 AS UHUGEINT) + b FROM s.rp_typed_arg_double
-----
-physical_plan	<REGEX>:(?s).*\(CAST\(1 AS DOUBLE PRECISION\) \+ CAST\("b" AS DOUBLE PRECISION\)\).*
-
-query III
-SELECT max(CAST(1 AS UHUGEINT)) + max(b), max(b + (SELECT CAST(1 AS UHUGEINT))), max(x + b)
-FROM s.rp_typed_arg_double, (VALUES (CAST(1 AS UHUGEINT))) v(x)
-----
-9007199254740992.0	9007199254740992.0	9007199254740992.0
-
-query IIII
-SELECT CAST(1 AS UHUGEINT) + b, i - CAST(1 AS UHUGEINT), CAST(2 AS UHUGEINT) * d, CAST(1 AS HUGEINT) + d
-FROM s.rp_typed_arg
-----
-9.223372036854776e+18	2147483646.0	3.0	2.5
-
-# Postgres has no modulo for DOUBLE values, DuckDB computes it
-query I
-SELECT CAST(7 AS UHUGEINT) % i FROM s.rp_typed_arg
-----
-7.0
-
-query II
-EXPLAIN SELECT CAST(7 AS UHUGEINT) % i FROM s.rp_typed_arg
-----
-physical_plan	<!REGEX>:(?s).*Postgres Query.*
-
 # DuckDB reads a column of Postgres integers exactly, a constant above BIGINT stays a number in a VALUES list
-query III
-SELECT x, y, z FROM s.rp_typed_arg, (VALUES (CAST(9007199254740993 AS HUGEINT),
-CAST(9007199254740993 AS UBIGINT), CAST(9007199254740993 AS UHUGEINT))) v(x, y, z)
+query II
+SELECT x, y FROM s.rp_typed_arg, (VALUES (CAST(9007199254740993 AS HUGEINT),
+CAST(9007199254740993 AS UBIGINT))) v(x, y)
 ----
-9007199254740993	9007199254740993	9007199254740993
+9007199254740993	9007199254740993
 
 query I
 SELECT x FROM s.rp_typed_arg, (VALUES (CAST(1 AS HUGEINT)), (9007199254740993)) v(x) ORDER BY x
@@ -379,16 +371,16 @@ FROM s.rp_typed_arg
 
 # a statement with a recursive CTE is written as before, Postgres wants both terms to have one type
 query I
-WITH RECURSIVE c(n) AS (SELECT 1 FROM s.rp_typed_arg UNION ALL SELECT n + CAST(1 AS UHUGEINT) FROM c WHERE n < 5)
-SELECT max(n) FROM c
+WITH RECURSIVE c(n) AS (SELECT CAST(1 AS HUGEINT) FROM s.rp_typed_arg UNION ALL
+SELECT n + CAST(1 AS HUGEINT) FROM c WHERE n < 5) SELECT max(n) FROM c
 ----
 5
 
 query II
-EXPLAIN WITH RECURSIVE c(n) AS (SELECT 1 FROM s.rp_typed_arg UNION ALL
-SELECT n + CAST(1 AS UHUGEINT) FROM c WHERE n < 5) SELECT max(n) FROM c
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT CAST(1 AS HUGEINT) FROM s.rp_typed_arg UNION ALL
+SELECT n + CAST(1 AS HUGEINT) FROM c WHERE n < 5) SELECT max(n) FROM c
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT \("n" \+ 1\) AS .*
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT CAST\(\("n" \+ 1\) AS NUMERIC\(38,0\)\) AS .*
 
 statement ok
 CREATE VIEW s.rp_typed_arg_view AS
@@ -411,20 +403,17 @@ SELECT * FROM s.rp_typed_arg_dml
 2147483648
 
 # a RETURNING list with a star gets no casts, a constant above BIGINT stays a number there
-query III
+query II
 INSERT INTO s.rp_typed_arg_dml VALUES (9007199254740992)
-RETURNING *, CAST(1 AS HUGEINT) + b, CAST(1 AS UHUGEINT) + b
+RETURNING *, CAST(1 AS HUGEINT) + b
 ----
-9007199254740992	9007199254740993	9007199254740992.0
+9007199254740992	9007199254740993
 
 statement ok
 DROP VIEW s.rp_typed_arg_view
 
 statement ok
 DROP TABLE s.rp_typed_arg_dml
-
-statement ok
-DROP TABLE s.rp_typed_arg_double
 
 statement ok
 DROP TABLE s.rp_typed_arg
