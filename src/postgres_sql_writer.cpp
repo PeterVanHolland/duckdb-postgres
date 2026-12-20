@@ -967,16 +967,19 @@ static string PostgresFloat8(const string &expr) {
 	return "CAST(" + expr + " AS DOUBLE PRECISION)";
 }
 
+//! Limits the growth of a statement from repeated operands
+static constexpr idx_t REPEATED_OPERAND_LIMIT = 200;
+
 string PostgresSQLWriter::WriteCast(const ParsedExpression &child, const LogicalType &target_type) {
 	auto source_type = InferType(child);
 	if (source_type.id() == LogicalTypeId::INVALID) {
 		throw PostgresPushdownNotSupported("cannot determine the source type of a cast");
 	}
-	return WriteCast(WriteExpression(child), source_type, target_type);
+	return WriteCast(WriteExpression(child), source_type, target_type, !child.HasSubquery());
 }
 
 string PostgresSQLWriter::WriteCast(const string &child_str, const LogicalType &source_type,
-                                    const LogicalType &target_type) {
+                                    const LogicalType &target_type, bool repeatable) {
 	if (source_type == target_type) {
 		return child_str;
 	}
@@ -998,6 +1001,16 @@ string PostgresSQLWriter::WriteCast(const string &child_str, const LogicalType &
 		if (source_id == LogicalTypeId::DOUBLE) {
 			// a DuckDB DOUBLE can be a NUMERIC in Postgres (avg of integers), which rounds halves away from zero
 			return cast(PostgresFloat8(child_str));
+		}
+		if (source_id == LogicalTypeId::VARCHAR && repeatable && child_str.size() <= REPEATED_OPERAND_LIMIT) {
+			// a NUMERIC rounds a fraction or an exponent as DuckDB does, the limits stay inside DuckDB's integer reader
+			auto text = "CAST(" + child_str + " AS TEXT)";
+			auto collated = text + " COLLATE \"C\"";
+			// no pattern matching for a text without an exponent
+			auto short_exponent = "(strpos(" + collated + ", 'e') + strpos(" + collated + ", 'E') = 0 OR " + collated +
+			                      " !~ '[eE]([[:space:]]|[-+]?[0-9_]{5})')";
+			return cast("(CASE WHEN length(" + text + ") <= 18 AND " + short_exponent + " THEN CAST(" + text +
+			            " AS NUMERIC) ELSE " + cast(child_str) + " END)");
 		}
 		if (PostgresIsNumericType(source_type) || source_id == LogicalTypeId::VARCHAR) {
 			return cast(child_str);
@@ -2350,7 +2363,7 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
 			if (types[i] != target) {
-				expr_str = WriteCast(expr_str, types[i], target);
+				expr_str = WriteCast(expr_str, types[i], target, !operands[i].get().HasSubquery());
 			} else if (has_trailing_blanks) {
 				expr_str = "CAST(" + expr_str + " AS TEXT)";
 			}
@@ -3046,11 +3059,12 @@ string PostgresSQLWriter::WriteAssignment(const ParsedExpression &expr, TableCat
 	if (source_type.id() == LogicalTypeId::INVALID) {
 		throw PostgresPushdownNotSupported("cannot determine the type of an assigned value");
 	}
-	return WriteAssignmentCast(expr_str, source_type, table, column);
+	return WriteAssignmentCast(expr_str, source_type, table, column, !expr.HasSubquery());
 }
 
 string PostgresSQLWriter::WriteAssignmentCast(const string &expr_str, const LogicalType &source_type,
-                                              TableCatalogEntry &table, const ColumnDefinition &column) {
+                                              TableCatalogEntry &table, const ColumnDefinition &column,
+                                              bool repeatable) {
 	auto &target_type = column.Type();
 	bool known;
 	auto native_type = PostgresNativeColumnType(table, column, known);
@@ -3071,7 +3085,7 @@ string PostgresSQLWriter::WriteAssignmentCast(const string &expr_str, const Logi
 		return expr_str;
 	}
 	// DuckDB casts the value to the column type - Postgres would apply an assignment cast
-	return WriteCast(expr_str, source_type, target_type);
+	return WriteCast(expr_str, source_type, target_type, repeatable);
 }
 
 string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpression>> &returning_list) {
