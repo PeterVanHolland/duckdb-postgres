@@ -42,8 +42,11 @@ public:
 	static string GetInitializeQuery(PostgresVersion version, const string &schema, const string &table = string());
 	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
 	                                 const string &table = string());
-	static string GetInitializeQueryInformationSchema(const string &schema = string(), const string &table = string());
-	static string GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table = string());
+	//! With type_names the query also returns udt_schema and udt_name, which not every database has
+	static string GetInitializeQueryInformationSchema(const string &schema = string(), const string &table = string(),
+	                                                  bool type_names = false);
+	static string GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table = string(),
+	                                                  bool type_names = false);
 	//! Query that returns the snapshot of the server (it changes when a transaction that has written something
 	//! completes), empty if the staleness check of the tables cannot use it
 	static string GetSnapshotQuery(ClientContext &context, PostgresVersion version);

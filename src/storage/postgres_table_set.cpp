@@ -126,20 +126,22 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
-string PostgresTableSet::GetInitializeQueryInformationSchema(const string &schema, const string &table) {
+string PostgresTableSet::GetInitializeQueryInformationSchema(const string &schema, const string &table,
+                                                             bool type_names) {
 	vector<string> vec;
 	vec.push_back(schema);
-	return GetInitializeQueryInformationSchema(vec, table);
+	return GetInitializeQueryInformationSchema(vec, table, type_names);
 }
 
-string PostgresTableSet::GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table) {
+string PostgresTableSet::GetInitializeQueryInformationSchema(const vector<string> &schemas, const string &table,
+                                                             bool type_names) {
 	string base_query = R"(
 SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, column_name AS attname,
     data_type AS type_name, -1 AS type_modifier, 0 AS ndim, ordinal_position AS attnum,
     CASE WHEN is_nullable = 'NO' THEN 't' ELSE 'f' END AS notnull,
     NULL AS constraint_id, NULL AS constraint_type, NULL AS constraint_key,
     NULL AS type_schema, NULL AS column_comment, NULL AS table_comment,
-    CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children
+    CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children${TYPE_NAMES}
 FROM information_schema.columns
 WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'pg_toast') ${CONDITION}
 ORDER BY table_schema, table_name, ordinal_position;
@@ -151,6 +153,7 @@ ORDER BY table_schema, table_name, ordinal_position;
 	if (!table.empty()) {
 		condition += " AND table_name=" + PostgresUtils::WriteLiteral(table);
 	}
+	base_query = StringUtil::Replace(base_query, "${TYPE_NAMES}", type_names ? ", udt_schema, udt_name" : "");
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
@@ -190,7 +193,13 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	table_info.postgres_names.push_back(column_name);
 	string type_name =
 	    type_info.type_schema.empty() ? string() : PostgresUtils::WriteIdentifier(type_info.type_schema) + ".";
-	table_info.postgres_type_names.push_back(type_name + PostgresUtils::WriteIdentifier(type_info.type_name));
+	type_name += PostgresUtils::WriteIdentifier(type_info.type_name);
+	if (result.ColumnCount() > 18 && !result.IsNull(row, 17) && !result.IsNull(row, 18)) {
+		// information_schema gives a general name as the type of an enum or an array, and the name itself here
+		type_name = PostgresUtils::WriteIdentifier(result.GetString(row, 17)) + "." +
+		            PostgresUtils::WriteIdentifier(result.GetString(row, 18));
+	}
+	table_info.postgres_type_names.push_back(std::move(type_name));
 	auto column_default = PostgresColumnDefault::NONE;
 	if (!result.IsNull(row, 15)) {
 		column_default =
@@ -293,10 +302,11 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		CreateEntries(context, transaction, table_result->GetResult(), table_result->start, table_result->end);
 		table_result.reset();
 	} else {
+		auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 		auto query = PostgresUtils::UseInformationSchemaIntrospection(context)
-		                 ? GetInitializeQueryInformationSchema(schema.name.GetIdentifierName())
-		                 : GetInitializeQuery(catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
-		                                      schema.name.GetIdentifierName());
+		                 ? GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), string(),
+		                                                       pg_catalog.InformationSchemaHasTypeNames())
+		                 : GetInitializeQuery(pg_catalog.GetPostgresVersion(), schema.name.GetIdentifierName());
 
 		auto result = RunLoadQuery(context, transaction, query);
 		auto rows = result->Count();
@@ -406,10 +416,12 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 }
 
 static string GetTableInfoQuery(ClientContext &context, PostgresSchemaEntry &schema, const string &table_name) {
+	auto &pg_catalog = schema.catalog.Cast<PostgresCatalog>();
 	return PostgresUtils::UseInformationSchemaIntrospection(context)
-	           ? PostgresTableSet::GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), table_name)
-	           : PostgresTableSet::GetInitializeQuery(schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
-	                                                  schema.name.GetIdentifierName(), table_name);
+	           ? PostgresTableSet::GetInitializeQueryInformationSchema(schema.name.GetIdentifierName(), table_name,
+	                                                                   pg_catalog.InformationSchemaHasTypeNames())
+	           : PostgresTableSet::GetInitializeQuery(pg_catalog.GetPostgresVersion(), schema.name.GetIdentifierName(),
+	                                                  table_name);
 }
 
 unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &context, PostgresTransaction &transaction,
