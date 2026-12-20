@@ -96,7 +96,7 @@ PostgresConnection &PostgresTransaction::GetConnection(ClientContext &context) {
 	auto &con = GetConnectionRaw();
 	lock_guard<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		BeforeStart();
+		BeforeStart(context);
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		started_query = GetActiveQuery(context);
 		string query = GetBeginTransactionQuery();
@@ -105,11 +105,8 @@ PostgresConnection &PostgresTransaction::GetConnection(ClientContext &context) {
 	return con;
 }
 
-void PostgresTransaction::BeforeStart() {
-	auto context = GetContext();
-	if (context) {
-		postgres_catalog.ProbeNameQuerySupport(*context, GetConnectionRaw());
-	}
+void PostgresTransaction::BeforeStart(ClientContext &context) {
+	postgres_catalog.ProbeNameQuerySupport(context, GetConnectionRaw());
 }
 
 PostgresNameQuerySupport PostgresTransaction::ProbeNameQuerySupport(ClientContext &context) {
@@ -143,7 +140,7 @@ unique_ptr<PostgresResult> PostgresTransaction::Query(ClientContext &context, co
 	auto &con = GetConnectionRaw();
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		BeforeStart();
+		BeforeStart(context);
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		started_query = GetActiveQuery(context);
 		string transaction_start = GetBeginTransactionQuery();
@@ -169,7 +166,7 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientCon
 	auto &con = GetConnectionRaw();
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		BeforeStart();
+		BeforeStart(context);
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		started_query = GetActiveQuery(context);
 		string transaction_start = GetBeginTransactionQuery();

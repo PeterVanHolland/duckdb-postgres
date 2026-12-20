@@ -126,7 +126,7 @@ private:
 	PostgresConnection &GetConnectionRaw();
 	//! Called right before the transaction starts, the last moment at which a query can fail on its connection
 	//! without ending it. Must be called with transaction_state_lock held
-	void BeforeStart();
+	void BeforeStart(ClientContext &context);
 	//! Whether the catalog queries of the transaction see everything that was committed before the active statement
 	bool SeesCurrentCatalog(ClientContext &context);
 
