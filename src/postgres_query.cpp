@@ -8,6 +8,7 @@
 #include "postgres_parameters.hpp"
 #include "postgres_prepared_statement.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_sql_writer.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "storage/postgres_catalog.hpp"
@@ -56,6 +57,11 @@ static unique_ptr<FunctionData> BindDML(ClientContext &context, TableFunctionBin
 	auto result = make_uniq<PostgresBindData>(context, catalog.GetName());
 	result->command_only = true;
 	result->clear_catalog_cache = ExtractFlag(input, "clear_catalog_cache", false);
+	if (input.ref.external_dependency) {
+		// the cache invalidations of a statement that RemoteExecute wrote
+		auto invalidations = input.ref.external_dependency->GetDependency(PostgresCacheInvalidations::NAME);
+		result->invalidations = shared_ptr_cast<DependencyItem, PostgresCacheInvalidations>(std::move(invalidations));
+	}
 	result->pinned_connection_id = pinned_connection_id;
 	if (ExtractFlag(input, "suppress_dml_output", false)) {
 		// This invocation wraps a command with no result set (DDL, or DML without RETURNING). Tell the

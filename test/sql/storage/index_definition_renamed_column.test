@@ -1,0 +1,234 @@
+# name: test/sql/storage/index_definition_renamed_column.test
+# description: The definition that duckdb_indexes() shows for an index of the session follows a renamed column
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_def_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_def_t, idx_def_other, idx_def_parent')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA idx_def_schema')
+
+statement ok
+DETACH ext
+
+# with the information schema the cache has the indexes of the session only
+foreach information_schema true false
+
+statement ok
+SET pg_use_information_schema_introspection = {information_schema}
+
+# the settings are read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.idx_def_t (a INTEGER, b INTEGER, c INTEGER, e INTEGER)
+
+statement ok
+CREATE TABLE s.idx_def_other (a INTEGER, b INTEGER)
+
+# a table of the same name in another schema
+statement ok
+CREATE TABLE s.idx_def_schema.idx_def_t (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX idx_def_a ON s.idx_def_t (a)
+
+statement ok
+CREATE INDEX idx_def_b ON s.idx_def_t (b)
+
+statement ok
+CREATE UNIQUE INDEX idx_def_ab ON s.idx_def_t (a, B)
+
+statement ok
+CREATE INDEX idx_def_sum ON s.idx_def_t ((b + c))
+
+statement ok
+CREATE INDEX idx_def_other_b ON s.idx_def_other (b)
+
+statement ok
+CREATE INDEX idx_def_schema_b ON s.idx_def_schema.idx_def_t (b)
+
+# a rename that is only explained and one that fails change nothing
+statement ok
+EXPLAIN ALTER TABLE s.idx_def_t RENAME COLUMN b TO d
+
+statement error
+ALTER TABLE s.idx_def_t RENAME COLUMN b TO c
+----
+c
+
+# a column that no index uses
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN e TO f
+
+query TTT
+SELECT index_name, expressions, sql FROM duckdb_indexes() WHERE index_name ~ 'idx_def' ORDER BY 1
+----
+idx_def_a	[a]	CREATE INDEX idx_def_a ON public.idx_def_t(a);
+idx_def_ab	[a, B]	CREATE UNIQUE INDEX idx_def_ab ON public.idx_def_t(a, B);
+idx_def_b	[b]	CREATE INDEX idx_def_b ON public.idx_def_t(b);
+idx_def_other_b	[b]	CREATE INDEX idx_def_other_b ON public.idx_def_other(b);
+idx_def_schema_b	[b]	CREATE INDEX idx_def_schema_b ON idx_def_schema.idx_def_t(b);
+idx_def_sum	['((b + c))']	CREATE INDEX idx_def_sum ON public.idx_def_t(((b + c)));
+
+# the definitions of the indexes of the table follow the renamed column, also in an expression
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN b TO d
+
+query TTT
+SELECT index_name, expressions, sql FROM duckdb_indexes() WHERE index_name ~ 'idx_def' ORDER BY 1
+----
+idx_def_a	[a]	CREATE INDEX idx_def_a ON public.idx_def_t(a);
+idx_def_ab	[a, d]	CREATE UNIQUE INDEX idx_def_ab ON public.idx_def_t(a, d);
+idx_def_b	[d]	CREATE INDEX idx_def_b ON public.idx_def_t(d);
+idx_def_other_b	[b]	CREATE INDEX idx_def_other_b ON public.idx_def_other(b);
+idx_def_schema_b	[b]	CREATE INDEX idx_def_schema_b ON idx_def_schema.idx_def_t(b);
+idx_def_sum	['((d + c))']	CREATE INDEX idx_def_sum ON public.idx_def_t(((d + c)));
+
+# as in Postgres
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes WHERE indexname ~ ''idx_def_(b|ab|sum)'' ORDER BY 1')
+----
+CREATE INDEX idx_def_b ON public.idx_def_t USING btree (d)
+CREATE INDEX idx_def_sum ON public.idx_def_t USING btree (((d + c)))
+CREATE UNIQUE INDEX idx_def_ab ON public.idx_def_t USING btree (a, d)
+
+# a rollback brings the name back, the statement names the column in another case
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN D TO g
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_def_(b|ab|sum)' ORDER BY 1
+----
+idx_def_ab	[a, g]
+idx_def_b	[g]
+idx_def_sum	['((g + c))']
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_def_(b|ab|sum)' ORDER BY 1
+----
+idx_def_ab	[a, d]
+idx_def_b	[d]
+idx_def_sum	['((d + c))']
+
+# a new name that differs from the one of another column only in case, DuckDB calls that column A_1
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN d TO "A"
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_def_(a|b|ab|sum)$' ORDER BY 1
+----
+idx_def_a	[a]
+idx_def_ab	[a, A_1]
+idx_def_b	[A_1]
+idx_def_sum	['((A_1 + c))']
+
+# and A again when the other column has another name
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN a TO h
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_def_(a|b|ab|sum)$' ORDER BY 1
+----
+idx_def_a	[h]
+idx_def_ab	[h, A]
+idx_def_b	[A]
+idx_def_sum	['((A + c))']
+
+# Postgres cuts a new name of more than 63 bytes, the definition has the name of the column there
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN c TO zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+
+query I
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_def_sum'
+----
+['((A + zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz))']
+
+statement ok
+ALTER TABLE s.idx_def_t RENAME COLUMN zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz TO c
+
+query I
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_def_sum'
+----
+['((A + c))']
+
+# a column that is renamed in a partitioned table has its new name in the partitions as well
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE idx_def_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE idx_def_part PARTITION OF idx_def_parent FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE idx_def_schema.idx_def_far PARTITION OF idx_def_parent DEFAULT')
+
+statement ok
+CREATE INDEX idx_def_part_j ON s.idx_def_part (j)
+
+statement ok
+CREATE INDEX idx_def_far_j ON s.idx_def_schema.idx_def_far (j)
+
+statement ok
+ALTER TABLE s.idx_def_parent RENAME COLUMN j TO k
+
+query TT
+SELECT expressions, sql FROM duckdb_indexes() WHERE index_name ~ 'idx_def_(part|far)_j' ORDER BY 2
+----
+[k]	CREATE INDEX idx_def_far_j ON idx_def_schema.idx_def_far(k);
+[k]	CREATE INDEX idx_def_part_j ON public.idx_def_part(k);
+
+statement ok
+DROP TABLE s.idx_def_parent
+
+statement ok
+DROP TABLE s.idx_def_t
+
+statement ok
+DROP TABLE s.idx_def_other
+
+statement ok
+DROP TABLE s.idx_def_schema.idx_def_t
+
+statement ok
+DETACH s
+
+endloop
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA idx_def_schema CASCADE')
+
+statement ok
+DETACH ext
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+RESET pg_use_information_schema_introspection

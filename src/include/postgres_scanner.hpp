@@ -19,6 +19,7 @@
 
 namespace duckdb {
 class PostgresCatalog;
+struct PostgresCacheInvalidations;
 struct PostgresLocalState;
 struct PostgresGlobalState;
 class PostgresTransaction;
@@ -71,6 +72,8 @@ public:
 	bool command_only = false;
 	//! Set by postgres_query, clears the attached catalog cache after the query is executed
 	bool clear_catalog_cache = false;
+	//! Invalidate after successful execution
+	shared_ptr<PostgresCacheInvalidations> invalidations;
 	idx_t max_threads = 1;
 	PostgresTypeConfig type_config;
 	//! The server the scan reads from - set in PrepareBind
