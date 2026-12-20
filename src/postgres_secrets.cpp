@@ -104,8 +104,7 @@ SecretType PostgresSecrets::CreateRdsType() {
 }
 
 unique_ptr<BaseSecret> PostgresSecrets::CreateFunction(ClientContext &context, CreateSecretInput &input) {
-	vector<string> prefix_paths;
-	auto result = make_uniq<KeyValueSecret>(prefix_paths, "postgres", "config", input.name);
+	auto result = make_uniq<KeyValueSecret>(input.scope, "postgres", "config", input.name);
 	for (const auto &named_param : input.options) {
 		auto input_name = StringUtil::Lower(named_param.first);
 		auto name = ResolveAlias(input_name);
