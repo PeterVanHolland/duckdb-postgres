@@ -21,7 +21,7 @@ PostgresIndexSet::PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<Postg
       read_from_postgres(index_result && index_result->start < index_result->end) {
 }
 
-string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas, const string &table_condition) {
+string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas, const string &row_condition) {
 	// one row per key with its column name or the text of its expression
 	string base_query = R"(
 SELECT pg_namespace.oid, pg_class.relname, index_class.relname, indisunique, indisprimary, amname,
@@ -41,7 +41,7 @@ WHERE pg_class.relkind IN ('r', 'm', 'p') AND index_class.relkind IN ('i', 'I')$
 ${CONDITION}
 ORDER BY pg_namespace.oid, index_class.relname, key_column.attnum;
 )";
-	base_query = StringUtil::Replace(base_query, "${TABLES}", table_condition);
+	base_query = StringUtil::Replace(base_query, "${TABLES}", row_condition);
 	string condition;
 	if (schemas.size() > 0) {
 		condition += "AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
@@ -356,6 +356,22 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 	}
 	index_result.reset();
 	loads_ended = loads_started.load();
+}
+
+void PostgresIndexSet::LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) {
+	// the indexes of a table whose name is gone are left out
+	auto condition = PostgresTableSet::GetCurrentNameCondition(context, transaction, schema) +
+	                 " AND index_class.relname = " + PostgresUtils::WriteLiteral(name) + " AND " +
+	                 PostgresTransaction::OwnRowCondition("index_class");
+	auto result = transaction.Query(context, GetInitializeQuery({schema.name.GetIdentifierName()}, condition));
+	auto indexes = ReadIndexes(*result, 0, result->Count());
+	for (auto &index : indexes) {
+		// the index goes when the transaction does not commit
+		transaction.ReloadAtEnd(context, *this, index.index_name);
+	}
+	unordered_set<string> retained;
+	unordered_map<string, PostgresChangedIndex> renamed;
+	CreateEntries(transaction, indexes, retained, renamed);
 }
 
 void PostgresIndexSet::EntriesCleared() {

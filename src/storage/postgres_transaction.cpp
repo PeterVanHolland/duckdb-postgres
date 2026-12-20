@@ -15,7 +15,7 @@ namespace duckdb {
 PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager,
                                          Context &context)
     : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
-      isolation_level(postgres_catalog.isolation_level) {
+      isolation_level(postgres_catalog.isolation_level), start_clears(postgres_catalog.CacheClears()) {
 	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
 	connection = postgres_catalog.GetConnectionPool().Acquire();
 }
@@ -320,37 +320,18 @@ void PostgresTransaction::ReloadSchemasAtEnd() {
 	}
 }
 
-PostgresSchemaSet &PostgresTransaction::GetSchemas(PostgresSchemaSet &cache) {
-	lock_guard<mutex> l(own_schemas_lock);
-	idx_t clears = postgres_catalog.CacheClears();
-	if (!own_schemas) {
-		if (!LostCatalogChanges()) {
-			seen_clears = clears;
-			return cache;
-		}
-		// whoever loads the cache now does not see the changes
-		own_schemas = cache.CreateEmpty();
-	} else if (seen_clears != clears) {
-		own_schemas->ClearEntries();
-	}
-	seen_clears = clears;
-	return *own_schemas;
-}
-
 void PostgresTransaction::NoteCatalogChange() {
-	// a clear since the statement has read the catalog has lost the change
-	idx_t not_noted = DConstants::INVALID_INDEX;
-	change_clears.compare_exchange_strong(not_noted, seen_clears);
+	catalog_changed = true;
 }
 
 void PostgresTransaction::NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before) {
 	lock_guard<mutex> l(referenced_entries_lock);
-	if (schema_clears != seen_clears) {
+	if (schema_clears != postgres_catalog.CacheClears()) {
 		// the entries from before are older than the clear, their names stay changed
 		for (auto &entry : changed_schemas) {
 			entry.second = nullptr;
 		}
-		schema_clears = seen_clears;
+		schema_clears = postgres_catalog.CacheClears();
 	}
 	// the entry from before the first change of the transaction
 	changed_schemas.emplace(name, std::move(before));
@@ -362,13 +343,20 @@ void PostgresTransaction::NoteCreatedSchema(CatalogEntry &schema) {
 	created_schemas.push_back(referenced_entries.at(schema));
 }
 
-bool PostgresTransaction::LostCatalogChanges() {
-	idx_t clears = change_clears;
-	if (clears == DConstants::INVALID_INDEX || clears == postgres_catalog.CacheClears()) {
+bool PostgresTransaction::LostCatalogChanges(ClientContext &context) {
+	if (!catalog_changed || start_clears == postgres_catalog.CacheClears()) {
 		return false;
 	}
-	// schemas of its own would not have the types and indexes of the session, they are not read in this mode
-	return !PostgresUtils::UseInformationSchemaIntrospection(GetContext());
+	// the own rows need Postgres 13 and the catalog tables
+	auto version = postgres_catalog.GetPostgresVersion();
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	return is_postgres && version >= PostgresVersion(13, 0) &&
+	       !PostgresUtils::UseInformationSchemaIntrospection(context);
+}
+
+string PostgresTransaction::OwnRowCondition(const string &row) {
+	return row + ".xmin = pg_current_xact_id()::xid";
 }
 
 void PostgresTransaction::ReloadSets(bool committed) {
@@ -392,11 +380,6 @@ void PostgresTransaction::ReloadSets(bool committed) {
 		reload_schemas = false;
 		postgres_catalog.OlderSchemaReadEnded();
 	}
-	if (LostCatalogChanges()) {
-		// others have loaded the cache without the changes
-		postgres_catalog.ClearCache();
-	}
-	change_clears = DConstants::INVALID_INDEX;
 	changed_schemas.clear();
 	created_schemas.clear();
 }

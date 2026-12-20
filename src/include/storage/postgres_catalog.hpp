@@ -142,10 +142,11 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	//! The number of times that the cache was cleared
+	idx_t CacheClears() const;
 	//! The start and the end of a transaction's read of the list of schemas with an older snapshot
 	void OlderSchemaReadStarted();
 	void OlderSchemaReadEnded();
-	idx_t CacheClears() const;
 	//! The schemas that a transaction has dropped or created and not committed, see PostgresSchemaSet::UndoChanges
 	void UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                       const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);

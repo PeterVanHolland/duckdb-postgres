@@ -16,12 +16,6 @@
 namespace duckdb {
 struct CreateSchemaInfo;
 
-//! The dropped names of the sets of the schemas, by the name of the schema
-struct PostgresSchemaSetDroppedNames {
-	mutex lock;
-	unordered_map<string, PostgresSchemaDroppedNames> schemas;
-};
-
 class PostgresSchemaSet : public PostgresCatalogSet {
 public:
 	explicit PostgresSchemaSet(Catalog &catalog, vector<string> schemas_to_load);
@@ -45,11 +39,10 @@ public:
 	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
 	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                 const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
-	//! A set for the same schemas without entries that shares the dropped names of this one
-	unique_ptr<PostgresSchemaSet> CreateEmpty() const;
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) override;
 	//! Loads these schemas with their tables, types and indexes, all schemas for an empty list
 	void LoadSchemas(ClientContext &context, PostgresTransaction &transaction, const vector<string> &schemas);
 	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
@@ -60,8 +53,9 @@ protected:
 protected:
 	//! Schema to load - if empty loads all schemas (default behavior)
 	vector<string> schemas_to_load;
-	//! Shared with the schemas that a transaction reads for itself
-	shared_ptr<PostgresSchemaSetDroppedNames> dropped_names;
+	mutex dropped_names_lock;
+	//! The dropped names of the sets of a schema, by the name of the schema
+	unordered_map<string, PostgresSchemaDroppedNames> dropped_names;
 	//! Orders the rollbacks of transactions that have changed schemas
 	mutex undo_lock;
 	//! The transactions that have read the list with an older snapshot and have not ended
