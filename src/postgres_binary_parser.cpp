@@ -383,7 +383,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		auto enum_val = string(ReadString(value_len), value_len);
 		auto offset = EnumType::GetPos(type, enum_val);
 		if (offset < 0) {
-			throw IOException("Could not map ENUM value %s", enum_val);
+			PostgresUtils::ThrowUnknownEnumLabel(enum_val);
 		}
 		switch (type.InternalType()) {
 		case PhysicalType::UINT8:

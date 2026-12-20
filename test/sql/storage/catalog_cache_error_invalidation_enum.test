@@ -1,0 +1,438 @@
+# name: test/sql/storage/catalog_cache_error_invalidation_enum.test
+# description: A statement that fails on a label that a cached enum lacks clears the cache or is bound again
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the cache of s does not know what the second attachment of the database executes
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_enum_label, ext_enum_label_list, ext_enum_label_row')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_enum_label_other')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS ext_enum_label_fields')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS ext_enum_label_mood')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS ext_enum_label_mood_old')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_enum_label_mood AS ENUM (''sad'', ''ok'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_enum_label_fields AS (m ext_enum_label_mood, i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label (id INTEGER, m ext_enum_label_mood)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label_list (id INTEGER, m ext_enum_label_mood[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label_row (id INTEGER, r ext_enum_label_fields)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label_other (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (1, ''sad'')')
+
+query II
+SELECT * FROM s.ext_enum_label
+----
+1	sad
+
+query I
+SELECT count(*) FROM s.ext_enum_label_list, s.ext_enum_label_row
+----
+0
+
+# a scan reads a label that was added
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''happy''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (2, ''happy'')')
+
+statement error
+SELECT * FROM s.ext_enum_label
+----
+Could not map ENUM value happy
+
+query II
+SELECT * FROM s.ext_enum_label
+----
+1	sad
+2	happy
+
+# a statement that is pushed down as a whole
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''calm''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (3, ''calm'')')
+
+statement error
+SELECT * FROM s.ext_enum_label ORDER BY id
+----
+Could not convert string 'calm' to ENUM
+
+query II
+SELECT * FROM s.ext_enum_label ORDER BY id
+----
+1	sad
+2	happy
+3	calm
+
+# a write of a new label is bound again
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''glad''')
+
+statement ok
+INSERT INTO s.ext_enum_label VALUES (4, 'glad')
+
+# a prepared statement
+statement ok
+PREPARE insert_label AS INSERT INTO s.ext_enum_label VALUES (?, ?)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''keen''')
+
+statement ok
+EXECUTE insert_label(5, 'keen')
+
+# inside a transaction
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''wary''')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.ext_enum_label VALUES (6, 'wary')
+
+statement ok
+COMMIT
+
+query II
+SELECT * FROM s.ext_enum_label ORDER BY id
+----
+1	sad
+2	happy
+3	calm
+4	glad
+5	keen
+6	wary
+
+# a write that casts its rows when it runs, from a text and from an enum of DuckDB
+statement ok
+CREATE TABLE local_labels AS SELECT 7 AS id, 'bold' AS m
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''bold''')
+
+statement error
+INSERT INTO s.ext_enum_label SELECT * FROM local_labels
+----
+Could not convert string 'bold' to ENUM
+
+statement ok
+INSERT INTO s.ext_enum_label SELECT * FROM local_labels
+
+statement ok
+CREATE TYPE local_mood AS ENUM ('x', 'y', 'dull')
+
+statement ok
+CREATE TABLE local_moods AS SELECT 12 AS id, 'dull'::local_mood AS m
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''dull''')
+
+statement error
+INSERT INTO s.ext_enum_label SELECT * FROM local_moods
+----
+can't be cast to the destination type ENUM
+
+statement ok
+INSERT INTO s.ext_enum_label SELECT * FROM local_moods
+
+# an element of a list
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''shy''')
+
+statement ok
+CALL postgres_execute('ext',
+    'INSERT INTO ext_enum_label_list VALUES (1, ARRAY[''sad'', ''shy'']::ext_enum_label_mood[])')
+
+statement error
+SELECT * FROM s.ext_enum_label_list
+----
+Could not map ENUM value shy
+
+query II
+SELECT * FROM s.ext_enum_label_list
+----
+1	[sad, shy]
+
+# a field of a composite
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''tired''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label_row VALUES (1, ROW(''tired'', 1))')
+
+statement error
+SELECT * FROM s.ext_enum_label_row
+----
+Could not map ENUM value tired
+
+query II
+SELECT * FROM s.ext_enum_label_row
+----
+1	{'m': tired, 'i': 1}
+
+# a label that was renamed
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood RENAME VALUE ''sad'' TO ''blue''')
+
+statement error
+SELECT * FROM s.ext_enum_label WHERE id = 1
+----
+Could not map ENUM value blue
+
+query II
+SELECT * FROM s.ext_enum_label WHERE id = 1
+----
+1	blue
+
+# a statement that fails inside a transaction
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''sour''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (8, ''sour'')')
+
+statement ok
+BEGIN
+
+statement error
+SELECT * FROM s.ext_enum_label
+----
+Could not map ENUM value sour
+
+statement ok
+ROLLBACK
+
+query II
+SELECT * FROM s.ext_enum_label WHERE id = 8
+----
+8	sour
+
+# an error of an enum of DuckDB in a statement that reads no Postgres table leaves the cache alone
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''zany''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (9, ''zany'')')
+
+statement error
+SELECT 'z'::local_mood
+----
+Could not convert string 'z' to ENUM
+
+statement error
+SELECT * FROM s.ext_enum_label WHERE id = 9
+----
+Could not map ENUM value zany
+
+query II
+SELECT * FROM s.ext_enum_label WHERE id = 9
+----
+9	zany
+
+# also inside a transaction that has read one before
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM (SELECT * FROM s.ext_enum_label)
+----
+10
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''odd''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (13, ''odd'')')
+
+statement error con1
+SELECT 'z'::local_mood
+----
+Could not convert string 'z' to ENUM
+
+statement ok con1
+ROLLBACK
+
+statement error
+SELECT * FROM s.ext_enum_label WHERE id = 13
+----
+Could not map ENUM value odd
+
+query II
+SELECT * FROM s.ext_enum_label WHERE id = 13
+----
+13	odd
+
+# a COPY from a file
+statement ok
+COPY (SELECT 14 AS id, 'mild' AS m) TO '{TEST_DIR}/enum_label_mild.csv' (HEADER false)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''mild''')
+
+statement error
+COPY s.ext_enum_label FROM '{TEST_DIR}/enum_label_mild.csv' (HEADER false)
+----
+Could not convert string "mild" to 'ENUM
+
+statement ok
+COPY s.ext_enum_label FROM '{TEST_DIR}/enum_label_mild.csv' (HEADER false)
+
+# a transaction that has read before the label was committed does not see it
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM (SELECT * FROM s.ext_enum_label)
+----
+12
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''late''')
+
+statement error con1
+INSERT INTO s.ext_enum_label VALUES (15, 'late')
+----
+Could not convert string 'late' to ENUM
+
+statement ok con1
+ROLLBACK
+
+statement ok con1
+INSERT INTO s.ext_enum_label VALUES (15, 'late')
+
+# a label that the type does not have
+statement error
+INSERT INTO s.ext_enum_label VALUES (16, 'nonsense')
+----
+Could not convert string 'nonsense' to ENUM
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.ext_enum_label)
+----
+13
+
+# a conversion error that names no enum leaves the cache alone
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''plain''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (17, ''plain'')')
+
+statement error
+SELECT 'x'::INTEGER FROM s.ext_enum_label
+----
+Could not convert string 'x' to INT32
+
+statement error
+SELECT * FROM s.ext_enum_label WHERE id = 17
+----
+Could not map ENUM value plain
+
+query II
+SELECT * FROM s.ext_enum_label WHERE id = 17
+----
+17	plain
+
+# a table that Postgres does not know takes only the tables of its statement out of the cache
+query I
+SELECT count(*) FROM (SELECT * FROM s.ext_enum_label_other)
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_enum_label_other DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood ADD VALUE ''last''')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (18, ''last'')')
+
+statement error
+SELECT * FROM s.ext_enum_label_other
+----
+column "b" does not exist
+
+statement error
+SELECT * FROM s.ext_enum_label WHERE id = 18
+----
+Could not map ENUM value last
+
+query II
+SELECT * FROM s.ext_enum_label WHERE id = 18
+----
+18	last
+
+# a type with the name of the cached one and other labels
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_enum_label')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_label_mood RENAME TO ext_enum_label_mood_old')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_enum_label_mood AS ENUM (''north'', ''south'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label (id INTEGER, m ext_enum_label_mood)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (1, ''south'')')
+
+statement error
+SELECT * FROM s.ext_enum_label
+----
+Could not map ENUM value south
+
+query II
+SELECT * FROM s.ext_enum_label
+----
+1	south
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_enum_label, ext_enum_label_list, ext_enum_label_row, ext_enum_label_other')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE ext_enum_label_fields')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE ext_enum_label_mood')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE ext_enum_label_mood_old')

@@ -37,6 +37,11 @@ public:
 		return true;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
+		if (PostgresUtils::IsUnknownEnumLabel(error)) {
+			// an enum of an attached database may have got the label since it was cached
+			return InvalidateStatementLookups(context, true) ? RebindQueryInfo::ATTEMPT_TO_REBIND
+			                                                 : RebindQueryInfo::DO_NOT_REBIND;
+		}
 		if (error.Type() != ExceptionType::BINDER) {
 			return RebindQueryInfo::DO_NOT_REBIND;
 		}
@@ -53,30 +58,46 @@ public:
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
 	}
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
-		if (!error || !IsStaleCatalogError(*error)) {
+		if (!error) {
 			return;
 		}
+		bool stale_type = PostgresUtils::IsUnknownEnumLabel(*error);
+		if (!stale_type && !IsStaleCatalogError(*error)) {
+			return;
+		}
+		InvalidateStatementLookups(context, stale_type);
+	}
+
+private:
+	//! Returns whether a table of the statement was removed from the cache
+	static bool InvalidateStatementLookups(ClientContext &context, bool stale_type) {
+		bool invalidated = false;
 		// Postgres does not know a table or a column that the statement has used: a table was changed there since
 		// it was cached. The tables that the statement has looked up are removed from the cache, so that the next
 		// statement loads them again. This must not fail: the statement reports its own error
 		try {
 			if (!context.transaction.HasActiveTransaction()) {
-				return;
+				return false;
 			}
 			for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
 				if (db->GetCatalog().GetCatalogType() != "postgres") {
 					continue;
 				}
 				auto transaction = Transaction::TryGet(context, *db);
-				if (transaction) {
-					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups(context);
+				if (!transaction || transaction->Cast<PostgresTransaction>().InvalidateStatementLookups(context) == 0) {
+					continue;
+				}
+				invalidated = true;
+				if (stale_type) {
+					// a type is not loaded on its own
+					db->GetCatalog().Cast<PostgresCatalog>().ClearCache();
 				}
 			}
 		} catch (...) { // NOLINT
 		}
+		return invalidated;
 	}
 
-private:
 	static bool IsStaleCatalogError(ErrorData &error) {
 		auto &extra_info = error.ExtraInfo();
 		auto entry = extra_info.find("sqlstate");
