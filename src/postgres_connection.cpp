@@ -77,6 +77,16 @@ static bool ResultHasError(PGresult *result) {
 	}
 }
 
+static bool ContainsNullByte(const string &query) {
+	return query.find('\0') != string::npos;
+}
+
+void PostgresConnection::VerifyNoNullByte(const string &query) {
+	if (ContainsNullByte(query)) {
+		throw InvalidInputException("Failed to execute query: Postgres does not support NULL-bytes in queries");
+	}
+}
+
 static int64_t CurrentTimeMillis() {
 	return std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now())
 	    .time_since_epoch()
@@ -470,6 +480,7 @@ void PostgresConnection::ReadFirstChunk(optional_ptr<ClientContext> context, con
 unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<ClientContext> context,
                                                                  const string &query, const PostgresParameters &params,
                                                                  int format) {
+	VerifyNoNullByte(query);
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
@@ -588,6 +599,7 @@ unique_ptr<PostgresResult> PostgresResultStream::Fetch() {
 //===--------------------------------------------------------------------===//
 PGresult *PostgresConnection::PQExecute(optional_ptr<ClientContext> context, const string &query,
                                         const PostgresParameters &params, int format, bool interruptible) {
+	VerifyNoNullByte(query);
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
@@ -622,7 +634,7 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
                                                         const PostgresParameters &params, int format,
                                                         optional_ptr<unordered_map<string, string>> error_info) {
 	lock_guard<mutex> guard(connection_lock);
-	auto result = PQExecute(context, query.c_str(), params, format);
+	auto result = PQExecute(context, query, params, format);
 
 	if (ResultHasError(result)) {
 		if (error_message) {
@@ -704,6 +716,7 @@ void PostgresConnection::Execute(optional_ptr<ClientContext> context, const stri
 }
 
 vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientContext &context, const string &queries) {
+	VerifyNoNullByte(queries);
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(queries + "\n");
 	}
@@ -752,6 +765,7 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
 // Prepared statements
 //===--------------------------------------------------------------------===//
 PGresult *PostgresConnection::Prepare(ClientContext &context, const string &stmt_name, const string &sql) {
+	VerifyNoNullByte(sql);
 	lock_guard<mutex> guard(connection_lock);
 	PrepareForCommand(context);
 	if (!PQsendPrepare(GetConn(), stmt_name.c_str(), sql.c_str(), 0, nullptr)) {
@@ -781,6 +795,7 @@ PGresult *PostgresConnection::DescribePrepared(ClientContext &context, const str
 
 bool PostgresConnection::PrepareAndDescribeUnnamed(ClientContext &context, const string &sql, PGresult *&prepare_result,
                                                    PGresult *&describe_result) {
+	VerifyNoNullByte(sql);
 	prepare_result = nullptr;
 	describe_result = nullptr;
 	lock_guard<mutex> guard(connection_lock);
@@ -968,6 +983,9 @@ bool PostgresConnection::PingServerInternal(const std::string &health_check_quer
 	}
 	if (health_check_query.empty()) {
 		return true;
+	}
+	if (ContainsNullByte(health_check_query)) {
+		return false;
 	}
 	PGresult *res = PQexec(conn, health_check_query.c_str());
 	PostgresResult res_holder(res);
