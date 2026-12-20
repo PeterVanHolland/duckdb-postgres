@@ -586,6 +586,55 @@ bool PostgresUtils::ContainsCastToVarchar(const PostgresType &type) {
 	return false;
 }
 
+bool PostgresUtils::TryWriteVarcharCasts(const string &value, const LogicalType &type,
+                                         const PostgresType &postgres_type, string &result) {
+	if (postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		result = value + "::VARCHAR";
+		return true;
+	}
+	if (!ContainsCastToVarchar(postgres_type)) {
+		result = value;
+		return true;
+	}
+	if (type.id() == LogicalTypeId::LIST) {
+		// the elements of a list are cast as a whole, which a list of composites cannot be
+		if (postgres_type.children[0].info != PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+			return false;
+		}
+		result = value + "::VARCHAR[]";
+		return true;
+	}
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	string fields;
+	string loaded_fields;
+	auto &child_types = StructType::GetChildTypes(type);
+	for (idx_t c = 0; c < child_types.size(); c++) {
+		auto name = WriteIdentifier(child_types[c].first.GetIdentifierName());
+		string field_cast;
+		if (!TryWriteVarcharCasts("(" + value + ")." + name, child_types[c].second, postgres_type.children[c],
+		                          field_cast)) {
+			return false;
+		}
+		fields += (c == 0 ? "" : ", ") + field_cast;
+		loaded_fields += (c == 0 ? "NULL AS " : ", NULL AS ") + name;
+	}
+	// a row of NULLs of the type has the names of the fields that the type has when Postgres reads the query
+	auto current_fields = "(SELECT (CASE WHEN false THEN " + value + " END).*) AS current_fields";
+	// user functions and casts can change the comparison
+	auto names = [](const string &row) {
+		return "pg_catalog.textin(pg_catalog.json_out(pg_catalog.row_to_json(" + row + ".*)))";
+	};
+	auto same_fields = "(SELECT " + names("current_fields") + " OPERATOR(pg_catalog.=) " + names("loaded_fields") +
+	                   " FROM " + current_fields + ", (SELECT " + loaded_fields + ") AS loaded_fields)";
+	// a NULL value stays NULL, a row of NULL fields is not one. A composite that has other fields by now is written as
+	// a row without fields, which the reader refuses
+	result = "CASE WHEN " + value + " IS NOT DISTINCT FROM NULL THEN NULL WHEN " + same_fields + " THEN ROW(" + fields +
+	         ") ELSE ROW() END";
+	return true;
+}
+
 PostgresType PostgresUtils::CreateEmptyPostgresType(const LogicalType &type) {
 	PostgresType result;
 	switch (type.id()) {

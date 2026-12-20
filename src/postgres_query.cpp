@@ -204,12 +204,10 @@ static bool ReadsWithBinaryCopy(ClientContext &context, PostgresCatalog &catalog
 	return params.empty() && GetReadProtocol(context, catalog, query_mode) == PostgresReadProtocol::COPY_BINARY;
 }
 
-//! Whether a value below a column or below the elements of a list is read as text, which a scan cannot cast
-static bool HasNestedTextCast(const LogicalType &type, const PostgresType &postgres_type) {
-	auto &children = postgres_type.children;
-	bool text_elements = type.id() == LogicalTypeId::LIST && !children.empty() &&
-	                     children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR;
-	return !text_elements && PostgresUtils::ContainsCastToVarchar(postgres_type);
+//! Whether the query can write the casts to VARCHAR that a value of the type is read through
+static bool CanWriteVarcharCasts(const LogicalType &type, const PostgresType &postgres_type) {
+	string cast;
+	return PostgresUtils::TryWriteVarcharCasts(string(), type, postgres_type, cast);
 }
 
 //! Whether the row of a table reads a column with this type OID in binary
@@ -447,8 +445,8 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 			TryBindTableRowType(*schema_entry, type_data, oid, result_types[c], converted_type, postgres_type);
 		}
 		if (!type_data.type_schema.empty() && (c >= result_types.size() || converted_type != result_types[c] ||
-		                                       HasNestedTextCast(converted_type, postgres_type))) {
-			// a type that differs from the expected one or that a scan cannot read is cast from its text
+		                                       !CanWriteVarcharCasts(converted_type, postgres_type))) {
+			// a type that differs from the expected one or whose casts cannot be written is cast from its text
 			postgres_type = PostgresType();
 			postgres_type.oid = oid;
 			postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
