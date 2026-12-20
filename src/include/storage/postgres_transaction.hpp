@@ -76,7 +76,7 @@ public:
 	void NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before);
 	void NoteCreatedSchema(CatalogEntry &schema);
 	//! Called before a statement that drops or creates a schema looks it up, see PostgresSchemaSet::ChangesStarted
-	void SchemaChangeStarts(ClientContext &context);
+	void SchemaChangeStarts();
 	bool HasCreatedSchema(const string &name, bool ignore_case = false);
 	//! Whether a clear can have removed a schema or index of the transaction
 	bool LostCatalogChanges(ClientContext &context);

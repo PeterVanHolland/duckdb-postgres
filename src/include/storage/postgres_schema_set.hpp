@@ -34,8 +34,8 @@ public:
 	void OlderReadStarted();
 	//! That transaction has ended, the list is read again at the next use
 	void OlderReadEnded();
-	//! The start and the end of a transaction that changes a schema with the information schema. The schemas that
-	//! are loaded in between are checked again when the list is read after the end
+	//! The start and the end of a transaction that changes a schema. The schemas that are loaded in between are
+	//! checked again when the list is read after the end
 	void ChangesStarted();
 	void ChangesEnded();
 	//! Whether Postgres has a schema of this name for the transaction
@@ -70,7 +70,7 @@ protected:
 	mutex undo_lock;
 	//! The transactions that have read the list with an older snapshot and have not ended
 	atomic<idx_t> older_readers {0};
-	//! The transactions that change a schema with the information schema and have not ended
+	//! The transactions that change a schema and have not ended
 	atomic<idx_t> changers {0};
 	//! Whether the cache has the list of schemas, a cleared cache is loaded as a whole. Used with the load lock held
 	bool list_loaded = false;

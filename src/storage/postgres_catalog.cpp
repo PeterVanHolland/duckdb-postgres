@@ -624,7 +624,7 @@ void PostgresCatalog::Initialize(bool load_builtin) {
 
 optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
-	postgres_transaction.SchemaChangeStarts(transaction.GetContext());
+	postgres_transaction.SchemaChangeStarts();
 	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction,
 	                              info.GetQualifiedName().Schema().GetIdentifierName());
 	if (entry) {
@@ -663,7 +663,7 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
-	postgres_transaction.SchemaChangeStarts(context);
+	postgres_transaction.SchemaChangeStarts();
 	auto schema_name =
 	    schemas.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetName(Identifier(schema_name));
