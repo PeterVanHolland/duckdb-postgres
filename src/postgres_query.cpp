@@ -255,9 +255,6 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	if (ReadsWithBinaryCopy(context, catalog, query_mode, param_values)) {
 		// COPY does not execute the statement, so it is only needed for the description: use the unnamed statement,
 		// which needs no Close, and send Parse and Describe together
-		if (PostgresConnection::DebugPrintQueries()) {
-			Printer::Print("PREPARE <unnamed>: " + sql + "\n");
-		}
 		PGresult *prepared_res_ptr;
 		if (con.PrepareAndDescribeUnnamed(context, sql, prepared_res_ptr, describe_prepared)) {
 			PostgresResult describe_owner(describe_prepared);
@@ -278,11 +275,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		describe_prepared = con.DescribePrepared(context, prepared->GetName());
 	}
 	PostgresResult describe_wrapper(describe_prepared);
-	if (!describe_prepared || PQresultStatus(describe_prepared) != PGRES_COMMAND_OK) {
-		auto extended_err = PostgresUtils::GetErrorMessage(describe_prepared, con.GetConn());
-		throw BinderException(PostgresUtils::GetErrorInfo(describe_prepared),
-		                      "Failed to describe prepared statement: " + extended_err);
-	}
+	PostgresPreparedStatement::VerifyDescription(con.GetConn(), describe_prepared);
 	int nparams = PQnparams(describe_prepared);
 	if (nparams != param_values.size()) {
 		throw BinderException("Incorrect number of parameters specified, expected: %d, actual: %zu", nparams,

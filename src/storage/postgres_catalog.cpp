@@ -2,6 +2,7 @@
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/storage/database_size.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
@@ -36,7 +37,9 @@
 #include "postgres_connection.hpp"
 #include "postgres_oauth.hpp"
 #include "postgres_secrets.hpp"
+#include "postgres_prepared_statement.hpp"
 #include "postgres_sql_writer.hpp"
+#include "postgres_type_oids.hpp"
 #include "postgres_utils.hpp"
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_transaction.hpp"
@@ -265,6 +268,35 @@ static unique_ptr<TableRef> PostgresExecuteLocally(unique_ptr<QueryNode> node) {
 	return make_uniq<SubqueryRef>(std::move(select));
 }
 
+//! Whether Postgres returns a column as an anonymous record, which arrives as text that DuckDB cannot cast back
+static bool PostgresReturnsRecord(ClientContext &context, PostgresCatalog &catalog, const string &sql,
+                                  const vector<LogicalType> &types) {
+	bool has_struct = false;
+	for (auto &type : types) {
+		has_struct = has_struct || TypeVisitor::Contains(type, LogicalTypeId::STRUCT);
+	}
+	if (!has_struct) {
+		return false;
+	}
+	auto &transaction = PostgresTransaction::Get(context, catalog);
+	auto &connection = transaction.GetConnection(context);
+	PGresult *prepare_result;
+	PGresult *describe_result;
+	connection.PrepareAndDescribeUnnamed(context, sql, prepare_result, describe_result);
+	PostgresResult description(describe_result);
+	// raise the error of Postgres here, a second Parse only sees the aborted transaction
+	PostgresPreparedStatement prepared(connection.GetConn(), transaction.GetPoolConnectionId(), string(), sql,
+	                                   prepare_result);
+	PostgresPreparedStatement::VerifyDescription(connection.GetConn(), describe_result);
+	for (int column = 0; column < PQnfields(describe_result); column++) {
+		auto oid = PQftype(describe_result, column);
+		if (oid == RECORDOID || oid == RECORDARRAYOID) {
+			return true;
+		}
+	}
+	return false;
+}
+
 unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) {
 	// bind the query locally to figure out the result types and names DuckDB would produce
 	auto local_node = node->Copy();
@@ -299,6 +331,12 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		// the query contains a construct that cannot be translated for the types it operates on
 		if (PostgresConnection::DebugPrintQueries()) {
 			Printer::Print("Remote pushdown: executing locally, " + string(ex.what()));
+		}
+		return PostgresExecuteLocally(std::move(local_node));
+	}
+	if (PostgresReturnsRecord(context, *this, query.sql, bound.types)) {
+		if (PostgresConnection::DebugPrintQueries()) {
+			Printer::Print("Remote pushdown: executing locally, the result has a row without a type of its own");
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}

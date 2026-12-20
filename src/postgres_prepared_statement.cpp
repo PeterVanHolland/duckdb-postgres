@@ -21,6 +21,14 @@ PostgresPreparedStatement::PostgresPreparedStatement(PGconn *conn, uint64_t pool
 	}
 }
 
+void PostgresPreparedStatement::VerifyDescription(PGconn *conn, PGresult *describe_result) {
+	if (!describe_result || PQresultStatus(describe_result) != PGRES_COMMAND_OK) {
+		auto extended_err = PostgresUtils::GetErrorMessage(describe_result, conn);
+		throw BinderException(PostgresUtils::GetErrorInfo(describe_result),
+		                      "Failed to describe prepared statement: " + extended_err);
+	}
+}
+
 string PostgresPreparedStatement::GenerateName() {
 	// statement names only need to be unique within a Postgres session, a process-wide counter guarantees this
 	static std::atomic<uint64_t> counter {0};
