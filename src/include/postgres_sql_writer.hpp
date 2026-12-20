@@ -41,6 +41,7 @@ class PostgresCatalog;
 class RecursiveCTENode;
 class SelectNode;
 class SetOperationNode;
+enum class PostgresTextResult : uint8_t;
 class SubqueryExpression;
 class TableCatalogEntry;
 class WindowExpression;
@@ -177,6 +178,10 @@ private:
 	string WriteAssignmentCast(const string &expr_str, const LogicalType &source_type, TableCatalogEntry &table,
 	                           const ColumnDefinition &column);
 	string WriteColumnName(TableCatalogEntry &table, const ColumnDefinition &column);
+	//! How Postgres types the results of a branch of a set operation, empty if the writer cannot tell
+	const vector<PostgresTextResult> &GetTextResults(const QueryNode &node);
+	//! Marks the entries that the branches of a set operation write with a cast to TEXT
+	void MarkTextResultCasts(const SetOperationNode &node, const vector<bool> &required = vector<bool>());
 	string WriteReturningList(const vector<unique_ptr<ParsedExpression>> &returning_list);
 	TableCatalogEntry &GetTargetTable(const TableRef &ref);
 	string WriteCTEMap(const CommonTableExpressionMap &cte_map);
@@ -221,6 +226,10 @@ private:
 	case_insensitive_set_t catalog_columns;
 	//! The types columns are read as by DuckDB, if they differ from their Postgres type ("?" if ambiguous)
 	case_insensitive_map_t<string> column_read_types;
+	//! The entries of a select list that a set operation needs as TEXT, a star with the columns it is written as
+	unordered_map<const ParsedExpression *, string> text_result_casts;
+	//! How Postgres types the results of the branches of the set operations that have been marked
+	unordered_map<const QueryNode *, vector<PostgresTextResult>> text_results;
 	//! The aliases of single-column table functions (without column aliases), and the names of the functions
 	case_insensitive_map_t<string> table_function_aliases;
 	//! The tables base table references are bound to
