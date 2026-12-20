@@ -279,7 +279,7 @@ static bool PostgresReturnsRecord(ClientContext &context, PostgresCatalog &catal
 		return false;
 	}
 	auto &transaction = PostgresTransaction::Get(context, catalog);
-	auto &connection = transaction.GetConnection();
+	auto &connection = transaction.GetConnection(context);
 	PGresult *prepare_result;
 	PGresult *describe_result;
 	connection.PrepareAndDescribeUnnamed(context, sql, prepare_result, describe_result);
