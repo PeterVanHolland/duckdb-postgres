@@ -1,19 +1,31 @@
 # name: test/sql/storage/catalog_cache_staleness_wire_compat_gating.test
-# description: pg_staleness_query_enabled gates automatic staleness detection, default tied to pg_use_information_schema_introspection
+# description: pg_staleness_query_enabled gates the staleness check and is off by default
 # group: [storage]
 
 require postgres_scanner
 
 require-env POSTGRES_TEST_DATABASE_AVAILABLE
 
+query I
+SELECT value FROM duckdb_settings() WHERE name = 'pg_staleness_query_enabled'
+----
+false
+
+query I
+SELECT description LIKE '%Off by default%' FROM duckdb_settings() WHERE name = 'pg_staleness_query_enabled'
+----
+true
+
 # ---------------------------------------------------------------------------
-# Default-on for real Postgres (unchanged behavior)
+# On for real Postgres, explicitly and with NULL
 # ---------------------------------------------------------------------------
+foreach enabled TRUE NULL
+
 statement ok con1
 ATTACH 'dbname=postgresscanner' AS wc1 (TYPE POSTGRES)
 
 statement ok
-SET GLOBAL pg_staleness_query_enabled = TRUE
+SET GLOBAL pg_staleness_query_enabled = {enabled}
 
 statement ok con1
 DROP TABLE IF EXISTS wc1.public.staleness_gating_tbl1
@@ -42,6 +54,8 @@ DETACH wc1b
 
 statement ok con1
 DETACH wc1
+
+endloop
 
 # ---------------------------------------------------------------------------
 # Default-off when compat mode is signaled
@@ -133,10 +147,12 @@ statement ok con1
 DETACH wc3
 
 # ---------------------------------------------------------------------------
-# Explicit override wins, off-direction
+# Off for real Postgres, explicitly and by default
 # ---------------------------------------------------------------------------
+foreach enabled false DEFAULT
+
 statement ok con1
-SET GLOBAL pg_staleness_query_enabled=false
+SET GLOBAL pg_staleness_query_enabled={enabled}
 
 statement ok con1
 ATTACH 'dbname=postgresscanner' AS wc4 (TYPE POSTGRES)
@@ -171,6 +187,8 @@ RESET GLOBAL pg_staleness_query_enabled
 
 statement ok con1
 DETACH wc4
+
+endloop
 
 # ---------------------------------------------------------------------------
 # Custom query used in place of the default
