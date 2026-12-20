@@ -37,6 +37,8 @@ struct PostgresLocalState : public LocalTableFunctionState {
 	string col_names;
 	//! Whether this scan reads using the text protocol (see PostgresBindData::text_protocol_fallback)
 	bool use_text_protocol = false;
+	//! Whether the query names the fields of a composite
+	bool names_composite_fields = false;
 	//! Connection owned by the global state (pinned or transaction connection), if this thread uses it
 	optional_ptr<PostgresConnection> global_connection;
 	//! Pool connection ID of global_connection
@@ -220,18 +222,6 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &, TableFunctionBindI
 	throw InternalException("PostgresBind");
 }
 
-static bool ContainsCastToVarchar(const PostgresType &type) {
-	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-		return true;
-	}
-	for (auto &child : type.children) {
-		if (ContainsCastToVarchar(child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector<column_t> &column_ids) {
 	for (auto column_id : column_ids) {
 		if (column_id < bind_data.postgres_types.size() &&
@@ -243,9 +233,10 @@ static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector
 }
 
 static string WriteColumnNames(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
-                               bool &col_names_required) {
+                               bool &col_names_required, bool &names_composite_fields) {
 	string col_names;
 	col_names_required = bind_data.names.size() != lstate.column_ids.size();
+	names_composite_fields = false;
 	for (idx_t i = 0; i < lstate.column_ids.size(); i++) {
 		auto column_id = lstate.column_ids[i];
 		if (column_id != i) {
@@ -267,7 +258,7 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 			col_names += bind_data.table_name.empty() ? "NULL" : "tableoid::BIGINT";
 			col_names_required = true;
 		} else {
-			col_names += PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
+			auto column = PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY &&
 			    !lstate.use_text_protocol) {
 				throw NotImplementedException("Error reading table \"%s\" - column \"%s\" can only be read using the "
@@ -275,24 +266,30 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				                              bind_data.table_name, bind_data.names[column_id]);
 			}
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-				col_names += "::VARCHAR";
+				column += "::VARCHAR";
 				col_names_required = true;
 			} else if (bind_data.types[column_id].id() == LogicalTypeId::LIST) {
-				if (bind_data.postgres_types[column_id].info != PostgresTypeAnnotation::STANDARD) {
-					continue;
-				}
-				if (bind_data.postgres_types[column_id].children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-					col_names += "::VARCHAR[]";
+				if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::STANDARD &&
+				    bind_data.postgres_types[column_id].children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+					column += "::VARCHAR[]";
 					col_names_required = true;
 				}
-			} else {
-				if (ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
+			} else if (PostgresUtils::ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
+				// only the result of a statement that is pushed down is written with the casts of its fields
+				string composite;
+				if (!bind_data.table_name.empty() ||
+				    !PostgresUtils::TryWriteVarcharCasts(column, bind_data.types[column_id],
+				                                         bind_data.postgres_types[column_id], composite)) {
 					throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
 					                              "composite column \"%s\" (type %s)",
 					                              bind_data.table_name, bind_data.names[column_id],
 					                              bind_data.types[column_id].ToString());
 				}
+				column = std::move(composite);
+				col_names_required = true;
+				names_composite_fields = true;
 			}
+			col_names += column;
 		}
 	}
 	return col_names;
@@ -308,7 +305,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	lstate.use_text_protocol = bind_data.use_text_protocol ||
 	                           (bind_data.text_protocol_fallback && RequiresTextProtocol(bind_data, lstate.column_ids));
 	bool col_names_required = false;
-	string col_names = WriteColumnNames(bind_data, lstate, col_names_required);
+	string col_names = WriteColumnNames(bind_data, lstate, col_names_required, lstate.names_composite_fields);
 	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data);
 
 	string filter;
@@ -623,7 +620,18 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 			return;
 		}
 		if (!exec) {
-			reader->BeginCopy(context, sql);
+			try {
+				reader->BeginCopy(context, sql);
+			} catch (std::exception &ex) {
+				ErrorData error(ex);
+				auto &info = error.ExtraInfo();
+				auto sqlstate = info.find("sqlstate");
+				if (!names_composite_fields || sqlstate == info.end() || sqlstate->second != "42703") {
+					throw;
+				}
+				// undefined_column, a composite has lost a field that the query names
+				PostgresUtils::ThrowCompositeMismatch(error.RawMessage());
+			}
 			exec = true;
 			HandleCatalogCache(context, bind_data);
 		}

@@ -1,0 +1,107 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_row_type.test
+# description: A transaction with an older snapshot reads a value of a row type whose name another table took: a regular read error is permitted, the reads after the rollback return the value
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS older_row_type_a, older_row_type_b CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA older_row_type_a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA older_row_type_b')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_row_type_a.t (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_row_type_a.other (a INTEGER)')
+
+# the column has the row type of the table t
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_row_type_b.u (c older_row_type_a.t)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO older_row_type_b.u VALUES (ROW(5, 6))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT c FROM s.older_row_type_b.u
+----
+{'a': 5, 'b': 6}
+
+# the first read of this transaction takes its snapshot, on another table so that no lock is held on t or u
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_row_type_a.other
+----
+0
+
+# another table takes the name of the row type
+statement ok
+ALTER TABLE s.older_row_type_a.t RENAME TO t_old
+
+statement ok
+CREATE TABLE s.older_row_type_a.t (x INTEGER)
+
+# the cached types are loaded again, with the new table t
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) > 0 FROM duckdb_types() WHERE database_name = 's' AND schema_name = 'older_row_type_a'
+----
+true
+
+query T
+SELECT c FROM s.older_row_type_b.u
+----
+{'a': 5, 'b': 6}
+
+# the cached tables of the schema are dropped and the cached types stay, so the older transaction loads u again
+statement ok
+ALTER TABLE s.older_row_type_b.u ADD COLUMN d INTEGER
+
+# it finds the row type by its name, which is the new table with one field: the error, or the stored value
+statement maybe con1
+SELECT CASE WHEN count(*) = 1 AND first(c::VARCHAR) = '{''a'': 5, ''b'': 6}' THEN true ELSE error('another value than the stored one') END FROM s.older_row_type_b.u
+----
+Postgres binary reader - expected 1 field(s) for a value of type STRUCT(x INTEGER), got 2
+
+statement ok con1
+ROLLBACK
+
+# the same statement in a new transaction, before a read of the new column could load the table again
+query T con1
+SELECT CASE WHEN count(*) = 1 AND first(c::VARCHAR) = '{''a'': 5, ''b'': 6}' THEN true ELSE error('another value than the stored one') END FROM s.older_row_type_b.u
+----
+true
+
+query TI con1
+SELECT c, d FROM s.older_row_type_b.u
+----
+{'a': 5, 'b': 6}	NULL
+
+query T
+SELECT c FROM s.older_row_type_b.u
+----
+{'a': 5, 'b': 6}
+
+query II
+SELECT count(*), count(x) FROM s.older_row_type_a.t
+----
+0	0
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS older_row_type_a, older_row_type_b CASCADE')

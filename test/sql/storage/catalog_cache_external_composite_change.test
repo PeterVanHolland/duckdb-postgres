@@ -1,0 +1,320 @@
+# name: test/sql/storage/catalog_cache_external_composite_change.test
+# description: A composite value that does not have the fields of its cached type (the type was changed outside of DuckDB) fails the statement with an error, and the next statement reads the type again
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the tables are scanned: a statement that is pushed down reads a composite value as text and casts it in DuckDB
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS composite_change, composite_change_list, composite_change_nested, composite_change_plain')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_change_outer')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_change_other')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_change_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_change_type AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_change_outer AS (i composite_change_type, k INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_change (id INTEGER, c composite_change_type)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_change_list (l composite_change_type[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_change_nested (o composite_change_outer)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_change_plain (i INTEGER, j INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_change VALUES (1, ROW(1, 2))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_change_list VALUES (ARRAY[ROW(1, 2)::composite_change_type, ROW(3, 4)::composite_change_type])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_change_nested VALUES (ROW(ROW(1, 2), 9))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'a': 1, 'b': 2}
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1, 'b': 2}, {'a': 3, 'b': 4}]
+
+query T
+SELECT * FROM s.composite_change_nested
+----
+{'i': {'a': 1, 'b': 2}, 'k': 9}
+
+# an attribute is dropped
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type DROP ATTRIBUTE b CASCADE')
+
+statement error
+SELECT * FROM s.composite_change
+----
+expected 2 field(s) for a value of type STRUCT(a INTEGER, b INTEGER), got 1
+
+# the database can be used, and the type is read again
+query I
+SELECT 42
+----
+42
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'a': 1}
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1}, {'a': 3}]
+
+query T
+SELECT * FROM s.composite_change_nested
+----
+{'i': {'a': 1}, 'k': 9}
+
+# an attribute is added, in a list of values of the type
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE z INTEGER CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_change SET c = ROW(1, 5)')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_change_list SET l = ARRAY[ROW(1, 5)::composite_change_type]')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_change_nested SET o = ROW(ROW(1, 5), 9)')
+
+statement error
+SELECT * FROM s.composite_change_list
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 2
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1, 'z': 5}]
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'a': 1, 'z': 5}
+
+# the statement fails inside a transaction, the value is inside of another composite value
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type DROP ATTRIBUTE z CASCADE')
+
+statement ok
+BEGIN
+
+statement error
+SELECT * FROM s.composite_change_nested
+----
+expected 2 field(s) for a value of type STRUCT(a INTEGER, z INTEGER), got 1
+
+statement ok
+ROLLBACK
+
+query T
+SELECT * FROM s.composite_change_nested
+----
+{'i': {'a': 1}, 'k': 9}
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'a': 1}
+
+# the column gets another composite type
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_change_other AS (x INTEGER, y INTEGER, w INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change ALTER COLUMN c TYPE composite_change_other USING ROW((c).a, 6, 7)::composite_change_other')
+
+statement error
+SELECT * FROM s.composite_change
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 3
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'x': 1, 'y': 6, 'w': 7}
+
+endloop
+
+# an attachment with the default settings: a SELECT of the columns of a table is a scan there too
+statement ok
+ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES)
+
+query T
+SELECT l FROM other.composite_change_list
+----
+[{'a': 1}]
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1}]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE b INTEGER CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_change_list SET l = ARRAY[ROW(1, 2)::composite_change_type]')
+
+statement error
+SELECT l FROM other.composite_change_list
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 2
+
+query T
+SELECT l FROM other.composite_change_list
+----
+[{'a': 1, 'b': 2}]
+
+# the whole cache is cleared for this error only, and only for the database that the statement has read
+query I
+SELECT count(*) FROM other.composite_change_plain
+----
+0
+
+statement error
+SELECT * FROM s.composite_change_list
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 2
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+# the enums are only read when a whole catalog is loaded
+query I
+SELECT count(*) FROM other.composite_change_plain
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_enum%'
+----
+0
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1, 'b': 2}]
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_enum%'
+----
+true
+
+# a table that was changed removes the tables of its statement from the cache, as before
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change_plain DROP COLUMN j')
+
+statement error
+SELECT * FROM s.composite_change_plain
+----
+column "j" does not exist
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT * FROM s.composite_change_plain
+----
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_enum%'
+----
+0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+DETACH other
+
+# the staleness check does not find a changed type before the read: the marker of a table does not cover its types
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1, 'b': 2}]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type DROP ATTRIBUTE b CASCADE')
+
+statement error
+SELECT * FROM s.composite_change_list
+----
+expected 2 field(s) for a value of type STRUCT(a INTEGER, b INTEGER), got 1
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1}]
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE composite_change, composite_change_list, composite_change_nested, composite_change_plain')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_change_outer')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_change_other')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_change_type')

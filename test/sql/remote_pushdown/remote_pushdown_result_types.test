@@ -1,0 +1,461 @@
+# name: test/sql/remote_pushdown/remote_pushdown_result_types.test
+# description: Test remote pushdown of queries that return types that are bound by name like the columns of a table
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rt, rp_rt_arr, rp_rt_nest, rp_rt_text, rp_rt_geo, rp_rt_row')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rt_ren, rp_rt_chg, rp_rt_field_t, rp_rt_empty_t, rp_rt_made_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_mood, rp_rt_ip')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rt_field, rp_rt_empty, rp_rt_made')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_rt_dom, rp_rt_point')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rt_mood AS ENUM (''sad'', ''so so'', ''NULL'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rt_comp AS (a INT, b TEXT, d TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rt_other AS (a INT, b TEXT, e TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rt_outer AS (k INT, c rp_rt_comp, m rp_rt_mood, l INT[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rt_ip AS (a INT, ip INET)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_rt_dom AS INT CHECK (VALUE > 0)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_rt_point AS POINT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt (id INT, c rp_rt_comp)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt VALUES (1, ROW(1, ''x'', ''y'')), (2, ROW(2, NULL, ''''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt VALUES (3, ROW(3, ''NULL'', ''say "hi"'')), (5, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt VALUES (4, ROW(NULL, ''it''''s'', ''back\slash''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_arr (id INT, ca rp_rt_comp[], ma rp_rt_mood[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_arr VALUES (1, ''{"(1,\"a,b\",\"(c)\")"}'', ''{sad}'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_arr VALUES (2, ''{"(2,,\"\")",NULL}'', ''{so so,NULL,"NULL"}'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_arr VALUES (3, ''{}'', ''{}''), (4, NULL, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_nest (id INT, o rp_rt_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_nest VALUES (1, ROW(1, ROW(1, ''x'', ''''), ''so so'', ''{1,NULL}''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_nest VALUES (2, ROW(2, ROW(NULL, ''NULL'', NULL), ''NULL'', ''{}''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_nest VALUES (3, ROW(NULL, NULL, NULL, NULL)), (4, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_text (id INT, da rp_rt_dom[], ia INET[], dp rp_rt_point, ci rp_rt_ip)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_text VALUES (1, ''{1,2}'', ''{10.0.0.1,NULL}''), (2, ''{}'', NULL)')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE rp_rt_text SET dp = ''(1,2)'', ci = ''(1,10.0.0.1)'' WHERE id = 1')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_geo (id INT, p POINT, bx BOX, ln LINE, ls LSEG, pa PATH, pg POLYGON)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_geo (id, p, bx, ln) VALUES (1, ''(1,2)'', ''(3,4),(1,2)'', ''{1,-1,0}'')')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE rp_rt_geo SET ls = ''[(1,2),(3,4)]'', pa = ''[(1,2),(3,4)]''')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE rp_rt_geo SET pg = ''((1,2),(3,4))''')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_geo (id, p) VALUES (2, NULL), (3, ''(0,0)'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_row (id INT, n NUMERIC(20,0))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_row VALUES (1, 9007199254740993)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_ren (id INT, a INT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_ren VALUES (1, 42)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rt_field AS (a INT, b INT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_field_t (id INT, c rp_rt_field)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_field_t VALUES (1, ROW(1, 2))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_chg (id INT, x rp_rt_comp)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_chg VALUES (1, ROW(1, ''x'', ''y''))')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a composite is returned as a table scan returns it
+query IT
+SELECT id, c FROM s.rp_rt ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}
+2	{'a': 2, 'b': NULL, 'd': ''}
+3	{'a': 3, 'b': 'NULL', 'd': 'say "hi"'}
+4	{'a': NULL, 'b': 'it\'s', 'd': 'back\\slash'}
+5	NULL
+
+query II
+EXPLAIN SELECT id, c FROM s.rp_rt ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a missing field is NULL, and the texts NULL and the empty string stay texts
+statement ok
+CREATE TEMPORARY TABLE rp_rt_local AS SELECT id, c FROM s.rp_rt ORDER BY id
+
+query IIIIIII
+SELECT id, c IS NULL, c.a IS NULL, c.b IS NULL, c.b = 'NULL', c.d = '', length(c.d) FROM rp_rt_local ORDER BY id
+----
+1	false	false	false	false	false	1
+2	false	false	true	NULL	true	0
+3	false	false	false	true	false	8
+4	false	true	false	false	false	10
+5	true	true	true	NULL	NULL	NULL
+
+# arrays of composites and of enums
+query ITT
+SELECT id, ca, ma FROM s.rp_rt_arr ORDER BY id
+----
+1	[{'a': 1, 'b': 'a,b', 'd': '(c)'}]	[sad]
+2	[{'a': 2, 'b': NULL, 'd': ''}, NULL]	[so so, NULL, 'NULL']
+3	[]	[]
+4	NULL	NULL
+
+# a composite that holds a composite, an enum and an array
+query IT
+SELECT id, o FROM s.rp_rt_nest ORDER BY id
+----
+1	{'k': 1, 'c': {'a': 1, 'b': x, 'd': ''}, 'm': so so, 'l': [1, NULL]}
+2	{'k': 2, 'c': {'a': NULL, 'b': 'NULL', 'd': NULL}, 'm': 'NULL', 'l': []}
+3	{'k': NULL, 'c': NULL, 'm': NULL, 'l': NULL}
+4	NULL
+
+# arrays whose elements are read as text
+query ITT
+SELECT id, da, ia FROM s.rp_rt_text ORDER BY id
+----
+1	[1, 2]	[10.0.0.1/32, NULL]
+2	[]	NULL
+
+# geometric types
+query ITTT
+SELECT id, p, bx, ln FROM s.rp_rt_geo ORDER BY id
+----
+1	{'x': 1.0, 'y': 2.0}	[3.0, 4.0, 1.0, 2.0]	[1.0, -1.0, 0.0]
+2	NULL	NULL	NULL
+3	{'x': 0.0, 'y': 0.0}	NULL	NULL
+
+query ITTT
+SELECT id, ls, pa, pg FROM s.rp_rt_geo ORDER BY id
+----
+1	[1.0, 2.0, 3.0, 4.0]	[1.0, 2.0, 3.0, 4.0]	[1.0, 2.0, 3.0, 4.0]
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+
+# the row of a table whose cached row type has the types of its columns
+query T
+SELECT t FROM s.rp_rt t ORDER BY id
+----
+{'id': 1, 'c': {'a': 1, 'b': x, 'd': y}}
+{'id': 2, 'c': {'a': 2, 'b': NULL, 'd': ''}}
+{'id': 3, 'c': {'a': 3, 'b': 'NULL', 'd': 'say "hi"'}}
+{'id': 4, 'c': {'a': NULL, 'b': 'it\'s', 'd': 'back\\slash'}}
+{'id': 5, 'c': NULL}
+
+# the rows a statement returns
+query IT
+UPDATE s.rp_rt SET id = id + 10 WHERE id = 2 RETURNING id, c
+----
+12	{'a': 2, 'b': NULL, 'd': ''}
+
+query II
+EXPLAIN UPDATE s.rp_rt SET id = id - 10 WHERE id = 12 RETURNING id, c
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+UPDATE s.rp_rt SET id = id - 10 WHERE id = 12
+
+# a prepared statement in a transaction
+statement ok
+BEGIN
+
+statement ok
+PREPARE rp_rt_stmt AS SELECT id, c FROM s.rp_rt WHERE id = 2 ORDER BY id
+
+query IT
+EXECUTE rp_rt_stmt
+----
+2	{'a': 2, 'b': NULL, 'd': ''}
+
+statement ok
+COMMIT
+
+# a plain query with a binary result
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_BINARY'
+
+query ITT
+SELECT id, c, bx FROM s.rp_rt JOIN s.rp_rt_geo USING (id) ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}	[3.0, 4.0, 1.0, 2.0]
+2	{'a': 2, 'b': NULL, 'd': ''}	NULL
+3	{'a': 3, 'b': 'NULL', 'd': 'say "hi"'}	NULL
+
+query IT
+SELECT id, ma FROM s.rp_rt_arr ORDER BY id
+----
+1	[sad]
+2	[so so, NULL, 'NULL']
+3	[]
+4	NULL
+
+# a result that is read as text is cast from its text
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query IT
+SELECT id, p FROM s.rp_rt_geo ORDER BY id
+----
+1	{'x': 1.0, 'y': 2.0}
+2	NULL
+3	{'x': 0.0, 'y': 0.0}
+
+statement ok
+RESET pg_query_mode
+
+# a call of postgres_query returns the text of a type whose OID is not known
+query TT
+SELECT typeof(c), c FROM postgres_query('s', 'SELECT c FROM rp_rt WHERE id = 3')
+----
+VARCHAR	(3,NULL,"say ""hi""")
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT c FROM rp_rt WHERE id = 3', result_types = 1)
+----
+Result types must be specified in a STRUCT
+
+# a call outside of the transaction or on a pinned connection binds no type by name
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT typeof(ca) FROM postgres_query('s', 'SELECT ca FROM rp_rt_arr WHERE id = 1', use_transaction = false,
+                                      result_types = {'ca': NULL::VARCHAR[]})
+----
+VARCHAR
+
+statement ok
+SET VARIABLE rp_rt_conn = postgres_pin_connection('s')
+
+query T
+SELECT typeof(ca) FROM postgres_query('s', 'SELECT ca FROM rp_rt_arr WHERE id = 1',
+                                      connection = getvariable('rp_rt_conn'), result_types = {'ca': NULL::VARCHAR[]})
+----
+VARCHAR
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('rp_rt_conn'))
+
+# an enum without values has a VARCHAR placeholder in the result types
+statement ok
+CREATE TYPE s.rp_rt_empty AS ENUM ()
+
+statement ok
+CREATE TABLE s.rp_rt_empty_t (id INTEGER, e s.rp_rt_empty, l INTEGER[])
+
+statement ok
+INSERT INTO s.rp_rt_empty_t VALUES (1, NULL, [1, 2])
+
+query ITT
+SELECT id, e, l FROM s.rp_rt_empty_t ORDER BY id
+----
+1	NULL	[1, 2]
+
+# a composite that was created through DuckDB is read with the field types of its statement
+statement ok
+CREATE TYPE s.rp_rt_made AS STRUCT(b VARCHAR, n DECIMAL(20,0))
+
+statement ok
+CREATE TABLE s.rp_rt_made_t (id INTEGER, c s.rp_rt_made)
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_made_t VALUES (1, ROW(''NULL'', 9007199254740993))')
+
+query IT
+SELECT id, c FROM s.rp_rt_made_t ORDER BY id
+----
+1	{'b': 'NULL', 'n': 9007199254740993}
+
+# a star selects a domain over a point, which is cast from its text, and a composite with a field that Postgres casts
+query ITTTT
+SELECT * FROM s.rp_rt_text ORDER BY id
+----
+1	[1, 2]	[10.0.0.1/32, NULL]	(1,2)	{'a': 1, 'ip': 10.0.0.1/32}
+2	[]	NULL	NULL	NULL
+
+# the row of a table whose cached row type has other types than its columns is cast from its text
+query T
+SELECT t FROM s.rp_rt_row t ORDER BY id
+----
+{'id': 1, 'n': 9007199254740993}
+
+# a table that is loaded again does not load its cached row type
+statement ok
+SET pg_staleness_query_enabled = true
+
+query T
+SELECT t FROM s.rp_rt_ren t ORDER BY id
+----
+{'id': 1, 'a': 42}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS rp_rt_ext (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'ALTER TABLE rp_rt_ren RENAME COLUMN a TO b')
+
+query T
+SELECT t FROM s.rp_rt_ren t ORDER BY id
+----
+{'id': 1, 'b': 42}
+
+statement ok
+RESET pg_staleness_query_enabled
+
+statement ok
+CALL postgres_clear_cache()
+
+# a column that was changed to another composite outside of DuckDB keeps its values
+query IT
+SELECT id, x FROM s.rp_rt_chg ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'ALTER TABLE rp_rt_chg ALTER COLUMN x TYPE rp_rt_other USING x::TEXT::rp_rt_other')
+
+query IT
+SELECT id, x FROM s.rp_rt_chg ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}
+
+# a composite whose field was replaced by one of another type outside of DuckDB fails like a table scan
+query IT
+SELECT id, c FROM s.rp_rt_field_t ORDER BY id
+----
+1	{'a': 1, 'b': 2}
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'ALTER TYPE rp_rt_field DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'ALTER TYPE rp_rt_field ADD ATTRIBUTE b TEXT CASCADE')
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'UPDATE rp_rt_field_t SET c = ROW(1, ''1234'')')
+
+statement error
+SELECT id, c FROM s.rp_rt_field_t ORDER BY id
+----
+expected a value of type INTEGER for field "b"
+
+statement ok
+CALL postgres_clear_cache()
+
+query ITT
+SELECT id, c, typeof(c) FROM s.rp_rt_field_t ORDER BY id
+----
+1	{'a': 1, 'b': 1234}	STRUCT(a INTEGER, b VARCHAR)
+
+# and so does a composite that lost a field, which clears the cache
+query IT
+SELECT id, c FROM s.rp_rt WHERE id = 1 ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'ALTER TYPE rp_rt_comp DROP ATTRIBUTE d CASCADE')
+
+statement error
+SELECT id, c FROM s.rp_rt ORDER BY id
+----
+expected 3 field(s) for a value of type
+
+query IT
+SELECT id, c FROM s.rp_rt ORDER BY id
+----
+1	{'a': 1, 'b': x}
+2	{'a': 2, 'b': NULL}
+3	{'a': 3, 'b': 'NULL'}
+4	{'a': NULL, 'b': 'it\'s'}
+5	NULL
+
+statement ok
+DETACH rp_rt_ext
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rt, rp_rt_arr, rp_rt_nest, rp_rt_text, rp_rt_geo, rp_rt_row')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rt_ren, rp_rt_chg, rp_rt_field_t, rp_rt_empty_t, rp_rt_made_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_mood, rp_rt_ip')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_rt_field, rp_rt_empty, rp_rt_made')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_rt_dom, rp_rt_point')
