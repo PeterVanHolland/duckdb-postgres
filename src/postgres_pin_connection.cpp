@@ -14,7 +14,7 @@ static void PostgresPinConnection(DataChunk &args, ExpressionState &state, Vecto
 	auto catalog_name_strt = UnifiedVectorFormat::GetData<string_t>(catalog_name_data)[0];
 	string catalog_name(catalog_name_strt.GetData(), catalog_name_strt.GetSize());
 
-	auto &catalog = PostgresUtils::GetCatalogByName(state.GetContext(), catalog_name);
+	auto &catalog = PostgresUtils::GetCatalogByName(state.GetClientContext(), catalog_name);
 	uint64_t conn_id = catalog.PinConnection();
 
 	auto result_data = FlatVector::GetDataMutable<uint64_t>(result);
@@ -44,7 +44,7 @@ static void PostgresClosePinnedConnection(DataChunk &args, ExpressionState &stat
 	}
 	auto conn_id = UnifiedVectorFormat::GetData<uint64_t>(conn_id_data)[0];
 
-	auto &catalog = PostgresUtils::GetCatalogByName(state.GetContext(), catalog_name);
+	auto &catalog = PostgresUtils::GetCatalogByName(state.GetClientContext(), catalog_name);
 	catalog.ClosePinnedConnection(conn_id);
 
 	auto &result_validity = FlatVector::ValidityMutable(result);
