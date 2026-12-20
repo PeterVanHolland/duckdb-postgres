@@ -45,6 +45,28 @@ static string GetColumnDefaultExpression(PostgresVersion version) {
 	return result;
 }
 
+//! Joins the base type of a column whose type is a domain, also of a domain over another domain
+static string GetDomainBaseTypeJoin() {
+	return R"(
+LEFT JOIN (
+    WITH RECURSIVE domain_base(domain_id, base_id) AS (
+        SELECT oid, typbasetype FROM pg_type
+        WHERE typtype = 'd' AND oid IN (
+            SELECT atttypid FROM pg_attribute
+            JOIN pg_class ON pg_class.oid = attrelid
+            JOIN pg_namespace ON relnamespace = pg_namespace.oid
+            WHERE attnum > 0 ${CONDITION})
+        UNION ALL
+        SELECT domain_id, typbasetype FROM domain_base JOIN pg_type ON pg_type.oid = base_id WHERE typtype = 'd'
+    )
+    SELECT domain_id, nspname AS base_type_schema, typname AS base_type_name
+    FROM domain_base
+    JOIN pg_type ON pg_type.oid = base_id
+    JOIN pg_namespace ON pg_namespace.oid = typnamespace
+    WHERE typtype <> 'd'
+) domain_base_type ON domain_id = atttypid)";
+}
+
 //! Redshift late-binding views (CREATE VIEW ... WITH NO SCHEMA BINDING) have no pg_attribute entries (relnatts = 0),
 //! their columns are only exposed through pg_get_late_binding_view_cols(). The column type is returned formatted
 //! (e.g. "numeric(10,2)" or "character varying(100)"), so it is split into the type name and the type modifier here.
@@ -66,7 +88,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, relpages, lbv.col_name AS attn
     NULL constraint_type, NULL constraint_key, NULL AS type_schema,
     NULL AS column_comment,
     tbl_desc.description AS table_comment,
-    NULL AS column_default, false AS has_children
+    NULL AS column_default, false AS has_children, NULL AS base_type_schema, NULL AS base_type_name
 FROM (
     SELECT view_schema, view_name, col_name, col_type, col_num, STRPOS(col_type, '(') AS paren,
         CASE WHEN STRPOS(col_type, '(') > 0
@@ -91,12 +113,12 @@ SELECT pg_namespace.oid AS namespace_id, relname, relpages, attname,
     col_desc.description AS column_comment,
     tbl_desc.description AS table_comment,
     ${COLUMN_DEFAULT} AS column_default,
-    (relkind = 'p' OR relhassubclass) AS has_children
+    (relkind = 'p' OR relhassubclass) AS has_children, ${BASE_TYPE}
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_attribute ON pg_class.oid=pg_attribute.attrelid
 JOIN pg_type ON atttypid=pg_type.oid
-JOIN pg_namespace type_ns ON pg_type.typnamespace = type_ns.oid
+JOIN pg_namespace type_ns ON pg_type.typnamespace = type_ns.oid${BASE_TYPE_JOIN}
 LEFT JOIN pg_description col_desc ON col_desc.objoid=pg_class.oid AND col_desc.objsubid=pg_attribute.attnum
 LEFT JOIN pg_description tbl_desc ON tbl_desc.objoid=pg_class.oid AND tbl_desc.objsubid=0
 WHERE attnum > 0 AND relkind IN ('r', 'v', 'm', 'f', 'p') ${CONDITION}${LATE_BINDING_VIEWS}
@@ -105,7 +127,8 @@ SELECT pg_namespace.oid AS namespace_id, relname, NULL relpages, NULL attname, N
     NULL type_modifier, NULL ndim, NULL attnum, NULL AS notnull,
     pg_constraint.oid AS constraint_id, contype AS constraint_type,
     conkey AS constraint_key, NULL AS type_schema,
-    NULL AS column_comment, NULL AS table_comment, NULL AS column_default, NULL AS has_children
+    NULL AS column_comment, NULL AS table_comment, NULL AS column_default, NULL AS has_children,
+    NULL AS base_type_schema, NULL AS base_type_name
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_constraint ON (pg_class.oid=pg_constraint.conrelid)
@@ -120,6 +143,15 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
 		condition += "AND relname=" + PostgresUtils::WriteLiteral(table);
 	}
 	base_query = StringUtil::Replace(base_query, "${COLUMN_DEFAULT}", GetColumnDefaultExpression(version));
+	// Redshift has no domains, recursive queries need Postgres 8.4
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	bool load_base_types = is_postgres && version >= PostgresVersion(8, 4);
+	base_query = StringUtil::Replace(base_query, "${BASE_TYPE}",
+	                                 load_base_types ? "base_type_schema, base_type_name"
+	                                                 : "NULL AS base_type_schema, NULL AS base_type_name");
+	base_query =
+	    StringUtil::Replace(base_query, "${BASE_TYPE_JOIN}", load_base_types ? GetDomainBaseTypeJoin() : string());
 	base_query = StringUtil::Replace(
 	    base_query, "${LATE_BINDING_VIEWS}",
 	    version.type_v == PostgresInstanceType::REDSHIFT ? GetRedshiftLateBindingViewQuery() : string());
@@ -139,7 +171,8 @@ SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, colum
     CASE WHEN is_nullable = 'NO' THEN 't' ELSE 'f' END AS notnull,
     NULL AS constraint_id, NULL AS constraint_type, NULL AS constraint_key,
     NULL AS type_schema, NULL AS column_comment, NULL AS table_comment,
-    CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children
+    CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children,
+    NULL AS base_type_schema, NULL AS base_type_name
 FROM information_schema.columns
 WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'pg_toast') ${CONDITION}
 ORDER BY table_schema, table_name, ordinal_position;
@@ -162,6 +195,15 @@ static bool ReadHasChildren(PostgresResult &result, idx_t row) {
 		return true;
 	}
 	return result.GetBool(row, 16);
+}
+
+//! Whether a cast to a domain over this type cuts a value to the length of the domain. Only an assignment raises
+//! an error for a character or bit string that is too long, also inside an array
+static bool CastCutsToLength(const string &type_schema, const string &type_name) {
+	static const unordered_set<string> STRING_TYPES = {"varchar", "bpchar", "bit", "varbit"};
+	// postgres array types start with an _
+	auto element_type = StringUtil::StartsWith(type_name, "_") ? type_name.substr(1) : type_name;
+	return type_schema == "pg_catalog" && STRING_TYPES.count(element_type) > 0;
 }
 
 void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_ptr<PostgresSchemaEntry> schema,
@@ -191,6 +233,13 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	string type_name =
 	    type_info.type_schema.empty() ? string() : PostgresUtils::WriteIdentifier(type_info.type_schema) + ".";
 	table_info.postgres_type_names.push_back(type_name + PostgresUtils::WriteIdentifier(type_info.type_name));
+	string assignment_type_name;
+	if (!result.IsNull(row, 18) && CastCutsToLength(result.GetString(row, 17), result.GetString(row, 18))) {
+		// the assignment of a value of the base type checks the length of the domain
+		assignment_type_name = PostgresUtils::WriteIdentifier(result.GetString(row, 17)) + "." +
+		                       PostgresUtils::WriteIdentifier(result.GetString(row, 18));
+	}
+	table_info.postgres_assignment_type_names.push_back(std::move(assignment_type_name));
 	auto column_default = PostgresColumnDefault::NONE;
 	if (!result.IsNull(row, 15)) {
 		column_default =
