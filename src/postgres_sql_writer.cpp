@@ -3949,6 +3949,90 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 //===--------------------------------------------------------------------===//
 // Query nodes
 //===--------------------------------------------------------------------===//
+//! Whether a query node writes to the database
+static bool PostgresModifiesData(const QueryNode &node) {
+	switch (node.type) {
+	case QueryNodeType::UPDATE_QUERY_NODE:
+	case QueryNodeType::DELETE_QUERY_NODE:
+	case QueryNodeType::INSERT_QUERY_NODE:
+	case QueryNodeType::MERGE_QUERY_NODE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+void PostgresSQLWriter::VerifySetOperationTextTypes(const SetOperationNode &node) {
+	// DuckDB converts the branches of a set operation to one type, also to a text - Postgres does not convert a value
+	// to a text, and it reads a text constant as a value of the type of the other branches
+	struct ColumnKinds {
+		vector<LogicalType> types;
+		bool text_constant = false;
+		bool unknown = false;
+	};
+	vector<ColumnKinds> columns;
+	// the columns from this one on are unknown: a branch without types has no entry for them
+	idx_t unknown_from = NumericLimits<idx_t>::Maximum();
+	for (auto &child : node.children) {
+		auto types = InferQueryTypes(*child);
+		idx_t entry_count = 0;
+		bool has_star = true;
+		if (child->type == QueryNodeType::SELECT_NODE) {
+			auto &select_list = child->Cast<SelectNode>().select_list;
+			entry_count = PostgresFirstStar(select_list);
+			has_star = entry_count < select_list.size();
+		}
+		if (types.empty() && has_star) {
+			// a branch with a column of an outer query has no types of its own
+			unknown_from = MinValue<idx_t>(unknown_from, entry_count);
+		}
+		columns.resize(MaxValue<idx_t>(columns.size(), MaxValue<idx_t>(types.size(), entry_count)));
+		for (idx_t i = 0; i < types.size(); i++) {
+			columns[i].types.push_back(types[i]);
+		}
+		for (idx_t i = 0; i < entry_count; i++) {
+			Value constant;
+			if (!PostgresCapabilities::TryGetConstantValue(*child->Cast<SelectNode>().select_list[i], constant)) {
+				columns[i].unknown = columns[i].unknown || types.empty();
+				continue;
+			}
+			if (types.empty()) {
+				columns[i].types.push_back(constant.type());
+			}
+			bool is_text = constant.type().id() == LogicalTypeId::VARCHAR;
+			columns[i].text_constant = columns[i].text_constant || is_text;
+		}
+	}
+	for (idx_t i = 0; i < columns.size(); i++) {
+		auto &column = columns[i];
+		// the type that DuckDB gives the column
+		LogicalType result_type = LogicalType::SQLNULL;
+		for (auto &type : column.types) {
+			result_type = LogicalType::ForceMaxLogicalType(context, result_type, type);
+		}
+		bool converted_to_text = false;
+		if (TypeVisitor::Contains(result_type, LogicalTypeId::VARCHAR)) {
+			for (auto &type : column.types) {
+				bool same_type = type.IsNested() ? type == result_type : type.id() == result_type.id();
+				converted_to_text = converted_to_text || (type.id() != LogicalTypeId::SQLNULL && !same_type);
+			}
+		}
+		if (!converted_to_text && !(column.text_constant && (column.unknown || i >= unknown_from))) {
+			continue;
+		}
+		string reason = "set operation of a text and a value that is not known to be a text";
+		if (modifies_data) {
+			// DuckDB does not execute a statement that writes as Postgres does (defaults, triggers): no fallback
+			throw NotImplementedException(
+			    "The statement cannot be executed in Postgres (%s) - use \"SET "
+			    "pg_enable_remote_pushdown = false\" before attaching the database to execute "
+			    "it without remote pushdown",
+			    reason);
+		}
+		throw PostgresPushdownNotSupported(reason);
+	}
+}
+
 string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 	if (cte_map.map.empty()) {
 		return string();
@@ -4131,6 +4215,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 }
 
 string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
+	VerifySetOperationTextTypes(node);
 	string result = WriteCTEMap(node.cte_map);
 	for (idx_t i = 0; i < node.children.size(); i++) {
 		if (i > 0) {
@@ -4167,6 +4252,7 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 	query_depth++;
 	bool has_ctes = !node.cte_map.map.empty();
+	modifies_data = modifies_data || PostgresModifiesData(node);
 	if (has_ctes) {
 		cte_scopes.push_back(node.cte_map);
 	}

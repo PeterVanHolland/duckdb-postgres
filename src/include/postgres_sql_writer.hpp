@@ -161,6 +161,9 @@ private:
 	//! The Postgres schema and name of an entry
 	pair<string, string> ResolveEntryName(const QualifiedName &name);
 	string WriteSelectNode(const SelectNode &node);
+	//! Throws when DuckDB converts a branch of a set operation to a type with a text in it, or for a text constant in
+	//! front of the first star beside a value of an unknown type - an error once a node that writes has been entered
+	void VerifySetOperationTextTypes(const SetOperationNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
 	string WriteUpdateNode(const UpdateQueryNode &node);
@@ -234,6 +237,8 @@ private:
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT,
 	//! or the target and FROM clause of an UPDATE)
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
+	//! Whether a node that writes to the database (UPDATE, DELETE, INSERT, MERGE) has been entered
+	bool modifies_data = false;
 	//! Whether the query formats dates / times as text, which requires the ISO DateStyle
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone
