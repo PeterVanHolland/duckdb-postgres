@@ -1,0 +1,69 @@
+# name: test/sql/scanner/interval_infinity.test
+# description: An infinite interval of Postgres is refused, DuckDB has no infinite interval
+# group: [scanner]
+
+require postgres_scanner
+
+# the binary format holds infinity as the largest and -infinity as the smallest value of all three fields
+statement ok
+COPY (SELECT to_months(2147483647) + to_days(2147483647) + to_microseconds(9223372036854775807) AS iv)
+TO '{TEST_DIR}/interval_infinity.bin' (FORMAT postgres_binary)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/interval_infinity.bin', columns={iv: 'INTERVAL'})
+----
+Unsupported INTERVAL value: infinity
+
+statement ok
+COPY (SELECT to_months(-2147483648) + to_days(-2147483648) + to_microseconds(-9223372036854775808) AS iv)
+TO '{TEST_DIR}/interval_infinity.bin' (FORMAT postgres_binary)
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/interval_infinity.bin', columns={iv: 'INTERVAL'})
+----
+Unsupported INTERVAL value: -infinity
+
+# an interval with only two of its fields at their limit is finite
+statement ok
+COPY (SELECT to_months(2147483647) + to_days(2147483647) AS a,
+             to_months(2147483647) + to_microseconds(9223372036854775807) AS b,
+             to_days(2147483647) + to_microseconds(9223372036854775807) AS c,
+             to_months(-2147483648) + to_days(-2147483648) AS d,
+             to_months(-2147483648) + to_microseconds(-9223372036854775808) AS e,
+             to_days(-2147483648) + to_microseconds(-9223372036854775808) AS f)
+TO '{TEST_DIR}/interval_infinity.bin' (FORMAT postgres_binary)
+
+query I
+SELECT unnest([a, b, c, d, e, f]) FROM read_postgres_binary('{TEST_DIR}/interval_infinity.bin',
+    columns={a: 'INTERVAL', b: 'INTERVAL', c: 'INTERVAL', d: 'INTERVAL', e: 'INTERVAL', f: 'INTERVAL'})
+----
+178956970 years 7 months 2147483647 days
+178956970 years 7 months 2562047788:00:54.775807
+2147483647 days 2562047788:00:54.775807
+-178956970 years -8 months -2147483648 days
+-178956970 years -8 months -2562047788:00:54.775808
+-2147483648 days -2562047788:00:54.775808
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a server before PostgreSQL 17 has no infinite interval
+set ignore_error_messages invalid input syntax for type interval
+
+statement error
+FROM postgres_query('s', 'SELECT ''infinity''::INTERVAL')
+----
+Unsupported INTERVAL value: infinity
+
+# a result that is not read with a COPY
+statement error
+FROM postgres_query('s', 'SELECT ''-infinity''::INTERVAL', query_mode = 'PLAIN_QUERY_BINARY')
+----
+Unsupported INTERVAL value: -infinity
+
+statement error
+FROM postgres_query('s', 'SELECT ARRAY[''1 day''::INTERVAL, ''infinity'']')
+----
+Unsupported INTERVAL value: infinity
