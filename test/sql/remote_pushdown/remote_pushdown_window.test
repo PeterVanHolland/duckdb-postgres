@@ -285,7 +285,7 @@ SELECT i, COUNT(*) FILTER (WHERE v IS NULL) OVER (PARTITION BY g) FROM s.rp_wind
 query II
 EXPLAIN SELECT i, COUNT(*) FILTER (WHERE v IS NULL) OVER (PARTITION BY g) FROM s.rp_window ORDER BY i
 ----
-physical_plan	<REGEX>:(?s).*count\(\*\) FILTER \(WHERE \("v" IS NULL\)\) OVER.*
+physical_plan	<REGEX>:(?s).*count\(\*\) FILTER \(WHERE \("v" IS NOT DISTINCT FROM NULL\)\) OVER.*
 
 # NULL ordering within the window
 query II
