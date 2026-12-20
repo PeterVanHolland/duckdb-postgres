@@ -129,7 +129,7 @@ void PostgresIndexSet::ChangeIndexes(ClientContext &context, const string &table
 	});
 	for (auto &index : changed) {
 		// the entry comes back when the transaction does not commit
-		transaction.ReloadAtEnd(*this, index.first);
+		transaction.ReloadAtEnd(context, *this, index.first);
 	}
 	RetainEntries([&](CatalogEntry &entry) { return changed.find(entry.name.GetIdentifierName()) == changed.end(); });
 	for (auto &index : changed) {
@@ -174,7 +174,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		}
 		shared_ptr<PostgresResult> indexes = std::move(results[0]);
 		if (!current) {
-			transaction.ReloadAtEnd(*this);
+			transaction.ReloadAtEnd(context, *this);
 		}
 		// the cached indexes that Postgres still has stay as they are, on a renamed table as they were defined
 		unordered_map<string, string> index_tables;
@@ -227,13 +227,14 @@ void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 	}
 }
 
-bool PostgresIndexSet::GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) {
+bool PostgresIndexSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+                                   string &only_name) {
 	// Postgres narrows the names down by their length, they are compared as the cache compares them
 	auto query = "SELECT relname, pg_class.oid FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid "
 	             "WHERE relkind IN ('i', 'I') AND nspname = " +
 	             PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()) + " AND length(relname) = length(" +
 	             PostgresUtils::WriteLiteral(index_name) + ")";
-	return GetOnlyCaseOfNames(transaction, query, "to_regclass", index_name, only_name);
+	return GetOnlyCaseOfNames(context, transaction, query, "to_regclass", index_name, only_name);
 }
 
 void PGUnqualifyColumnReferences(ParsedExpression &expr) {
@@ -269,10 +270,10 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 	return sql;
 }
 
-optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
-                                                         TableCatalogEntry &table) {
-	transaction.ReloadAtEnd(*this, info.GetIndexName().GetIdentifierName());
-	transaction.Query(PGGetCreateIndexSQL(info, table));
+optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(ClientContext &context, PostgresTransaction &transaction,
+                                                         CreateIndexInfo &info, TableCatalogEntry &table) {
+	transaction.ReloadAtEnd(context, *this, info.GetIndexName().GetIdentifierName());
+	transaction.Query(context, PGGetCreateIndexSQL(info, table));
 	vector<string> column_names;
 	for (auto &column_id : info.column_ids) {
 		column_names.push_back(table.Cast<PostgresTableEntry>().postgres_names[column_id]);
