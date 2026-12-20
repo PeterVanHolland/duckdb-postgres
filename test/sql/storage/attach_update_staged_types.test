@@ -1,0 +1,267 @@
+# name: test/sql/storage/attach_update_staged_types.test
+# description: An UPDATE that stages its rows in a temporary table gives composite and enum columns their types
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS upd_staged_child, upd_staged_parent, upd_staged, upd_staged_made')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS upd_staged_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS upd_staged_outer, upd_staged_pair, upd_staged_mood, "UpdStagedWord"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS upd_staged_made_mood, upd_staged_made_pair')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE upd_staged_pair AS (a INTEGER, b VARCHAR)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE upd_staged_mood AS ENUM (''sad'', ''happy'')')
+
+# a name that needs quotes, and labels that Postgres reads in a special way inside an array
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE "UpdStagedWord" AS ENUM (''NULL'', ''two words'', ''a,b'', '''')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE upd_staged_outer AS (p upd_staged_pair, w "UpdStagedWord", ia INTEGER[],
+wa "UpdStagedWord"[])')
+
+statement ok
+DETACH ext
+
+statement ok
+CREATE TABLE new_values AS SELECT 1 AS id, {'a': 7, 'b': 'x'} AS p, 'sad' AS m, [{'a': 8, 'b': 'y'}, NULL] AS pa,
+       ['sad', NULL] AS ma
+
+# the settings are read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE upd_staged (id INTEGER, p upd_staged_pair, m upd_staged_mood,
+pa upd_staged_pair[], ma upd_staged_mood[], w "UpdStagedWord", wa "UpdStagedWord"[], o upd_staged_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO upd_staged VALUES (1, ROW(1, ''a''), ''happy'',
+ARRAY[ROW(1, ''a'')::upd_staged_pair], ARRAY[''happy'']::upd_staged_mood[], NULL, NULL, NULL),
+(2, ROW(2, ''b''), ''happy'', NULL, NULL, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a composite column, with the values of a DuckDB table
+statement ok
+UPDATE s.upd_staged AS t SET p = n.p FROM new_values AS n WHERE t.id = n.id
+
+query IT
+SELECT id, p FROM s.upd_staged ORDER BY id
+----
+1	{'a': 7, 'b': x}
+2	{'a': 2, 'b': b}
+
+# through a MERGE and with a constant
+statement ok
+MERGE INTO s.upd_staged AS t USING new_values AS n ON t.id = n.id + 1 WHEN MATCHED THEN UPDATE SET p = n.p
+
+statement ok
+UPDATE s.upd_staged SET p = {'a': 9, 'b': 'z'} WHERE id = 1
+
+query IT
+SELECT id, p FROM s.upd_staged ORDER BY id
+----
+1	{'a': 9, 'b': z}
+2	{'a': 7, 'b': x}
+
+# an enum column and arrays of both, beside a column of another type
+statement ok
+UPDATE s.upd_staged AS t SET m = n.m, pa = n.pa, ma = n.ma, id = t.id + 10 FROM new_values AS n WHERE t.id = n.id
+
+statement ok
+UPDATE s.upd_staged AS t SET p = NULL, m = NULL FROM new_values AS n WHERE t.id = n.id + 1
+
+query ITTTT
+SELECT * FROM postgres_query('s', 'SELECT id, p::TEXT, m::TEXT, pa::TEXT, ma::TEXT FROM upd_staged ORDER BY id')
+----
+2	NULL	NULL	NULL	NULL
+11	(9,z)	sad	{"(8,y)",NULL}	{sad,NULL}
+
+# texts that Postgres reads in a special way inside a composite value or an array
+statement ok
+UPDATE s.upd_staged AS t SET p = {'a': 5, 'b': v.b}, pa = [{'a': NULL, 'b': v.b}], w = v.w, wa = [v.w, NULL]
+FROM (VALUES (2, 'NULL', 'NULL'), (11, 'a,"b', 'two words')) AS v(id, b, w) WHERE t.id = v.id
+
+query ITTTTTT
+SELECT * FROM postgres_query('s', 'SELECT id, (p).b = ''NULL'', (p).b, (pa[1]).b = (p).b, (pa[1]).a IS NULL, w::TEXT,
+wa[1] = w AND wa[2] IS NULL FROM upd_staged ORDER BY id')
+----
+2	true	NULL	true	true	NULL	true
+11	false	a,"b	true	true	two words	true
+
+statement ok
+UPDATE s.upd_staged AS t SET wa = ['a,b', '', 'NULL'], p = {'a': 3, 'b': ''} FROM new_values AS n WHERE t.id = n.id + 1
+
+query TITT
+SELECT * FROM postgres_query('s', 'SELECT wa::TEXT, array_length(wa, 1), wa[3] IS NOT NULL, (p).b = '''' FROM upd_staged
+WHERE id = 2')
+----
+{"a,b","","NULL"}	3	true	true
+
+# a composite inside a composite, beside an enum and arrays
+statement ok
+UPDATE s.upd_staged AS t SET o = {'p': {'a': 1, 'b': 'x,"y'}, 'w': 'NULL', 'ia': [1, NULL], 'wa': ['a,b', 'NULL', NULL]}
+FROM new_values AS n WHERE t.id = n.id + 1
+
+query TTTTTT
+SELECT * FROM postgres_query('s', 'SELECT ((o).p).b, (o).w = ''NULL'', (o).ia::TEXT, (o).wa[1]::TEXT,
+(o).wa[2] IS NOT NULL, (o).wa[3] IS NULL FROM upd_staged WHERE id = 2')
+----
+x,"y	true	{1,NULL}	a,b	true	true
+
+# an UPDATE that is rolled back
+statement ok
+BEGIN
+
+statement ok
+UPDATE s.upd_staged AS t SET p = n.p, m = 'happy' FROM new_values AS n WHERE t.id = n.id + 1
+
+query ITT
+SELECT * FROM postgres_query('s', 'SELECT id, p::TEXT, m::TEXT FROM upd_staged ORDER BY id')
+----
+2	(7,x)	happy
+11	(5,"a,""b")	sad
+
+# its temporary table holds the row of the UPDATE alone
+statement ok
+SET VARIABLE upd_staged_table = (SELECT * FROM postgres_query('s', 'SELECT relname::TEXT FROM pg_class
+WHERE relname ~ ''^update_data_'' AND relnamespace = pg_my_temp_schema()'))
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_temp."' || getvariable('upd_staged_table') || '"')
+----
+1
+
+statement ok
+ROLLBACK
+
+query ITT
+SELECT * FROM postgres_query('s', 'SELECT id, p::TEXT, m::TEXT FROM upd_staged ORDER BY id')
+----
+2	(3,"")	NULL
+11	(5,"a,""b")	sad
+
+# the rows of a child table are found by the table that stores them
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE upd_staged_parent (id INTEGER, m upd_staged_mood)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE upd_staged_child () INHERITS (upd_staged_parent)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO upd_staged_parent VALUES (1, ''happy'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO upd_staged_child VALUES (1, ''happy'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+UPDATE s.upd_staged_parent AS t SET m = n.m FROM new_values AS n WHERE t.id = n.id
+
+query TT
+SELECT * FROM postgres_query('s', 'SELECT tableoid::REGCLASS::TEXT, m::TEXT FROM upd_staged_parent ORDER BY 1')
+----
+upd_staged_child	sad
+upd_staged_parent	sad
+
+# also when only a column of another type is assigned
+statement ok
+UPDATE s.upd_staged_parent AS t SET id = t.id + n.id FROM new_values AS n WHERE t.id = n.id
+
+query TI
+SELECT * FROM postgres_query('s', 'SELECT tableoid::REGCLASS::TEXT, id FROM upd_staged_parent ORDER BY 1')
+----
+upd_staged_child	2
+upd_staged_parent	2
+
+# a table and a type in another schema
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA upd_staged_schema')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE upd_staged_schema.upd_staged_mood AS ENUM (''far'', ''near'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE upd_staged_schema.upd_staged_far (id INTEGER,
+m upd_staged_schema.upd_staged_mood)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO upd_staged_schema.upd_staged_far VALUES (1, ''far'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+UPDATE s.upd_staged_schema.upd_staged_far AS t SET m = 'near' FROM new_values AS n WHERE t.id = n.id
+
+query T
+SELECT m FROM s.upd_staged_schema.upd_staged_far
+----
+near
+
+# a table with types that this session created through the attachment
+statement ok
+CREATE TYPE s.upd_staged_made_mood AS ENUM ('one', 'two')
+
+statement ok
+CREATE TYPE s.upd_staged_made_pair AS STRUCT(a INTEGER, b VARCHAR)
+
+statement ok
+CREATE TABLE s.upd_staged_made (id INTEGER, m s.upd_staged_made_mood, p s.upd_staged_made_pair,
+                                ma s.upd_staged_made_mood[])
+
+statement ok
+INSERT INTO s.upd_staged_made VALUES (1, 'one', {'a': 1, 'b': 'x'}, ['one'])
+
+statement ok
+UPDATE s.upd_staged_made AS t SET m = 'two', p = {'a': 2, 'b': 'y'}, ma = ['two', NULL] FROM new_values AS n
+WHERE t.id = n.id
+
+query ITTT
+SELECT * FROM postgres_query('s', 'SELECT id, m::TEXT, p::TEXT, ma::TEXT FROM upd_staged_made')
+----
+1	two	(2,y)	{two,NULL}
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA upd_staged_schema CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE upd_staged_child, upd_staged_parent, upd_staged, upd_staged_made')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE upd_staged_made_mood, upd_staged_made_pair')
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE upd_staged_outer, upd_staged_pair, upd_staged_mood, "UpdStagedWord"')

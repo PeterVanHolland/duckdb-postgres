@@ -9,6 +9,7 @@
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "postgres_connection.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
@@ -47,22 +48,37 @@ public:
 };
 
 string CreateUpdateTable(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index) {
-	string result;
-	result = "CREATE LOCAL TEMPORARY TABLE " + PostgresUtils::QuotePostgresIdentifier(name);
-	result += "(";
+	// a composite or an enum has no name in DuckDB, such a column gets its type from the column of the table
+	string definitions, selected;
+	bool select_columns = false;
 	for (idx_t i = 0; i < index.size(); i++) {
-		auto &column_name = table.postgres_names[index[i].index];
-		auto &col = table.GetColumn(LogicalIndex(index[i].index));
-		result += PostgresUtils::WriteIdentifier(column_name);
-		result += " ";
-		result += PostgresUtils::TypeToString(col.GetType());
-		result += ", ";
+		auto column_name = PostgresUtils::WriteIdentifier(table.postgres_names[index[i].index]);
+		auto &type = table.GetColumn(LogicalIndex(index[i].index)).Type();
+		if (TypeVisitor::Contains(type, [](const LogicalType &child) {
+			    return child.id() == LogicalTypeId::STRUCT || child.id() == LogicalTypeId::ENUM;
+		    })) {
+			select_columns = true;
+			selected += column_name + ", ";
+			continue;
+		}
+		auto type_name = PostgresUtils::TypeToString(type);
+		definitions += column_name + " " + type_name + ", ";
+		selected += "CAST(NULL AS " + type_name + ") AS " + column_name + ", ";
 	}
-	result += "__page_id_string VARCHAR";
+	string result = "CREATE LOCAL TEMPORARY TABLE " + PostgresUtils::QuotePostgresIdentifier(name);
+	if (!select_columns) {
+		result += "(" + definitions + "__page_id_string VARCHAR";
+		if (table.HasTableOidRowId()) {
+			result += ", __table_oid OID";
+		}
+		return result + ") ON COMMIT DROP;";
+	}
+	result += " ON COMMIT DROP AS SELECT " + selected + "CAST(NULL AS VARCHAR) AS __page_id_string";
 	if (table.HasTableOidRowId()) {
-		result += ", __table_oid OID";
+		result += ", CAST(NULL AS OID) AS __table_oid";
 	}
-	result += ") ON COMMIT DROP;";
+	result += " FROM " + PostgresUtils::WriteIdentifier(table.schema.name.GetIdentifierName()) + ".";
+	result += PostgresUtils::WriteIdentifier(table.name.GetIdentifierName()) + " WHERE false;";
 	return result;
 }
 
