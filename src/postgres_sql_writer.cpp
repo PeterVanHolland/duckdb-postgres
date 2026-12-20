@@ -1727,7 +1727,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 			// Postgres has no gcd and no lcm for two SMALLINT values, it takes a SMALLINT beside an INTEGER as one
 			auto type = InferType(child.GetExpression());
 			auto argument = WriteTypedExpression(child.GetExpression());
-			bool is_smallint = type.id() == LogicalTypeId::SMALLINT;
+			bool is_smallint = typed_statement && type.id() == LogicalTypeId::SMALLINT;
 			arguments.push_back(is_smallint ? WriteCast(argument, type, LogicalType::INTEGER) : argument);
 		}
 		result = string(name == "gcd" || name == "greatest_common_divisor" ? "gcd(" : "lcm(") +
