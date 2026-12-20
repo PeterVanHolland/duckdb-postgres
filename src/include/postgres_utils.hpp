@@ -115,6 +115,10 @@ public:
 
 	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
 	static bool StalenessQueryEnabled(ClientContext &context);
+	//! For a value from Postgres that its cached enum type does not have
+	[[noreturn]] static void ThrowUnknownEnumLabel(const string &label);
+	//! True for the error above and for a cast of DuckDB to an enum that fails
+	static bool IsUnknownEnumLabel(ErrorData &error);
 	static string GetCustomStalenessQuery(ClientContext &context);
 	static string DataTypeToTypeName(const string &data_type);
 	static LogicalType ToPostgresType(const LogicalType &input);
