@@ -127,8 +127,10 @@ private:
 		unordered_set<string> removed;
 		//! The entries that the transaction has created under these names
 		vector<shared_ptr<CatalogEntry>> created;
-		//! Whether a rollback undoes the changes at once, the set is not read again
+		//! Whether a rollback undoes the changes at once, for a connection with the information schema
 		bool undo_at_once = false;
+		//! Whether a rollback reads the set again after the undo, the connection can have read its own changes
+		bool reload_after_undo = false;
 		//! Whether an entry of the set was read alone with an older snapshot
 		bool older_read = false;
 	};

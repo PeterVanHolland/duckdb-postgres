@@ -790,6 +790,10 @@ void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
 void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const string &schema_name,
                                               const string &table_name) {
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the information schema has no children, every schema reads the indexes that it has read before
+		for (auto &schema : GetSchemaEntries(context)) {
+			schema.get().ReloadIndexes(context);
+		}
 		return;
 	}
 	auto query = "WITH RECURSIVE children AS (SELECT inhrelid FROM pg_inherits "

@@ -222,6 +222,8 @@ public:
 	//! Reads the entries from Postgres again at the next use, for the sets that can do that. The changes of a
 	//! transaction that did not commit are undone then
 	virtual void ReloadAtNextUse(changed_entries_t changed = changed_entries_t());
+	//! Whether the connection reads the entries from Postgres, the information schema has no types and no indexes
+	virtual bool ReadsFromPostgres(ClientContext &context);
 	//! Reads the entries again at the next use and at the first use after the transaction
 	void ReloadAtNextUse(ClientContext &context);
 	//! Returns and removes the entry that is kept for the name, or returns the cached entry
@@ -251,7 +253,8 @@ protected:
 	//! reload with an older snapshot (not current) keeps these changes and what it removes for the next reload
 	void ReconcileEntries(PostgresTransaction &transaction, bool current,
 	                      const std::function<bool(CatalogEntry &)> &stays);
-	//! A reload with the information schema reads nothing, false when it is no such reload
+	//! Keeps the cached entries at a reload by a connection that does not read the set, false when it is no such
+	//! reload
 	bool RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction);
 
 protected:

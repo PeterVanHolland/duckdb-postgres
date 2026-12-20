@@ -236,11 +236,14 @@ void PostgresTransaction::ReloadAtEnd(PostgresInSchemaSet &set, const string &ch
 	}
 	lock_guard<mutex> l(referenced_entries_lock);
 	auto &noted = reload_sets.emplace(set, NotedSet {set.LoadCount(), {}}).first->second;
+	auto context = GetContext();
+	// another connection can have read the set since the transaction noted it first
+	noted.reload_after_undo = noted.reload_after_undo || (context && set.ReadsFromPostgres(*context));
 	if (!changed_name.empty()) {
 		// the entry from before the first change of the transaction
 		noted.changed.emplace(changed_name, std::move(before));
-		// the types and the indexes are not read with the information schema
-		noted.undo_at_once = PostgresUtils::UseInformationSchemaIntrospection(GetContext());
+		// the information schema has no types and no indexes
+		noted.undo_at_once = PostgresUtils::UseInformationSchemaIntrospection(context);
 		if (removed) {
 			noted.removed.insert(changed_name);
 		}
@@ -313,7 +316,7 @@ void PostgresTransaction::ReloadSets(bool committed) {
 	}
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
-		if (!committed && entry.second.undo_at_once) {
+		if (!committed && entry.second.undo_at_once && !entry.second.reload_after_undo) {
 			continue;
 		}
 		if (!committed) {

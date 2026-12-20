@@ -839,8 +839,12 @@ void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, boo
 	}
 }
 
+bool PostgresInSchemaSet::ReadsFromPostgres(ClientContext &context) {
+	return !PostgresUtils::UseInformationSchemaIntrospection(context);
+}
+
 bool PostgresInSchemaSet::RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
-	if (!reload || !PostgresUtils::UseInformationSchemaIntrospection(context)) {
+	if (!reload || ReadsFromPostgres(context)) {
 		return false;
 	}
 	ReconcileEntries(transaction, true, [](CatalogEntry &) { return true; });

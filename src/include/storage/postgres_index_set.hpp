@@ -39,8 +39,10 @@ public:
 	//! Updates the cached indexes of a table that had these columns before the statement
 	void ColumnsChanged(ClientContext &context, const string &table_name, const vector<string> &columns_before,
 	                    const vector<string> &columns_after, bool renamed);
-	//! Reads the indexes again at the next use, false with the information schema, which does not have them
+	//! Reads the indexes again at the next use, false when the connection does not read them
 	bool ReloadFromPostgres(ClientContext &context);
+	//! A connection with the information schema reads the indexes too once they were read from this server
+	bool ReadsFromPostgres(ClientContext &context) override;
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
@@ -62,6 +64,8 @@ private:
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
+	//! Whether indexes of the schema were read from Postgres, the result of the information schema has no rows
+	atomic<bool> read_from_postgres;
 };
 
 } // namespace duckdb

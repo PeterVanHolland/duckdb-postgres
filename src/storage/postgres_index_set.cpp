@@ -17,7 +17,8 @@
 namespace duckdb {
 
 PostgresIndexSet::PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result_p)
-    : PostgresInSchemaSet(schema, !index_result_p), index_result(std::move(index_result_p)) {
+    : PostgresInSchemaSet(schema, !index_result_p), index_result(std::move(index_result_p)),
+      read_from_postgres(index_result && index_result->start < index_result->end) {
 }
 
 string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas, const string &table_condition) {
@@ -139,8 +140,12 @@ void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresI
 	}
 }
 
+bool PostgresIndexSet::ReadsFromPostgres(ClientContext &context) {
+	return read_from_postgres || PostgresInSchemaSet::ReadsFromPostgres(context);
+}
+
 bool PostgresIndexSet::ReloadFromPostgres(ClientContext &context) {
-	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+	if (!ReadsFromPostgres(context)) {
 		return false;
 	}
 	ReloadAtNextUse(context);
@@ -302,7 +307,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		// read together with the schemas
 		auto indexes = ReadIndexes(index_result->GetResult(), index_result->start, index_result->end);
 		CreateEntries(transaction, indexes, retained, renamed);
-	} else if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+	} else if (ReadsFromPostgres(context)) {
 		// The indexes were removed from the cache (ClearEntries) or the tables have changed: they are read again
 		// for this schema. A transaction with an older snapshot does not see the change of the tables
 		bool current;
@@ -313,6 +318,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		if (results.size() != 1) {
 			throw InternalException("PostgresIndexSet: expected one result for the query that loads indexes");
 		}
+		read_from_postgres = true;
 		if (!current) {
 			transaction.ReloadAtEnd(*this);
 		}
