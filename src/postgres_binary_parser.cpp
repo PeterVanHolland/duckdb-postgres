@@ -1,4 +1,5 @@
 #include "postgres_binary_parser.hpp"
+#include "postgres_type_oids.hpp"
 #include "duckdb/common/operator/double_cast_operator.hpp"
 #include "duckdb/common/types/geometry.hpp"
 
@@ -9,8 +10,9 @@
 namespace duckdb {
 
 PostgresBinaryParser::PostgresBinaryParser(vector<LogicalType> types_p, vector<PostgresType> postgres_types_p,
-                                           PostgresTypeConfig type_config_p)
-    : types(std::move(types_p)), postgres_types(std::move(postgres_types_p)), type_config(type_config_p) {
+                                           PostgresTypeConfig type_config_p, bool reads_file_p)
+    : types(std::move(types_p)), postgres_types(std::move(postgres_types_p)), type_config(type_config_p),
+      reads_file(reads_file_p) {
 }
 
 void PostgresBinaryParser::SetBuffer(data_ptr_t buf, idx_t len) {
@@ -81,6 +83,24 @@ void PostgresBinaryParser::CheckHeader() {
 	buffer_ptr += header_len;
 	// as far as i can tell the "Flags field" and the "Header
 	// extension area length" do not contain anything interesting
+}
+
+void PostgresBinaryParser::ThrowNumericDigits(int32_t digits, const LogicalType &type) {
+	throw InvalidInputException(
+	    "Postgres binary reader - cannot read a NUMERIC with %d digits before the decimal point as %s", digits,
+	    type.ToString());
+}
+
+void PostgresBinaryParser::ThrowNumericScale(uint16_t scale, const LogicalType &type) {
+	throw InvalidInputException(
+	    "Postgres binary reader - cannot read a NUMERIC with scale %d as %s without losing decimal places", scale,
+	    type.ToString());
+}
+
+void PostgresBinaryParser::ThrowNumericType(const LogicalType &type) {
+	throw InvalidInputException(
+	    "Postgres binary reader - cannot read a NUMERIC as %s, the scale of the type is larger than its width",
+	    type.ToString());
 }
 
 PostgresDecimalConfig PostgresBinaryParser::ReadDecimalConfig() {
@@ -207,13 +227,80 @@ void PostgresBinaryParser::ReadArray(const LogicalType &type, const PostgresType
 	                            expected_len, type.ToString(), value_len);
 }
 
-// Check that the length of the value Postgres sent matches the length we expect. COPY format only
-// tells us the length of the value, so this is the only check we have that the data matches the
-// type we expect.
+// Check that the length of the value Postgres sent matches the length we expect
 static void CheckValueLength(int32_t value_len, idx_t expected_len, const LogicalType &type) {
 	if (value_len != expected_len) {
 		ThrowValueLengthMismatch(value_len, expected_len, type);
 	}
+}
+
+static bool ReadsOidAsType(uint32_t oid, const LogicalType &type, const PostgresType &postgres_type, bool reads_file,
+                           bool loaded) {
+	PostgresTypeData oid_type_data;
+	oid_type_data.type_name = PostgresUtils::PostgresOidToName(oid);
+	if (oid_type_data.type_name == "unsupported_type") {
+		// without a name it is only told from the OID that was loaded for the field
+		return !loaded;
+	}
+	PostgresType oid_postgres_type;
+	auto oid_type =
+	    PostgresUtils::TypeToLogicalType(nullptr, nullptr, PostgresTypeConfig(), oid_type_data, oid_postgres_type);
+	const_reference<LogicalType> value_type = oid_type;
+	const_reference<PostgresType> value_postgres_type = oid_postgres_type;
+	const_reference<LogicalType> read_type = type;
+	const_reference<PostgresType> read_postgres_type = postgres_type;
+	// a list is read by its elements, the writer of a file gives a list field the OID of its elements
+	if (type.id() == LogicalTypeId::LIST && (oid_type.id() == LogicalTypeId::LIST || reads_file)) {
+		if (oid_type.id() == LogicalTypeId::LIST) {
+			value_type = ListType::GetChildType(oid_type);
+			value_postgres_type = oid_postgres_type.children[0];
+		}
+		while (read_type.get().id() == LogicalTypeId::LIST &&
+		       read_postgres_type.get().info == PostgresTypeAnnotation::STANDARD) {
+			read_type = ListType::GetChildType(read_type.get());
+			read_postgres_type = read_postgres_type.get().children[0];
+		}
+	}
+	auto value_info = value_postgres_type.get().info;
+	auto read_info = read_postgres_type.get().info;
+	if ((oid == CHAROID || oid == CHARARRAYOID) && read_info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
+		// a "char" has no padding, the read of a CHAR(n) would strip its space
+		return false;
+	}
+	if (value_info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		// read through a cast in Postgres
+		return false;
+	}
+	auto read_id = read_type.get().id();
+	if (read_id == LogicalTypeId::DECIMAL) {
+		return value_info == PostgresTypeAnnotation::NUMERIC_AS_DOUBLE;
+	}
+	if (read_id == LogicalTypeId::ENUM) {
+		// read from the text of its label
+		read_id = LogicalTypeId::VARCHAR;
+	}
+	if (value_info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR && read_info == PostgresTypeAnnotation::STANDARD) {
+		// read with its padding
+		value_info = read_info;
+	}
+	return value_type.get().id() == read_id && value_info == read_info;
+}
+
+void PostgresBinaryParser::CheckFieldOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type,
+                                         idx_t field) {
+	auto &field_type = StructType::GetChildType(type, field);
+	auto &field_postgres_type = postgres_type.children[field];
+	auto accepted = accepted_field_oids.find(field_postgres_type);
+	if (accepted != accepted_field_oids.end() && accepted->second == value_oid) {
+		return;
+	}
+	if (!ReadsOidAsType(value_oid, field_type, field_postgres_type, reads_file, postgres_type.oid != 0)) {
+		throw InvalidInputException("Postgres binary reader - expected a value of type %s for field \"%s\", got a "
+		                            "value of the Postgres type with OID %u",
+		                            field_type.ToString(), StructType::GetChildName(type, field).GetIdentifierName(),
+		                            value_oid);
+	}
+	accepted_field_oids[field_postgres_type] = value_oid;
 }
 
 void PostgresBinaryParser::ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec,
@@ -324,28 +411,28 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		switch (type.InternalType()) {
 		case PhysicalType::INT16: {
-			PostgresDecimal<int16_t> dec = ReadDecimal<int16_t>();
+			PostgresDecimal<int16_t> dec = ReadDecimal<int16_t>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<int16_t>(out_vec)[output_offset] = dec.value;
 			}
 			break;
 		}
 		case PhysicalType::INT32: {
-			PostgresDecimal<int32_t> dec = ReadDecimal<int32_t>();
+			PostgresDecimal<int32_t> dec = ReadDecimal<int32_t>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<int32_t>(out_vec)[output_offset] = dec.value;
 			}
 			break;
 		}
 		case PhysicalType::INT64: {
-			PostgresDecimal<int64_t> dec = ReadDecimal<int64_t>();
+			PostgresDecimal<int64_t> dec = ReadDecimal<int64_t>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<int64_t>(out_vec)[output_offset] = dec.value;
 			}
 			break;
 		}
 		case PhysicalType::INT128: {
-			PostgresDecimal<hugeint_t> dec = ReadDecimal<hugeint_t, DecimalConversionHugeint>();
+			PostgresDecimal<hugeint_t> dec = ReadDecimal<hugeint_t, DecimalConversionHugeint>(type);
 			if (!CheckDecimalKindSetNull(out_vec, output_offset, dec.kind)) {
 				FlatVector::GetDataMutable<hugeint_t>(out_vec)[output_offset] = dec.value;
 			}
@@ -494,12 +581,16 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		auto entry_count = ReadInteger<uint32_t>();
 		if (entry_count != child_entries.size()) {
-			throw InternalException("Mismatch in entry count: expected %d but got %d", child_entries.size(),
-			                        entry_count);
+			PostgresUtils::ThrowCompositeMismatch(
+			    StringUtil::Format("Postgres binary reader - expected %llu field(s) for a value of type %s, got %u",
+			                       child_entries.size(), type.ToString(), entry_count));
 		}
 		for (idx_t c = 0; c < entry_count; c++) {
 			auto &child = child_entries[c];
 			auto value_oid = ReadInteger<uint32_t>();
+			if (value_oid != postgres_type.children[c].oid) {
+				CheckFieldOid(value_oid, type, postgres_type, c);
+			}
 			ReadValue(child.GetType(), postgres_type.children[c], child, output_offset);
 		}
 		break;

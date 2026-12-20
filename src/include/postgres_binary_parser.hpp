@@ -11,6 +11,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/operator/add.hpp"
+#include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "postgres_conversion.hpp"
 #include "postgres_utils.hpp"
@@ -19,8 +20,8 @@ namespace duckdb {
 
 class PostgresBinaryParser {
 public:
-	PostgresBinaryParser(vector<LogicalType> types, vector<PostgresType> postgres_types,
-	                     PostgresTypeConfig type_config);
+	PostgresBinaryParser(vector<LogicalType> types, vector<PostgresType> postgres_types, PostgresTypeConfig type_config,
+	                     bool reads_file = false);
 
 	void SetBuffer(data_ptr_t buf, idx_t len);
 	//! Decode rows from the buffer into output until it is full or the buffer runs out;
@@ -48,6 +49,10 @@ private:
 	vector<LogicalType> types;
 	vector<PostgresType> postgres_types;
 	PostgresTypeConfig type_config;
+	//! Whether the values are read from a file, whose types are declared and not loaded from Postgres
+	bool reads_file;
+	//! The type OID that was last accepted for a field of a composite type
+	reference_map_t<const PostgresType, uint32_t> accepted_field_oids;
 
 private:
 	template <class T>
@@ -167,9 +172,14 @@ private:
 
 	static string NonFiniteDecimalKindToString(PostgresDecimalKind kind);
 
+	//! Defined out of line so the checks that call them stay small enough to inline
+	[[noreturn]] static void ThrowNumericDigits(int32_t digits, const LogicalType &type);
+	[[noreturn]] static void ThrowNumericScale(uint16_t scale, const LogicalType &type);
+	[[noreturn]] static void ThrowNumericType(const LogicalType &type);
+
+	//! Reads a NUMERIC as the number it is at the scale of the DECIMAL type, whatever its own scale is
 	template <class T, class OP = DecimalConversionInteger>
-	PostgresDecimal<T> ReadDecimal() {
-		// this is wild
+	PostgresDecimal<T> ReadDecimal(const LogicalType &type) {
 		auto config = ReadDecimalConfig();
 
 		// we do not support non-finite numerics, need to return NULL or throw
@@ -178,63 +188,43 @@ private:
 			return PostgresDecimal<T>(kind);
 		}
 
-		auto scale_POWER = OP::GetPowerOfTen(config.scale);
-
-		if (config.ndigits == 0) {
-			return PostgresDecimal<T>(static_cast<T>(0));
+		int32_t width = DecimalType::GetWidth(type);
+		int32_t scale = DecimalType::GetScale(type);
+		if (scale > width) {
+			// the type of a NUMERIC whose scale is negative or above its precision, DuckDB has no such DECIMAL
+			ThrowNumericType(type);
 		}
-		T integral_part = 0, fractional_part = 0;
-
-		if (config.weight >= 0) {
-			integral_part = ReadInteger<uint16_t>();
-			for (auto i = 1; i <= config.weight; i++) {
-				integral_part *= NBASE;
-				if (i < config.ndigits) {
-					integral_part += ReadInteger<uint16_t>();
-				}
+		T result = 0;
+		// a digit holds DEC_DIGITS decimal digits, the first one the highest
+		for (int32_t i = 0; i < config.ndigits; i++) {
+			auto digit = ReadInteger<uint16_t>();
+			if (digit >= NBASE) {
+				throw InvalidInputException("Invalid Postgres numeric digit: %d", digit);
 			}
-			integral_part *= scale_POWER;
-		}
-
-		// we need to find out how large the fractional part is in terms of powers
-		// of ten this depends on how many times we multiplied with NBASE
-		// if that is different from scale, we need to divide the extra part away
-		// again
-		// similarly, if trailing zeroes have been suppressed, we have not been multiplying t
-		// the fractional part with NBASE often enough. If so, add additional powers
-		if (config.ndigits > config.weight + 1) {
-			auto fractional_power = (config.ndigits - config.weight - 1) * DEC_DIGITS;
-			auto fractional_power_correction = fractional_power - config.scale;
-			D_ASSERT(fractional_power_correction < 20);
-			fractional_part = 0;
-			for (int32_t i = MaxValue<int32_t>(0, config.weight + 1); i < config.ndigits; i++) {
-				if (i + 1 < config.ndigits) {
-					// more digits remain - no need to compensate yet
-					fractional_part *= NBASE;
-					fractional_part += ReadInteger<uint16_t>();
-				} else {
-					// last digit, compensate
-					T final_base = NBASE;
-					T final_digit = ReadInteger<uint16_t>();
-					if (fractional_power_correction >= 0) {
-						T compensation = OP::GetPowerOfTen(fractional_power_correction);
-						final_base /= compensation;
-						final_digit /= compensation;
-					} else {
-						T compensation = OP::GetPowerOfTen(-fractional_power_correction);
-						final_base *= compensation;
-						final_digit *= compensation;
-					}
-					fractional_part *= final_base;
-					fractional_part += final_digit;
+			if (digit == 0) {
+				continue;
+			}
+			// the power of ten of the lowest decimal digit of this digit, at the scale of the type
+			auto power = (int32_t(config.weight) - i) * DEC_DIGITS + scale;
+			if (power >= 0) {
+				auto decimal_digits = digit >= 1000 ? 4 : digit >= 100 ? 3 : digit >= 10 ? 2 : 1;
+				if (power + decimal_digits > width) {
+					ThrowNumericDigits(power + decimal_digits - scale, type);
 				}
+				result += T(digit) * T(OP::GetPowerOfTen(power));
+			} else {
+				// the decimal digits behind the scale of the type have to be zero
+				if (power <= -DEC_DIGITS) {
+					ThrowNumericScale(config.scale, type);
+				}
+				auto divisor = uint16_t(DecimalConversionInteger::GetPowerOfTen(-power));
+				if (digit % divisor != 0) {
+					ThrowNumericScale(config.scale, type);
+				}
+				result += T(digit / divisor);
 			}
 		}
-
-		// finally
-		auto base_res = OP::Finalize(config, integral_part + fractional_part);
-		auto val = (config.is_negative ? -base_res : base_res);
-		return PostgresDecimal<T>(val);
+		return PostgresDecimal<T>(config.is_negative ? -result : result);
 	}
 
 	void ReadGeometry(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec, idx_t output_offset);
@@ -243,6 +233,7 @@ private:
 	               uint32_t current_count, uint32_t dimensions[], uint32_t ndim);
 
 	void ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec, idx_t output_offset);
+	void CheckFieldOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type, idx_t field);
 
 	bool CheckDecimalKindSetNull(Vector &out_vec, idx_t output_offset, PostgresDecimalKind dec_kind);
 };

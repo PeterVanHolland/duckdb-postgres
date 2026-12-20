@@ -10,6 +10,7 @@
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_type_oids.hpp"
 
 namespace duckdb {
 
@@ -21,6 +22,9 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 			col.TypeMutable() = PostgresUtils::RemoveAlias(col.GetType());
 		}
 		postgres_types.push_back(PostgresUtils::CreateEmptyPostgresType(col.GetType()));
+		// CreateEmptyPostgresType leaves DECIMAL OIDs unset
+		bool is_decimal = col.GetType().id() == LogicalTypeId::DECIMAL;
+		postgres_type_oids.push_back(is_decimal ? NUMERICOID : postgres_types.back().oid);
 		postgres_names.push_back(col.GetName().GetIdentifierName());
 		if (col.Generated()) {
 			column_defaults.push_back(PostgresColumnDefault::GENERATED);
@@ -36,7 +40,8 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, PostgresTableInfo &info)
     : TableCatalogEntry(catalog, schema, *info.create_info), columns(std::move(info.create_info->columns)),
       postgres_types(std::move(info.postgres_types)), postgres_names(std::move(info.postgres_names)),
-      postgres_type_names(std::move(info.postgres_type_names)), column_defaults(std::move(info.column_defaults)) {
+      postgres_type_names(std::move(info.postgres_type_names)), postgres_type_oids(std::move(info.postgres_type_oids)),
+      column_defaults(std::move(info.column_defaults)) {
 	if (postgres_types.size() != columns.LogicalColumnCount() ||
 	    column_defaults.size() != columns.LogicalColumnCount()) {
 		throw InternalException("PostgresTableEntry: column count mismatch - %llu columns, %llu types, %llu defaults",

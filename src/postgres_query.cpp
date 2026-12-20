@@ -7,10 +7,13 @@
 #include "duckdb/planner/binder.hpp"
 #include "postgres_parameters.hpp"
 #include "postgres_prepared_statement.hpp"
+#include "postgres_type_oids.hpp"
 #include "postgres_scanner.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "storage/postgres_schema_entry.hpp"
+#include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 
 namespace duckdb {
@@ -159,6 +162,22 @@ static vector<string> ExtractPreliminaryQueries(TableFunctionBindInput &input) {
 	return queries;
 }
 
+//! The types that the caller expects for the result columns
+static vector<LogicalType> ExtractResultTypes(TableFunctionBindInput &input) {
+	vector<LogicalType> types;
+	auto it = input.named_parameters.find("result_types");
+	if (it == input.named_parameters.end() || it->second.IsNull()) {
+		return types;
+	}
+	if (it->second.type().id() != LogicalTypeId::STRUCT) {
+		throw BinderException("Result types must be specified in a STRUCT");
+	}
+	for (auto &child : StructType::GetChildTypes(it->second.type())) {
+		types.push_back(child.second);
+	}
+	return types;
+}
+
 static uint64_t ExtractPinnedConnId(TableFunctionBindInput &input) {
 	uint64_t pinned_connection_id = 0;
 	auto conn_it = input.named_parameters.find("connection");
@@ -172,13 +191,105 @@ static uint64_t ExtractPinnedConnId(TableFunctionBindInput &input) {
 	return pinned_connection_id;
 }
 
+static PostgresReadProtocol GetReadProtocol(ClientContext &context, PostgresCatalog &catalog,
+                                            PostgresQueryMode query_mode) {
+	return catalog.GetReadProtocol(query_mode, PostgresUtils::ExtractUseTextProtocol(context));
+}
+
 //! Whether the result will be read with a binary COPY, which runs the query text and never executes the prepared
 //! statement. PostgresScanFunction::PrepareBind resolves the protocol of the scan from the same inputs.
 static bool ReadsWithBinaryCopy(ClientContext &context, PostgresCatalog &catalog, PostgresQueryMode query_mode,
                                 const vector<Value> &params) {
 	// a COPY cannot pass parameters, a read with parameters executes the prepared statement
-	return params.empty() && catalog.GetReadProtocol(query_mode, PostgresUtils::ExtractUseTextProtocol(context)) ==
-	                             PostgresReadProtocol::COPY_BINARY;
+	return params.empty() && GetReadProtocol(context, catalog, query_mode) == PostgresReadProtocol::COPY_BINARY;
+}
+
+//! Whether a value below a column or below the elements of a list is read as text, which a scan cannot cast
+static bool HasNestedTextCast(const LogicalType &type, const PostgresType &postgres_type) {
+	auto &children = postgres_type.children;
+	bool text_elements = type.id() == LogicalTypeId::LIST && !children.empty() &&
+	                     children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR;
+	return !text_elements && PostgresUtils::ContainsCastToVarchar(postgres_type);
+}
+
+//! Whether the row of a table reads a column with this type OID in binary
+static bool ReadsColumnInRow(idx_t type_oid) {
+	switch (type_oid) {
+	case CHAROID:
+	case CHARARRAYOID:
+	case INTERVALOID:
+	case INTERVALARRAYOID:
+		// the reader loses the space of a "char" and reads an infinite interval as a finite one
+		return false;
+	default:
+		// the scanner knows a builtin type by its OID, any other type is read as what its name says
+		return PostgresUtils::PostgresOidToName(type_oid) != "unsupported_type";
+	}
+}
+
+//! Binds the row of a table with the cached types of its columns
+static void TryBindTableRowType(PostgresSchemaEntry &schema, const PostgresTypeData &row_type_data, Oid row_oid,
+                                const LogicalType &row_type, LogicalType &type, PostgresType &postgres_type) {
+	auto entry = schema.GetCachedTable(row_type_data.type_name);
+	// the catalog finds a name in any case, the row type of a table has the name of its table
+	if (!entry || entry->name.GetIdentifierName() != row_type_data.type_name ||
+	    schema.name.GetIdentifierName() != row_type_data.type_schema) {
+		return;
+	}
+	auto &table = entry->Cast<PostgresTableEntry>();
+	child_list_t<LogicalType> columns;
+	for (auto &column : table.GetColumns().Logical()) {
+		columns.emplace_back(column.GetName(), column.GetType());
+	}
+	if (LogicalType::STRUCT(std::move(columns)) != row_type) {
+		return;
+	}
+	auto &type_oids = table.postgres_type_oids;
+	if (type_oids.size() != table.postgres_types.size()) {
+		return;
+	}
+	PostgresType row;
+	row.oid = row_oid;
+	row.children = table.postgres_types;
+	for (idx_t c = 0; c < type_oids.size(); c++) {
+		if (!ReadsColumnInRow(type_oids[c])) {
+			return;
+		}
+		row.children[c].oid = type_oids[c];
+	}
+	postgres_type = std::move(row);
+	type = row_type;
+}
+
+//! The names of the result types whose OID is not known and that the caller expects as a nested type
+static unordered_map<Oid, PostgresTypeData> GetResultTypeNames(ClientContext &context, PostgresConnection &con,
+                                                               PGresult *describe_prepared,
+                                                               const vector<LogicalType> &result_types) {
+	unordered_map<Oid, PostgresTypeData> type_names;
+	string oids;
+	for (idx_t c = 0; c < result_types.size() && c < NumericCast<idx_t>(PQnfields(describe_prepared)); c++) {
+		auto oid = PQftype(describe_prepared, c);
+		if (result_types[c].IsNested() && PostgresUtils::PostgresOidToName(oid) == "unsupported_type" &&
+		    type_names.emplace(oid, PostgresTypeData()).second) {
+			oids += (oids.empty() ? "" : ", ") + to_string(oid);
+		}
+	}
+	if (oids.empty()) {
+		return type_names;
+	}
+	string query = R"(
+SELECT pg_type.oid, typname, nspname
+FROM pg_type
+JOIN pg_namespace ON pg_type.typnamespace = pg_namespace.oid
+WHERE pg_type.oid IN (${OIDS});
+)";
+	auto result = con.Query(context, StringUtil::Replace(query, "${OIDS}", oids));
+	for (idx_t row = 0; row < result->Count(); row++) {
+		auto &type_data = type_names[NumericCast<Oid>(result->GetInt64(row, 0))];
+		type_data.type_name = result->GetString(row, 1);
+		type_data.type_schema = result->GetString(row, 2);
+	}
+	return type_names;
 }
 
 static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctionBindInput &input,
@@ -197,6 +308,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	uint64_t pinned_connection_id = ExtractPinnedConnId(input);
 
 	optional_ptr<PostgresConnection> con_ptr = nullptr;
+	optional_ptr<PostgresTransaction> transaction_ptr = nullptr;
 	PostgresPoolConnection pinned_connection;
 	uint64_t pool_connection_id = 0;
 
@@ -209,6 +321,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		auto &transaction = Transaction::Get(context, catalog).Cast<PostgresTransaction>();
 		if (use_transaction) {
 			con_ptr = &transaction.GetConnection(context);
+			transaction_ptr = &transaction;
 		} else {
 			con_ptr = &transaction.GetConnectionWithoutTransaction();
 		}
@@ -302,19 +415,45 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	auto result = make_uniq<PostgresBindData>(context, catalog.GetName());
 	result->pinned_connection_id = pinned_connection_id;
 	auto type_config = PostgresTypeConfig::FromContext(context);
+	auto result_types = ExtractResultTypes(input);
+	unordered_map<Oid, PostgresTypeData> type_names;
+	if (transaction_ptr && GetReadProtocol(context, catalog, query_mode) != PostgresReadProtocol::PLAIN_QUERY_TEXT) {
+		type_names = GetResultTypeNames(context, con, describe_prepared, result_types);
+	}
 	for (idx_t c = 0; c < nfields; c++) {
+		auto oid = PQftype(describe_prepared, c);
 		PostgresType postgres_type;
-		postgres_type.oid = PQftype(describe_prepared, c);
+		postgres_type.oid = oid;
 		PostgresTypeData type_data;
 		type_data.instance_type = catalog.GetPostgresVersion().type_v;
 		if (type_data.instance_type == PostgresInstanceType::REDSHIFT) {
-			type_data.type_name = PostgresUtils::RedshiftOidToName(postgres_type.oid);
+			type_data.type_name = PostgresUtils::RedshiftOidToName(oid);
+		}
+		optional_ptr<PostgresSchemaEntry> schema_entry;
+		auto type_name = type_names.find(oid);
+		if (type_data.type_name.empty() && type_name != type_names.end()) {
+			type_data.type_name = type_name->second.type_name;
+			type_data.type_schema = type_name->second.type_schema;
+			auto schema = catalog.GetSchema(context, Identifier(type_data.type_schema), OnEntryNotFound::RETURN_NULL);
+			schema_entry = schema ? &schema->Cast<PostgresSchemaEntry>() : nullptr;
 		}
 		if (type_data.type_name.empty()) {
-			type_data.type_name = PostgresUtils::PostgresOidToName(postgres_type.oid);
+			type_data.type_name = PostgresUtils::PostgresOidToName(oid);
 		}
 		type_data.type_modifier = PQfmod(describe_prepared, c);
-		auto converted_type = PostgresUtils::TypeToLogicalType(nullptr, nullptr, type_config, type_data, postgres_type);
+		auto converted_type =
+		    PostgresUtils::TypeToLogicalType(&context, schema_entry, type_config, type_data, postgres_type);
+		if (schema_entry && c < result_types.size() && converted_type != result_types[c]) {
+			TryBindTableRowType(*schema_entry, type_data, oid, result_types[c], converted_type, postgres_type);
+		}
+		if (!type_data.type_schema.empty() && (c >= result_types.size() || converted_type != result_types[c] ||
+		                                       HasNestedTextCast(converted_type, postgres_type))) {
+			// a type that differs from the expected one or that a scan cannot read is cast from its text
+			postgres_type = PostgresType();
+			postgres_type.oid = oid;
+			postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
+			converted_type = LogicalType::VARCHAR;
+		}
 		result->postgres_types.push_back(postgres_type);
 		return_types.emplace_back(converted_type);
 		char *name_ptr = PQfname(describe_prepared, c);
@@ -370,6 +509,7 @@ static FunctionSignature PostgresQuerySignature(bool suppress_dml_output) {
 		    options.Add("clear_catalog_cache", LogicalType::BOOLEAN);
 		    options.Add("return_changed_rows", LogicalType::BOOLEAN);
 		    options.Add("modifies_database", LogicalType::BOOLEAN);
+		    options.Add("result_types", LogicalType::ANY);
 	    });
 	return signature;
 }
