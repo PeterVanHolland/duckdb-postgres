@@ -144,6 +144,18 @@ SELECT id, CAST(d + 0.5 AS INTEGER), CAST(r + 0.5 AS BIGINT), CAST(d / 2 AS SMAL
 6	2	2	1	2	3
 7	6	6	3	6	7
 
+# the same without the REAL arithmetic, so that it cannot prevent the pushdown
+query IIIII
+SELECT id, CAST(d + 0.5 AS INTEGER), CAST(d / 2 AS SMALLINT), CAST(d AS INTEGER), CAST(dec + 0.5 AS INTEGER) FROM s.rp_cast_avg ORDER BY id
+----
+1	2	1	2	3
+2	4	2	3	4
+3	-2	-1	-2	-2
+4	-2	-2	-3	-3
+5	2	0	1	2
+6	2	1	2	3
+7	6	3	6	7
+
 query II
 EXPLAIN (FORMAT JSON) SELECT id, CAST(d + 0.5 AS INTEGER), CAST(d / 2 AS SMALLINT), CAST(d AS INTEGER), CAST(dec + 0.5 AS INTEGER) FROM s.rp_cast_avg ORDER BY id
 ----
