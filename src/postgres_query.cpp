@@ -7,11 +7,13 @@
 #include "duckdb/planner/binder.hpp"
 #include "postgres_parameters.hpp"
 #include "postgres_prepared_statement.hpp"
+#include "postgres_type_oids.hpp"
 #include "postgres_scanner.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_schema_entry.hpp"
+#include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 
 namespace duckdb {
@@ -210,6 +212,55 @@ static bool HasNestedTextCast(const LogicalType &type, const PostgresType &postg
 	return !text_elements && PostgresUtils::ContainsCastToVarchar(postgres_type);
 }
 
+//! Whether the row of a table reads a column with this type OID in binary
+static bool ReadsColumnInRow(idx_t type_oid) {
+	switch (type_oid) {
+	case CHAROID:
+	case CHARARRAYOID:
+	case INTERVALOID:
+	case INTERVALARRAYOID:
+		// the reader loses the space of a "char" and reads an infinite interval as a finite one
+		return false;
+	default:
+		// the scanner knows a builtin type by its OID, any other type is read as what its name says
+		return PostgresUtils::PostgresOidToName(type_oid) != "unsupported_type";
+	}
+}
+
+//! Binds the row of a table with the cached types of its columns
+static void TryBindTableRowType(PostgresSchemaEntry &schema, const PostgresTypeData &row_type_data, Oid row_oid,
+                                const LogicalType &row_type, LogicalType &type, PostgresType &postgres_type) {
+	auto entry = schema.GetCachedTable(row_type_data.type_name);
+	// the catalog finds a name in any case, the row type of a table has the name of its table
+	if (!entry || entry->name.GetIdentifierName() != row_type_data.type_name ||
+	    schema.name.GetIdentifierName() != row_type_data.type_schema) {
+		return;
+	}
+	auto &table = entry->Cast<PostgresTableEntry>();
+	child_list_t<LogicalType> columns;
+	for (auto &column : table.GetColumns().Logical()) {
+		columns.emplace_back(column.GetName(), column.GetType());
+	}
+	if (LogicalType::STRUCT(std::move(columns)) != row_type) {
+		return;
+	}
+	auto &type_oids = table.postgres_type_oids;
+	if (type_oids.size() != table.postgres_types.size()) {
+		return;
+	}
+	PostgresType row;
+	row.oid = row_oid;
+	row.children = table.postgres_types;
+	for (idx_t c = 0; c < type_oids.size(); c++) {
+		if (!ReadsColumnInRow(type_oids[c])) {
+			return;
+		}
+		row.children[c].oid = type_oids[c];
+	}
+	postgres_type = std::move(row);
+	type = row_type;
+}
+
 //! The names of the result types whose OID is not known and that the caller expects as a nested type
 static unordered_map<Oid, PostgresTypeData> GetResultTypeNames(ClientContext &context, PostgresConnection &con,
                                                                PGresult *describe_prepared,
@@ -392,6 +443,9 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		type_data.type_modifier = PQfmod(describe_prepared, c);
 		auto converted_type =
 		    PostgresUtils::TypeToLogicalType(&context, schema_entry, type_config, type_data, postgres_type);
+		if (schema_entry && c < result_types.size() && converted_type != result_types[c]) {
+			TryBindTableRowType(*schema_entry, type_data, oid, result_types[c], converted_type, postgres_type);
+		}
 		if (!type_data.type_schema.empty() && (c >= result_types.size() || converted_type != result_types[c] ||
 		                                       HasNestedTextCast(converted_type, postgres_type))) {
 			// a type that differs from the expected one or that a scan cannot read is cast from its text

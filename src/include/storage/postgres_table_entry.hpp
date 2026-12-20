@@ -52,6 +52,7 @@ struct PostgresTableInfo {
 	vector<PostgresType> postgres_types;
 	vector<string> postgres_names;
 	vector<string> postgres_type_names;
+	vector<idx_t> postgres_type_oids;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
 	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
@@ -107,6 +108,8 @@ public:
 	vector<string> postgres_names;
 	//! The (schema qualified, quoted) names of the column types within Postgres - empty if not known
 	vector<string> postgres_type_names;
+	//! Column type OIDs, or 0 when unknown
+	vector<idx_t> postgres_type_oids;
 	//! How Postgres fills in each column when it is not specified in an INSERT
 	vector<PostgresColumnDefault> column_defaults;
 	//! The approximate number of pages a table consumes in Postgres

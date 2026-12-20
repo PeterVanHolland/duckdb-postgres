@@ -1,4 +1,5 @@
 #include "postgres_binary_parser.hpp"
+#include "postgres_type_oids.hpp"
 #include "duckdb/common/operator/double_cast_operator.hpp"
 #include "duckdb/common/types/geometry.hpp"
 
@@ -262,6 +263,10 @@ static bool ReadsOidAsType(uint32_t oid, const LogicalType &type, const Postgres
 	}
 	auto value_info = value_postgres_type.get().info;
 	auto read_info = read_postgres_type.get().info;
+	if ((oid == CHAROID || oid == CHARARRAYOID) && read_info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
+		// a "char" has no padding, the read of a CHAR(n) would strip its space
+		return false;
+	}
 	if (value_info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
 		// read through a cast in Postgres
 		return false;
