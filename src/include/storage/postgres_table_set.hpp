@@ -27,17 +27,21 @@ public:
 	explicit PostgresTableSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> tables = nullptr);
 
 public:
-	optional_ptr<CatalogEntry> CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info);
+	optional_ptr<CatalogEntry> CreateTable(ClientContext &context, PostgresTransaction &transaction,
+	                                       BoundCreateTableInfo &info);
 
-	static unique_ptr<PostgresTableInfo> GetTableInfo(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
-	                                                  const string &table_name);
+	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresTransaction &transaction,
+	                                                  PostgresSchemaEntry &schema, const string &table_name);
 	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresConnection &connection,
 	                                                  const string &schema_name, const string &table_name);
 	//! The condition that the relation of a pg_class row still has its name, for the queries of a transaction that
 	//! reads the catalog with its snapshot. Empty if Postgres is not asked for it
-	static string GetCurrentNameCondition(PostgresTransaction &transaction, PostgresSchemaEntry &schema);
-	optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &table_name) override;
-	bool GetOnlyCase(PostgresTransaction &transaction, const string &table_name, string &only_name) override;
+	static string GetCurrentNameCondition(ClientContext &context, PostgresTransaction &transaction,
+	                                      PostgresSchemaEntry &schema);
+	optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                       const string &table_name) override;
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &table_name,
+	                 string &only_name) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
 	//! The tables are read again as a whole, with what is known about their names
@@ -77,20 +81,21 @@ protected:
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AddColumnInfo &info);
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, RemoveColumnInfo &info);
 
-	static void AddColumn(optional_ptr<PostgresTransaction> transaction, optional_ptr<PostgresSchemaEntry> schema,
+	static void AddColumn(optional_ptr<ClientContext> context, optional_ptr<PostgresSchemaEntry> schema,
 	                      const PostgresTypeConfig &type_config, PostgresResult &result, idx_t row,
 	                      PostgresTableInfo &table_info);
 	static void AddConstraint(PostgresResult &result, idx_t row, PostgresTableInfo &table_info);
-	static void AddColumnOrConstraint(optional_ptr<PostgresTransaction> transaction,
-	                                  optional_ptr<PostgresSchemaEntry> schema, const PostgresTypeConfig &type_config,
-	                                  PostgresResult &result, idx_t row, PostgresTableInfo &table_info);
+	static void AddColumnOrConstraint(optional_ptr<ClientContext> context, optional_ptr<PostgresSchemaEntry> schema,
+	                                  const PostgresTypeConfig &type_config, PostgresResult &result, idx_t row,
+	                                  PostgresTableInfo &table_info);
 
-	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
+	void CreateEntries(ClientContext &context, PostgresTransaction &transaction, PostgresResult &result, idx_t start,
+	                   idx_t end);
 	//! Runs the query that loads tables (GetInitializeQuery)
 	unique_ptr<PostgresResult> RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
 	                                        const string &query);
 	//! The table that the result of GetInitializeQuery describes, nullptr if the result is empty
-	static unique_ptr<PostgresTableInfo> GetTableInfo(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
+	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresSchemaEntry &schema,
 	                                                  const string &table_name, PostgresResult &result);
 
 private:
