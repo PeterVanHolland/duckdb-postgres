@@ -54,11 +54,13 @@ public:
 	virtual ~PostgresCatalogSet() = default;
 
 	optional_ptr<CatalogEntry> GetEntry(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	void DropEntry(PostgresTransaction &transaction, DropInfo &info);
+	void DropEntry(ClientContext &context, PostgresTransaction &transaction, DropInfo &info);
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	void ClearEntries();
+	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
+	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached. dropped is set for a statement that drops the entry in Postgres
 	bool InvalidateEntry(const string &name, bool dropped = false);
@@ -66,10 +68,12 @@ public:
 		return false;
 	}
 	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
-	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name);
+	virtual optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                               const string &name);
 	//! The name of the one entry that Postgres has for the name in any case, also when it cannot be loaded. False
 	//! when there is none or more than one, or when the set cannot tell
-	virtual bool GetOnlyCase(PostgresTransaction &transaction, const string &name, string &only_name);
+	virtual bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &name,
+	                         string &only_name);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
@@ -93,6 +97,10 @@ protected:
 	//! Called before LoadEntries with the markers that were just read: entries that were read from Postgres in
 	//! advance must not be used when something could have changed since then
 	virtual void VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
+	}
+	//! Called with load_lock held when all the entries are removed from the cache: entries that were read from
+	//! Postgres in advance are older than what has made the cache invalid
+	virtual void EntriesCleared() {
 	}
 	void TryLoadEntries(ClientContext &context, PostgresTransaction &transaction);
 
@@ -135,10 +143,11 @@ private:
 	idx_t FindOtherCaseLocked(const string &name, string &other_name);
 	//! The entry for a name in another case than the entry it is mapped to, after a statement has dropped that one.
 	//! It is the only entry that Postgres has for the name, the mapping stays as it is
-	optional_ptr<CatalogEntry> GetOtherCaseOfDropped(PostgresTransaction &transaction, const string &name,
-	                                                 const string &dropped_name);
+	optional_ptr<CatalogEntry> GetOtherCaseOfDropped(ClientContext &context, PostgresTransaction &transaction,
+	                                                 const string &name, const string &dropped_name);
 	//! Loads an entry that a lookup has not found in the cache. Must be called with load_lock held
-	optional_ptr<CatalogEntry> ReloadMissingEntry(PostgresTransaction &transaction, const string &name);
+	optional_ptr<CatalogEntry> ReloadMissingEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                              const string &name);
 	//! Must be called with entry_lock held
 	bool InvalidateEntryLocked(const string &name);
 	//! Makes sure that the cached entry reflects everything that was committed in Postgres before the current
