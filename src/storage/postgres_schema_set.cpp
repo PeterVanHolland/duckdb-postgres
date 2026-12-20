@@ -101,6 +101,13 @@ bool PostgresSchemaSet::GetOnlyCase(PostgresTransaction &transaction, const stri
 	return GetOnlyCaseInResult(*result, information_schema ? 0 : 1, schema_name, only_name);
 }
 
+bool PostgresSchemaSet::Exists(PostgresTransaction &transaction, const string &schema_name) {
+	vector<string> schemas {schema_name};
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext());
+	auto query = information_schema ? GetInitializeQueryInformationSchema(schemas) : GetInitializeQuery(schemas);
+	return transaction.Query(query)->Count() > 0;
+}
+
 void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
 	string schema_query = GetInitializeQueryInformationSchema(schemas_to_load);
 	string tables_query = PostgresTableSet::GetInitializeQueryInformationSchema(schemas_to_load);
@@ -150,6 +157,13 @@ void PostgresSchemaSet::OlderReadStarted() {
 void PostgresSchemaSet::OlderReadEnded() {
 	older_readers--;
 	SetNotLoaded();
+}
+
+void PostgresSchemaSet::UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
+                                    const vector<shared_ptr<CatalogEntry>> &created, idx_t clears) {
+	lock_guard<mutex> l(undo_lock);
+	// the entries from before are older than a clear of the cache
+	UndoEntries(transaction, Clears() == clears ? changed : changed_entries_t(), created);
 }
 
 unique_ptr<PostgresSchemaSet> PostgresSchemaSet::CreateEmpty() const {

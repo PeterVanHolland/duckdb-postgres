@@ -74,6 +74,9 @@ public:
 	PostgresSchemaSet &GetSchemas(PostgresSchemaSet &cache);
 	//! Notes that a statement of the transaction changes the catalog
 	void NoteCatalogChange();
+	//! Notes a schema that a statement of the transaction has dropped or created, with what the cache had for its name
+	void NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before);
+	void NoteCreatedSchema(CatalogEntry &schema);
 	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
 	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
@@ -149,6 +152,11 @@ private:
 	atomic<idx_t> seen_clears {0};
 	//! The clears of the cache that has the changes of the transaction, if it has made any
 	atomic<idx_t> change_clears {DConstants::INVALID_INDEX};
+	//! The schemas changed since the last clear with their entries from before the transaction, and the created entries
+	unordered_map<string, shared_ptr<CatalogEntry>> changed_schemas;
+	vector<shared_ptr<CatalogEntry>> created_schemas;
+	//! The clears of the cache when the transaction has changed a schema the last time
+	idx_t schema_clears = 0;
 	mutex own_schemas_lock;
 	//! The schemas as the transaction sees them, read after a clear has lost its changes in the cache
 	unique_ptr<PostgresSchemaSet> own_schemas;

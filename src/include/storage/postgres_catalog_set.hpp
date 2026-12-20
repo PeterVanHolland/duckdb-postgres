@@ -59,13 +59,17 @@ private:
 	unordered_set<string> names;
 };
 
+//! The names that a transaction has changed in a set, with the cached entries from before the change (if any)
+typedef unordered_map<string, shared_ptr<CatalogEntry>> changed_entries_t;
+
 class PostgresCatalogSet {
 public:
 	PostgresCatalogSet(Catalog &catalog, bool is_loaded);
 	virtual ~PostgresCatalogSet() = default;
 
 	optional_ptr<CatalogEntry> GetEntry(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	void DropEntry(PostgresTransaction &transaction, DropInfo &info);
+	//! Drops the entry in Postgres and returns the one that the cache had for it
+	shared_ptr<CatalogEntry> DropEntry(PostgresTransaction &transaction, DropInfo &info);
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
@@ -146,6 +150,9 @@ protected:
 	//! Removes the cached entries that are not kept and returns them, their names can then mean entries in
 	//! another case
 	vector<shared_ptr<CatalogEntry>> RetainEntries(const std::function<bool(CatalogEntry &)> &keep);
+	//! Takes the created entries of a transaction out and puts the removed ones back, under a lock of the caller
+	void UndoEntries(PostgresTransaction &transaction, const changed_entries_t &removed,
+	                 const vector<shared_ptr<CatalogEntry>> &created);
 	//! Stores the markers of an entry that was loaded right after `check` has read them
 	void SetEntryLoaded(ClientContext &context, const string &name, const PostgresStalenessCheck &check);
 	//! An entry was created or dropped in Postgres by this transaction: the markers that are stored for it (or for
@@ -218,10 +225,9 @@ private:
 	string set_snapshot;
 	//! PostgresStalenessCheck::checked_at of the last check of the set as a whole
 	idx_t set_checked_at = 0;
+	//! The entries that UndoEntries took back
+	vector<weak_ptr<CatalogEntry>> rolled_back;
 };
-
-//! The names that a transaction has changed in a set, with the cached entries from before the change (if any)
-typedef unordered_map<string, shared_ptr<CatalogEntry>> changed_entries_t;
 
 class PostgresInSchemaSet : public PostgresCatalogSet {
 public:
@@ -278,8 +284,6 @@ private:
 	changed_entries_t changed_entries;
 	//! The names in changed_entries that a reload with an older snapshot has put there
 	unordered_set<string> removed_names;
-	//! The entries that UndoChanges took back
-	vector<weak_ptr<CatalogEntry>> rolled_back;
 };
 
 struct PostgresResultSlice {

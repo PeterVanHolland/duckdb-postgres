@@ -666,7 +666,7 @@ void PostgresCatalogSet::SetEntryModified(ClientContext &context, PostgresTransa
 	}
 }
 
-void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &info) {
+shared_ptr<CatalogEntry> PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &info) {
 	string drop_query = "DROP ";
 	drop_query += CatalogTypeToString(info.type) + " ";
 	if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
@@ -683,13 +683,19 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 
 	// erase the entry from the catalog set
 	auto name = info.GetQualifiedName().Name().GetIdentifierName();
+	shared_ptr<CatalogEntry> dropped;
 	{
 		lock_guard<mutex> l(entry_lock);
-		entries.erase(name);
+		auto entry = entries.find(name);
+		if (entry != entries.end()) {
+			dropped = std::move(entry->second);
+			entries.erase(entry);
+		}
 		dropped_entries->Insert(name);
 		dropped_since_clear.insert(name);
 	}
 	SetEntryModified(*transaction.GetContext(), transaction, name, /*dropped=*/true);
+	return dropped;
 }
 
 void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &transaction,
@@ -868,12 +874,17 @@ bool PostgresInSchemaSet::RestoreWithInformationSchema(ClientContext &context, P
 
 void PostgresInSchemaSet::UndoChanges(PostgresTransaction &transaction, const changed_entries_t &removed,
                                       const vector<shared_ptr<CatalogEntry>> &created) {
+	// held to the end, another rollback comes before or after all of this
+	lock_guard<mutex> l(changed_lock);
+	UndoEntries(transaction, removed, created);
+}
+
+void PostgresCatalogSet::UndoEntries(PostgresTransaction &transaction, const changed_entries_t &removed,
+                                     const vector<shared_ptr<CatalogEntry>> &created) {
 	reference_set_t<CatalogEntry> own;
 	for (auto &entry : created) {
 		own.insert(*entry);
 	}
-	// held to the end, another rollback comes before or after all of this
-	lock_guard<mutex> l(changed_lock);
 	// the entries of other transactions stay
 	RetainEntries([&](CatalogEntry &entry) { return own.find(entry) == own.end(); });
 	// another transaction can have an entry of this one as its entry from before

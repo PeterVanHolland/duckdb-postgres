@@ -38,6 +38,11 @@ public:
 	void OlderReadStarted();
 	//! That transaction has ended, the list is read again at the next use
 	void OlderReadEnded();
+	//! Whether Postgres has a schema of this name for the transaction
+	bool Exists(PostgresTransaction &transaction, const string &schema_name);
+	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
+	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
+	                 const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
 	//! A set for the same schemas without entries that shares the dropped names of this one
 	unique_ptr<PostgresSchemaSet> CreateEmpty() const;
 
@@ -55,6 +60,8 @@ protected:
 	vector<string> schemas_to_load;
 	//! Shared with the schemas that a transaction reads for itself
 	shared_ptr<PostgresSchemaSetDroppedNames> dropped_names;
+	//! Orders the rollbacks of transactions that have changed schemas
+	mutex undo_lock;
 	//! The transactions that have read the list with an older snapshot and have not ended
 	atomic<idx_t> older_readers {0};
 	//! Whether the cache has the list of schemas, a cleared cache is loaded as a whole. Used with the load lock held

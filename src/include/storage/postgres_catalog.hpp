@@ -146,6 +146,9 @@ public:
 	void OlderSchemaReadStarted();
 	void OlderSchemaReadEnded();
 	idx_t CacheClears() const;
+	//! The schemas that a transaction has dropped or created and not committed, see PostgresSchemaSet::UndoChanges
+	void UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
+	                       const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
 	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or

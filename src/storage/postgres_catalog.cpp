@@ -636,7 +636,8 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			try_drop.SetName(info.GetQualifiedName().Schema());
 			try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 			try_drop.cascade = false;
-			schema_set.DropEntry(postgres_transaction, try_drop);
+			postgres_transaction.NoteChangedSchema(try_drop.GetQualifiedName().Name().GetIdentifierName(),
+			                                       schema_set.DropEntry(postgres_transaction, try_drop));
 			break;
 		}
 		case OnCreateConflict::IGNORE_ON_CONFLICT:
@@ -647,7 +648,16 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			                      info.GetQualifiedName().Schema());
 		}
 	}
-	return schema_set.CreateSchema(postgres_transaction, info);
+	// a CREATE SCHEMA IF NOT EXISTS has created the schema when the transaction sees it only afterwards, the statement
+	// also finds a schema that was committed after the snapshot of the transaction
+	auto schema_name = info.GetQualifiedName().Schema().GetIdentifierName();
+	bool if_not_exists = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT;
+	bool existed = if_not_exists && schema_set.Exists(postgres_transaction, schema_name);
+	auto schema = schema_set.CreateSchema(postgres_transaction, info);
+	if (!existed && (!if_not_exists || schema_set.Exists(postgres_transaction, schema_name))) {
+		postgres_transaction.NoteCreatedSchema(*schema);
+	}
+	return schema;
 }
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
@@ -661,7 +671,7 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	if (info.cascade) {
 		columns_before = GetIndexedColumns(context, /*changes_columns=*/true);
 	}
-	schema_set.DropEntry(postgres_transaction, info);
+	postgres_transaction.NoteChangedSchema(schema_name, schema_set.DropEntry(postgres_transaction, info));
 	if (info.cascade) {
 		IndexedColumnsChanged(context, columns_before, false);
 		InvalidateDependents(context);
@@ -872,6 +882,11 @@ void PostgresCatalog::ClearCache() {
 
 idx_t PostgresCatalog::CacheClears() const {
 	return schemas.Clears();
+}
+
+void PostgresCatalog::UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
+                                        const vector<shared_ptr<CatalogEntry>> &created, idx_t clears) {
+	schemas.UndoChanges(transaction, changed, created, clears);
 }
 
 void PostgresCatalog::OlderSchemaReadStarted() {

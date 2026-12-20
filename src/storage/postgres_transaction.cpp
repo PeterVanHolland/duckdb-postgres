@@ -284,6 +284,11 @@ void PostgresTransaction::UndoChanges() {
 		noted.removed.clear();
 		noted.created.clear();
 	}
+	if (!changed_schemas.empty()) {
+		postgres_catalog.UndoSchemaChanges(*this, changed_schemas, created_schemas, schema_clears);
+		changed_schemas.clear();
+		created_schemas.clear();
+	}
 }
 
 void PostgresTransaction::UndoChangesAfterError() {
@@ -341,6 +346,25 @@ void PostgresTransaction::NoteCatalogChange() {
 	change_clears.compare_exchange_strong(not_noted, seen_clears);
 }
 
+void PostgresTransaction::NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before) {
+	lock_guard<mutex> l(referenced_entries_lock);
+	if (schema_clears != seen_clears) {
+		// the entries from before are older than the clear, their names stay changed
+		for (auto &entry : changed_schemas) {
+			entry.second = nullptr;
+		}
+		schema_clears = seen_clears;
+	}
+	// the entry from before the first change of the transaction
+	changed_schemas.emplace(name, std::move(before));
+}
+
+void PostgresTransaction::NoteCreatedSchema(CatalogEntry &schema) {
+	NoteChangedSchema(schema.name.GetIdentifierName(), nullptr);
+	lock_guard<mutex> l(referenced_entries_lock);
+	created_schemas.push_back(referenced_entries.at(schema));
+}
+
 bool PostgresTransaction::LostCatalogChanges() {
 	idx_t clears = change_clears;
 	if (clears == DConstants::INVALID_INDEX || clears == postgres_catalog.CacheClears()) {
@@ -376,6 +400,8 @@ void PostgresTransaction::ReloadSets(bool committed) {
 		postgres_catalog.ClearCache();
 	}
 	change_clears = DConstants::INVALID_INDEX;
+	changed_schemas.clear();
+	created_schemas.clear();
 }
 
 bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,
