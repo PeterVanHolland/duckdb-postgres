@@ -144,7 +144,7 @@ SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*
 1	0
 
 # a connection without the setting asks without that precaution, as before: the refusal is not kept for it
-# DuckDB looks the table up twice, the second lookup fails in the transaction that the refused question ended
+# DuckDB looks the table up twice, the second lookup sees the aborted transaction
 statement error con2
 SELECT x FROM r.public.exact_refused_t
 ----
