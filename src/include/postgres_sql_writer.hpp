@@ -59,6 +59,14 @@ private:
 	string reason;
 };
 
+//! A table with cached indexes as Postgres has it before or after a statement
+struct PostgresIndexedColumns {
+	string schema;
+	string table;
+	bool exists = false;
+	vector<string> columns;
+};
+
 //! A catalog entry that is modified by a statement, and has to be removed from the cache
 struct PostgresCacheInvalidation {
 	CatalogType type;
@@ -66,6 +74,29 @@ struct PostgresCacheInvalidation {
 	string name;
 	//! Remove all tables of the schema from the cache
 	bool all_tables = false;
+	//! The statement drops the entry
+	bool dropped = false;
+	//! The statement can drop or rename indexes of the schema
+	bool indexes = false;
+	//! Postgres also drops what depends on the entry, in any schema
+	bool cascade = false;
+	//! The name that the statement gives the table, its indexes go with it
+	string renamed_to;
+	//! The statement drops columns of the table or renames one, the indexes that use them follow
+	bool drops_columns = false;
+	bool renames_column = false;
+	//! The tables with cached indexes before the statement, when it can drop or rename what they have
+	vector<PostgresIndexedColumns> indexed_columns;
+};
+
+//! The cache invalidations of a statement, attached to the call that executes it
+struct PostgresCacheInvalidations : public DependencyItem {
+	static constexpr const char *NAME = "postgres_cache_invalidations";
+
+	explicit PostgresCacheInvalidations(vector<PostgresCacheInvalidation> entries_p) : entries(std::move(entries_p)) {
+	}
+
+	vector<PostgresCacheInvalidation> entries;
 };
 
 //! The result of serializing a query or statement for Postgres
@@ -159,7 +190,7 @@ private:
 	string WriteAlter(const AlterInfo &info, PostgresWriterResult &result);
 	string WriteQualifiedTableName(const QualifiedName &name);
 	//! The Postgres schema and name of an entry
-	pair<string, string> ResolveEntryName(const QualifiedName &name);
+	pair<string, string> ResolveEntryName(const QualifiedName &name, CatalogType type = CatalogType::TABLE_ENTRY);
 	string WriteSelectNode(const SelectNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);

@@ -19,6 +19,7 @@
 namespace duckdb {
 class PostgresCatalog;
 class PostgresCatalogSet;
+class PostgresInSchemaSet;
 class PostgresSchemaEntry;
 class PostgresTableEntry;
 
@@ -48,6 +49,38 @@ public:
 	//! now. Such a transaction reads the catalog on another connection - unless it has changed something itself:
 	//! only its own connection sees that
 	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries);
+	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when the pool has no free one, and
+	//! with one snapshot for all queries. current is false when the results have the older snapshot of the
+	//! transaction. Without use_pool the own connection reads, another one can have another role
+	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current,
+	                                                bool use_pool = true);
+	//! Notes a set that the transaction has changed or read with its own view, for the end of the transaction. A
+	//! changed name comes with whether its entry is out of the cache now
+	void ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name = string(),
+	                 bool removed = false);
+	void NoteRemoved(PostgresInSchemaSet &set, const string &name);
+	void NoteCreated(PostgresInSchemaSet &set, const shared_ptr<CatalogEntry> &entry);
+	//! For the sets that are not read again, also when an error has ended the transaction in Postgres
+	void UndoChanges();
+	void UndoChangesAfterError();
+	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
+	void ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set);
+	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
+	//! statement, the set is loaded again after the transaction, also after a commit
+	void ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set);
+	//! Reads the list of schemas again after the transaction, which has read it with an older snapshot
+	void ReloadSchemasAtEnd();
+	//! Notes that the transaction creates a schema or an index
+	void NoteCatalogChange();
+	//! Notes a schema that a statement of the transaction has dropped or created, with what the cache had for its name
+	void NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before);
+	void NoteCreatedSchema(CatalogEntry &schema);
+	//! Whether a clear can have removed a schema or index of the transaction
+	bool LostCatalogChanges(ClientContext &context);
+	//! The condition that the transaction has written a catalog row of Postgres
+	static string OwnRowCondition(const string &row);
+	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
+	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
 	//! The query number of the query that runs in the client context
 	static idx_t GetActiveQuery(ClientContext &context);
@@ -101,6 +134,33 @@ private:
 	string temporary_schema;
 	mutex referenced_entries_lock;
 	reference_map_t<CatalogEntry, shared_ptr<CatalogEntry>> referenced_entries;
+	struct NotedSet {
+		idx_t load_count;
+		unordered_map<string, shared_ptr<CatalogEntry>> changed;
+		//! The changed names whose entry the transaction has taken out of the cache or replaced
+		unordered_set<string> removed;
+		//! The entries that the transaction has created under these names
+		vector<shared_ptr<CatalogEntry>> created;
+		//! Whether a rollback undoes the changes at once, for a connection with the information schema
+		bool undo_at_once = false;
+		//! Whether a rollback reads the set again after the undo, the connection can have read its own changes
+		bool reload_after_undo = false;
+		//! Whether an entry of the set was read alone with an older snapshot
+		bool older_read = false;
+	};
+	//! Protected by referenced_entries_lock
+	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
+	//! Protected by referenced_entries_lock
+	bool reload_schemas = false;
+	//! The clears of the cache at the start of the transaction
+	idx_t start_clears;
+	//! Whether the transaction has created a schema or an index
+	atomic<bool> catalog_changed {false};
+	//! The schemas changed since the last clear with their entries from before the transaction, and the created entries
+	unordered_map<string, shared_ptr<CatalogEntry>> changed_schemas;
+	vector<shared_ptr<CatalogEntry>> created_schemas;
+	//! The clears of the cache when the transaction has changed a schema the last time
+	idx_t schema_clears = 0;
 	struct ReconciledEntry {
 		string signature;
 		idx_t checked_at = 0;
@@ -121,6 +181,9 @@ private:
 	bool HasWritten(ClientContext &context);
 
 	string GetBeginTransactionQuery();
+	//! Marks the noted sets for a reload, after a commit only the ones that were loaded in between or have
+	//! older_read
+	void ReloadSets(bool committed);
 };
 
 } // namespace duckdb

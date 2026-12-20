@@ -1,0 +1,662 @@
+# name: test/sql/storage/attach_rollback_schemas.test
+# description: The cached list of schemas follows a transaction that has dropped or created a schema and did not commit
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS rbs_drop, rbs_new, rbs_far, rbs_late, rbs_two, rbs_clear CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "RBS_Case", "rbs_CASE", rbs_info, rbs_pending, rbs_own CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rbs_unique, rbs_deferred')
+
+statement ok
+CREATE SCHEMA s.rbs_drop
+
+statement ok
+CREATE TABLE s.rbs_drop.t (i INTEGER)
+
+statement ok
+INSERT INTO s.rbs_drop.t VALUES (42)
+
+statement ok
+CREATE INDEX rbs_drop_i ON s.rbs_drop.t (i)
+
+statement ok
+CREATE TEMPORARY TABLE rbs_oids AS SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+# a schema is back after the rollback of its DROP
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s.rbs_drop CASCADE
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_drop'
+----
+0
+
+statement ok
+ROLLBACK
+
+query I
+SELECT * FROM s.rbs_drop.t
+----
+42
+
+query II
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'rbs_drop'
+----
+t	rbs_drop_i
+
+# with the entry that the cache had
+query I
+SELECT count(*) FROM duckdb_schemas() LEFT JOIN rbs_oids USING (schema_name, oid)
+WHERE database_name = 's' AND rbs_oids.oid IS NULL
+----
+0
+
+statement ok
+CREATE TABLE s.rbs_drop.second (i INTEGER)
+
+statement ok
+DROP TABLE s.rbs_drop.second
+
+# a schema that the transaction has created is gone after the rollback
+statement ok
+BEGIN
+
+statement ok
+CREATE SCHEMA s.rbs_new
+
+statement ok
+CREATE TABLE s.rbs_new.t (i INTEGER)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_new'
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'rbs_new'
+----
+0
+
+# also when the transaction has dropped it again
+statement ok
+BEGIN
+
+statement ok
+CREATE SCHEMA s.rbs_new
+
+statement ok
+DROP SCHEMA s.rbs_new
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_new'
+----
+0
+
+statement ok
+CREATE SCHEMA s.rbs_new
+
+# a schema that was dropped and created again is the one from before
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement ok
+CREATE SCHEMA s.rbs_drop
+
+statement ok
+CREATE TABLE s.rbs_drop.other (i INTEGER)
+
+statement ok
+ROLLBACK
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'rbs_drop'
+----
+t
+
+# also when the transaction has dropped it a second time
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement ok
+CREATE SCHEMA s.rbs_drop
+
+statement ok
+CREATE TABLE s.rbs_drop.other (i INTEGER)
+
+statement ok
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement ok
+ROLLBACK
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'rbs_drop'
+----
+t
+
+query I
+SELECT * FROM s.rbs_drop.t
+----
+42
+
+query I
+SELECT count(*) FROM duckdb_schemas() JOIN rbs_oids USING (schema_name, oid)
+WHERE database_name = 's' AND schema_name = 'rbs_drop'
+----
+1
+
+# a DROP that is committed stays
+statement ok
+DROP SCHEMA s.rbs_new
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_new'
+----
+0
+
+# a CREATE SCHEMA IF NOT EXISTS of a schema that Postgres has creates nothing, the schema stays known after the rollback
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA rbs_far')
+
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rbs_far
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rbs_new
+
+query I
+SELECT schema_name FROM duckdb_schemas()
+WHERE database_name = 's' AND schema_name IN ('rbs_drop', 'rbs_new', 'rbs_far') ORDER BY ALL
+----
+rbs_far
+rbs_new
+
+statement ok
+ROLLBACK
+
+query I
+SELECT schema_name FROM duckdb_schemas()
+WHERE database_name = 's' AND schema_name IN ('rbs_drop', 'rbs_new', 'rbs_far') ORDER BY ALL
+----
+rbs_drop
+rbs_far
+
+# also a schema that was committed after the snapshot of the transaction
+statement ok con1
+BEGIN
+
+query I con1
+SELECT * FROM s.rbs_drop.t
+----
+42
+
+statement ok con2
+CALL postgres_execute('s', 'CREATE SCHEMA rbs_late')
+
+statement ok con1
+CREATE SCHEMA IF NOT EXISTS s.rbs_late
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_late'
+----
+1
+
+# a name that Postgres has in two other cases drops none of them, none comes back
+statement ok
+CREATE SCHEMA s."RBS_Case"
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "rbs_CASE"')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA IF EXISTS s.rbs_case
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP SCHEMA s."RBS_Case"
+
+statement ok con1
+ROLLBACK
+
+statement ok con2
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'RBS_Case'
+----
+0
+
+# a schema that another transaction has created and rolled back does not come back with the rollback of its DROP
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.rbs_two
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP SCHEMA IF EXISTS s.rbs_two
+
+statement ok con1
+ROLLBACK
+
+statement ok con2
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_two'
+----
+0
+
+# it comes back when that transaction is still open
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.rbs_two
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP SCHEMA IF EXISTS s.rbs_two
+
+statement ok con2
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_two'
+----
+1
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_two'
+----
+1
+
+statement ok
+DROP SCHEMA s.rbs_two
+
+# and when it has committed
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.rbs_two
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP SCHEMA IF EXISTS s.rbs_two
+
+statement ok con1
+COMMIT
+
+statement ok con2
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_two'
+----
+1
+
+# a commit that fails is a rollback
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rbs_deferred (i INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)')
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.rbs_deferred VALUES (1), (1)
+
+statement ok
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement ok
+CREATE SCHEMA s.rbs_new
+
+statement error
+COMMIT
+----
+duplicate key
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name IN ('rbs_drop', 'rbs_new')
+----
+rbs_drop
+
+query I
+SELECT * FROM s.rbs_drop.t
+----
+42
+
+# a cache that another connection clears before the rollback is read anew, the entry from before the clear stays away
+statement ok
+CREATE SCHEMA s.rbs_clear
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rbs_oids AS
+SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.rbs_clear
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_clear'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_schemas() JOIN rbs_oids USING (schema_name, oid)
+WHERE database_name = 's' AND schema_name = 'rbs_clear'
+----
+0
+
+# a clear before the transaction does not count, also not when it creates a schema first
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rbs_oids AS
+SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok
+BEGIN
+
+statement ok
+CREATE SCHEMA s.rbs_new
+
+statement ok
+DROP SCHEMA s.rbs_clear
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() LEFT JOIN rbs_oids USING (schema_name, oid)
+WHERE database_name = 's' AND rbs_oids.oid IS NULL
+----
+0
+
+statement ok
+DROP TABLE rbs_oids
+
+# an error ends the transaction in Postgres, the schema is back for the others before the rollback
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rbs_unique (i INTEGER UNIQUE)')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement error con1
+INSERT INTO s.rbs_unique VALUES (1), (1)
+----
+duplicate key
+
+query I con2
+SELECT * FROM s.rbs_drop.t
+----
+42
+
+statement ok con2
+DROP SCHEMA s.rbs_drop CASCADE
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_drop'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA rbs_far, rbs_late, rbs_two, "rbs_CASE", rbs_clear CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rbs_unique, rbs_deferred')
+
+statement ok
+DETACH s
+
+# an attachment of one schema keeps a schema that it has created or listed, also after a rollback
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE SCHEMA s.rbs_new
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA rbs_far')
+
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s.rbs_new
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rbs_far
+
+statement ok
+ROLLBACK
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' ORDER BY ALL
+----
+public
+rbs_far
+rbs_new
+
+statement ok
+DROP SCHEMA s.rbs_new
+
+statement ok
+DROP SCHEMA s.rbs_far
+
+statement ok
+DETACH s
+
+# with the information schema only the cache has the indexes of a session, they come back with the schema
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.rbs_info
+
+statement ok
+CREATE TABLE s.rbs_info.t (i INTEGER)
+
+statement ok
+CREATE INDEX rbs_info_i ON s.rbs_info.t (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP SCHEMA s.rbs_info CASCADE
+
+statement ok
+ROLLBACK
+
+query II
+SELECT table_name, index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'rbs_info'
+----
+t	rbs_info_i
+
+# a CREATE SCHEMA IF NOT EXISTS of a schema that Postgres has
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA rbs_far')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rbs_far
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_far'
+----
+1
+
+statement ok
+CREATE SCHEMA s.rbs_pending
+
+# a cache that another connection clears before the rollback is read anew here too
+statement ok
+CREATE TEMPORARY TABLE rbs_oids AS SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.rbs_pending
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_pending'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_schemas() JOIN rbs_oids USING (schema_name, oid)
+WHERE database_name = 's' AND schema_name = 'rbs_pending'
+----
+0
+
+# the entry from before a clear of the cache stays away, a schema that the transaction drops after the clear comes back
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rbs_oids AS
+SELECT schema_name, oid FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.rbs_pending
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con1
+DROP SCHEMA s.rbs_info CASCADE
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_info'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_schemas() JOIN rbs_oids USING (schema_name, oid)
+WHERE database_name = 's' AND schema_name = 'rbs_pending'
+----
+0
+
+statement ok
+DROP TABLE rbs_oids
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA rbs_info, rbs_pending, rbs_far CASCADE')
+
+statement ok
+DETACH s
+
+# a schema that the transaction has created stays one that it has created when the cache is cleared, the entry that
+# the transaction loads and drops afterwards does not come back
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, ISOLATION_LEVEL 'READ COMMITTED')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.rbs_own
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con1
+DROP SCHEMA s.rbs_own
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'rbs_own'
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_use_information_schema_introspection

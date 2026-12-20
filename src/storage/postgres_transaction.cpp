@@ -15,12 +15,15 @@ namespace duckdb {
 PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager,
                                          Context &context)
     : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
-      isolation_level(postgres_catalog.isolation_level) {
+      isolation_level(postgres_catalog.isolation_level), start_clears(postgres_catalog.CacheClears()) {
 	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
 	connection = postgres_catalog.GetConnectionPool().Acquire();
 }
 
-PostgresTransaction::~PostgresTransaction() = default;
+PostgresTransaction::~PostgresTransaction() {
+	// a commit that has failed is a rollback
+	ReloadSets(false);
+}
 
 void PostgresTransaction::Start() {
 	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
@@ -40,8 +43,10 @@ void PostgresTransaction::Commit(ClientContext &context) {
 			                           "queries was cancelled when the query was interrupted");
 		}
 	}
+	ReloadSets(true);
 }
 void PostgresTransaction::Rollback(ClientContext &context) {
+	ReloadSets(false);
 	auto &con = GetConnectionRaw();
 	// nothing that still runs on the connection is needed (the query has failed or was interrupted in the middle of
 	// a result or of a COPY), do not wait for it to complete
@@ -201,6 +206,204 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	}
 	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
+}
+
+vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
+                                                                     bool &current, bool use_pool) {
+	current = SeesCurrentCatalog(context);
+	PostgresPoolConnection pool_connection;
+	bool pooled = false;
+	if (!current && use_pool && !HasWritten(context)) {
+		// a new connection of the pool needs the token of the session
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context.GetContext());
+		pooled = postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection);
+	}
+	if (!pooled) {
+		return ExecuteQueries(context, queries);
+	}
+	current = true;
+	auto begin = GetBeginTransactionQuery(PostgresIsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+	return pool_connection.GetConnection().ExecuteQueries(context, begin + ";\n" + queries + "COMMIT;\n");
+}
+
+void PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name,
+                                      bool removed) {
+	shared_ptr<CatalogEntry> before;
+	if (!changed_name.empty()) {
+		before = set.GetEntryFromBefore(changed_name);
+	}
+	lock_guard<mutex> l(referenced_entries_lock);
+	auto &noted = reload_sets.emplace(set, NotedSet {set.LoadCount(), {}}).first->second;
+	// another connection can have read the set since the transaction noted it first
+	noted.reload_after_undo = noted.reload_after_undo || set.ReadsFromPostgres(context);
+	if (!changed_name.empty()) {
+		// the entry from before the first change of the transaction
+		noted.changed.emplace(changed_name, std::move(before));
+		// the information schema has no types and no indexes
+		noted.undo_at_once = PostgresUtils::UseInformationSchemaIntrospection(context);
+		if (removed) {
+			noted.removed.insert(changed_name);
+		}
+	}
+}
+
+void PostgresTransaction::NoteRemoved(PostgresInSchemaSet &set, const string &name) {
+	lock_guard<mutex> l(referenced_entries_lock);
+	auto noted = reload_sets.find(set);
+	if (noted != reload_sets.end() && noted->second.changed.count(name) > 0) {
+		noted->second.removed.insert(name);
+	}
+}
+
+void PostgresTransaction::NoteCreated(PostgresInSchemaSet &set, const shared_ptr<CatalogEntry> &entry) {
+	auto name = entry->name.GetIdentifierName();
+	lock_guard<mutex> l(referenced_entries_lock);
+	auto noted = reload_sets.find(set);
+	if (noted != reload_sets.end() && noted->second.changed.count(name) > 0) {
+		noted->second.removed.insert(name);
+		noted->second.created.push_back(entry);
+	}
+}
+
+void PostgresTransaction::UndoChanges() {
+	for (auto &entry : reload_sets) {
+		auto &noted = entry.second;
+		if (!noted.undo_at_once) {
+			continue;
+		}
+		// only the entries that the transaction has taken out come back
+		changed_entries_t removed;
+		for (auto &name : noted.removed) {
+			removed.emplace(name, noted.changed.at(name));
+		}
+		entry.first.get().UndoChanges(*this, removed, noted.created);
+		noted.changed.clear();
+		noted.removed.clear();
+		noted.created.clear();
+	}
+	if (!changed_schemas.empty()) {
+		postgres_catalog.UndoSchemaChanges(*this, changed_schemas, created_schemas, schema_clears);
+		changed_schemas.clear();
+		created_schemas.clear();
+	}
+}
+
+void PostgresTransaction::UndoChangesAfterError() {
+	// Postgres has taken the changes of the transaction back and other transactions can change the entries
+	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED &&
+	    GetConnectionRaw().InFailedTransaction()) {
+		UndoChanges();
+	}
+}
+
+void PostgresTransaction::ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set) {
+	if (!SeesCurrentCatalog(context)) {
+		// an older snapshot still has what was dropped since
+		ReloadAtEnd(context, set);
+	}
+}
+
+void PostgresTransaction::ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set) {
+	if (SeesCurrentCatalog(context)) {
+		return;
+	}
+	ReloadAtEnd(context, set);
+	lock_guard<mutex> l(referenced_entries_lock);
+	reload_sets.at(set).older_read = true;
+}
+
+void PostgresTransaction::ReloadSchemasAtEnd() {
+	lock_guard<mutex> l(referenced_entries_lock);
+	if (!reload_schemas) {
+		reload_schemas = true;
+		postgres_catalog.OlderSchemaReadStarted();
+	}
+}
+
+void PostgresTransaction::NoteCatalogChange() {
+	catalog_changed = true;
+}
+
+void PostgresTransaction::NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before) {
+	lock_guard<mutex> l(referenced_entries_lock);
+	if (schema_clears != postgres_catalog.CacheClears()) {
+		// the entries from before are older than the clear, their names stay changed
+		for (auto &entry : changed_schemas) {
+			entry.second = nullptr;
+		}
+		schema_clears = postgres_catalog.CacheClears();
+	}
+	// the entry from before the first change of the transaction
+	changed_schemas.emplace(name, std::move(before));
+}
+
+void PostgresTransaction::NoteCreatedSchema(CatalogEntry &schema) {
+	NoteChangedSchema(schema.name.GetIdentifierName(), nullptr);
+	lock_guard<mutex> l(referenced_entries_lock);
+	created_schemas.push_back(referenced_entries.at(schema));
+}
+
+bool PostgresTransaction::LostCatalogChanges(ClientContext &context) {
+	if (!catalog_changed || start_clears == postgres_catalog.CacheClears()) {
+		return false;
+	}
+	// the own rows need Postgres 13 and the catalog tables
+	auto version = postgres_catalog.GetPostgresVersion();
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	return is_postgres && version >= PostgresVersion(13, 0) &&
+	       !PostgresUtils::UseInformationSchemaIntrospection(context);
+}
+
+string PostgresTransaction::OwnRowCondition(const string &row) {
+	return row + ".xmin = pg_current_xact_id()::xid";
+}
+
+void PostgresTransaction::ReloadSets(bool committed) {
+	if (!committed) {
+		UndoChanges();
+	}
+	for (auto &entry : reload_sets) {
+		auto &set = entry.first.get();
+		if (!committed && entry.second.undo_at_once && !entry.second.reload_after_undo) {
+			continue;
+		}
+		if (!committed) {
+			set.ReloadAtNextUse(std::move(entry.second.changed));
+		} else if (entry.second.older_read || set.LoadedSince(entry.second.load_count)) {
+			// what was committed is what the cache has, unless the set or an entry of it was read with another view
+			set.ReloadAtNextUse();
+		}
+	}
+	reload_sets.clear();
+	if (reload_schemas) {
+		reload_schemas = false;
+		postgres_catalog.OlderSchemaReadEnded();
+	}
+	changed_schemas.clear();
+	created_schemas.clear();
+}
+
+bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,
+                                            vector<unique_ptr<PostgresResult>> &views) {
+	bool sees_current_catalog = SeesCurrentCatalog(context);
+	views.push_back(Query(context, query));
+	if (sees_current_catalog) {
+		return true;
+	}
+	// others can have committed since the snapshot was taken, the pool is not waited for
+	PostgresPoolConnection pool_connection;
+	{
+		// a new connection of the pool needs the token of the session
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
+		if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+			return false;
+		}
+	}
+	for (auto &view : pool_connection.GetConnection().ExecuteQueries(context, query)) {
+		views.push_back(std::move(view));
+	}
+	return true;
 }
 
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {
