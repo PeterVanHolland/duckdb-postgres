@@ -149,9 +149,9 @@ SELECT coalesce(d, 'today') FROM s.rp_text_results WHERE id = 1
 invalid date field format
 
 statement error
-SELECT coalesce(b, 'on') FROM s.rp_text_results WHERE id = 1
+SELECT coalesce(b, 'tru') FROM s.rp_text_results WHERE id = 1
 ----
-Could not convert string 'on' to BOOL
+Could not convert string 'tru' to BOOL
 
 # a value that cannot be written for Postgres is left to DuckDB
 query II
@@ -363,9 +363,9 @@ SELECT coalesce(d, 'today') FROM s.rp_text_results WHERE id = 1
 invalid date field format
 
 statement error
-SELECT coalesce(b, 'on') FROM s.rp_text_results WHERE id = 1
+SELECT coalesce(b, 'tru') FROM s.rp_text_results WHERE id = 1
 ----
-Could not convert string 'on' to BOOL
+Could not convert string 'tru' to BOOL
 
 statement ok
 RESET disabled_optimizers
