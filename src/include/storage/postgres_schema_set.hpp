@@ -34,6 +34,10 @@ public:
 	void OlderReadStarted();
 	//! That transaction has ended, the list is read again at the next use
 	void OlderReadEnded();
+	//! The start and the end of a transaction that changes a schema with the information schema. The schemas that
+	//! are loaded in between are checked again when the list is read after the end
+	void ChangesStarted();
+	void ChangesEnded();
 	//! Whether Postgres has a schema of this name for the transaction
 	bool Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name);
 	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
@@ -43,6 +47,12 @@ public:
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	void LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) override;
+	bool LoadsLostEntry(ClientContext &context, PostgresTransaction &transaction, string &name) override;
+	//! Caches a schema that the information schema lists
+	void AddListedSchema(ClientContext &context, PostgresTransaction &transaction, const string &name, bool older);
+	//! Caches a schema, older marks it for the check at a later read of the list. The rollback of the transaction
+	//! undoes a schema that it has created instead
+	void NoteListedSchema(PostgresTransaction &transaction, shared_ptr<CatalogEntry> schema, bool older);
 	//! Loads these schemas with their tables, types and indexes, all schemas for an empty list
 	void LoadSchemas(ClientContext &context, PostgresTransaction &transaction, const vector<string> &schemas);
 	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
@@ -60,9 +70,12 @@ protected:
 	mutex undo_lock;
 	//! The transactions that have read the list with an older snapshot and have not ended
 	atomic<idx_t> older_readers {0};
+	//! The transactions that change a schema with the information schema and have not ended
+	atomic<idx_t> changers {0};
 	//! Whether the cache has the list of schemas, a cleared cache is loaded as a whole. Used with the load lock held
 	bool list_loaded = false;
-	//! The schemas that were read with an older snapshot and not looked at again since, with the load lock held
+	//! The schemas that were read with an older snapshot or beside such a change and not looked at again since,
+	//! with the load lock held
 	unordered_map<string, weak_ptr<CatalogEntry>> older_entries;
 };
 

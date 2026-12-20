@@ -147,6 +147,9 @@ public:
 	//! The start and the end of a transaction's read of the list of schemas with an older snapshot
 	void OlderSchemaReadStarted();
 	void OlderSchemaReadEnded();
+	//! See PostgresSchemaSet::ChangesStarted
+	void SchemaChangesStarted();
+	void SchemaChangesEnded();
 	//! The schemas that a transaction has dropped or created and not committed, see PostgresSchemaSet::UndoChanges
 	void UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                       const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);

@@ -23,6 +23,10 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
 PostgresTransaction::~PostgresTransaction() {
 	// a commit that has failed is a rollback
 	ReloadSets(false);
+	if (changes_schemas) {
+		// the transaction has ended in Postgres, a load of the list of schemas can wait there for its locks
+		postgres_catalog.SchemaChangesEnded();
+	}
 }
 
 void PostgresTransaction::Start() {
@@ -335,6 +339,25 @@ void PostgresTransaction::NoteChangedSchema(const string &name, shared_ptr<Catal
 	}
 	// the entry from before the first change of the transaction
 	changed_schemas.emplace(name, std::move(before));
+}
+
+void PostgresTransaction::SchemaChangeStarts(ClientContext &context) {
+	lock_guard<mutex> l(referenced_entries_lock);
+	if (!changes_schemas && PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		changes_schemas = true;
+		postgres_catalog.SchemaChangesStarted();
+	}
+}
+
+bool PostgresTransaction::HasCreatedSchema(const string &name, bool ignore_case) {
+	lock_guard<mutex> l(referenced_entries_lock);
+	for (auto &schema : created_schemas) {
+		auto &created_name = schema->name.GetIdentifierName();
+		if (ignore_case ? StringUtil::CIEquals(created_name, name) : created_name == name) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void PostgresTransaction::NoteCreatedSchema(CatalogEntry &schema) {

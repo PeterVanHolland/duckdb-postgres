@@ -113,6 +113,8 @@ protected:
 	//! Loads the entry of this name that the transaction has written, with load_lock held
 	virtual void LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) {
 	}
+	//! Whether a lookup that finds no entry tries LoadEntry, name becomes the name that the transaction has written
+	virtual bool LoadsLostEntry(ClientContext &context, PostgresTransaction &transaction, string &name);
 	//! The one name in a column of names that is equal to the name when case is ignored
 	static bool GetOnlyCaseInResult(PostgresResult &result, idx_t name_column, const string &name, string &only_name);
 	//! Whether or not the catalog set contains dependencies to itself that have

@@ -106,6 +106,10 @@ PostgresCatalogSet::ReloadMissingEntry(ClientContext &context, PostgresTransacti
 	return entry;
 }
 
+bool PostgresCatalogSet::LoadsLostEntry(ClientContext &context, PostgresTransaction &transaction, string &name) {
+	return transaction.LostCatalogChanges(context);
+}
+
 optional_ptr<CatalogEntry> PostgresCatalogSet::LoadLostEntry(ClientContext &context, PostgresTransaction &transaction,
                                                              const string &name) {
 	lock_guard<mutex> lock(load_lock);
@@ -135,10 +139,15 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	if (!SupportReload()) {
 		auto entry = GetOtherCaseOfDropped(context, transaction, name, entry_name);
 		// a set with internal dependencies does not load one entry alone
-		if (entry || HasInternalDependencies() || !transaction.LostCatalogChanges(context)) {
+		string lost_name = name;
+		if (entry || HasInternalDependencies() || !LoadsLostEntry(context, transaction, lost_name)) {
 			return entry;
 		}
-		return LoadLostEntry(context, transaction, name);
+		if (lost_name != name && dropped_entries->Contains(name)) {
+			// a name that was dropped itself keeps its meaning
+			return nullptr;
+		}
+		return LoadLostEntry(context, transaction, lost_name);
 	}
 	auto mode = StalenessMode(context);
 	if (mode != PostgresStalenessMode::PER_ENTRY) {
