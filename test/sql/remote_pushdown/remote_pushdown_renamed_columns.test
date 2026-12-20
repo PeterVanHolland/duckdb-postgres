@@ -188,7 +188,7 @@ SELECT 1 FROM rp_renamed_main WHERE "X_1_2" = 4 GROUP BY ()
 1
 
 statement error
-CREATE TABLE rp_renamed_copy AS SELECT "X_1" + 0 AS v FROM rp_renamed_main
+CREATE TABLE rp_renamed_copy AS SELECT "X_1" + 0 AS v FROM main.rp_renamed_main
 ----
 Not implemented Error: The statement cannot be executed in Postgres (renamed column X_1) - use "SET pg_enable_remote_pushdown = false"
 
