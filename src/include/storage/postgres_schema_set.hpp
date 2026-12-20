@@ -23,17 +23,39 @@ public:
 public:
 	optional_ptr<CatalogEntry> CreateSchema(ClientContext &context, PostgresTransaction &transaction,
 	                                        CreateSchemaInfo &info);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+	                 string &only_name) override;
+	//! A schema entry shares the dropped names of the entry it takes the place of
+	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
 
 	static string GetInitializeQuery(const vector<string> &schemas);
 	static string GetInitializeQueryInformationSchema(const vector<string> &schemas);
+	//! A transaction has read the list of schemas with an older snapshot
+	void OlderReadStarted();
+	//! That transaction has ended, the list is read again at the next use
+	void OlderReadEnded();
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	//! Loads these schemas with their tables, types and indexes, all schemas for an empty list
+	void LoadSchemas(ClientContext &context, PostgresTransaction &transaction, const vector<string> &schemas);
 	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
+	//! Drops the schemas of an older snapshot that Postgres no longer has and loads the ones that are missing
+	void ReloadEntries(ClientContext &context, PostgresTransaction &transaction);
+	void EntriesCleared() override;
 
 protected:
 	//! Schema to load - if empty loads all schemas (default behavior)
 	vector<string> schemas_to_load;
+	mutex dropped_names_lock;
+	//! The dropped names of the sets of a schema, by the name of the schema
+	unordered_map<string, PostgresSchemaDroppedNames> dropped_names;
+	//! The transactions that have read the list with an older snapshot and have not ended
+	atomic<idx_t> older_readers {0};
+	//! Whether the cache has the list of schemas, a cleared cache is loaded as a whole. Used with the load lock held
+	bool list_loaded = false;
+	//! The schemas that were read with an older snapshot and not looked at again since, with the load lock held
+	unordered_map<string, weak_ptr<CatalogEntry>> older_entries;
 };
 
 } // namespace duckdb
