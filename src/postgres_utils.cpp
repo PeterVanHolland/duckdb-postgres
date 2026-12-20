@@ -378,6 +378,7 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<ClientContext> context
 		}
 		auto result = LogicalType::LIST(child_type);
 		postgres_type.children.push_back(std::move(child_pg_type));
+		postgres_type.element_oid = type_info.element_oid;
 		return result;
 	}
 
@@ -570,16 +571,13 @@ PostgresType PostgresUtils::CreateEmptyPostgresType(const LogicalType &type) {
 			result.children.push_back(CreateEmptyPostgresType(child_type.second));
 		}
 		break;
-	case LogicalTypeId::LIST: {
-		auto child_pg_type = CreateEmptyPostgresType(ListType::GetChildType(type));
-		auto &child_type = ListType::GetChildType(type);
-		if (child_type.id() != LogicalTypeId::LIST && SupportedPostgresOid(child_type)) {
-			child_pg_type.oid = ToPostgresOid(child_type);
-		}
-		result.children.push_back(std::move(child_pg_type));
+	case LogicalTypeId::LIST:
+		result.children.push_back(CreateEmptyPostgresType(ListType::GetChildType(type)));
 		break;
-	}
 	default:
+		if (SupportedPostgresOid(type)) {
+			result.oid = ToPostgresOid(type);
+		}
 		break;
 	}
 	return result;

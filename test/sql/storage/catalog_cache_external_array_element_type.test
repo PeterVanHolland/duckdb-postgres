@@ -1,0 +1,380 @@
+# name: test/sql/storage/catalog_cache_external_array_element_type.test
+# description: An array with elements of another type than its cached type (the column was changed outside of DuckDB) is an error, not wrong data
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the tables are scanned, a statement that is pushed down reads an array as text and casts it in DuckDB
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# a second attachment of the same database, the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS array_element, array_element_dims, array_element_text, array_element_numeric, array_element_enum_t, array_element_comp_t, array_element_cast, array_element_created, array_element_domain_dims')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS array_element_enum, array_element_other_enum, array_element_comp, array_element_other_comp')
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN IF EXISTS array_element_domain')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE array_element_enum AS ENUM (''abcd'', ''efgh'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE array_element_other_enum AS ENUM (''efgh'', ''abcd'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE array_element_comp AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE array_element_other_comp AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN array_element_domain AS TEXT')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element (id INTEGER, arr INTEGER[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_dims (arr INTEGER[][])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_text (arr TEXT[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_numeric (n NUMERIC[], d NUMERIC(10,2)[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_enum_t (arr array_element_enum[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_comp_t (arr array_element_comp[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_cast (arr MACADDR[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_domain_dims (arr array_element_domain[][])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element VALUES (1, ARRAY[1, 2])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_dims VALUES (ARRAY[[1, 2], [3, 4]])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_text VALUES (ARRAY[''abcd'', ''efgh''])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_numeric VALUES (ARRAY[1.5, 2.5], ARRAY[1.5, 2.5])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_enum_t VALUES (ARRAY[''abcd'', ''efgh'']::array_element_enum[])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_comp_t VALUES (ARRAY[ROW(1, 2)::array_element_comp])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_cast VALUES (ARRAY[''08:00:2b:01:02:03''::MACADDR])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_domain_dims VALUES (ARRAY[[''abcd'', ''efgh'']])')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.array_element
+----
+1	[1, 2]
+
+query T
+SELECT * FROM s.array_element_dims
+----
+[[1, 2], [3, 4]]
+
+query T
+SELECT * FROM s.array_element_text
+----
+[abcd, efgh]
+
+query TT
+SELECT * FROM s.array_element_numeric
+----
+[1.5, 2.5]	[1.50, 2.50]
+
+query T
+SELECT * FROM s.array_element_enum_t
+----
+[abcd, efgh]
+
+query T
+SELECT * FROM s.array_element_comp_t
+----
+[{'a': 1, 'b': 2}]
+
+query T
+SELECT * FROM s.array_element_cast
+----
+['08:00:2b:01:02:03']
+
+query T
+SELECT * FROM s.array_element_domain_dims
+----
+[[abcd, efgh]]
+
+# the INTEGER elements are replaced by REAL elements, their four bytes were read as an INTEGER
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element ALTER COLUMN arr TYPE REAL[] USING ARRAY[1.5, 2.5]::REAL[]')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_dims ALTER COLUMN arr TYPE REAL[][] USING ARRAY[[1.5, 2.5], [3.5, 4.5]]::REAL[][]')
+
+statement error
+SELECT * FROM s.array_element
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
+
+statement error
+SELECT * FROM s.array_element_dims
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
+
+# an UPDATE and a DELETE that read the array change nothing
+statement error
+UPDATE s.array_element SET id = arr[2]
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
+
+statement error
+DELETE FROM s.array_element WHERE arr[1] > 100
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT id FROM array_element')
+----
+1
+
+# the type is read again once the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.array_element
+----
+1	[1.5, 2.5]
+
+query T
+SELECT * FROM s.array_element_dims
+----
+[[1.5, 2.5], [3.5, 4.5]]
+
+# an array without elements, a NULL and an array of NULL elements have no element that could be read wrong
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element ALTER COLUMN arr TYPE TEXT[] USING ''{}''::TEXT[]')
+
+query IT
+SELECT * FROM s.array_element
+----
+1	[]
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE array_element SET arr = NULL')
+
+query IT
+SELECT * FROM s.array_element
+----
+1	NULL
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE array_element SET arr = ARRAY[NULL, NULL]::TEXT[]')
+
+query IT
+SELECT * FROM s.array_element
+----
+1	[NULL, NULL]
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE array_element SET arr = ARRAY[NULL, ''abcd'']')
+
+statement error
+SELECT * FROM s.array_element
+----
+expected an array with elements of type FLOAT, got an array with elements of the Postgres type with OID 25
+
+# VARCHAR, CHAR and JSON elements are read like the TEXT elements they replace, the CHAR with its padding
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE VARCHAR[] USING ARRAY[''abcd'', ''efgh'']::VARCHAR[]')
+
+query T
+SELECT * FROM s.array_element_text
+----
+[abcd, efgh]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE CHAR(6)[] USING ARRAY[''abcd'', ''efgh'']::CHAR(6)[]')
+
+query T
+SELECT list_transform(arr, lambda x: x || '|') FROM s.array_element_text
+----
+[abcd  |, efgh  |]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE JSON[] USING ARRAY[''{"a": 1}'', ''[1]'']::JSON[]')
+
+query T
+SELECT * FROM s.array_element_text
+----
+['{"a": 1}', '[1]']
+
+# a JSONB element has a version before its text, a BYTEA element is no text
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE JSONB[] USING ARRAY[''{"a": 1}'', ''[1]'']::JSONB[]')
+
+statement error
+SELECT * FROM s.array_element_text
+----
+expected an array with elements of type VARCHAR, got an array with elements of the Postgres type with OID 3802
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE BYTEA[] USING ARRAY[''abcd''::BYTEA]')
+
+statement error
+SELECT * FROM s.array_element_text
+----
+expected an array with elements of type VARCHAR, got an array with elements of the Postgres type with OID 17
+
+# a type the scanner has no name for is not the type that was loaded for the elements
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE INET[] USING ARRAY[''10.0.0.1''::INET]')
+
+statement error
+SELECT * FROM s.array_element_text
+----
+expected an array with elements of type VARCHAR, got an array with elements of the Postgres type with OID 869
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_text ALTER COLUMN arr TYPE array_element_enum[] USING ARRAY[''abcd''::array_element_enum]')
+
+statement error
+SELECT * FROM s.array_element_text
+----
+expected an array with elements of type VARCHAR, got an array with elements of the Postgres type with OID
+
+# a NUMERIC that is read as a DOUBLE or as a DECIMAL is not sent as an INTEGER or a DOUBLE
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_numeric ALTER COLUMN n TYPE INTEGER[] USING ARRAY[1, 2]')
+
+statement error
+SELECT n FROM s.array_element_numeric
+----
+expected an array with elements of type DOUBLE, got an array with elements of the Postgres type with OID 23
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_numeric ALTER COLUMN d TYPE FLOAT8[] USING ARRAY[1.5, 2.5]::FLOAT8[]')
+
+statement error
+SELECT d FROM s.array_element_numeric
+----
+expected an array with elements of type DECIMAL(10,2), got an array with elements of the Postgres type with OID 701
+
+# the labels of another enum are not the labels of the cached one, a TEXT element is read as a label
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_enum_t ALTER COLUMN arr TYPE array_element_other_enum[] USING ARRAY[''efgh''::array_element_other_enum]')
+
+statement error
+SELECT * FROM s.array_element_enum_t
+----
+expected an array with elements of type ENUM('abcd', 'efgh'), got an array with elements of the Postgres type with OID
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_enum_t ALTER COLUMN arr TYPE TEXT[] USING ARRAY[''efgh'', ''abcd'']')
+
+query T
+SELECT * FROM s.array_element_enum_t
+----
+[efgh, abcd]
+
+# another composite type and an INTEGER are not the cached composite type
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_comp_t ALTER COLUMN arr TYPE array_element_other_comp[] USING ARRAY[ROW(3, 4)::array_element_other_comp]')
+
+statement error
+SELECT * FROM s.array_element_comp_t
+----
+expected an array with elements of type STRUCT(a INTEGER, b INTEGER), got an array with elements of the Postgres type with OID
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_comp_t ALTER COLUMN arr TYPE INTEGER[] USING ARRAY[1, 2]')
+
+statement error
+SELECT * FROM s.array_element_comp_t
+----
+expected an array with elements of type STRUCT(a INTEGER, b INTEGER), got an array with elements of the Postgres type with OID 23
+
+# elements that the scan casts to VARCHAR in Postgres are cast whatever they are
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_cast ALTER COLUMN arr TYPE INET[] USING ARRAY[''10.0.0.1''::INET]')
+
+query T
+SELECT * FROM s.array_element_cast
+----
+[10.0.0.1/32]
+
+# the elements of an array with two dimensions are not cast: a TEXT is read like the domain over TEXT it replaces
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_domain_dims ALTER COLUMN arr TYPE TEXT[][] USING arr::TEXT[]')
+
+query T
+SELECT * FROM s.array_element_domain_dims
+----
+[[abcd, efgh]]
+
+# the elements of a table that is created through DuckDB are declared, not loaded from Postgres
+statement ok
+CREATE TABLE s.array_element_created (l INTEGER[], v VARCHAR[], d DECIMAL(10,2)[])
+
+statement ok
+INSERT INTO s.array_element_created VALUES ([1, 2], ['abcd', 'efgh'], [1.5, 2.5])
+
+query TTT
+SELECT * FROM s.array_element_created
+----
+[1, 2]	[abcd, efgh]	[1.50, 2.50]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_created ALTER COLUMN l TYPE REAL[] USING ARRAY[1.5, 2.5]::REAL[]')
+
+statement error
+SELECT l FROM s.array_element_created
+----
+expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS array_element, array_element_dims, array_element_text, array_element_numeric, array_element_enum_t, array_element_comp_t, array_element_cast, array_element_created, array_element_domain_dims')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS array_element_enum, array_element_other_enum, array_element_comp, array_element_other_comp')
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN IF EXISTS array_element_domain')
