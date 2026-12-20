@@ -48,11 +48,11 @@ EXPLAIN UPDATE s.rp_typed_returning SET i = 1 RETURNING *, CAST(1 AS HUGEINT) + 
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*RETURNING \*, \(1 \+ "i"\).*
 
-# the modulo of an UHUGEINT is not pushed down, and a RETURNING list has no other way
-statement error
-UPDATE s.rp_typed_returning SET i = i RETURNING b % CAST(7 AS UHUGEINT)
+# a statement with an UHUGEINT constant keeps no types, its list is written as on main
+query II
+EXPLAIN UPDATE s.rp_typed_returning SET i = i RETURNING CAST(1 AS HUGEINT) + b, b % CAST(7 AS UHUGEINT)
 ----
-RETURNING clause not yet supported for updates of a Postgres table
+physical_plan	<REGEX>:(?s).*RETURNING CAST\(\(1 \+ "b"\) AS NUMERIC\(38,0\)\) AS .*, \("b" % 7\) AS.*
 
 statement ok
 DROP TABLE s.rp_typed_returning

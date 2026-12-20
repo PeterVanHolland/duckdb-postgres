@@ -89,6 +89,7 @@ SELECT n + 2147483647 + i FROM s.rp_rec_wrap, c WHERE n < 3000000000) SELECT max
 ----
 4294967295
 
+# a statement with an UHUGEINT constant keeps no types, its CTEs are written as on main
 query II
 WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL SELECT i FROM s.rp_rec_wrap UNION ALL
 SELECT n + CAST(1 AS BIGINT) FROM c WHERE n < 3), e(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL
@@ -96,6 +97,14 @@ SELECT i FROM s.rp_rec_wrap UNION ALL SELECT n + CAST(1 AS UHUGEINT) FROM e WHER
 SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM e)
 ----
 6	6
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL SELECT i FROM s.rp_rec_wrap UNION ALL
+SELECT n + CAST(1 AS BIGINT) FROM c WHERE n < 3), e(n) AS (SELECT i FROM s.rp_rec_wrap UNION ALL
+SELECT i FROM s.rp_rec_wrap UNION ALL SELECT n + CAST(1 AS UHUGEINT) FROM e WHERE n < 3)
+SELECT (SELECT count(*) FROM c), (SELECT count(*) FROM e)
+----
+physical_plan	<REGEX>:(?s).*AS \(\(\(SELECT "i" FROM.*\(SELECT \("n" \+ 1\) AS.*AS \(\(\(SELECT "i" FROM.*\(SELECT \("n" \+ 1\) AS.*
 
 # a column that is no number is written as it is when the other term has its type
 query III

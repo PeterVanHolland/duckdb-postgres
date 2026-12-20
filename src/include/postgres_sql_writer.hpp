@@ -284,8 +284,8 @@ private:
 	unordered_map<const QueryNode *, PostgresTermTypes> term_types;
 	//! Whether a BIGINT constant keeps its type, not beside a recursive CTE whose terms are written as they are
 	bool typed_constants = true;
-	//! Whether the statement has a typed UHUGEINT constant
-	bool uhugeint_constants = false;
+	//! Whether the statement keeps its types, not one with an UHUGEINT constant
+	bool typed_statement = true;
 	//! Whether the statement has a SMALLINT column or a cast to SMALLINT
 	bool smallint_values = false;
 	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
