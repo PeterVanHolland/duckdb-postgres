@@ -1903,15 +1903,15 @@ SELECT id, z FROM s.rp_window_default_target ORDER BY id
 1	14
 3	6
 
-# a view cannot hold a call that is not pushed down, with a default of the type of the value it can
+# a view that is sent as a whole statement fails for a call that is not pushed down
 statement error
 CREATE VIEW s.rp_window_default_view AS
-SELECT id, lead(sm, 1, 2.5) OVER (ORDER BY id) AS z FROM s.rp_window_default
+SELECT id, lead(sm, 1, 2.5) OVER () AS z FROM s.rp_window_default
 ----
 unsupported default of lead
 
 statement error
-CREATE VIEW s.rp_window_default_view AS SELECT id, lag(dec, 1, d) OVER (ORDER BY id) AS z FROM s.rp_window_default
+CREATE VIEW s.rp_window_default_view AS SELECT id, lag(dec, 1, d) OVER () AS z FROM s.rp_window_default
 ----
 unsupported default of lag
 
@@ -1921,7 +1921,7 @@ BEGIN
 
 statement error
 CREATE TABLE s.rp_window_default_copy AS
-SELECT id, lag(dec, 1, 0) OVER (ORDER BY id) AS z FROM s.rp_window_default
+SELECT id, lag(dec, 1, 0) OVER () AS z FROM s.rp_window_default
 ----
 unsupported default of lag
 
