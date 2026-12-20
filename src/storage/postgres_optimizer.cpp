@@ -8,8 +8,6 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 
-#include "dbconnector/optimizer/optimizer_util.hpp"
-
 #include "postgres_scanner.hpp"
 #include "storage/postgres_index_set.hpp"
 #include "storage/postgres_schema_entry.hpp"
@@ -94,7 +92,7 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 			return;
 		}
 
-		auto &bind_data = get.bind_data->Cast<PostgresBindData>();
+		auto &bind_data = get.bind_data.write().Cast<PostgresBindData>();
 
 		string generated_limit_clause = "";
 		if (limit.limit_val.Type() != LimitNodeType::UNSET) {
@@ -140,7 +138,7 @@ void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<Logi
 		// a postgres_execute can write or lock on the connection of the transaction between two reads of a scan
 		auto beside_execute = operators.executes.count(entry.first) > 0;
 		for (auto &scan : entry.second) {
-			auto &bind_data = scan.get().bind_data->Cast<PostgresBindData>();
+			auto &bind_data = scan.get().bind_data.write().Cast<PostgresBindData>();
 			if (beside_execute) {
 				bind_data.requires_materialization = true;
 				bind_data.can_use_main_thread = true;
