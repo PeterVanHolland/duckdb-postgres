@@ -812,6 +812,16 @@ string PostgresUtils::QuotePostgresIdentifier(const string &text) {
 	return PostgresUtils::WriteIdentifier(text);
 }
 
+string PostgresUtils::CutIdentifier(const string &name, idx_t length) {
+	if (name.size() <= length) {
+		return name;
+	}
+	while (length > 0 && (static_cast<uint8_t>(name[length]) & 0xC0) == 0x80) {
+		length--;
+	}
+	return name.substr(0, length);
+}
+
 string PostgresUtils::WriteLiteral(const string &literal) {
 	using namespace dbconnector::query;
 	auto config = QueryWriter::CreateConfig('\'', QuoteEscapeStyle::DOUBLE_QUOTE);

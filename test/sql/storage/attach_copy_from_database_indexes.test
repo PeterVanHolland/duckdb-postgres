@@ -1,0 +1,385 @@
+# name: test/sql/storage/attach_copy_from_database_indexes.test
+# description: COPY FROM DATABASE with indexes that the session did not create
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS copy_indexes CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS copy_indexes_refused CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS copy_indexes_changed CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA copy_indexes')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.pk (id INTEGER PRIMARY KEY, a INTEGER, t TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.pk VALUES (1, 10, ''x''), (2, 20, ''Y'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX pk_a ON copy_indexes.pk (a)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX pk_a_t ON copy_indexes.pk (a, t)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX pk_partial ON copy_indexes.pk (a) WHERE a > 100')
+
+# a column that is named twice before another one, and keys in another order than the columns of the table
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX pk_twice ON copy_indexes.pk (a, a, t)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX pk_t_a ON copy_indexes.pk (t, a)')
+
+# a column that was dropped in front of the keys, and a key with options that DuckDB does not have
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.uq (u INTEGER UNIQUE, gone INTEGER, v INTEGER, w INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE copy_indexes.uq DROP COLUMN gone')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX uq_w ON copy_indexes.uq (w DESC NULLS LAST) INCLUDE (v)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.uq VALUES (1, 1, 1), (2, 2, 2)')
+
+# two values of a NUMERIC column that DuckDB reads as one DOUBLE
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.num (n NUMERIC)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX num_n ON copy_indexes.num (n)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.num VALUES (9007199254740992), (9007199254740993)')
+
+# a unique index of a table with a child holds the rows of the table alone
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.parent (k INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.child () INHERITS (copy_indexes.parent)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX parent_k ON copy_indexes.parent (k)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.parent VALUES (1)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.child VALUES (1)')
+
+# a unique index of a partitioned table holds the rows of all partitions
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.part (k INTEGER, v INTEGER) PARTITION BY RANGE (k)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.part_1 PARTITION OF copy_indexes.part
+FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX part_k ON copy_indexes.part (k)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.part VALUES (1, 1), (2, 2)')
+
+# an index of the partitioned table alone is not valid, its partition has no index and takes a key twice
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.lone (k INTEGER) PARTITION BY RANGE (k)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.lone_1 PARTITION OF copy_indexes.lone
+FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX lone_k ON ONLY copy_indexes.lone (k)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.lone VALUES (1), (1)')
+
+# a generated column of Postgres in front of the key
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.gen (a INTEGER, g INTEGER GENERATED ALWAYS AS (a + 1) STORED,
+k INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX gen_k ON copy_indexes.gen (k)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.gen VALUES (1, DEFAULT, 5), (1, DEFAULT, 6)')
+
+# DuckDB calls the second column A_1
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes.cs (a INTEGER, "A" INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX cs_upper ON copy_indexes.cs ("A")')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes.cs VALUES (1, 5), (1, 6)')
+
+statement ok
+DETACH ext
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'copy_indexes')
+
+# an index of the session beside the ones of Postgres
+statement ok
+CREATE INDEX pk_t ON s.copy_indexes.pk (t)
+
+statement ok
+ATTACH ':memory:' AS m
+
+statement ok
+COPY FROM DATABASE s TO m
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'm' ORDER BY 1
+----
+child
+cs
+gen
+lone
+lone_1
+num
+parent
+part
+part_1
+pk
+uq
+
+# not unique in DuckDB are a partial index, an index that is not valid, an index of a table with a child that is no
+# partition and an index on a column whose values DuckDB does not keep apart
+query TTTT
+SELECT table_name, index_name, is_unique, expressions FROM duckdb_indexes() WHERE database_name = 'm' ORDER BY 1, 2
+----
+cs	cs_upper	true	[A_1]
+gen	gen_k	true	[k]
+lone	lone_k	false	[k]
+num	num_n	false	[n]
+parent	parent_k	false	[k]
+part	part_k	true	[k]
+part_1	part_1_k_idx	true	[k]
+pk	pk_a	false	[a]
+pk	pk_a_t	true	[a, t]
+pk	pk_partial	false	[a]
+pk	pk_pkey	true	[id]
+pk	pk_t	false	[t]
+pk	pk_t_a	true	[t, a]
+pk	pk_twice	true	[a, a, t]
+uq	uq_u_key	true	[u]
+uq	uq_w	true	[w]
+
+# the statement of the source still has them as Postgres has them
+query TT
+SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name IN ('pk_partial', 'num_n')
+ORDER BY 1
+----
+num_n	CREATE UNIQUE INDEX num_n ON copy_indexes.num(n);
+pk_partial	CREATE UNIQUE INDEX pk_partial ON copy_indexes.pk(a) WHERE a > 100;
+
+# the unique indexes guard their columns
+statement error
+INSERT INTO m.copy_indexes.pk VALUES (3, 10, 'x')
+----
+violates unique constraint
+
+statement error
+INSERT INTO m.copy_indexes.cs VALUES (2, 5)
+----
+Duplicate key "A_1: 5" violates unique constraint
+
+statement error
+INSERT INTO m.copy_indexes.uq VALUES (3, 3, 1)
+----
+Duplicate key "w: 1" violates unique constraint
+
+statement error
+INSERT INTO m.copy_indexes.gen VALUES (2, 2, 5)
+----
+Duplicate key "k: 5" violates unique constraint
+
+statement error
+INSERT INTO m.copy_indexes.part VALUES (2, 3)
+----
+Duplicate key "k: 2" violates unique constraint
+
+statement ok
+INSERT INTO m.copy_indexes.pk VALUES (4, 10, 'X')
+
+
+statement ok
+INSERT INTO m.copy_indexes.cs VALUES (1, 7)
+
+statement ok
+INSERT INTO m.copy_indexes.uq VALUES (3, 1, 3)
+
+query IIT
+SELECT * FROM m.copy_indexes.pk ORDER BY id
+----
+1	10	x
+2	20	Y
+4	10	X
+
+query II
+SELECT * FROM m.copy_indexes.cs ORDER BY 2
+----
+1	5
+1	6
+1	7
+
+query III
+SELECT * FROM m.copy_indexes.uq ORDER BY 1
+----
+1	1	1
+2	2	2
+3	1	3
+
+query I
+SELECT count(*) FROM m.copy_indexes.num
+----
+2
+
+query I
+SELECT k FROM m.copy_indexes.parent
+----
+1
+1
+
+statement ok
+DETACH m
+
+statement ok
+DETACH s
+
+# DuckDB builds no index for another access method of Postgres, and none for a key that is an expression
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA copy_indexes_refused')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes_refused.h (a INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX h_a ON copy_indexes_refused.h USING hash (a)')
+
+statement ok
+DETACH ext
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'copy_indexes_refused')
+
+statement ok
+ATTACH ':memory:' AS m
+
+statement error
+COPY FROM DATABASE s TO m
+----
+unknown index type 'hash'
+
+statement ok
+CALL postgres_execute('s', 'DROP INDEX copy_indexes_refused.h_a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX h_sum ON copy_indexes_refused.h ((a + 1))')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DETACH m
+
+statement ok
+ATTACH ':memory:' AS m
+
+statement error
+COPY FROM DATABASE s TO m
+----
+unknown index type 'btree'
+
+statement ok
+DETACH m
+
+statement ok
+DETACH s
+
+# a table gets a child after its unique index was read, the index is read again with the next ones
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA copy_indexes_changed')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes_changed.parent (k INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX parent_k ON copy_indexes_changed.parent (k)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_indexes_changed.parent VALUES (1)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_indexes_changed.spare (i INTEGER)')
+
+statement ok
+DETACH ext
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'copy_indexes_changed')
+
+query TT
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 's'
+----
+parent_k	true
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE copy_indexes_changed.child () INHERITS (copy_indexes_changed.parent)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO copy_indexes_changed.child VALUES (1)')
+
+statement ok
+DROP TABLE s.copy_indexes_changed.spare
+
+statement ok
+ATTACH ':memory:' AS m
+
+statement ok
+COPY FROM DATABASE s TO m
+
+query TT
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 'm'
+----
+parent_k	false
+
+query I
+SELECT k FROM m.copy_indexes_changed.parent
+----
+1
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA copy_indexes_changed CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA copy_indexes_refused CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA copy_indexes CASCADE')
