@@ -210,6 +210,65 @@ physical_plan	<REGEX>:(?s).*Postgres Query.*
 statement ok
 DROP TABLE s.rp_plain_scan
 
+# a folded constant beside a filter on a composite or an ENUM column is no plain scan
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.rp_plain_pairs')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS public.rp_plain_pair, public.rp_plain_mood')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.rp_plain_pair AS (k INTEGER, f CHAR(3))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.rp_plain_mood AS ENUM (''sad'', ''ok'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.rp_plain_pairs
+(id INTEGER, p public.rp_plain_pair, en public.rp_plain_mood)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.rp_plain_pairs VALUES
+(1, ROW(1, ''a''), ''sad''), (2, ROW(1, NULL), ''ok''), (3, ROW(NULL, NULL), ''sad''), (4, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN SELECT id FROM s.rp_plain_pairs WHERE id = CAST(1 AS BIGINT) AND p.f = 'a  '
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM s.rp_plain_pairs WHERE id = CAST(1 AS BIGINT) AND p.f = 'a  '
+----
+
+query II
+EXPLAIN SELECT id FROM s.rp_plain_pairs WHERE id >= CAST(1 AS BIGINT) AND p IS NOT DISTINCT FROM NULL
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM s.rp_plain_pairs WHERE id >= CAST(1 AS BIGINT) AND p IS NOT DISTINCT FROM NULL
+----
+4
+
+query II
+EXPLAIN SELECT id FROM s.rp_plain_pairs WHERE id >= CAST(1 AS BIGINT) AND en = 'ok'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM s.rp_plain_pairs WHERE id >= CAST(1 AS BIGINT) AND en = 'ok'
+----
+2
+
+statement ok
+DROP TABLE s.rp_plain_pairs
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE public.rp_plain_pair, public.rp_plain_mood')
+
 # when the settings at attach time do not allow parallel table scans, plain table scans are pushed down as well
 statement ok
 SET pg_use_ctid_scan = false

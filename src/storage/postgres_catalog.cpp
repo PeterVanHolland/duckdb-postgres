@@ -160,16 +160,19 @@ vector<string> PostgresCatalog::GetRemotePushdownPreliminaryQueries(ClientContex
 	return result;
 }
 
-static bool PostgresIsConstant(const ParsedExpression &expr) {
+static bool PostgresIsConstant(const ParsedExpression &expr, bool folded) {
+	if (!folded) {
+		return expr.GetExpressionClass() == ExpressionClass::CONSTANT;
+	}
 	Value value;
 	return PostgresCapabilities::TryGetConstantValue(expr, value);
 }
 
-static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
+static bool PostgresIsSimpleFilter(const ParsedExpression &expr, bool folded) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONJUNCTION:
 		for (auto &child : expr.Cast<ConjunctionExpression>().GetChildren()) {
-			if (!PostgresIsSimpleFilter(*child)) {
+			if (!PostgresIsSimpleFilter(*child, folded)) {
 				return false;
 			}
 		}
@@ -178,8 +181,8 @@ static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 		auto &comparison = expr.Cast<ComparisonExpression>();
 		auto &left = comparison.Left();
 		auto &right = comparison.Right();
-		return (left.GetExpressionClass() == ExpressionClass::COLUMN_REF && PostgresIsConstant(right)) ||
-		       (PostgresIsConstant(left) && right.GetExpressionClass() == ExpressionClass::COLUMN_REF);
+		return (left.GetExpressionClass() == ExpressionClass::COLUMN_REF && PostgresIsConstant(right, folded)) ||
+		       (PostgresIsConstant(left, folded) && right.GetExpressionClass() == ExpressionClass::COLUMN_REF);
 	}
 	case ExpressionClass::OPERATOR: {
 		auto &children = expr.Cast<OperatorExpression>().GetChildren();
@@ -192,7 +195,7 @@ static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 				return false;
 			}
 			for (idx_t i = 1; i < children.size(); i++) {
-				if (!PostgresIsConstant(*children[i])) {
+				if (!PostgresIsConstant(*children[i], folded)) {
 					return false;
 				}
 			}
@@ -206,9 +209,56 @@ static bool PostgresIsSimpleFilter(const ParsedExpression &expr) {
 	}
 }
 
+//! The column types whose filters with a folded constant are left to the table scan
+static bool PostgresIsScanFilterType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+		return !type.HasAlias();
+	default:
+		return false;
+	}
+}
+
+static bool PostgresFilterHasScanFilterTypes(ClientContext &context, const BaseTableRef &base,
+                                             const ParsedExpression &filter) {
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, base.GetQualifiedName());
+	auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY || !base.column_name_alias.empty()) {
+		return false;
+	}
+	const auto &table = entry->Cast<TableCatalogEntry>();
+	const auto &binding = base.alias.empty() ? base.Table() : base.alias;
+	bool result = true;
+	ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(filter, [&](const ColumnRefExpression &ref) {
+		auto &names = ref.ColumnNames();
+		auto &column = ref.GetColumnName();
+		if (names.size() > 2 || (names.size() == 2 && names[0] != binding) || !table.ColumnExists(column) ||
+		    !PostgresIsScanFilterType(table.GetColumn(column).Type())) {
+			result = false;
+		}
+	});
+	return result;
+}
+
 //! Whether a query is a plain scan of a single table - when parallel scans are possible, those are executed through
 //! a regular (parallel) table scan, which pushes down projections and simple filters as well
-static bool PostgresIsTrivialQuery(const QueryNode &node) {
+static bool PostgresIsTrivialQuery(ClientContext &context, const QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE || !node.cte_map.map.empty()) {
 		return false;
 	}
@@ -234,7 +284,12 @@ static bool PostgresIsTrivialQuery(const QueryNode &node) {
 			return false;
 		}
 	}
-	return !select.where_clause || PostgresIsSimpleFilter(*select.where_clause);
+	if (!select.where_clause || PostgresIsSimpleFilter(*select.where_clause, false)) {
+		return true;
+	}
+	// with a folded constant the filter is only plain on columns with a scan filter type
+	return PostgresIsSimpleFilter(*select.where_clause, true) &&
+	       PostgresFilterHasScanFilterTypes(context, base, *select.where_clause);
 }
 
 static bool PostgresIsDML(const QueryNode &node) {
@@ -274,7 +329,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	// bind the query locally to figure out the result types and names DuckDB would produce
 	auto local_node = node->Copy();
 	PostgresSQLWriter::QualifyTables(*local_node, GetName());
-	if (parallel_scans_supported && PostgresIsTrivialQuery(*node)) {
+	if (parallel_scans_supported && PostgresIsTrivialQuery(context, *local_node)) {
 		return PostgresExecuteLocally(std::move(local_node));
 	}
 	if (!Settings::Get<DefaultCollationSetting>(context).empty()) {
