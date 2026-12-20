@@ -12,8 +12,6 @@
 
 #include "dbconnector/query/query_writer.hpp"
 
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression_iterator.hpp"
 #include "storage/postgres_capabilities.hpp"
 
 #include "dbconnector/table_scan/filter_pushdown.hpp"
@@ -47,18 +45,22 @@ static bool HasNulByteConstant(const Expression &expr) {
 	return result;
 }
 
-void PostgresFilterPushdown::PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *,
+void PostgresFilterPushdown::PushdownComplexFilter(ClientContext &, LogicalGet &get, optional_ptr<const FunctionData>,
                                                    vector<unique_ptr<Expression>> &filters) {
-	if (get.table_filters.HasFilters()) {
-		// DuckDB adds no filter to a scan that has filters
+	bool has_nul_byte = false;
+	for (auto &filter : filters) {
+		has_nul_byte = has_nul_byte || HasNulByteConstant(*filter);
+	}
+	if (!has_nul_byte) {
 		return;
 	}
-	for (auto &filter : filters) {
-		if (HasNulByteConstant(*filter)) {
-			get.function.filter_pushdown = false;
-			return;
-		}
-	}
+	// the filters that the scan already has go to DuckDB as well
+	get.table_filters.VisitFilters([&](const TableFilter &entry, array_ptr<const ProjectionIndex> columns) {
+		auto &filter = ExpressionFilter::GetExpressionFilter(entry, "PostgresFilterPushdown::PushdownComplexFilter");
+		filters.push_back(filter.ToExpression(get, columns));
+	});
+	get.table_filters.ClearFilters();
+	get.function.filter_pushdown = false;
 }
 
 static dbconnector::table_scan::FilterPushdown::Config

@@ -20,7 +20,7 @@ struct PostgresBindData;
 class PostgresFilterPushdown {
 public:
 	//! Leaves the filters of a scan to DuckDB when one of them holds a text with a NUL byte
-	static void PushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *,
+	static void PushdownComplexFilter(ClientContext &, LogicalGet &get, optional_ptr<const FunctionData>,
 	                                  vector<unique_ptr<Expression>> &filters);
 	static bool CanPushExpressionDown(ClientContext &, const LogicalGet &, Expression &expr);
 
