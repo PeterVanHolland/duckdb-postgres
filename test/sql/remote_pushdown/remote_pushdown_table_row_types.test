@@ -1,0 +1,227 @@
+# name: test/sql/remote_pushdown/remote_pushdown_table_row_types.test
+# description: A pushed statement reads the row of a table with an enum, a cast or a composite column like its columns
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+# a second attachment of the same database, the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS rp_trt_ext (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_trt_enum, rp_trt_cast, rp_trt_builtin, rp_trt_comp, rp_trt_list,
+rp_trt_nets, rp_trt_image, rp_trt_pad, rp_trt_solo')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_trt_mix, rp_trt_pair, rp_trt_mood, rp_trt_label, _rp_trt_one')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_trt_word, "RP_TRT_PAIR", "RP_TRT_LABEL"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_trt_mood AS ENUM (''ok'', ''sad'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_trt_word AS TEXT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_trt_pair AS (a INT, b TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_trt_mix AS (m rp_trt_mood, ip INET, p rp_trt_pair)')
+
+# every table has a NUMERIC with a precision, so its cached row type differs from its columns
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_enum (id BIGINT, txt TEXT, amount NUMERIC(10,2), mood rp_trt_mood,
+moods rp_trt_mood[], grid rp_trt_mood[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_enum VALUES (1, ''NULL'', 1.5, ''ok'', ''{ok,NULL,sad}'',
+''{{ok},{sad}}''),
+(2, NULL, NULL, NULL, NULL, NULL), (3, ''say "hi"'', 2, ''sad'', ''{}'', ''{}'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_cast (id BIGINT, txt TEXT, amount NUMERIC(10,2), vb VARBIT(8), ip INET,
+w rp_trt_word, ips INET[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_cast VALUES (1, ''NULL'', 1.5, B''101'', ''10.0.0.1'', ''NULL'',
+''{10.0.0.1,NULL}''), (2, NULL, NULL, NULL, NULL, NULL, NULL),
+(3, ''say "hi"'', 2, B''0001'', NULL, ''say "hi"'', ''{}'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_builtin (amount NUMERIC(10,2), o OID, p POINT, b BOX, ps POINT[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_builtin VALUES (1.5, 4294967295, ''(1,2)'', ''((1,2),(3,4))'',
+''{"(1,2)"}''), (NULL, NULL, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_comp (id BIGINT, n NUMERIC(10,2), c rp_trt_pair, x rp_trt_mix)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_comp VALUES (1, 1.5, ROW(1, ''NULL''),
+ROW(''ok'', ''10.0.0.1'', ROW(NULL, ''say "hi"''))), (2, NULL, NULL, NULL),
+(3, 2, ROW(NULL, NULL), ROW(NULL, NULL, NULL))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_list (amount NUMERIC(10,2), cs rp_trt_pair[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_list VALUES (1.5, ARRAY[ROW(1, NULL)::rp_trt_pair, NULL,
+ROW(NULL, ''say "hi"'')::rp_trt_pair]), (NULL, ''{}'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_nets (amount NUMERIC(10,2), ips INET[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_nets VALUES (1.5, ''{{10.0.0.1}}'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_trt_label AS ENUM (''x'', ''x '')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN "RP_TRT_LABEL" AS CHAR(2)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_pad (amount NUMERIC(10,2), e "RP_TRT_LABEL")')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_pad VALUES (1.5, ''x '')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE _rp_trt_one AS ENUM (''a'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_solo (amount NUMERIC(10,2), e _rp_trt_one)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_solo VALUES (1.5, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN "RP_TRT_PAIR" AS BYTEA')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_trt_image (amount NUMERIC(10,2), c "RP_TRT_PAIR")')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_trt_image VALUES (1.5,
+''\x00000002000000170000000400000007000000190000000178'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# an enum and a list of it are read in binary, Postgres has their types as an enum and as the array type of one
+query II
+EXPLAIN SELECT t FROM s.rp_trt_enum t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT t FROM s.rp_trt_enum t ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'amount': 1.50, 'mood': ok, 'moods': [ok, NULL, sad], 'grid': [[ok], [sad]]}
+{'id': 2, 'txt': NULL, 'amount': NULL, 'mood': NULL, 'moods': NULL, 'grid': NULL}
+{'id': 3, 'txt': 'say "hi"', 'amount': 2.00, 'mood': sad, 'moods': [], 'grid': []}
+
+# a type that a scan reads through a cast to VARCHAR is cast in the row as well, also in a list
+query T
+SELECT t FROM s.rp_trt_cast t ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'amount': 1.50, 'vb': 101, 'ip': 10.0.0.1/32, 'w': 'NULL', 'ips': [10.0.0.1/32, NULL]}
+{'id': 2, 'txt': NULL, 'amount': NULL, 'vb': NULL, 'ip': NULL, 'w': NULL, 'ips': NULL}
+{'id': 3, 'txt': 'say "hi"', 'amount': 2.00, 'vb': 0001, 'ip': NULL, 'w': 'say "hi"', 'ips': []}
+
+# an OID and the geometric types are builtin types as well and read in binary
+query T
+SELECT t FROM s.rp_trt_builtin t ORDER BY amount
+----
+{'amount': 1.50, 'o': 4294967295, 'p': {'x': 1.0, 'y': 2.0}, 'b': [3.0, 4.0, 1.0, 2.0], 'ps': [{'x': 1.0, 'y': 2.0}]}
+{'amount': NULL, 'o': NULL, 'p': NULL, 'b': NULL, 'ps': NULL}
+
+# a composite is read by its fields, a row of NULL fields is not a NULL
+query T
+SELECT t FROM s.rp_trt_comp t ORDER BY id
+----
+{'id': 1, 'n': 1.50, 'c': {'a': 1, 'b': 'NULL'}, 'x': {'m': ok, 'ip': 10.0.0.1/32, 'p': {'a': NULL, 'b': 'say "hi"'}}}
+{'id': 2, 'n': NULL, 'c': NULL, 'x': NULL}
+{'id': 3, 'n': 2.00, 'c': {'a': NULL, 'b': NULL}, 'x': {'m': NULL, 'ip': NULL, 'p': NULL}}
+
+# a result that is not read with a COPY
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_BINARY'
+
+query T
+SELECT t FROM s.rp_trt_enum t WHERE id < 2 ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'amount': 1.50, 'mood': ok, 'moods': [ok, NULL, sad], 'grid': [[ok], [sad]]}
+
+query T
+SELECT t FROM s.rp_trt_comp t WHERE id < 2 ORDER BY id
+----
+{'id': 1, 'n': 1.50, 'c': {'a': 1, 'b': 'NULL'}, 'x': {'m': ok, 'ip': 10.0.0.1/32, 'p': {'a': NULL, 'b': 'say "hi"'}}}
+
+statement ok
+RESET pg_query_mode
+
+# a list of composites
+query T
+SELECT t FROM s.rp_trt_list t ORDER BY amount
+----
+{'amount': 1.50, 'cs': [{'a': 1, 'b': NULL}, NULL, {'a': NULL, 'b': 'say "hi"'}]}
+{'amount': NULL, 'cs': []}
+
+# the cast of a list is written for one dimension, a list of a cast type with two dimensions keeps the text cast
+query T
+SELECT typeof(t) FROM postgres_query('s', 'SELECT t FROM rp_trt_nets t',
+                                     result_types = {'t': NULL::STRUCT(amount DECIMAL(10,2), ips VARCHAR[][])})
+----
+VARCHAR
+
+# a type with the name of an array type is none, it is not cast to a list
+query T
+SELECT t FROM s.rp_trt_solo t ORDER BY amount
+----
+{'amount': 1.50, 'e': NULL}
+
+# a domain with the name of an enum in another case is no enum, its value is not cast to the text of a label
+query T
+SELECT t FROM s.rp_trt_pad t ORDER BY amount
+----
+{'amount': 1.50, 'e': 'x '}
+
+# a domain with the name of a composite in another case is no composite, the image of a record in it is not read
+statement error
+SELECT t FROM s.rp_trt_image t ORDER BY amount
+----
+can't be cast to the destination type STRUCT(a INTEGER, b VARCHAR)
+
+# a label that the cached enum does not have is refused as in a scan
+statement ok
+CALL postgres_execute('rp_trt_ext', 'ALTER TYPE rp_trt_mood ADD VALUE ''new''', use_transaction = false)
+
+statement ok
+CALL postgres_execute('rp_trt_ext', 'UPDATE rp_trt_enum SET mood = ''new'' WHERE id = 1')
+
+statement error
+SELECT t FROM s.rp_trt_enum t ORDER BY id
+----
+Could not map ENUM value new
+
+statement ok
+DETACH rp_trt_ext
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_trt_enum, rp_trt_cast, rp_trt_builtin, rp_trt_comp, rp_trt_list, rp_trt_nets,
+rp_trt_image, rp_trt_pad, rp_trt_solo')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_trt_mix, rp_trt_pair, rp_trt_mood, rp_trt_label, _rp_trt_one')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_trt_word, "RP_TRT_PAIR", "RP_TRT_LABEL"')
