@@ -176,6 +176,7 @@ SELECT q.*, 'x' AS label FROM (SELECT i FROM s.rp_setop_types) q GROUP BY GROUPI
 9007199254740993.25	y
 
 # a value without a type that is no key is written again beside grouping sets too
+# the order has no text key, a text key keeps a set operation out of Postgres on a database whose collation is not C
 query III
 SELECT i, 'x' AS label, count(*) FROM s.rp_setop_types GROUP BY GROUPING SETS ((i), ()) UNION ALL
     SELECT d, 'y', 0 FROM s.rp_setop_types ORDER BY 1, 3
@@ -201,6 +202,16 @@ SELECT q.* FROM (SELECT i FROM s.rp_setop_types) q("I") UNION ALL SELECT d FROM 
 2.50
 9007199254740993.25
 
+# a select around the set operation refers to the name too, that form is sent with any collation of the database
+query I
+SELECT "I" FROM (SELECT q.* FROM (SELECT i FROM s.rp_setop_types) q("I") UNION ALL SELECT d FROM s.rp_setop_types) u
+ORDER BY 1
+----
+1.00
+2.00
+2.50
+9007199254740993.25
+
 # the column of a table function has the name of its alias in Postgres, also behind a star
 query I
 SELECT r.range FROM range(2) r UNION ALL SELECT sum(b) FROM s.rp_setop_types ORDER BY range
@@ -211,6 +222,14 @@ SELECT r.range FROM range(2) r UNION ALL SELECT sum(b) FROM s.rp_setop_types ORD
 
 query I
 SELECT r.* FROM range(2) r UNION ALL SELECT sum(b) FROM s.rp_setop_types ORDER BY r
+----
+0
+1
+18014398509481989
+
+# the same from a select around the set operation
+query I
+SELECT r FROM (SELECT r.* FROM range(2) r UNION ALL SELECT sum(b) FROM s.rp_setop_types) u ORDER BY 1
 ----
 0
 1
