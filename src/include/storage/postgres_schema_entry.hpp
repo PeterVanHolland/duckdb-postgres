@@ -49,7 +49,6 @@ public:
 	                                              CreateCopyFunctionInfo &info) override;
 	optional_ptr<CatalogEntry> CreatePragmaFunction(CatalogTransaction transaction,
 	                                                CreatePragmaFunctionInfo &info) override;
-	optional_ptr<CatalogEntry> CreateCollation(CatalogTransaction transaction, CreateCollationInfo &info) override;
 	optional_ptr<CatalogEntry> CreateType(CatalogTransaction transaction, CreateTypeInfo &info) override;
 	void Alter(CatalogTransaction transaction, AlterInfo &info) override;
 	void Scan(ClientContext &context, CatalogType type, const std::function<void(CatalogEntry &)> &callback) override;
@@ -96,7 +95,8 @@ private:
 	//! Drops the entry in Postgres, the cached indexes follow what goes with it
 	void DropWithIndexes(ClientContext &context, DropInfo &info, const string &entry_name);
 	//! Notes the indexes or the types for the end of the transaction, before a statement changes one of them
-	void NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name, bool removed = false);
+	void NoteChange(ClientContext &context, PostgresTransaction &transaction, CatalogType type, const string &name,
+	                bool removed = false);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
 	//! Whether the cached table has partitions or inheritance children

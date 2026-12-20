@@ -1,7 +1,8 @@
 # name: test/sql/storage/index_definition_other_column_names.test
 # description: The definition of an index of the session follows a column whose name Postgres has cut, a column
-#              that DuckDB names anew when another one is dropped, and a column of a materialized view
 # group: [storage]
+
+#              that DuckDB names anew when another one is dropped, and a column of a materialized view
 
 require postgres_scanner
 

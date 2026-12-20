@@ -510,7 +510,7 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
 
 	PostgresPoolConnection connection;
 	{
-		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx);
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx.GetContext());
 		connection = connection_pool->Acquire();
 	}
 	this->version = connection.GetConnection().GetPostgresVersion(ctx);
@@ -634,7 +634,7 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			try_drop.SetName(info.GetQualifiedName().Schema());
 			try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 			try_drop.cascade = false;
-			schemas.DropEntry(postgres_transaction, try_drop);
+			schemas.DropEntry(transaction.GetContext(), postgres_transaction, try_drop);
 			break;
 		}
 		case OnCreateConflict::IGNORE_ON_CONFLICT:
@@ -645,7 +645,7 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			                      info.GetQualifiedName().Schema());
 		}
 	}
-	return schemas.CreateSchema(postgres_transaction, info);
+	return schemas.CreateSchema(transaction.GetContext(), postgres_transaction, info);
 }
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
@@ -657,7 +657,7 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	if (info.cascade) {
 		columns_before = GetIndexedColumns(context, /*changes_columns=*/true);
 	}
-	schemas.DropEntry(postgres_transaction, info);
+	schemas.DropEntry(context, postgres_transaction, info);
 	if (info.cascade) {
 		IndexedColumnsChanged(context, columns_before, false);
 		InvalidateDependents(context);
@@ -676,7 +676,7 @@ optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransactio
 	auto schema_name = schema_lookup.GetEntryName();
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
 	if (schema_name == "pg_temp") {
-		schema_name = postgres_transaction.GetTemporarySchema();
+		schema_name = postgres_transaction.GetTemporarySchema(transaction.GetContext());
 	}
 	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction, schema_name);
 	if (!entry && schema_name == DEFAULT_SCHEMA) {
@@ -700,7 +700,7 @@ string PostgresCatalog::GetDBPath() {
 
 DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
-	auto result = postgres_transaction.Query("SELECT pg_database_size(current_database());");
+	auto result = postgres_transaction.Query(context, "SELECT pg_database_size(current_database());");
 	DatabaseSize size;
 	size.free_blocks = 0;
 	size.total_blocks = 0;
@@ -756,7 +756,7 @@ void PostgresCatalog::ReadIndexedColumns(ClientContext &context, vector<Postgres
 		auto query = "SELECT " + table_indexes + " AS table_indexes, NULL AS column_name, 0 AS ordinal_position FROM " +
 		             from_tables + " WHERE " + condition + " UNION ALL SELECT " + table_indexes + from_columns + "(" +
 		             condition + ") ORDER BY ordinal_position";
-		auto result = PostgresTransaction::Get(context, *this).Query(query);
+		auto result = PostgresTransaction::Get(context, *this).Query(context, query);
 		for (idx_t row = 0; row < result->Count(); row++) {
 			for (auto &table_index : StringUtil::Split(result->GetString(row, 0), ',')) {
 				auto &table = tables[std::stoull(table_index)];
@@ -804,7 +804,7 @@ void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const stri
 	             " UNION SELECT pg_inherits.inhrelid FROM pg_inherits JOIN children ON inhparent = children.inhrelid) "
 	             "SELECT DISTINCT nspname FROM children JOIN pg_class ON pg_class.oid = inhrelid "
 	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
-	auto result = PostgresTransaction::Get(context, *this).Query(query);
+	auto result = PostgresTransaction::Get(context, *this).Query(context, query);
 	for (idx_t row = 0; row < result->Count(); row++) {
 		auto child_schema = result->GetString(row, 0);
 		// the name of a schema that is not cached can find one in another case
