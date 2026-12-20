@@ -1,0 +1,125 @@
+# name: test/sql/remote_pushdown/remote_pushdown_wide_results.test
+# description: A result with an exact type wider than 38 digits is handed over as text and keeps its value
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_wide_results (i INTEGER, d DECIMAL(20,2), h DECIMAL(38,0))
+
+statement ok
+INSERT INTO s.rp_wide_results VALUES (1, 9007199254740993.25, 12345678901234567890123456789012345678), (2, 2.50, 7)
+
+# an UHUGEINT result that a DOUBLE cannot hold
+query I
+SELECT CAST(9007199254740993 AS UHUGEINT) AS z FROM s.rp_wide_results WHERE i = 1
+----
+9007199254740993
+
+# a select around the statement hands the result over as text
+query II
+EXPLAIN SELECT CAST(9007199254740993 AS UHUGEINT) AS z FROM s.rp_wide_results WHERE i = 1
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\("c0" AS TEXT\) FROM \(SELECT CAST\(9007199254740993 AS NUMERIC\(39,0\)\).*
+
+# the largest UHUGEINT
+query I
+SELECT max(CAST(340282366920938463463374607431768211455 AS UHUGEINT)) FROM s.rp_wide_results
+----
+340282366920938463463374607431768211455
+
+# a DECIMAL wider than 38 digits, the order of the statement holds
+query II
+SELECT i, d * d FROM s.rp_wide_results ORDER BY d * d DESC
+----
+1	81129638414606704213787141996545.5625
+2	6.2500
+
+query I
+SELECT h * 10 FROM s.rp_wide_results ORDER BY 1
+----
+70
+123456789012345678901234567890123456780
+
+# two results of one name, and a result that is not wide beside them
+query III
+SELECT d * d, d * d, d FROM s.rp_wide_results ORDER BY i
+----
+81129638414606704213787141996545.5625	81129638414606704213787141996545.5625	9007199254740993.25
+6.2500	6.2500	2.50
+
+query II
+EXPLAIN SELECT d * d, d * d, d FROM s.rp_wide_results ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\("c0" AS TEXT\), CAST\("c1" AS TEXT\), "c2" FROM \(SELECT .*
+
+# a statement without such a result is sent as it is
+query II
+EXPLAIN SELECT d * 2, h FROM s.rp_wide_results ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*result_values.*
+
+# a list of such values
+query I
+SELECT array_agg(h * 10 ORDER BY i) FROM s.rp_wide_results
+----
+[123456789012345678901234567890123456780, 70]
+
+query I
+SELECT array_agg(h * 10) FROM s.rp_wide_results WHERE i > 2
+----
+NULL
+
+# a set operation
+query I
+SELECT h * 10 FROM s.rp_wide_results UNION ALL SELECT d * d FROM s.rp_wide_results ORDER BY 1
+----
+6.2500
+70.0000
+81129638414606704213787141996545.5625
+123456789012345678901234567890123456780.0000
+
+query II
+EXPLAIN SELECT h * 10 FROM s.rp_wide_results UNION ALL SELECT d * d FROM s.rp_wide_results ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\("c0" AS TEXT\) FROM \(\(SELECT .*
+
+# a statement with RETURNING is sent as it is
+query I
+UPDATE s.rp_wide_results SET i = i WHERE i = 2 RETURNING h * 10
+----
+70
+
+query II
+EXPLAIN UPDATE s.rp_wide_results SET i = i WHERE i = 2 RETURNING h * 10
+----
+physical_plan	<!REGEX>:(?s).*result_values.*
+
+# a WITH clause that changes rows stays at the top level
+query I
+WITH u AS (UPDATE s.rp_wide_results SET i = i RETURNING i) SELECT CAST(9007199254740993 AS UHUGEINT) FROM u
+----
+9007199254740993
+9007199254740993
+
+query II
+EXPLAIN WITH u AS (UPDATE s.rp_wide_results SET i = i RETURNING i) SELECT CAST(9007199254740993 AS UHUGEINT) FROM u
+----
+physical_plan	<REGEX>:(?s).*WITH "u" AS \(UPDATE .*\) SELECT CAST\("c0" AS TEXT\) FROM \(SELECT .*
+
+# a WITH clause below the top level stays where it is
+query I
+SELECT h * 10 FROM (WITH x AS (SELECT 1 AS a) SELECT h FROM s.rp_wide_results, x WHERE i = a)
+----
+123456789012345678901234567890123456780
+
+# a WITH clause of the statement with the name of the select around it
+query I
+WITH result_values AS (SELECT 1 AS a) SELECT h * 10 FROM s.rp_wide_results, result_values WHERE i = a
+----
+123456789012345678901234567890123456780

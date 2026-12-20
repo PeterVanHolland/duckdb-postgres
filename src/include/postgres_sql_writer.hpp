@@ -152,6 +152,8 @@ private:
 	string WriteLength(const string &name, const ParsedExpression &child);
 
 	string WriteQueryNode(const QueryNode &node);
+	//! Reads the results wider than 38 digits as text so that they keep their value
+	string ReadWideResultsAsText(const string &sql, const QueryNode &node);
 	void WriteCreateTable(CreateStatement &statement, PostgresWriterResult &result);
 	void WriteCreateView(CreateViewInfo &info, PostgresWriterResult &result);
 	string WriteDrop(const DropInfo &info, PostgresWriterResult &result);
@@ -236,6 +238,8 @@ private:
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
 	//! Whether the query formats dates / times as text, which requires the ISO DateStyle
 	bool requires_iso_date_style = false;
+	//! The length of the WITH clause in front of the statement
+	idx_t with_clause_length = 0;
 	//! Whether the result of the query depends on the session time zone
 	bool requires_time_zone = false;
 	//! Cache of inferred expression types
