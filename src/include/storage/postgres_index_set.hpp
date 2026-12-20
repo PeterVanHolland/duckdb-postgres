@@ -26,9 +26,10 @@ public:
 public:
 	static string GetInitializeQuery(const vector<string> &schemas);
 
-	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
-	                                       TableCatalogEntry &table);
-	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
+	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
+	                                       CreateIndexInfo &info, TableCatalogEntry &table);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+	                 string &only_name) override;
 	//! Updates the cached indexes after a statement that changed a table
 	void TableChanged(ClientContext &context, const string &table_name, const string &new_name = string());
 	//! The columns of a table that has cached indexes, for a statement that drops or renames a column
@@ -46,7 +47,7 @@ protected:
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                            const string &table_name,
 	                                            const vector<string> &column_names = vector<string>());
-	vector<string> GetColumns(PostgresTransaction &transaction, const string &table_name);
+	vector<string> GetColumns(ClientContext &context, PostgresTransaction &transaction, const string &table_name);
 	//! Replaces the changed indexes of a table, a rollback brings the old ones back
 	void ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
 	                   const std::function<PostgresIndexChange(vector<string> &)> &change);
