@@ -75,6 +75,9 @@ public:
 	//! Notes a schema that a statement of the transaction has dropped or created, with what the cache had for its name
 	void NoteChangedSchema(const string &name, shared_ptr<CatalogEntry> before);
 	void NoteCreatedSchema(CatalogEntry &schema);
+	//! Called before a statement that drops or creates a schema looks it up, see PostgresSchemaSet::ChangesStarted
+	void SchemaChangeStarts(ClientContext &context);
+	bool HasCreatedSchema(const string &name, bool ignore_case = false);
 	//! Whether a clear can have removed a schema or index of the transaction
 	bool LostCatalogChanges(ClientContext &context);
 	//! The condition that the transaction has written a catalog row of Postgres
@@ -161,6 +164,8 @@ private:
 	vector<shared_ptr<CatalogEntry>> created_schemas;
 	//! The clears of the cache when the transaction has changed a schema the last time
 	idx_t schema_clears = 0;
+	//! Whether the transaction has told the list of schemas that it changes a schema, see SchemaChangeStarts
+	bool changes_schemas = false;
 	struct ReconciledEntry {
 		string signature;
 		idx_t checked_at = 0;
