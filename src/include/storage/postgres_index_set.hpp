@@ -24,9 +24,10 @@ public:
 public:
 	static string GetInitializeQuery(const vector<string> &schemas);
 
-	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
-	                                       TableCatalogEntry &table);
-	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
+	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
+	                                       CreateIndexInfo &info, TableCatalogEntry &table);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+	                 string &only_name) override;
 	//! Updates the cached indexes after a statement that changed a table
 	void TableChanged(ClientContext &context, const string &table_name, const string &new_name = string());
 	bool ReloadsWithInformationSchema() const override {
