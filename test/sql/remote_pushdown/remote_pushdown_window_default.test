@@ -425,9 +425,9 @@ EXPLAIN (FORMAT JSON) SELECT id, lag(ts, 1, '2020-01-02') OVER (ORDER BY id) FRO
 physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
 
 statement error
-SELECT id, lag(bo, 1, 'on') OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+SELECT id, lag(bo, 1, 'tru') OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
 ----
-<REGEX>:.*Could not convert string 'on' to BOOL.*
+<REGEX>:.*Could not convert string 'tru' to BOOL.*
 
 # a TIME and an INTERVAL value
 query III
