@@ -291,7 +291,7 @@ ATTACH 'dbname=postgresscanner' AS secrets (TYPE POSTGRES, SECRET_STORAGE_TABLE 
 loop i 0 40
 
 statement ok
-CREATE SECRET raw_write_scan_${i} IN postgres_secrets (TYPE POSTGRES, HOST 'localhost', USER 'someone', DATABASE 'postgresscanner')
+CREATE SECRET raw_write_scan_{i} IN postgres_secrets (TYPE POSTGRES, HOST 'localhost', USER 'someone', DATABASE 'postgresscanner')
 
 endloop
 
