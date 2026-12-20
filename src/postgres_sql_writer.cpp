@@ -102,8 +102,7 @@ static void PostgresEnumerateTablesExpr(ParsedExpression &expr, const identifier
 		PostgresEnumerateTablesNode(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, ctes, enumeration);
 	}
 	Value value;
-	if (expr.GetExpressionClass() == ExpressionClass::CAST && PostgresCapabilities::TryGetConstantValue(expr, value) &&
-	    value.type().id() == LogicalTypeId::UHUGEINT) {
+	if (PostgresCapabilities::TryGetConstantValue(expr, value) && value.type().id() == LogicalTypeId::UHUGEINT) {
 		enumeration.has_uhugeint_constant = true;
 	}
 	ParsedExpressionIterator::EnumerateChildren(
@@ -756,8 +755,9 @@ void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 	PostgresTableEnumeration enumeration {[](BaseTableRef &) {
 	}};
 	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
-	typed_constants = !enumeration.has_recursive_cte;
-	uhugeint_constants = typed_constants && enumeration.has_uhugeint_constant;
+	// DuckDB computes with an UHUGEINT as a DOUBLE beside a signed integer, a statement with one keeps no types
+	typed_statement = !enumeration.has_uhugeint_constant;
+	typed_constants = typed_statement && !enumeration.has_recursive_cte;
 }
 
 void PostgresSQLWriter::CollectResultNodes(const QueryNode &node) {
@@ -886,8 +886,7 @@ string PostgresSQLWriter::TypedConstantType(const ParsedExpression &expr,
 		return PostgresExactNumericType(type);
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-		// DuckDB takes an unsigned type as a BIGINT beside a signed integer, a NUMERIC would get no cast there
+		// a result of these types gets no cast, a NUMERIC would be read as a DOUBLE there
 		return "BIGINT";
 	default:
 		return string();
@@ -1605,7 +1604,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 		require_types(is_integer);
 		auto operand = [&](idx_t i) {
 			// Postgres sums BIGINT values as a NUMERIC, which has no bitwise operators
-			bool numeric = InferType(arg(i)).id() == LogicalTypeId::HUGEINT;
+			bool numeric = typed_statement && InferType(arg(i)).id() == LogicalTypeId::HUGEINT;
 			return numeric ? "CAST(" + WriteExpression(arg(i)) + " AS BIGINT)" : WriteTypedExpression(arg(i));
 		};
 		if (children.size() == 1) {
@@ -2109,7 +2108,7 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 			}
 		}
 		// the ORDER BY expressions of a DISTINCT aggregate must appear in its arguments, a constant orders nothing
-		auto order_list = WriteOrderList(func.OrderBy()->orders, nullptr, func.Distinct());
+		auto order_list = WriteOrderList(func.OrderBy()->orders, nullptr, func.Distinct() && typed_statement);
 		if (!order_list.empty()) {
 			order_by = " ORDER BY " + order_list;
 		}
@@ -2216,17 +2215,6 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 				}
 			}
 			if (name == "+" || name == "-" || name == "*" || name == "%") {
-				if (uhugeint_constants && typed_values && InferType(func).id() == LogicalTypeId::DOUBLE) {
-					// DuckDB computes with an UHUGEINT and a signed integer as DOUBLE values
-					if (name == "%") {
-						throw PostgresPushdownNotSupported("unsupported modulo");
-					}
-					auto operand = [&](const ParsedExpression &expr) {
-						auto expr_str = WriteExpression(expr);
-						return PostgresIsIntegerType(InferType(expr)) ? PostgresFloat8(expr_str) : expr_str;
-					};
-					return "(" + operand(left_expr) + " " + name + " " + operand(right_expr) + ")";
-				}
 				return "(" + WriteTypedExpression(left_expr, &func) + " " + name + " " +
 				       WriteTypedExpression(right_expr, &func) + ")";
 			}
@@ -2474,6 +2462,20 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			throw PostgresPushdownNotSupported("operands cannot be compared");
 		}
 	}
+	// Postgres ignores the trailing blanks when it compares a CHARACTER(n) column with a string constant, DuckDB
+	// reads the column without them and compares it as a string, so that it is never equal to a constant that
+	// ends with a blank. The operands that are compared with such a constant are cast to TEXT, that is the value
+	// DuckDB reads: the constant is compared as TEXT then (the cast of the constant is not enough for an IN list)
+	bool has_trailing_blanks = false;
+	if (target.id() == LogicalTypeId::VARCHAR) {
+		for (idx_t i = 0; i < operands.size(); i++) {
+			if (!is_constant[i] || values[i].IsNull() || values[i].type().id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
+			auto &str = StringValue::Get(values[i]);
+			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
+		}
+	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
 			if (values[i].type() == target || values[i].IsNull()) {
@@ -2488,7 +2490,12 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			result.push_back(types[i] == target ? expr_str : WriteCast(expr_str, types[i], target));
+			if (types[i] != target) {
+				expr_str = WriteCast(expr_str, types[i], target);
+			} else if (has_trailing_blanks) {
+				expr_str = "CAST(" + expr_str + " AS TEXT)";
+			}
+			result.push_back(std::move(expr_str));
 		}
 	}
 	if (pin_collation) {
@@ -4227,8 +4234,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		if (result_node) {
 			// nothing casts the columns of a view to the types that DuckDB binds
 			Value constant;
-			integer_constant =
-			    view_result && PostgresCapabilities::TryGetConstantValue(select_expr, constant) && !constant.IsNull();
+			integer_constant = view_result && typed_statement &&
+			                   PostgresCapabilities::TryGetConstantValue(select_expr, constant) && !constant.IsNull();
 		} else {
 			// the column of a subquery has the type of its constant
 			integer_constant = typed_constants && PostgresIsBigintConstant(select_expr);

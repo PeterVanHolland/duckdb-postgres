@@ -259,8 +259,8 @@ private:
 	bool view_result = false;
 	//! Whether a BIGINT constant keeps its type, not in a statement with a recursive CTE
 	bool typed_constants = true;
-	//! Whether the statement has a typed UHUGEINT constant
-	bool uhugeint_constants = false;
+	//! Whether the statement keeps its types, not one with an UHUGEINT constant
+	bool typed_statement = true;
 	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
 	bool typed_values = true;
 	//! The nesting depth of the query node that is being written
