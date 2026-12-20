@@ -1,0 +1,549 @@
+# name: test/sql/storage/information_schema_column_indexes.test
+# description: With the information schema the cached indexes follow a column that is dropped or renamed
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_col_table, info_col_other, info_col_case CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_col_ren, info_col_ext, info_col_long CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS info_col_schema CASCADE')
+
+# a table of the same name in another schema that keeps its column
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA info_col_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE info_col_schema.info_col_table (j INTEGER)')
+
+# the indexes are not read from Postgres in this mode, the cache has the ones that the session created
+statement ok
+SET pg_use_information_schema_introspection = true
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.info_col_table (i INTEGER, j INTEGER, k INTEGER)
+
+statement ok
+CREATE TABLE s.info_col_other (i INTEGER, j INTEGER)
+
+statement ok
+CREATE INDEX info_col_i ON s.info_col_table (i)
+
+statement ok
+CREATE INDEX info_col_j ON s.info_col_table (j)
+
+statement ok
+CREATE UNIQUE INDEX info_col_ij ON s.info_col_table (i, j)
+
+statement ok
+CREATE INDEX info_col_sum ON s.info_col_table ((j + k))
+
+statement ok
+CREATE INDEX info_col_k ON s.info_col_table (k)
+
+statement ok
+CREATE INDEX info_col_other_j ON s.info_col_other (j)
+
+# a dropped column takes the indexes that use it with it, also the ones of two columns and of an expression
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN j
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_i	info_col_table
+info_col_k	info_col_table
+info_col_other_j	info_col_other
+
+# as in Postgres
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname LIKE ''info\_col\_%''')
+----
+3
+
+# the name of such an index is free again
+statement ok
+CREATE UNIQUE INDEX info_col_j ON s.info_col_table (i, k)
+
+# the columns behind the dropped one keep their indexes when a later column goes
+statement ok
+ALTER TABLE s.info_col_table ADD COLUMN m INTEGER
+
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN m
+
+query TT
+SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_i	CREATE INDEX info_col_i ON public.info_col_table(i);
+info_col_j	CREATE UNIQUE INDEX info_col_j ON public.info_col_table(i, k);
+info_col_k	CREATE INDEX info_col_k ON public.info_col_table(k);
+info_col_other_j	CREATE INDEX info_col_other_j ON public.info_col_other(j);
+
+# a rollback brings the column back with its indexes
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN k
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_i	info_col_table
+info_col_other_j	info_col_other
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_i	CREATE INDEX info_col_i ON public.info_col_table(i);
+info_col_j	CREATE UNIQUE INDEX info_col_j ON public.info_col_table(i, k);
+info_col_k	CREATE INDEX info_col_k ON public.info_col_table(k);
+info_col_other_j	CREATE INDEX info_col_other_j ON public.info_col_other(j);
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.info_col_table)
+----
+i,k
+
+# a column that the table does not have changes nothing
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN IF EXISTS j
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+4
+
+# a DROP COLUMN that is only explained keeps the index
+statement ok
+EXPLAIN ALTER TABLE s.info_col_other DROP COLUMN j
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+4
+
+# a DROP COLUMN that fails keeps the index
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW info_col_view AS SELECT j FROM info_col_other')
+
+statement error
+ALTER TABLE s.info_col_other DROP COLUMN j
+----
+other objects depend on it
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+4
+
+# the names of the table and of the column in another case
+statement ok
+ALTER TABLE s.INFO_COL_TABLE DROP COLUMN K
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_i	info_col_table
+info_col_other_j	info_col_other
+
+# the only column of a table
+statement ok
+CREATE TABLE s.info_col_case (a INTEGER)
+
+statement ok
+CREATE INDEX info_col_case_a ON s.info_col_case (a)
+
+statement ok
+ALTER TABLE s.info_col_case DROP COLUMN a
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_i	info_col_table
+info_col_other_j	info_col_other
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE info_col_case')
+
+# the index of a column stays when a column goes whose name is the same in another case
+statement ok
+CREATE TABLE s.info_col_case (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX info_col_case_b ON s.info_col_case (b)
+
+statement ok
+ALTER TABLE s.info_col_case RENAME COLUMN b TO "A"
+
+statement ok
+ALTER TABLE s.info_col_case DROP COLUMN a
+
+statement ok
+ALTER TABLE s.info_col_case ADD COLUMN m INTEGER
+
+statement ok
+ALTER TABLE s.info_col_case DROP COLUMN m
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_case_b	info_col_case
+info_col_i	info_col_table
+info_col_other_j	info_col_other
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_col_case_b''')
+----
+1
+
+# a renamed column takes its indexes with it
+statement ok
+CREATE TABLE s.info_col_ren (a INTEGER, b INTEGER, c INTEGER, d INTEGER)
+
+statement ok
+CREATE INDEX info_col_ren_b ON s.info_col_ren (b)
+
+statement ok
+CREATE INDEX info_col_ren_bc ON s.info_col_ren (b, c)
+
+statement ok
+CREATE INDEX info_col_ren_cd ON s.info_col_ren ((c + d))
+
+statement ok
+CREATE INDEX info_col_ren_d ON s.info_col_ren (d)
+
+statement ok
+ALTER TABLE s.info_col_ren RENAME COLUMN B TO e
+
+# a new column with the old name has none of them
+statement ok
+ALTER TABLE s.info_col_ren ADD COLUMN b INTEGER
+
+statement ok
+ALTER TABLE s.info_col_ren DROP COLUMN b
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ren' ORDER BY ALL
+----
+info_col_ren_b
+info_col_ren_bc
+info_col_ren_cd
+info_col_ren_d
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename = ''info_col_ren''')
+----
+4
+
+# a rename that is rolled back leaves the column its name
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.info_col_ren RENAME COLUMN c TO f
+
+statement ok
+ROLLBACK
+
+statement ok
+ALTER TABLE s.info_col_ren ADD COLUMN f INTEGER
+
+statement ok
+ALTER TABLE s.info_col_ren DROP COLUMN c
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ren' ORDER BY ALL
+----
+info_col_ren_b
+info_col_ren_d
+
+# a rename that is committed with others
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.info_col_ren RENAME COLUMN d TO g
+
+statement ok
+ALTER TABLE s.info_col_ren RENAME COLUMN g TO h
+
+statement ok
+COMMIT
+
+statement ok
+ALTER TABLE s.info_col_ren ADD COLUMN d INTEGER
+
+statement ok
+ALTER TABLE s.info_col_ren DROP COLUMN d
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ren' ORDER BY ALL
+----
+info_col_ren_b
+info_col_ren_d
+
+statement ok
+ALTER TABLE s.info_col_ren DROP COLUMN h
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ren' ORDER BY ALL
+----
+info_col_ren_b
+
+# the renamed column is dropped under its new name
+statement ok
+ALTER TABLE s.info_col_ren DROP COLUMN e
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ren'
+----
+0
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename = ''info_col_ren''')
+----
+0
+
+# a column that is dropped outside of DuckDB moves the ones behind it, they keep their indexes
+statement ok
+CREATE TABLE s.info_col_ext (a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+CREATE INDEX info_col_ext_b ON s.info_col_ext (b)
+
+statement ok
+CREATE INDEX info_col_ext_c ON s.info_col_ext (c)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE info_col_ext DROP COLUMN a')
+
+statement ok
+ALTER TABLE s.info_col_ext ADD COLUMN m INTEGER
+
+statement ok
+ALTER TABLE s.info_col_ext DROP COLUMN m
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ext' ORDER BY ALL
+----
+info_col_ext_b
+info_col_ext_c
+
+# a column that is added outside of DuckDB is not taken for a renamed one
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE info_col_ext ADD COLUMN n INTEGER')
+
+statement ok
+ALTER TABLE s.info_col_ext DROP COLUMN c
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ext' ORDER BY ALL
+----
+info_col_ext_b
+
+statement ok
+CREATE INDEX info_col_ext_c ON s.info_col_ext (n)
+
+# a column that is renamed outside of DuckDB keeps its index when another column is dropped
+statement ok
+ALTER TABLE s.info_col_ext ADD COLUMN m INTEGER
+
+query I
+SELECT count(*) FROM s.info_col_ext
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE info_col_ext RENAME COLUMN b TO r')
+
+statement ok
+ALTER TABLE s.info_col_ext DROP COLUMN m
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ext' ORDER BY ALL
+----
+info_col_ext_b
+info_col_ext_c
+
+# also when the statement names the column as it was called, and drops nothing
+statement ok
+ALTER TABLE s.info_col_ext DROP COLUMN IF EXISTS b
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_ext' ORDER BY ALL
+----
+info_col_ext_b
+info_col_ext_c
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename = ''info_col_ext''')
+----
+2
+
+# Postgres cuts a name of more than 63 bytes, the index follows the column under the name that it has then
+statement ok
+CREATE TABLE s.info_col_long (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX info_col_long_a ON s.info_col_long (a)
+
+statement ok
+ALTER TABLE s.info_col_long RENAME COLUMN a TO info_col_a_name_of_more_than_sixty_three_bytes_that_postgres_cuts_off
+
+statement ok
+ALTER TABLE s.info_col_long DROP COLUMN info_col_a_name_of_more_than_sixty_three_bytes_that_postgres_cuts_off
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_long'
+----
+0
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename = ''info_col_long''')
+----
+0
+
+statement ok
+DROP TABLE s.info_col_ren
+
+statement ok
+DROP TABLE s.info_col_ext
+
+statement ok
+DROP TABLE s.info_col_long
+
+statement ok
+DROP TABLE s.info_col_case
+
+statement ok
+DROP TABLE s.info_col_table
+
+statement ok
+DROP TABLE s.info_col_other CASCADE
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a CASCADE takes a generated column with the dropped one, the statement is one that is pushed down
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_col_table (a INT, g INT GENERATED ALWAYS AS (a + 1) STORED, z INT)')
+
+statement ok
+CREATE INDEX info_col_g ON s.info_col_table (g)
+
+statement ok
+CREATE INDEX info_col_z ON s.info_col_table (z)
+
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN a CASCADE
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_z	info_col_table
+
+# the last column is the first one now and keeps its index when a later column goes
+statement ok
+ALTER TABLE s.info_col_table ADD COLUMN m INTEGER
+
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN m
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_col_z	info_col_table
+
+statement ok
+DROP TABLE s.info_col_table
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+# without the information schema the indexes are read again after the statement
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.info_col_table (i INTEGER, j INTEGER)
+
+statement ok
+CREATE INDEX info_col_j ON s.info_col_table (j)
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_table'
+----
+info_col_j
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX info_col_outside ON info_col_table (i)')
+
+statement ok
+ALTER TABLE s.info_col_table DROP COLUMN j
+
+# with an index that was created outside of DuckDB
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'info_col_table'
+----
+info_col_outside
+
+statement ok
+CREATE INDEX info_col_j ON s.info_col_table (i)
+
+statement ok
+DROP TABLE s.info_col_table
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA info_col_schema CASCADE')
+
+statement ok
+RESET pg_enable_remote_pushdown
