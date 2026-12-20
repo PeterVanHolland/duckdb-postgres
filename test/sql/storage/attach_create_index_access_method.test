@@ -1,0 +1,138 @@
+# name: test/sql/storage/attach_create_index_access_method.test
+# description: CREATE INDEX through the attachment sends the access method of the statement
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS create_index_method')
+
+statement ok
+CALL postgres_execute('s', 'DROP ACCESS METHOD IF EXISTS "CreateIndexMethod" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP ACCESS METHOD IF EXISTS createindexmethod')
+
+statement ok
+CALL postgres_execute('s', 'DROP ACCESS METHOD IF EXISTS "current_user"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE ACCESS METHOD "CreateIndexMethod" TYPE INDEX HANDLER hashhandler')
+
+statement ok
+CALL postgres_execute('s', 'CREATE OPERATOR CLASS create_index_method_ops DEFAULT FOR TYPE INTEGER
+USING "CreateIndexMethod" AS OPERATOR 1 =, FUNCTION 1 hashint4(INTEGER)')
+
+# the same name in lower case is another access method
+statement ok
+CALL postgres_execute('s', 'CREATE ACCESS METHOD createindexmethod TYPE INDEX HANDLER hashhandler')
+
+statement ok
+CREATE TABLE s.create_index_method (a INTEGER, b INTEGER, arr INTEGER[])
+
+statement ok
+CREATE INDEX create_index_method_hash ON s.create_index_method USING hash (b)
+
+# a name in another case finds the access method that Postgres has in lower case
+statement ok
+CREATE INDEX create_index_method_upper ON s.create_index_method USING HASH (a)
+
+statement ok
+CREATE INDEX create_index_method_quoted ON s.create_index_method USING "BRIN" (a)
+
+# an access method that Postgres has with capital letters
+statement ok
+CREATE INDEX create_index_method_own ON s.create_index_method USING "CreateIndexMethod" (b)
+
+# the access method in lower case has no operator class, a name in another case finds it before the one above
+statement error
+CREATE INDEX create_index_method_twin ON s.create_index_method USING createindexmethod (b)
+----
+no default operator class for access method "createindexmethod"
+
+statement error
+CREATE INDEX create_index_method_twin ON s.create_index_method USING CREATEINDEXMETHOD (b)
+----
+no default operator class for access method "createindexmethod"
+
+# a name that is a reserved word of Postgres
+statement ok
+CALL postgres_execute('s', 'CREATE ACCESS METHOD "current_user" TYPE INDEX HANDLER hashhandler')
+
+statement error
+CREATE INDEX create_index_method_word ON s.create_index_method USING "current_user" (b)
+----
+no default operator class for access method "current_user"
+
+statement ok
+CALL postgres_execute('s', 'DROP ACCESS METHOD "current_user"')
+
+# without it the name in lower case finds the one with capital letters
+statement ok
+CALL postgres_execute('s', 'DROP ACCESS METHOD createindexmethod')
+
+statement ok
+CREATE INDEX create_index_method_lower ON s.create_index_method USING createindexmethod (b)
+
+statement ok
+CREATE INDEX create_index_method_gin ON s.create_index_method USING gin (arr)
+
+statement ok
+CREATE UNIQUE INDEX create_index_method_btree ON s.create_index_method USING btree (a, b)
+
+# without an access method, and with the index type of DuckDB, Postgres takes its default
+statement ok
+CREATE INDEX create_index_method_none ON s.create_index_method (a)
+
+statement ok
+CREATE INDEX create_index_method_art ON s.create_index_method USING art (b)
+
+statement error
+CREATE INDEX create_index_method_unknown ON s.create_index_method USING no_such_method (a)
+----
+access method "no_such_method" does not exist
+
+statement error
+CREATE INDEX create_index_method_unknown ON s.create_index_method USING No_Such_Method (a)
+----
+access method "No_Such_Method" does not exist
+
+query TT
+SELECT * FROM postgres_query('s', 'SELECT c.relname::TEXT, a.amname::TEXT FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_am a ON a.oid = c.relam
+WHERE i.indrelid = ''create_index_method''::REGCLASS ORDER BY 1')
+----
+create_index_method_art	btree
+create_index_method_btree	btree
+create_index_method_gin	gin
+create_index_method_hash	hash
+create_index_method_lower	CreateIndexMethod
+create_index_method_none	btree
+create_index_method_own	CreateIndexMethod
+create_index_method_quoted	brin
+create_index_method_upper	hash
+
+# the session lists the access methods as Postgres has them
+query T
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'create_index_method' ORDER BY 1
+----
+CREATE INDEX create_index_method_art ON public.create_index_method(b);
+CREATE INDEX create_index_method_gin ON public.create_index_method USING gin (arr);
+CREATE INDEX create_index_method_hash ON public.create_index_method USING hash (b);
+CREATE INDEX create_index_method_lower ON public.create_index_method USING CreateIndexMethod (b);
+CREATE INDEX create_index_method_none ON public.create_index_method(a);
+CREATE INDEX create_index_method_own ON public.create_index_method USING CreateIndexMethod (b);
+CREATE INDEX create_index_method_quoted ON public.create_index_method USING brin (a);
+CREATE INDEX create_index_method_upper ON public.create_index_method USING hash (a);
+CREATE UNIQUE INDEX create_index_method_btree ON public.create_index_method USING btree (a, b);
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE create_index_method')
+
+statement ok
+CALL postgres_execute('s', 'DROP ACCESS METHOD "CreateIndexMethod" CASCADE')
