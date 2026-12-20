@@ -310,6 +310,46 @@ void PostgresTransaction::ReloadAfterOlderRead(PostgresInSchemaSet &set) {
 	reload_sets.at(set).older_read = true;
 }
 
+void PostgresTransaction::ReloadSchemasAtEnd() {
+	lock_guard<mutex> l(referenced_entries_lock);
+	if (!reload_schemas) {
+		reload_schemas = true;
+		postgres_catalog.OlderSchemaReadStarted();
+	}
+}
+
+PostgresSchemaSet &PostgresTransaction::GetSchemas(PostgresSchemaSet &cache) {
+	lock_guard<mutex> l(own_schemas_lock);
+	idx_t clears = postgres_catalog.CacheClears();
+	if (!own_schemas) {
+		if (!LostCatalogChanges()) {
+			seen_clears = clears;
+			return cache;
+		}
+		// whoever loads the cache now does not see the changes
+		own_schemas = cache.CreateEmpty();
+	} else if (seen_clears != clears) {
+		own_schemas->ClearEntries();
+	}
+	seen_clears = clears;
+	return *own_schemas;
+}
+
+void PostgresTransaction::NoteCatalogChange() {
+	// a clear since the statement has read the catalog has lost the change
+	idx_t not_noted = DConstants::INVALID_INDEX;
+	change_clears.compare_exchange_strong(not_noted, seen_clears);
+}
+
+bool PostgresTransaction::LostCatalogChanges() {
+	idx_t clears = change_clears;
+	if (clears == DConstants::INVALID_INDEX || clears == postgres_catalog.CacheClears()) {
+		return false;
+	}
+	// schemas of its own would not have the types and indexes of the session, they are not read in this mode
+	return !PostgresUtils::UseInformationSchemaIntrospection(GetContext());
+}
+
 void PostgresTransaction::ReloadSets(bool committed) {
 	if (!committed) {
 		UndoChanges();
@@ -327,6 +367,15 @@ void PostgresTransaction::ReloadSets(bool committed) {
 		}
 	}
 	reload_sets.clear();
+	if (reload_schemas) {
+		reload_schemas = false;
+		postgres_catalog.OlderSchemaReadEnded();
+	}
+	if (LostCatalogChanges()) {
+		// others have loaded the cache without the changes
+		postgres_catalog.ClearCache();
+	}
+	change_clears = DConstants::INVALID_INDEX;
 }
 
 bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,
@@ -338,8 +387,12 @@ bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string
 	}
 	// others can have committed since the snapshot was taken, the pool is not waited for
 	PostgresPoolConnection pool_connection;
-	if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
-		return false;
+	{
+		// a new connection of the pool needs the token of the session
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
+		if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+			return false;
+		}
 	}
 	for (auto &view : pool_connection.GetConnection().ExecuteQueries(context, query)) {
 		views.push_back(std::move(view));

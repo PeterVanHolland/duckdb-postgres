@@ -33,6 +33,10 @@ void PostgresCatalogSet::ShareDroppedNames(shared_ptr<PostgresDroppedNames> name
 	dropped_entries = std::move(names);
 }
 
+void PostgresCatalogSet::ShareDroppedNames(const PostgresCatalogSet &other) {
+	dropped_entries = other.dropped_entries;
+}
+
 optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const string &name, string &entry_name) {
 	entry_name = name;
 	auto entry = entries.find(name);
@@ -592,6 +596,11 @@ void PostgresCatalogSet::EraseEntry(const string &name) {
 	entry_staleness.erase(name);
 }
 
+bool PostgresCatalogSet::IsDropped(const string &name) {
+	lock_guard<mutex> l(entry_lock);
+	return dropped_since_clear.find(name) != dropped_since_clear.end();
+}
+
 void PostgresCatalogSet::SetNotLoaded() {
 	lock_guard<mutex> load_guard(load_lock);
 	is_loaded = false;
@@ -678,6 +687,7 @@ void PostgresCatalogSet::DropEntry(PostgresTransaction &transaction, DropInfo &i
 		lock_guard<mutex> l(entry_lock);
 		entries.erase(name);
 		dropped_entries->Insert(name);
+		dropped_since_clear.insert(name);
 	}
 	SetEntryModified(*transaction.GetContext(), transaction, name, /*dropped=*/true);
 }
@@ -728,6 +738,7 @@ bool PostgresCatalogSet::InvalidateEntry(const string &name, bool dropped) {
 	if (dropped) {
 		// the name that the DROP sends to Postgres, an entry in another case is not dropped
 		dropped_entries->Insert(name);
+		dropped_since_clear.insert(name);
 	} else {
 		FindEntryLocked(name, entry_name);
 	}
@@ -756,6 +767,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	if (!keep_names) {
 		entry_map.clear();
+		dropped_since_clear.clear();
 	}
 	entries.clear();
 	invalidated_entries.clear();
@@ -764,6 +776,7 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	set_snapshot.clear();
 	set_checked_at = 0;
 	is_loaded = false;
+	clears++;
 	EntriesCleared();
 }
 

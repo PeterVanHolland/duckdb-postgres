@@ -71,10 +71,14 @@ public:
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	//! keep_names preserves the names in other cases
 	void ClearEntries(bool keep_names = false);
+	idx_t Clears() const {
+		return clears;
+	}
 	//! Whether the cache has no entry of the set, neither loaded nor read with the schemas
 	bool IsEmpty();
 	//! Uses the dropped names of the set that this one takes the place of
 	void ShareDroppedNames(shared_ptr<PostgresDroppedNames> names);
+	void ShareDroppedNames(const PostgresCatalogSet &other);
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
 	shared_ptr<CatalogEntry> GetCachedEntry(const string &name);
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
@@ -91,6 +95,8 @@ public:
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	//! Whether a statement has dropped the entry of this name since the cache was cleared
+	bool IsDropped(const string &name);
 
 protected:
 	//! Whether the set holds a result that was read with the schemas and has no rows, called with load_lock held
@@ -197,10 +203,13 @@ private:
 	case_insensitive_map_t<string> entry_map;
 	atomic<bool> is_loaded;
 	atomic<thread_id> loading_thread;
+	atomic<idx_t> clears {0};
 	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
 	unordered_set<string> invalidated_entries;
 	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop
 	shared_ptr<PostgresDroppedNames> dropped_entries;
+	//! The entries that were dropped since the cache was cleared (protected by entry_lock)
+	unordered_set<string> dropped_since_clear;
 	//! Staleness state, protected by entry_lock
 	unordered_map<string, EntryStaleness> entry_staleness;
 	//! The result of the custom staleness query when the entries were loaded (WHOLE_SET)

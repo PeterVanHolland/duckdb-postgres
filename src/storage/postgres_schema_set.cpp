@@ -16,7 +16,8 @@
 namespace duckdb {
 
 PostgresSchemaSet::PostgresSchemaSet(Catalog &catalog, vector<string> schemas_to_load_p)
-    : PostgresCatalogSet(catalog, false), schemas_to_load(std::move(schemas_to_load_p)) {
+    : PostgresCatalogSet(catalog, false), schemas_to_load(std::move(schemas_to_load_p)),
+      dropped_names(make_shared_ptr<PostgresSchemaSetDroppedNames>()) {
 }
 
 vector<unique_ptr<PostgresResultSlice>> SliceResult(PostgresResult &schemas, unique_ptr<PostgresResult> to_slice_ptr) {
@@ -115,6 +116,9 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 	bool current;
 	// the information schema shows what the role of the connection may see
 	auto results = transaction.QueryCatalog(context, full_query, current, false);
+	if (!current) {
+		transaction.ReloadSchemasAtEnd();
+	}
 	auto result = std::move(results[0]);
 	results.erase(results.begin());
 	auto rows = result->Count();
@@ -133,23 +137,112 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 		if (!current) {
 			// the older snapshot of the transaction still has what was dropped since, and not what is new
 			schema->ReloadContents(context);
+			older_entries[schema_name] = schema;
 		}
 		CreateEntry(transaction, std::move(schema));
 	}
 }
 
+void PostgresSchemaSet::OlderReadStarted() {
+	older_readers++;
+}
+
+void PostgresSchemaSet::OlderReadEnded() {
+	older_readers--;
+	SetNotLoaded();
+}
+
+unique_ptr<PostgresSchemaSet> PostgresSchemaSet::CreateEmpty() const {
+	auto result = make_uniq<PostgresSchemaSet>(catalog, schemas_to_load);
+	// a name that a statement has dropped keeps its meaning for the transaction and after it
+	result->ShareDroppedNames(*this);
+	result->dropped_names = dropped_names;
+	return result;
+}
+
+void PostgresSchemaSet::EntriesCleared() {
+	list_loaded = false;
+	older_entries.clear();
+}
+
 void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
-	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+	if (list_loaded) {
+		ReloadEntries(context, transaction);
+	} else if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 		LoadEntriesInformationSchema(context, transaction);
+	} else {
+		LoadSchemas(context, transaction, schemas_to_load);
+	}
+	list_loaded = true;
+}
+
+void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransaction &transaction) {
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
+	auto query =
+	    information_schema ? GetInitializeQueryInformationSchema(schemas_to_load) : GetInitializeQuery(schemas_to_load);
+	bool current;
+	// the information schema shows what the role of the connection may see
+	auto results = transaction.QueryCatalog(context, query, current, !information_schema);
+	auto &result = *results[0];
+	unordered_set<string> names;
+	for (idx_t row = 0; row < result.Count(); row++) {
+		names.insert(result.GetString(row, information_schema ? 0 : 1));
+	}
+	// a transaction that has not ended can have read a schema of its own with its older snapshot
+	if (current && older_readers == 0) {
+		RetainEntries([&](CatalogEntry &entry) {
+			const auto &name = entry.name.GetIdentifierName();
+			auto older = older_entries.find(name);
+			if (older == older_entries.end() || older->second.lock().get() != &entry) {
+				// not from an older snapshot, a transaction may not have committed its schema yet
+				return true;
+			}
+			return names.find(name) != names.end();
+		});
+		older_entries.clear();
+	} else if (!current) {
+		transaction.ReloadSchemasAtEnd();
+	}
+	vector<string> missing;
+	for (auto &name : names) {
+		// the name of a schema that is not cached can find one in another case
+		auto entry = GetCachedEntry(name);
+		bool cached = entry && entry->name.GetIdentifierName() == name;
+		// a schema that a statement has dropped stays out, its transaction may not have committed yet
+		if (!cached && !IsDropped(name)) {
+			missing.push_back(name);
+		}
+	}
+	if (missing.empty()) {
 		return;
 	}
+	if (!information_schema) {
+		LoadSchemas(context, transaction, missing);
+		return;
+	}
+	for (auto &name : missing) {
+		CreateSchemaInfo info;
+		info.SetSchema(Identifier(name));
+		info.internal = PostgresSchemaEntry::SchemaIsInternal(name);
+		auto schema = make_shared_ptr<PostgresSchemaEntry>(catalog, info);
+		// the tables are read when the schema is used
+		schema->ReloadContents(context);
+		if (!current) {
+			older_entries[name] = schema;
+		}
+		CreateEntry(transaction, std::move(schema));
+	}
+}
+
+void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction &transaction,
+                                    const vector<string> &schemas) {
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	auto pg_version = pg_catalog.GetPostgresVersion();
-	string schema_query = PostgresSchemaSet::GetInitializeQuery(schemas_to_load);
-	string tables_query = PostgresTableSet::GetInitializeQuery(pg_version, schemas_to_load);
-	string enum_types_query = PostgresTypeSet::GetInitializeEnumsQuery(pg_version, schemas_to_load);
-	string composite_types_query = PostgresTypeSet::GetInitializeCompositesQuery(schemas_to_load);
-	string index_query = PostgresIndexSet::GetInitializeQuery(schemas_to_load);
+	string schema_query = PostgresSchemaSet::GetInitializeQuery(schemas);
+	string tables_query = PostgresTableSet::GetInitializeQuery(pg_version, schemas);
+	string enum_types_query = PostgresTypeSet::GetInitializeEnumsQuery(pg_version, schemas);
+	string composite_types_query = PostgresTypeSet::GetInitializeCompositesQuery(schemas);
+	string index_query = PostgresIndexSet::GetInitializeQuery(schemas);
 
 	// when the tables are checked for changes that are made in Postgres: the snapshot at which they are read here.
 	// Each schema turns its tables into catalog entries later, when it is used the first time
@@ -160,6 +253,9 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 
 	bool current;
 	auto results = transaction.QueryCatalog(context, full_query, current);
+	if (!current) {
+		transaction.ReloadSchemasAtEnd();
+	}
 	string snapshot;
 	if (!snapshot_query.empty()) {
 		snapshot = results[0]->GetString(0, 0);
@@ -188,6 +284,7 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 		if (!current) {
 			// the older snapshot of the transaction still has what was dropped since, and not what is new
 			schema->ReloadContents(context);
+			older_entries[schema_name] = schema;
 		}
 		CreateEntry(transaction, std::move(schema));
 	}
@@ -196,8 +293,9 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
                                                           shared_ptr<CatalogEntry> entry) {
 	{
-		lock_guard<mutex> l(dropped_names_lock);
-		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(dropped_names[entry->name.GetIdentifierName()]);
+		lock_guard<mutex> l(dropped_names->lock);
+		auto &names = dropped_names->schemas[entry->name.GetIdentifierName()];
+		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(names);
 	}
 	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }

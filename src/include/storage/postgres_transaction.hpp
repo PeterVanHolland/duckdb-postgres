@@ -20,6 +20,7 @@ class PostgresCatalog;
 class PostgresCatalogSet;
 class PostgresInSchemaSet;
 class PostgresSchemaEntry;
+class PostgresSchemaSet;
 class PostgresTableEntry;
 
 enum class PostgresTransactionState { TRANSACTION_NOT_YET_STARTED, TRANSACTION_STARTED, TRANSACTION_FINISHED };
@@ -67,6 +68,12 @@ public:
 	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
 	//! statement, the set is loaded again after the transaction, also after a commit
 	void ReloadAfterOlderRead(PostgresInSchemaSet &set);
+	//! Reads the list of schemas again after the transaction, which has read it with an older snapshot
+	void ReloadSchemasAtEnd();
+	//! The schemas that the transaction reads, the cache or schemas of its own after a clear has lost its changes
+	PostgresSchemaSet &GetSchemas(PostgresSchemaSet &cache);
+	//! Notes that a statement of the transaction changes the catalog
+	void NoteCatalogChange();
 	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
 	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
@@ -136,6 +143,15 @@ private:
 	};
 	//! Protected by referenced_entries_lock
 	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
+	//! Protected by referenced_entries_lock
+	bool reload_schemas = false;
+	//! The clears of the cache when the transaction has read the catalog the last time
+	atomic<idx_t> seen_clears {0};
+	//! The clears of the cache that has the changes of the transaction, if it has made any
+	atomic<idx_t> change_clears {DConstants::INVALID_INDEX};
+	mutex own_schemas_lock;
+	//! The schemas as the transaction sees them, read after a clear has lost its changes in the cache
+	unique_ptr<PostgresSchemaSet> own_schemas;
 	struct ReconciledEntry {
 		string signature;
 		idx_t checked_at = 0;
@@ -159,6 +175,8 @@ private:
 	//! Marks the noted sets for a reload, after a commit only the ones that were loaded in between or have
 	//! older_read
 	void ReloadSets(bool committed);
+	//! Whether the cache was cleared since the transaction has changed the catalog
+	bool LostCatalogChanges();
 };
 
 } // namespace duckdb
