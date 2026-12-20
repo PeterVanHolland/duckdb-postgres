@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include "postgres_oauth.hpp"
@@ -65,6 +66,8 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	ColumnDataScanState scan_state;
 	bool used_main_thread = false;
 	string snapshot;
+	//! The settings that a text read outside of a transaction sends in front of its query
+	string text_output_settings;
 
 	//! Returns the pinned connection if there is one, otherwise the connection of the current transaction
 	PostgresConnection &GetConnection(ClientContext &context);
@@ -382,6 +385,79 @@ static void PostgresScanConnect(ClientContext &context, PostgresConnection &conn
 	}
 }
 
+//! Postgres writes the values of these types as text the way its session is set up, and the reader of the text
+//! protocol expects one form of each. None of the settings changes how Postgres reads a value
+static void AddTextOutputSettings(const LogicalType &type, set<string> &settings) {
+	switch (type.id()) {
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		settings.insert("SET LOCAL extra_float_digits = 3");
+		break;
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		// without an order of day and month, the order that the session reads its input with stays
+		settings.insert("SET LOCAL DateStyle = 'ISO'");
+		break;
+	case LogicalTypeId::BLOB:
+		settings.insert("SET LOCAL bytea_output = 'hex'");
+		break;
+	case LogicalTypeId::LIST:
+		AddTextOutputSettings(ListType::GetChildType(type), settings);
+		break;
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			AddTextOutputSettings(child.second, settings);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! Whether a statement is a CALL, a procedure may commit
+static bool CallsProcedure(const string &sql) {
+	for (auto &token : Parser::Tokenize(sql)) {
+		if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT || sql[token.start] == ';') {
+			continue;
+		}
+		return StringUtil::CIEquals(sql.substr(token.start, 4), "call");
+	}
+	return false;
+}
+
+//! Applies the settings of a text read in a transaction or returns them as a query prefix
+static string SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
+                                    const vector<column_t> &column_ids) {
+	if (!bind_data.use_text_protocol) {
+		return string();
+	}
+	if (bind_data.instance_type != PostgresInstanceType::POSTGRES &&
+	    bind_data.instance_type != PostgresInstanceType::AURORA) {
+		// other servers do not have all of these settings
+		return string();
+	}
+	set<string> settings;
+	for (auto column_id : column_ids) {
+		if (column_id < bind_data.types.size()) {
+			AddTextOutputSettings(bind_data.types[column_id], settings);
+		}
+	}
+	if (settings.empty()) {
+		return string();
+	}
+	auto statements = StringUtil::Join(settings, "; ");
+	if (conn.InTransaction()) {
+		conn.Execute(context, statements);
+		return string();
+	}
+	// The statements of one message share a transaction, parameters and a procedure that commits need their own
+	if (!bind_data.params.Empty() || CallsProcedure(bind_data.sql)) {
+		return string();
+	}
+	return statements;
+}
+
 static void HandleCatalogCache(ClientContext &context, const PostgresBindData &bind_data) {
 	if (!bind_data.clear_catalog_cache || bind_data.pinned_connection_id > 0) {
 		return;
@@ -447,6 +523,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		result->collection->InitializeScan(result->scan_state);
 		return std::move(result);
 	}
+
+	result->text_output_settings = SetTextOutputSettings(context, con, bind_data, input.column_ids);
 
 	if (bind_data.requires_materialization) {
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
@@ -623,7 +701,8 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 			return;
 		}
 		if (!exec) {
-			reader->BeginCopy(context, sql);
+			const auto &settings = gstate.text_output_settings;
+			reader->BeginCopy(context, settings.empty() ? sql : settings + "; " + sql);
 			exec = true;
 			HandleCatalogCache(context, bind_data);
 		}
