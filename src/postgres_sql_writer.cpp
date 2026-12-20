@@ -666,13 +666,45 @@ static string PostgresColumnReadType(TableCatalogEntry &table, const ColumnDefin
 	return string();
 }
 
-void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
-	AddCatalogName(table.ParentSchema().name.GetIdentifierName());
-	AddCatalogName(table.name.GetIdentifierName());
-	auto &pg_table = table.Cast<PostgresTableEntry>();
+void PostgresLookupVerifier::Attach(Binder &binder) {
+	binder.SetCatalogLookupCallback([this](CatalogEntry &entry) { Add(entry); });
+}
+
+void PostgresLookupVerifier::Add(CatalogEntry &entry) {
+	if (entry.type != CatalogType::TABLE_ENTRY || entry.ParentCatalog().GetCatalogType() != "postgres") {
+		return;
+	}
+	auto &table = entry.Cast<PostgresTableEntry>();
 	for (auto &column : table.GetColumns().Logical()) {
 		auto &name = column.Name().GetIdentifierName();
 		auto index = column.Logical().index;
+		if (index < table.postgres_names.size() && table.postgres_names[index] != name) {
+			// DuckDB renames a column whose name only differs in case from an earlier one, and Postgres can bind
+			// the name that the column has there to another column of the statement
+			unsupported_reason = "renamed column " + name;
+			return;
+		}
+	}
+}
+
+void PostgresLookupVerifier::Verify() const {
+	if (!unsupported_reason.empty()) {
+		throw PostgresPushdownNotSupported(unsupported_reason);
+	}
+}
+
+void PostgresLookupVerifier::Verify(CatalogEntry &entry) {
+	PostgresLookupVerifier lookup;
+	lookup.Add(entry);
+	lookup.Verify();
+}
+
+void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
+	PostgresLookupVerifier::Verify(table);
+	AddCatalogName(table.ParentSchema().name.GetIdentifierName());
+	AddCatalogName(table.name.GetIdentifierName());
+	for (auto &column : table.GetColumns().Logical()) {
+		auto &name = column.Name().GetIdentifierName();
 		if (TypeVisitor::Contains(column.Type(), [](const LogicalType &type) {
 			    return type.id() == LogicalTypeId::TIMESTAMP_TZ || type.id() == LogicalTypeId::TIME_TZ;
 		    })) {
@@ -686,12 +718,6 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 		} else if (entry->second != read_type) {
 			// columns with this name are read differently in different tables
 			entry->second = "?";
-		}
-		if (index < pg_table.postgres_names.size() && pg_table.postgres_names[index] != name) {
-			// DuckDB renames columns whose names only differ in case (e.g. "ID" and "id" -> "ID" and "id:1")
-			identifier_spelling[name] = pg_table.postgres_names[index];
-			catalog_columns.insert(name);
-			continue;
 		}
 		AddCatalogColumnName(name);
 	}
@@ -3178,8 +3204,8 @@ string PostgresSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	return result;
 }
 
-//! The types of the result columns of a query, as bound by DuckDB - "unsupported_reason" is the reason pushdown is
-//! not supported when the query cannot be bound, the binder error is thrown when it is not set
+//! The types of the result columns of a query as DuckDB binds it, the tables that it looks up are verified
+//! The binder error is thrown when the query cannot be bound and "unsupported_reason" is not set
 static vector<LogicalType> PostgresBindQueryTypes(ClientContext &context, const Identifier &catalog_name,
                                                   const QueryNode &node, const CommonTableExpressionMap &cte_map,
                                                   const char *unsupported_reason) {
@@ -3188,15 +3214,20 @@ static vector<LogicalType> PostgresBindQueryTypes(ClientContext &context, const 
 		bind_node->cte_map.map.insert(cte.first, cte.second->Copy());
 	}
 	PostgresSQLWriter::QualifyTables(*bind_node, catalog_name);
+	PostgresLookupVerifier lookups;
+	vector<LogicalType> types;
 	try {
 		auto binder = Binder::CreateBinder(context);
-		return binder->Bind(*bind_node).types;
+		lookups.Attach(*binder);
+		types = binder->Bind(*bind_node).types;
 	} catch (std::exception &) {
 		if (!unsupported_reason) {
 			throw;
 		}
 		throw PostgresPushdownNotSupported(unsupported_reason);
 	}
+	lookups.Verify();
+	return types;
 }
 
 static PostgresColumnDefault PostgresGetColumnDefault(TableCatalogEntry &table, const ColumnDefinition &column) {
@@ -3219,6 +3250,8 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 		throw PostgresPushdownNotSupported("INSERT target table not found");
 	}
 	auto &table = *table_ptr;
+	// the names of a target inside a CTE are not collected
+	PostgresLookupVerifier::Verify(table);
 	// the columns that are inserted into - like the regular INSERT into a Postgres table, values for generated
 	// columns must be NULL (and are not sent), and NULL values for columns with a Postgres-side default are
 	// replaced with the default
@@ -3682,7 +3715,10 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 		QualifyTables(*bind_info.query->node, catalog.GetName());
 	}
 	auto binder = Binder::CreateBinder(context);
+	PostgresLookupVerifier lookups;
+	lookups.Attach(*binder);
 	auto bound = binder->Bind(*bind_statement);
+	lookups.Verify();
 	auto create_table = PostgresFindCreateTable(*bound.plan);
 	if (!create_table) {
 		throw InternalException("PostgresSQLWriter: CREATE TABLE statement was not bound to a LogicalCreateTable");
