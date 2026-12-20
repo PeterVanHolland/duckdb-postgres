@@ -560,13 +560,17 @@ bool PostgresSQLWriter::IsOrderedAggregate(const FunctionExpression &func) {
 	return aggregate.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
 }
 
-void PostgresSQLWriter::CollectDependentKeys(const WindowExpression &window) {
+void PostgresSQLWriter::CollectDependentKeys(const WindowExpression &window, bool every_key) {
 	vector<const ParsedExpression *> keys;
 	for (auto &partition : window.Partitions()) {
 		keys.push_back(partition.get());
 	}
 	for (auto &order : window.OrderBy()) {
 		keys.push_back(order.expression.get());
+	}
+	if (every_key) {
+		dependent_keys.insert(keys.begin(), keys.end());
+		return;
 	}
 	if (keys.size() < 2 || Optimizer::OptimizerDisabled(context, OptimizerType::REDUNDANT_ORDER_KEYS)) {
 		return;
@@ -2651,10 +2655,36 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 	return WriteConstant(*cast_value);
 }
 
+//! Whether an offset of a frame can be zero, one that is no constant is only known to DuckDB
+static bool PostgresIsZeroOffset(const ParsedExpression &offset) {
+	Value value;
+	if (!PostgresCapabilities::TryGetConstantValue(offset, value)) {
+		return true;
+	}
+	auto bigint_value = value.DefaultTryCastAs(LogicalType::BIGINT);
+	return bigint_value && !bigint_value->IsNull() && bigint_value->GetValue<int64_t>() == 0;
+}
+
+//! Whether the frame of a window is the current row, or the current peers without the ties
+static bool PostgresIsCurrentRowFrame(const WindowExpression &window) {
+	auto start = window.WindowStart();
+	auto end = window.WindowEnd();
+	if (start == WindowBoundary::CURRENT_ROW_ROWS && end == WindowBoundary::CURRENT_ROW_ROWS) {
+		return true;
+	}
+	if (PostgresIsRowsBoundary(start) && PostgresIsRowsBoundary(end) && window.StartExpr() && window.EndExpr()) {
+		return PostgresIsZeroOffset(*window.StartExpr()) && PostgresIsZeroOffset(*window.EndExpr());
+	}
+	bool is_peers = (start == WindowBoundary::CURRENT_ROW_RANGE || start == WindowBoundary::CURRENT_ROW_GROUPS) &&
+	                (end == WindowBoundary::CURRENT_ROW_RANGE || end == WindowBoundary::CURRENT_ROW_GROUPS);
+	return is_peers && window.WindowExclude() == WindowExcludeMode::TIES;
+}
+
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	auto &name = window.FunctionName().GetIdentifierName();
 	if (smallint_numbers || aggregate_numbers) {
-		CollectDependentKeys(window);
+		// DuckDB may skip every key of such a frame and every key behind unique rows
+		CollectDependentKeys(window, unique_rows || PostgresIsCurrentRowFrame(window));
 	}
 	string result;
 	{
@@ -4674,6 +4704,13 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.from_table) {
 		table_scopes.back().push_back(node.from_table);
 	}
+	vector<reference<const BaseTableRef>> tables;
+	bool only_tables = true;
+	if (node.from_table) {
+		CollectScopeTables(*node.from_table, tables, only_tables);
+	}
+	// DuckDB drops a key of the ORDER BY behind the keys of a GROUP BY or a DISTINCT, also those of a subquery
+	PostgresFlagScope rows_scope(unique_rows, !node.groups.grouping_sets.empty() || !only_tables);
 	result += "SELECT ";
 	bool has_distinct = false;
 	for (auto &modifier : node.modifiers) {
@@ -4832,13 +4869,6 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		throw InternalException("PostgresSQLWriter: QUALIFY / SAMPLE should have been blocked by SupportsPushdown");
 	}
 	{
-		vector<reference<const BaseTableRef>> tables;
-		bool only_tables = true;
-		if (node.from_table) {
-			CollectScopeTables(*node.from_table, tables, only_tables);
-		}
-		// DuckDB drops a key of the ORDER BY behind the keys of a GROUP BY or a DISTINCT, also those of a subquery
-		bool unique_rows = !node.groups.grouping_sets.empty() || !only_tables;
 		// the keys of a DISTINCT are among its results
 		PostgresFlagScope key_scope(dropped_keys, unique_rows && !has_distinct);
 		PostgresFlagScope number_scope(smallint_numbers, computed);
