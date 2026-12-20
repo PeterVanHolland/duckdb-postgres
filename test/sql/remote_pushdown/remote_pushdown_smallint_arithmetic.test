@@ -1,0 +1,364 @@
+# name: test/sql/remote_pushdown/remote_pushdown_smallint_arithmetic.test
+# description: A number beside a SMALLINT is a SMALLINT in a result of a statement, it overflows as in DuckDB
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_smallint_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_smallint, rp_smallint_other')
+
+statement ok
+CREATE TABLE s.rp_smallint (sm SMALLINT, i INTEGER)
+
+statement ok
+INSERT INTO s.rp_smallint VALUES (32767, 5)
+
+# DuckDB adds a number that fits to a SMALLINT as a SMALLINT, Postgres reads the number as an INTEGER
+statement error
+SELECT (sm + 1) - 1 AS z FROM s.rp_smallint
+----
+out of range
+
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(\("sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\).*
+
+query III
+SELECT (sm - 1) + 1, sm % 2, 1 - sm FROM s.rp_smallint
+----
+32767	1	-32766
+
+statement error
+SELECT sm * 2 FROM s.rp_smallint
+----
+out of range
+
+# a number that does not fit and an INTEGER operand make the operation an INTEGER in DuckDB as well
+query II
+SELECT sm + 40000, CAST(sm AS INTEGER) + 1 FROM s.rp_smallint
+----
+72767	32768
+
+query II
+EXPLAIN SELECT sm + 40000, CAST(sm AS INTEGER) + 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\("sm" \+ 40000\).*\(CAST\("sm" AS INTEGER\) \+ 1\).*
+
+# and so does an INTEGER constant, which DuckDB hands over as a number with the name of its expression
+query III
+SELECT (sm + CAST(1 AS INTEGER)) - 1, (sm + (1 + 1)) - 2,
+(CASE WHEN i < 0 THEN sm ELSE CAST(1 AS INTEGER) END + sm) - 1 FROM s.rp_smallint
+----
+32767	32767	32767
+
+query II
+EXPLAIN SELECT (sm + CAST(1 AS INTEGER)) - 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("sm" \+ 1\) - 1\) AS.*
+
+# every number of a chain follows the column at its start
+query II
+SELECT sm - 1 - 1 - 1, i + 1 + 1 FROM s.rp_smallint
+----
+32764	7
+
+query II
+EXPLAIN SELECT sm - 1 - 1, i + 1 + 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*\("sm" - CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\).*\(\("i" \+ 1\) \+ 1\).*
+
+# a constant of a type below INTEGER
+statement error
+SELECT (CAST(1 AS SMALLINT) + sm) - 1 FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT (sm + CAST(1 AS TINYINT)) - 1 FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT (sm + CAST(1 AS UTINYINT)) - 1 FROM s.rp_smallint
+----
+out of range
+
+# a branch of CASE and an argument of COALESCE, GREATEST and LEAST
+statement error
+SELECT CASE WHEN i > 0 THEN sm ELSE 1 END + 1 FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT coalesce(sm, 1) + coalesce(sm, 1) FROM s.rp_smallint
+----
+out of range
+
+query II
+SELECT greatest(sm, 1) - 1, least(sm, 1) + 1 FROM s.rp_smallint
+----
+32766	2
+
+query II
+EXPLAIN SELECT greatest(sm, 1) - 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*\(greatest\("sm", CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\).*
+
+# an operand of IS NULL, of IN, of BETWEEN and of a function, DuckDB computes it there
+statement error
+SELECT (sm + 1) IS NULL FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT (sm + 1) IN (1, 2) FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT (sm + 1) BETWEEN 1 AND 2 FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT abs(sm + 1) FROM s.rp_smallint
+----
+out of range
+
+# DuckDB moves a number to the other side of a comparison and computes nothing there
+query III
+SELECT sm + 1 > 5, sm * 2 = 4, CASE WHEN sm + 1 > 5 THEN sm - 1 ELSE 0 END FROM s.rp_smallint
+----
+true	false	32766
+
+query II
+EXPLAIN SELECT sm + 1 > 5, CASE WHEN sm + 1 > 5 THEN sm - 1 ELSE 0 END FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ 1\) AS INTEGER\) > 5\) AS.*INTEGER\) > 5\) THEN \("sm" - CAST\(1 AS SMALLINT\)\).*
+
+# the other result of the statement is computed
+statement error
+SELECT sm + 1 > 5, sm + 1 FROM s.rp_smallint
+----
+out of range
+
+# a filter and a key of an ORDER BY keep their numbers
+query I
+SELECT count(*) FROM s.rp_smallint WHERE sm + 1 > 5
+----
+1
+
+query II
+EXPLAIN SELECT sm - 1 AS z FROM s.rp_smallint WHERE sm + 1 > 5 ORDER BY sm - 2
+----
+physical_plan	<REGEX>:(?s).*SMALLINT\)\) AS "z".*WHERE \(CAST\(\("sm" \+ 1\) AS INTEGER\) > 5\) ORDER BY \("sm" - 2\).*
+
+# DuckDB sums x + 1 as the sum of x plus the count, the argument of an aggregate keeps its number
+query I
+SELECT sum(sm + 1) FROM s.rp_smallint
+----
+32768
+
+query II
+EXPLAIN SELECT sum(sm + 1), max(sm) - 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*sum\(\("sm" \+ 1\)\).*\(max\("sm"\) - CAST\(1 AS SMALLINT\)\).*
+
+# and so does the argument of a window function
+query II
+EXPLAIN SELECT sum(sm + 1) OVER (), lag(sm - 1) OVER () - 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*sum\(\("sm" \+ 1\)\) OVER.*\(lag\(\("sm" - 1\)\) OVER \(\) - CAST\(1 AS SMALLINT\)\).*
+
+# a number beside an aggregate is computed
+statement error
+SELECT max(sm) + 1 FROM s.rp_smallint
+----
+out of range
+
+# DuckDB need not compute the results of a subquery, a CTE or a term of a recursive CTE
+query II
+EXPLAIN SELECT z, (SELECT sm + 2) FROM (SELECT sm + 1 AS z, sm FROM s.rp_smallint) q
+----
+physical_plan	<REGEX>:(?s).*\(SELECT \("sm" \+ 2\).*\("sm" \+ 1\) AS "z".*
+
+query II
+EXPLAIN SELECT (SELECT count(*) FROM s.rp_smallint WHERE (sm + 2) IS NOT NULL) - 1 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*WHERE \(\("sm" \+ 2\) IS NOT NULL\)\) - 1\).*
+
+query I
+SELECT count(*) FROM (SELECT sm + 1 AS z FROM s.rp_smallint) q
+----
+1
+
+query II
+EXPLAIN WITH c AS (SELECT sm + 1 AS z FROM s.rp_smallint) SELECT z FROM c
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ 1\) AS "z".*
+
+query II
+EXPLAIN WITH RECURSIVE c(n, k) AS (SELECT CAST(2 AS SMALLINT), 1 FROM s.rp_smallint UNION ALL
+SELECT (n + 1) % 3, k + 1 FROM c WHERE k < 3) SELECT max(n), count(*) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(\("n" \+ 1\) % 3\).*
+
+# the keys of a GROUP BY and the ORDER BY of a DISTINCT repeat the results
+query II
+EXPLAIN SELECT sm + 1, count(*) FROM s.rp_smallint GROUP BY sm + 1
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ 1\).*GROUP BY \("sm" \+ 1\).*
+
+query II
+EXPLAIN SELECT DISTINCT sm + 1 FROM s.rp_smallint ORDER BY sm + 1
+----
+physical_plan	<REGEX>:(?s).*DISTINCT \("sm" \+ 1\).*ORDER BY \("sm" \+ 1\).*
+
+statement ok
+INSERT INTO s.rp_smallint VALUES (1, 1)
+
+# Postgres computes the results of the rows that an OFFSET skips, DuckDB does not
+query I
+SELECT sm + 1 FROM s.rp_smallint OFFSET 1
+----
+2
+
+query II
+EXPLAIN SELECT sm + 1 FROM s.rp_smallint LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*SELECT \("sm" \+ 1\) AS.*
+
+# Postgres takes a text in a SELECT of a set operation in the type of the other SELECTs
+query T
+SELECT sm - 1 FROM s.rp_smallint WHERE i = 5 UNION ALL SELECT '40000' FROM s.rp_smallint WHERE i = 5 ORDER BY 1
+----
+32766
+40000
+
+query II
+EXPLAIN SELECT sm - 1 FROM s.rp_smallint UNION ALL SELECT sm - 2 FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*SELECT \("sm" - 1\) AS.*UNION ALL.*SELECT \("sm" - 2\) AS.*
+
+statement ok
+DELETE FROM s.rp_smallint WHERE i = 1
+
+# a statement over a view need not compute its results
+statement ok
+CREATE VIEW s.rp_smallint_view AS SELECT (sm + 1) - 1 AS z FROM s.rp_smallint
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT pg_get_viewdef(''rp_smallint_view''::regclass) AS d')
+WHERE d LIKE '%(sm + 1) - 1%'
+----
+1
+
+statement ok
+DROP VIEW s.rp_smallint_view
+
+# Postgres has no gcd and no lcm for two SMALLINT values, a SMALLINT argument is written as an INTEGER
+query IIII
+SELECT gcd(sm - 1, sm), gcd(sm, CAST(7 AS SMALLINT)), lcm(sm, 2), gcd(sm, sm) FROM s.rp_smallint
+----
+1	7	65534	32767
+
+query II
+EXPLAIN SELECT gcd(sm - 1, i) FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*gcd\(CAST\(\("sm" - CAST\(1 AS SMALLINT\)\) AS INTEGER\), "i"\).*
+
+query I
+SELECT count(*) FROM s.rp_smallint WHERE gcd(sm, sm) > 1
+----
+1
+
+# a statement with an UHUGEINT constant keeps no types, gcd gets its arguments as they are
+query II
+EXPLAIN SELECT gcd(sm - 1, i), CAST(1 AS UHUGEINT) FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*gcd\(\("sm" - 1\), "i"\).*
+
+# a recursive CTE that gets no casts keeps every number of the statement
+query II
+EXPLAIN WITH RECURSIVE c(n, k) AS (SELECT DISTINCT i, 1 FROM s.rp_smallint UNION ALL
+SELECT n + 1, k + 1 FROM c WHERE k < 2) SELECT n, sm - 1 FROM c, s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\("sm" - 1\) AS.*
+
+# Postgres reads a text of a CASE or a COALESCE at once, as a SMALLINT it would refuse 40000
+query IIII
+SELECT coalesce(sm, 1, '40000'), CASE WHEN i > 0 THEN sm WHEN i = 0 THEN 1 ELSE '40000' END,
+coalesce(sm - 1, '40000') + 1, CASE WHEN i < 0 THEN '40000' ELSE sm - 1 END FROM s.rp_smallint
+----
+32767	32767	32767	32766
+
+query II
+EXPLAIN SELECT coalesce(sm - 1, '40000') + 1, CASE WHEN i > 0 THEN sm - 1 ELSE '40000' END FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(\("sm" - 1\), '40000'\) \+ CAST\(1 AS SMALLINT\).*THEN \("sm" - 1\) ELSE '40000'.*
+
+# a text that a SMALLINT takes and a number change nothing
+query II
+EXPLAIN SELECT coalesce(sm - 1, '5'), CASE WHEN i > 0 THEN sm - 1 ELSE '5' END FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*\("sm" - CAST\(1 AS SMALLINT\)\), '5'\).*THEN \("sm" - CAST\(1 AS SMALLINT\)\) ELSE '5'.*
+
+query II
+EXPLAIN SELECT coalesce(sm - 1, 40000) FROM s.rp_smallint
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(\("sm" - CAST\(1 AS SMALLINT\)\), 40000\).*
+
+# a constant in a condition of a CASE and inside a cast does not decide the type
+statement error
+SELECT (CASE WHEN i > CAST(0 AS INTEGER) THEN sm ELSE 0 END + 1) - 1 FROM s.rp_smallint
+----
+out of range
+
+statement error
+SELECT (CAST(i + CAST(1 AS INTEGER) AS SMALLINT) + 32767) - 32767 FROM s.rp_smallint
+----
+out of range
+
+# a RETURNING list and an UPDATE keep their numbers
+query II
+EXPLAIN INSERT INTO s.rp_smallint VALUES (32767, 6) RETURNING (sm + 1) - 1
+----
+physical_plan	<REGEX>:(?s).*RETURNING \(\("sm" \+ 1\) - 1\) AS.*
+
+query II
+EXPLAIN UPDATE s.rp_smallint SET sm = (sm + 2) - 3 WHERE i = 5
+----
+physical_plan	<REGEX>:(?s).*SET "sm" = \(\("sm" \+ 2\) - 3\) WHERE.*
+
+# a cast to SMALLINT in a statement without a SMALLINT column
+statement ok
+CREATE TABLE s.rp_smallint_other (i INTEGER)
+
+statement ok
+INSERT INTO s.rp_smallint_other VALUES (32767)
+
+statement error
+SELECT (CAST(i AS SMALLINT) + 1) - 1 FROM s.rp_smallint_other
+----
+out of range
+
+# a statement without a SMALLINT
+query II
+EXPLAIN SELECT i + 1, CASE WHEN i > 0 THEN i ELSE 1 END FROM s.rp_smallint_other
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\("i" \+ 1\).*ELSE 1 END.*
+
+statement ok
+DROP TABLE s.rp_smallint_other
+
+statement ok
+DROP TABLE s.rp_smallint
