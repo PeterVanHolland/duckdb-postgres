@@ -26,7 +26,8 @@ static constexpr pg_usec_time_t CANCEL_TIMEOUT_MICROS = 5 * 1000 * 1000;
 //! How many rows of COPY data are discarded between the checks of the interrupt of the query
 static constexpr idx_t DISCARD_CHECK_INTERVAL_ROWS = 1024;
 
-PostgresConnection::PostgresConnection(PGconn *connection_p) : connection(connection_p) {
+PostgresConnection::PostgresConnection(PGconn *connection_p)
+    : connection(connection_p), abandoned_statements(make_shared_ptr<PostgresAbandonedStatements>()) {
 }
 
 PostgresConnection::~PostgresConnection() {
@@ -37,6 +38,7 @@ PostgresConnection::PostgresConnection(PostgresConnection &&other) noexcept {
 	lock_guard<mutex> guard(other.connection_lock);
 	std::swap(connection, other.connection);
 	std::swap(dsn, other.dsn);
+	std::swap(abandoned_statements, other.abandoned_statements);
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
 	std::swap(stream_cancelled, other.stream_cancelled);
@@ -51,6 +53,7 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
 	lock_guard<mutex> other_guard(other.connection_lock, std::adopt_lock);
 	std::swap(connection, other.connection);
 	std::swap(dsn, other.dsn);
+	std::swap(abandoned_statements, other.abandoned_statements);
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
 	std::swap(stream_cancelled, other.stream_cancelled);
@@ -779,6 +782,15 @@ PGresult *PostgresConnection::DescribePrepared(ClientContext &context, const str
 	return GetLastResult(context);
 }
 
+PGresult *PostgresConnection::ClosePrepared(ClientContext &context, const string &stmt_name) {
+	lock_guard<mutex> guard(connection_lock);
+	PrepareForCommand(context);
+	if (!PQsendClosePrepared(GetConn(), stmt_name.c_str())) {
+		return nullptr;
+	}
+	return GetLastResult(context);
+}
+
 bool PostgresConnection::PrepareAndDescribeUnnamed(ClientContext &context, const string &sql, PGresult *&prepare_result,
                                                    PGresult *&describe_result) {
 	prepare_result = nullptr;
@@ -1002,6 +1014,8 @@ void PostgresConnection::Reset(const std::string &health_check_query) {
 	}
 	active_stream = 0;
 	stream_cancelled = false;
+	// the reset below drops the prepared statements
+	abandoned_statements->Reset();
 	if (HasActiveCommand()) {
 		// the results of the command that was not read to the end are not needed, do not wait for all of them
 		WaitState state(nullptr);
