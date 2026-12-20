@@ -65,6 +65,11 @@ public:
 	PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, PostgresTableInfo &info);
 
 public:
+	//! Whether a column has a composite type, also inside a list
+	bool HasCompositeColumn() const;
+	//! Takes the Postgres types of the composite columns from the same table as it is loaded from Postgres
+	void SetCompositePostgresTypes(PostgresTableInfo &info);
+
 	const ColumnList &GetColumns() const override;
 
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
