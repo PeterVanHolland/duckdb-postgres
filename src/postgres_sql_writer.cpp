@@ -366,6 +366,37 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identi
 	return nullptr;
 }
 
+optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindColumnTable(const ColumnRefExpression &colref) {
+	if (table_scopes.empty()) {
+		return nullptr;
+	}
+	auto &names = colref.ColumnNames();
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	optional_ptr<TableCatalogEntry> found;
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() == 1 && table->ColumnExists(names[0])) {
+			found = table;
+			matches++;
+		} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
+			return table;
+		}
+	}
+	return names.size() == 1 && only_base_tables && matches == 1 ? found : nullptr;
+}
+
 LogicalType PostgresSQLWriter::InferType(const ParsedExpression &expr) {
 	auto result = InferTypeInternal(expr);
 	if (result.id() == LogicalTypeId::TIMESTAMP_TZ || result.id() == LogicalTypeId::TIME_TZ) {
@@ -380,37 +411,16 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && !table_scopes.empty()) {
 		// fast path: a column of one of the base tables in scope
-		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto &names = colref.ColumnNames();
 		if (names.size() == 1 && on_conflict_target && query_depth == on_conflict_depth &&
 		    on_conflict_target->ColumnExists(names[0])) {
 			// unqualified columns in ON CONFLICT DO UPDATE refer to the existing row
 			return on_conflict_target->GetColumn(names[0]).Type();
 		}
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes.back()) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (names.size() == 1 && table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
-			} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
-				return table->GetColumn(names[1]).Type();
-			}
-		}
-		if (names.size() == 1 && only_base_tables && matches == 1) {
-			return found->GetColumn(names[0]).Type();
+		auto table = FindColumnTable(colref);
+		if (table) {
+			return table->GetColumn(names.back()).Type();
 		}
 	}
 	interval_t interval;
@@ -2764,6 +2774,25 @@ static idx_t PostgresFirstStar(const vector<unique_ptr<ParsedExpression>> &selec
 	return select_list.size();
 }
 
+//! The entry of a select list for each result, none for the results of a star and for an entry between two stars
+static vector<optional_idx> PostgresResultEntries(const vector<unique_ptr<ParsedExpression>> &select_list,
+                                                  idx_t result_count) {
+	vector<optional_idx> entries(result_count);
+	auto first_star = PostgresFirstStar(select_list);
+	for (idx_t i = 0; i < first_star && i < result_count; i++) {
+		entries[i] = i;
+	}
+	// the entries behind the last star are the last results
+	for (idx_t i = select_list.size(); i > first_star; i--) {
+		auto offset = select_list.size() - i + 1;
+		if (select_list[i - 1]->GetExpressionClass() == ExpressionClass::STAR || offset + first_star > result_count) {
+			break;
+		}
+		entries[result_count - offset] = i - 1;
+	}
+	return entries;
+}
+
 //! The result column an ORDER BY key refers to - false if the key is not a position or an alias but an expression
 static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
                                         const vector<unique_ptr<ParsedExpression>> &select_list,
@@ -2811,6 +2840,45 @@ static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
 		column.position = index.GetIndex() + 1;
 	}
 	return true;
+}
+
+//! Whether a GROUP BY key is the position or the alias of a result. A cast of that result would become the key, and
+//! another reference to the expression, e.g. in HAVING, would no longer be grouped
+static bool PostgresGroupsByResultName(const SelectNode &node) {
+	for (auto &key : node.groups.group_expressions) {
+		if (key->GetExpressionClass() == ExpressionClass::CONSTANT) {
+			return true;
+		}
+		if (key->GetExpressionClass() != ExpressionClass::COLUMN_REF ||
+		    key->Cast<ColumnRefExpression>().IsQualified()) {
+			continue;
+		}
+		for (auto &entry : node.select_list) {
+			if (!entry->GetAlias().empty() && entry->GetAlias() == key->Cast<ColumnRefExpression>().GetColumnName()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+//! The result of a SELECT DISTINCT that an ORDER BY expression repeats, its position can stand for the expression
+static bool PostgresTryGetDistinctResult(const SelectNode &node, const ParsedExpression &key,
+                                         PostgresOrderedColumn &column) {
+	bool has_distinct = false;
+	for (auto &modifier : node.modifiers) {
+		has_distinct = has_distinct || modifier->type == ResultModifierType::DISTINCT_MODIFIER;
+	}
+	has_distinct = has_distinct && !PostgresGroupsByResultName(node);
+	auto first_star = PostgresFirstStar(node.select_list);
+	for (idx_t i = 0; has_distinct && i < first_star; i++) {
+		if (node.select_list[i]->Equals(key)) {
+			column.entry = node.select_list[i].get();
+			column.position = i + 1;
+			return true;
+		}
+	}
+	return false;
 }
 
 //! The leftmost SELECT of a set operation, which determines the names and types of its result columns
@@ -2903,6 +2971,8 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 			}
 		} else if (select_list && PostgresTryGetOrderedColumn(expr, *select_list, column)) {
 			keys.push_back(write_column(WriteOrderingKey(expr), column));
+		} else if (is_select && PostgresTryGetDistinctResult(node->Cast<SelectNode>(), expr, column)) {
+			keys.push_back(write_column(to_string(column.position.GetIndex()), column));
 		} else if (catalog.HasBinaryCollation()) {
 			keys.push_back(WriteOrderingKey(expr));
 		} else if (!node) {
@@ -3098,12 +3168,25 @@ string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpre
 		}
 	}
 	string result = " RETURNING ";
+	// beside a star the entries in front of the first and behind the last star keep their positions in the statement
+	vector<optional_idx> positions(returning_list.size());
+	if (!cast_results && result_types && query_depth == 1) {
+		auto entries = PostgresResultEntries(returning_list, result_types->size());
+		for (idx_t position = 0; position < entries.size(); position++) {
+			if (entries[position].IsValid()) {
+				positions[entries[position].GetIndex()] = position;
+			}
+		}
+	}
 	for (idx_t i = 0; i < returning_list.size(); i++) {
 		if (i > 0) {
 			result += ", ";
 		}
 		auto &expr = *returning_list[i];
 		auto expr_str = WriteExpression(expr);
+		if (positions[i].IsValid()) {
+			expr_str = WriteResultCast(expr_str, positions[i].GetIndex());
+		}
 		result += cast_results ? WriteResultCast(expr_str, i) : expr_str;
 		result += WriteResultAlias(expr, i);
 	}
@@ -4039,8 +4122,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			break;
 		}
 	}
-	// casts are not applied with DISTINCT if the ORDER BY contains expressions (Postgres requires the ORDER BY
-	// expressions to appear in the select list then)
+	// casts are not applied with DISTINCT if the ORDER BY contains expressions that are no results (Postgres requires
+	// the ORDER BY expressions to appear in the select list then)
 	bool allow_casts = !has_distinct;
 	if (has_distinct) {
 		allow_casts = true;
@@ -4050,7 +4133,11 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			}
 			for (auto &order : modifier->Cast<OrderModifier>().orders) {
 				auto expr_class = order.expression->GetExpressionClass();
-				if (expr_class != ExpressionClass::CONSTANT && expr_class != ExpressionClass::COLUMN_REF) {
+				// a branch of a set operation would get the type of the set operation in front of its DISTINCT
+				PostgresOrderedColumn column;
+				bool is_result = query_depth == 1 && PostgresTryGetDistinctResult(node, *order.expression, column);
+				if (expr_class != ExpressionClass::CONSTANT && expr_class != ExpressionClass::COLUMN_REF &&
+				    !is_result) {
 					allow_casts = false;
 				}
 			}
@@ -4070,6 +4157,16 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		}
 		auto &select_expr = *node.select_list[i];
 		auto expr_str = WriteExpression(select_expr);
+		bool exact_column = allow_casts && use_result_types && result_types && i < result_types->size() &&
+		                    select_expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		                    !PostgresExactNumericType((*result_types)[i]).empty();
+		if (exact_column && !PostgresGroupsByResultName(node) &&
+		    !FindColumnTable(select_expr.Cast<ColumnRefExpression>())) {
+			// a subquery column can be a NUMERIC without a width, a branch keeps its own type until its DISTINCT is
+			// done
+			auto own_type = query_depth == 1 ? (*result_types)[i] : InferType(select_expr);
+			expr_str = WriteResultCast(expr_str, own_type);
+		}
 		auto expr_class = select_expr.GetExpressionClass();
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
@@ -4176,25 +4273,6 @@ static bool PostgresIsGroupingKey(const SelectNode &select, const ParsedExpressi
 		}
 	}
 	return false;
-}
-
-//! The entry of a select list for each result, none for the results of a star and for an entry between two stars
-static vector<optional_idx> PostgresResultEntries(const vector<unique_ptr<ParsedExpression>> &select_list,
-                                                  idx_t result_count) {
-	vector<optional_idx> entries(result_count);
-	auto first_star = PostgresFirstStar(select_list);
-	for (idx_t i = 0; i < first_star && i < result_count; i++) {
-		entries[i] = i;
-	}
-	// the entries behind the last star are the last results
-	for (idx_t i = select_list.size(); i > first_star; i--) {
-		auto offset = select_list.size() - i + 1;
-		if (select_list[i - 1]->GetExpressionClass() == ExpressionClass::STAR || offset + first_star > result_count) {
-			break;
-		}
-		entries[result_count - offset] = i - 1;
-	}
-	return entries;
 }
 
 string PostgresSQLWriter::WriteSetOperationBranch(const QueryNode &branch, const vector<LogicalType> &types,

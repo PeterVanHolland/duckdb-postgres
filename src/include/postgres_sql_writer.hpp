@@ -138,6 +138,8 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
+	//! The table of the current scope that a column reference reads, if the reference names one
+	optional_ptr<TableCatalogEntry> FindColumnTable(const ColumnRefExpression &colref);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
