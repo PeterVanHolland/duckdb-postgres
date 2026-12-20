@@ -1181,7 +1181,7 @@ static bool PostgresNameOperands(const ParsedExpression &expr, Expression &bound
 //! has another expression than the operands, numbers and operations of its kind
 static bool PostgresListOperands(const Expression &expr, const string &name, const PostgresBoundOperands &operands,
                                  vector<PostgresOrderedOperand> &result) {
-	auto position = operands.positions.find(expr.GetAlias().GetIdentifierName());
+	auto position = operands.positions.find(expr.HasAlias() ? expr.GetAlias().GetIdentifierName() : string());
 	if (position != operands.positions.end()) {
 		result.push_back(PostgresOrderedOperand {&operands.operands[position->second].get(), 0, false});
 		return true;
