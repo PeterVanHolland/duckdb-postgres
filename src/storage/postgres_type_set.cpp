@@ -110,15 +110,15 @@ ORDER BY n.oid, t.oid, attrelid, attnum;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
-void PostgresTypeSet::CreateCompositeType(PostgresTransaction &transaction, PostgresResult &result, idx_t start_row,
-                                          idx_t end_row) {
+void PostgresTypeSet::CreateCompositeType(ClientContext &context, PostgresTransaction &transaction,
+                                          PostgresResult &result, idx_t start_row, idx_t end_row) {
 	PostgresType postgres_type;
 	CreateTypeInfo info;
 	postgres_type.oid = result.GetInt64(start_row, 1);
 	info.SetTypeName(Identifier(result.GetString(start_row, 2)));
 
 	child_list_t<LogicalType> child_types;
-	auto type_config = PostgresTypeConfig::FromContext(transaction.GetContext());
+	auto type_config = PostgresTypeConfig::FromContext(context);
 	for (idx_t row = start_row; row < end_row; row++) {
 		auto type_name = result.GetString(row, 3);
 		PostgresTypeData type_data;
@@ -127,7 +127,7 @@ void PostgresTypeSet::CreateCompositeType(PostgresTransaction &transaction, Post
 		PostgresType child_type;
 		child_types.push_back(
 		    make_pair(Identifier(type_name),
-		              PostgresUtils::TypeToLogicalType(&transaction, &schema, type_config, type_data, child_type)));
+		              PostgresUtils::TypeToLogicalType(&context, &schema, type_config, type_data, child_type)));
 		postgres_type.children.push_back(std::move(child_type));
 	}
 	info.type = LogicalType::STRUCT(std::move(child_types)).WithAlias(info.GetTypeName().GetIdentifierName());
@@ -135,7 +135,8 @@ void PostgresTypeSet::CreateCompositeType(PostgresTransaction &transaction, Post
 	CreateEntry(transaction, std::move(type_entry));
 }
 
-void PostgresTypeSet::InitializeCompositeTypes(PostgresTransaction &transaction, PostgresResultSlice &composite_types) {
+void PostgresTypeSet::InitializeCompositeTypes(ClientContext &context, PostgresTransaction &transaction,
+                                               PostgresResultSlice &composite_types) {
 	auto &result = composite_types.GetResult();
 	idx_t start = composite_types.start;
 	idx_t end = composite_types.end;
@@ -160,9 +161,9 @@ void PostgresTypeSet::InitializeCompositeTypes(PostgresTransaction &transaction,
 	}
 	load.running = true;
 	try {
-		CreatePendingCompositeTypes(transaction);
+		CreatePendingCompositeTypes(context, transaction);
 		for (idx_t i = 0; i < load.deferred.size(); i++) {
-			load.deferred[i].get().CreatePendingCompositeTypes(transaction);
+			load.deferred[i].get().CreatePendingCompositeTypes(context, transaction);
 		}
 	} catch (...) {
 		// the sets that are not complete still have their rows and are read again
@@ -178,7 +179,7 @@ void PostgresTypeSet::InitializeCompositeTypes(PostgresTransaction &transaction,
 	load = PostgresTypeLoad();
 }
 
-void PostgresTypeSet::CreatePendingCompositeTypes(PostgresTransaction &transaction) {
+void PostgresTypeSet::CreatePendingCompositeTypes(ClientContext &context, PostgresTransaction &transaction) {
 	// in the order of the load
 	vector<pair<idx_t, string>> names;
 	for (auto &pending : pending_composite_types) {
@@ -186,19 +187,20 @@ void PostgresTypeSet::CreatePendingCompositeTypes(PostgresTransaction &transacti
 	}
 	std::sort(names.begin(), names.end());
 	for (auto &name : names) {
-		CreatePendingCompositeType(transaction, name.second);
+		CreatePendingCompositeType(context, transaction, name.second);
 	}
 	composite_type_result.reset();
 }
 
-bool PostgresTypeSet::CreatePendingCompositeType(PostgresTransaction &transaction, const string &name) {
+bool PostgresTypeSet::CreatePendingCompositeType(ClientContext &context, PostgresTransaction &transaction,
+                                                 const string &name) {
 	auto pending = pending_composite_types.find(name);
 	if (pending == pending_composite_types.end()) {
 		return false;
 	}
 	auto rows = pending->second;
 	pending_composite_types.erase(pending);
-	CreateCompositeType(transaction, composite_type_result->GetResult(), rows.first, rows.second);
+	CreateCompositeType(context, transaction, composite_type_result->GetResult(), rows.first, rows.second);
 	return true;
 }
 
@@ -255,7 +257,7 @@ optional_ptr<CatalogEntry> PostgresTypeSet::FindType(ClientContext &context, Pos
 	auto entry = GetEntry(context, transaction, name);
 	// a type of that name in another case is not the type that a statement has changed or that the load creates
 	found = entry && entry->name.GetIdentifierName() == name;
-	if (!found && CreatePendingCompositeType(transaction, name)) {
+	if (!found && CreatePendingCompositeType(context, transaction, name)) {
 		found = true;
 		return GetEntry(context, transaction, name);
 	}
@@ -343,7 +345,7 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 	}
 	InitializeEnums(transaction, *enum_result);
 	enum_result.reset();
-	InitializeCompositeTypes(transaction, *composite_type_result);
+	InitializeCompositeTypes(context, transaction, *composite_type_result);
 }
 
 string GetCreateTypeSQL(CreateTypeInfo &info) {
@@ -384,11 +386,12 @@ string GetCreateTypeSQL(CreateTypeInfo &info) {
 	return sql;
 }
 
-optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(PostgresTransaction &transaction, CreateTypeInfo &info) {
-	auto &conn = transaction.GetConnection();
+optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(ClientContext &context, PostgresTransaction &transaction,
+                                                       CreateTypeInfo &info) {
+	auto &conn = transaction.GetConnection(context);
 
 	auto create_sql = GetCreateTypeSQL(info);
-	conn.Execute(transaction.GetContext(), create_sql);
+	conn.Execute(context, create_sql);
 	info.type = info.type.WithAlias(info.GetTypeName().GetIdentifierName());
 	auto pg_type = PostgresUtils::CreateEmptyPostgresType(info.type);
 	auto type_entry = make_shared_ptr<PostgresTypeEntry>(catalog, schema, info, pg_type);
