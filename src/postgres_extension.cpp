@@ -75,6 +75,25 @@ public:
 		} catch (...) { // NOLINT
 		}
 	}
+	void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
+		// an error has ended the transaction, which stays open for its ROLLBACK
+		try {
+			if (!error || !context.transaction.HasActiveTransaction() ||
+			    !ValidChecker::IsInvalidated(context.ActiveTransaction())) {
+				return;
+			}
+			for (auto &db : DatabaseManager::Get(context).GetDatabases(context)) {
+				if (db->GetCatalog().GetCatalogType() != "postgres") {
+					continue;
+				}
+				auto transaction = Transaction::TryGet(context, *db);
+				if (transaction) {
+					transaction->Cast<PostgresTransaction>().UndoChangesAfterError();
+				}
+			}
+		} catch (...) { // NOLINT
+		}
+	}
 
 private:
 	static bool IsStaleCatalogError(ErrorData &error) {
