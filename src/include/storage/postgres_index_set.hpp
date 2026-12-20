@@ -29,9 +29,10 @@ public:
 	//! row_condition is a condition on the rows that the query joins
 	static string GetInitializeQuery(const vector<string> &schemas, const string &row_condition = string());
 
-	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
-	                                       TableCatalogEntry &table);
-	bool GetOnlyCase(PostgresTransaction &transaction, const string &index_name, string &only_name) override;
+	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
+	                                       CreateIndexInfo &info, TableCatalogEntry &table);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+	                 string &only_name) override;
 	//! Updates the cached indexes after a statement that changed a table
 	void TableChanged(ClientContext &context, const string &table_name, const string &new_name = string());
 	void GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result);
@@ -46,7 +47,7 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
-	void LoadEntry(PostgresTransaction &transaction, const string &name) override;
+	void LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) override;
 	void EntriesCleared() override;
 	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
 	                                            const string &table_name,

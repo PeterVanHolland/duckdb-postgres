@@ -91,12 +91,13 @@ ORDER BY schema_name;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
-bool PostgresSchemaSet::GetOnlyCase(PostgresTransaction &transaction, const string &schema_name, string &only_name) {
-	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext());
+bool PostgresSchemaSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+                                    string &only_name) {
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
 	// also the schemas that are not loaded, a schema that was created through the attachment is one of them
 	vector<string> all_schemas;
-	auto result = transaction.Query(information_schema ? GetInitializeQueryInformationSchema(all_schemas)
-	                                                   : GetInitializeQuery(all_schemas));
+	auto result = transaction.Query(context, information_schema ? GetInitializeQueryInformationSchema(all_schemas)
+	                                                            : GetInitializeQuery(all_schemas));
 	return GetOnlyCaseInResult(*result, information_schema ? 0 : 1, schema_name, only_name);
 }
 
@@ -167,17 +168,17 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	list_loaded = true;
 }
 
-void PostgresSchemaSet::LoadEntry(PostgresTransaction &transaction, const string &name) {
+void PostgresSchemaSet::LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) {
 	// only a schema of the transaction, without a type or table of another transaction
-	auto own =
-	    transaction.Query("SELECT 1 FROM pg_namespace WHERE nspname = " + PostgresUtils::WriteLiteral(name) + " AND " +
-	                      PostgresTransaction::OwnRowCondition("pg_namespace") +
-	                      " AND NOT EXISTS (SELECT 1 FROM pg_type WHERE typnamespace = pg_namespace.oid AND NOT " +
-	                      PostgresTransaction::OwnRowCondition("pg_type") + ")");
+	auto own = transaction.Query(
+	    context, "SELECT 1 FROM pg_namespace WHERE nspname = " + PostgresUtils::WriteLiteral(name) + " AND " +
+	                 PostgresTransaction::OwnRowCondition("pg_namespace") +
+	                 " AND NOT EXISTS (SELECT 1 FROM pg_type WHERE typnamespace = pg_namespace.oid AND NOT " +
+	                 PostgresTransaction::OwnRowCondition("pg_type") + ")");
 	if (own->Count() == 0) {
 		return;
 	}
-	LoadSchemas(*transaction.GetContext(), transaction, {name});
+	LoadSchemas(context, transaction, {name});
 	// the list of schemas is read again after the transaction
 	older_entries[name] = GetCachedEntry(name);
 	transaction.ReloadSchemasAtEnd();
@@ -306,13 +307,14 @@ optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &t
 	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 
-optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(ClientContext &context, PostgresTransaction &transaction,
+                                                           CreateSchemaInfo &info) {
 	string create_sql = "CREATE SCHEMA ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		create_sql += " IF NOT EXISTS";
 	}
 	create_sql += PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
-	transaction.Query(create_sql);
+	transaction.Query(context, create_sql);
 	auto info_copy = info.Copy();
 	info.internal = PostgresSchemaEntry::SchemaIsInternal(info_copy->GetQualifiedName().Schema().GetIdentifierName());
 	auto schema_entry = make_shared_ptr<PostgresSchemaEntry>(catalog, info_copy->Cast<CreateSchemaInfo>());

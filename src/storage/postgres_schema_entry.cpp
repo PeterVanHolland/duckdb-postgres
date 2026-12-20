@@ -72,7 +72,7 @@ void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info
 	if (drops_table || info.cascade) {
 		columns_before = postgres_catalog.GetIndexedColumns(context);
 	}
-	GetCatalogSet(info.type).DropEntry(PostgresTransaction::Get(context, catalog), info);
+	GetCatalogSet(info.type).DropEntry(context, PostgresTransaction::Get(context, catalog), info);
 	if (drops_table) {
 		indexes.TableChanged(context, entry_name);
 	}
@@ -88,7 +88,7 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction t
 		// CREATE OR REPLACE - drop any existing entries first (if any)
 		TryDropEntry(transaction.GetContext(), CatalogType::TABLE_ENTRY, table_name);
 	}
-	return tables.CreateTable(postgres_transaction, info);
+	return tables.CreateTable(transaction.GetContext(), postgres_transaction, info);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateFunction(CatalogTransaction transaction,
@@ -100,7 +100,7 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateIndex(CatalogTransaction t
                                                             TableCatalogEntry &table) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	postgres_transaction.NoteCatalogChange();
-	auto result = indexes.CreateIndex(postgres_transaction, info, table);
+	auto result = indexes.CreateIndex(transaction.GetContext(), postgres_transaction, info, table);
 	// Postgres has created an index on every partition of a partitioned table: the indexes are loaded again
 	InvalidateDependentEntries(transaction.GetContext(), CatalogType::INDEX_ENTRY,
 	                           info.GetIndexName().GetIdentifierName());
@@ -145,19 +145,20 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 		}
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	postgres_transaction.Query(PGGetCreateViewSQL(*this, info));
-	return tables.ReloadEntry(postgres_transaction, info.GetViewName().GetIdentifierName());
+	postgres_transaction.Query(transaction.GetContext(), PGGetCreateViewSQL(*this, info));
+	return tables.ReloadEntry(transaction.GetContext(), postgres_transaction, info.GetViewName().GetIdentifierName());
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	NoteChange(postgres_transaction, CatalogType::TYPE_ENTRY, info.GetTypeName().GetIdentifierName());
+	NoteChange(transaction.GetContext(), postgres_transaction, CatalogType::TYPE_ENTRY,
+	           info.GetTypeName().GetIdentifierName());
 	auto type_name = info.GetTypeName();
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		// CREATE OR REPLACE - drop any existing entries first (if any)
 		TryDropEntry(transaction.GetContext(), CatalogType::TYPE_ENTRY, info.GetTypeName().GetIdentifierName());
 	}
-	return types.CreateType(postgres_transaction, info);
+	return types.CreateType(transaction.GetContext(), postgres_transaction, info);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateSequence(CatalogTransaction transaction,
@@ -178,11 +179,6 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateCopyFunction(CatalogTransa
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreatePragmaFunction(CatalogTransaction transaction,
                                                                      CreatePragmaFunctionInfo &info) {
 	throw BinderException("Postgres databases do not support creating pragma functions");
-}
-
-optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateCollation(CatalogTransaction transaction,
-                                                                CreateCollationInfo &info) {
-	throw BinderException("Postgres databases do not support creating collations");
 }
 
 void PostgresSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &info) {
@@ -249,7 +245,7 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	auto entry_name = GetEntryName(context, info.type, info.GetQualifiedName().Name().GetIdentifierName());
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
-	NoteChange(transaction, info.type, entry_name);
+	NoteChange(context, transaction, info.type, entry_name);
 	// Postgres drops the indexes of a table and its partitions (with their indexes) with it, and the indexes of
 	// the partitions with the index of a partitioned table: they are removed from the cache as well
 	InvalidateDependentEntries(context, info.type, entry_name);
@@ -278,15 +274,16 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 }
 
 void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped) {
-	NoteChange(PostgresTransaction::Get(context, catalog), type, name);
+	NoteChange(context, PostgresTransaction::Get(context, catalog), type, name);
 	GetCatalogSet(type).InvalidateEntry(name, dropped);
 }
 
-void PostgresSchemaEntry::NoteChange(PostgresTransaction &transaction, CatalogType type, const string &name) {
+void PostgresSchemaEntry::NoteChange(ClientContext &context, PostgresTransaction &transaction, CatalogType type,
+                                     const string &name) {
 	if (type == CatalogType::INDEX_ENTRY) {
-		transaction.ReloadAtEnd(indexes, name);
+		transaction.ReloadAtEnd(context, indexes, name);
 	} else if (type == CatalogType::TYPE_ENTRY) {
-		transaction.ReloadAtEnd(types, name);
+		transaction.ReloadAtEnd(context, types, name);
 	}
 }
 
@@ -351,7 +348,7 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		}
 		if (TableHasChildren(name)) {
 			// a rollback brings the partitions back, another transaction can load them before the commit
-			PostgresTransaction::Get(context, catalog).ReloadAtEnd(tables);
+			PostgresTransaction::Get(context, catalog).ReloadAtEnd(context, tables);
 			// the partitions (inheritance children) are dropped with the table
 			tables.ClearEntries();
 		}

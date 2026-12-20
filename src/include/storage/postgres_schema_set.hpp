@@ -21,8 +21,10 @@ public:
 	explicit PostgresSchemaSet(Catalog &catalog, vector<string> schemas_to_load);
 
 public:
-	optional_ptr<CatalogEntry> CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info);
-	bool GetOnlyCase(PostgresTransaction &transaction, const string &schema_name, string &only_name) override;
+	optional_ptr<CatalogEntry> CreateSchema(ClientContext &context, PostgresTransaction &transaction,
+	                                        CreateSchemaInfo &info);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+	                 string &only_name) override;
 	//! A schema entry shares the dropped names of the entry it takes the place of
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
 
@@ -35,7 +37,7 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
-	void LoadEntry(PostgresTransaction &transaction, const string &name) override;
+	void LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) override;
 	//! Loads these schemas with their tables, types and indexes, all schemas for an empty list
 	void LoadSchemas(ClientContext &context, PostgresTransaction &transaction, const vector<string> &schemas);
 	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
