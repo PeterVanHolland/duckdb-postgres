@@ -250,7 +250,7 @@ SELECT f::VARCHAR FROM postgres_query('s', 'SELECT f FROM text_protocol_output_s
 ----
 3.141592653589793
 
-# one statement for all settings, and none without a transaction: SET LOCAL does nothing there
+# one statement for all settings, without a transaction they stand in the message of the read
 statement ok
 CALL enable_logging('PostgresQueryLog')
 
@@ -273,9 +273,9 @@ SELECT f::VARCHAR FROM postgres_query('s', 'SELECT f FROM text_protocol_output_s
 3.141592653589793
 
 query I
-SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'SET LOCAL%'
+SELECT query FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'SET LOCAL%'
 ----
-0
+SET LOCAL extra_float_digits = 3; SELECT f FROM text_protocol_output_settings WHERE id = 1
 
 statement ok
 CALL disable_logging()

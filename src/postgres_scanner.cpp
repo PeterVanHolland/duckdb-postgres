@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include "postgres_oauth.hpp"
@@ -65,6 +66,8 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	ColumnDataScanState scan_state;
 	bool used_main_thread = false;
 	string snapshot;
+	//! The settings that a text read outside of a transaction sends in front of its query
+	string text_output_settings;
 
 	//! Returns the pinned connection if there is one, otherwise the connection of the current transaction
 	PostgresConnection &GetConnection(ClientContext &context);
@@ -412,19 +415,27 @@ static void AddTextOutputSettings(const LogicalType &type, set<string> &settings
 	}
 }
 
-static void SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
-                                  const vector<column_t> &column_ids) {
+//! Whether a statement is a CALL, a procedure may commit
+static bool CallsProcedure(const string &sql) {
+	for (auto &token : Parser::Tokenize(sql)) {
+		if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT || sql[token.start] == ';') {
+			continue;
+		}
+		return StringUtil::CIEquals(sql.substr(token.start, 4), "call");
+	}
+	return false;
+}
+
+//! Applies the settings of a text read in a transaction or returns them as a query prefix
+static string SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
+                                    const vector<column_t> &column_ids) {
 	if (!bind_data.use_text_protocol) {
-		return;
+		return string();
 	}
 	if (bind_data.instance_type != PostgresInstanceType::POSTGRES &&
 	    bind_data.instance_type != PostgresInstanceType::AURORA) {
 		// other servers do not have all of these settings
-		return;
-	}
-	if (!conn.InTransaction()) {
-		// SET LOCAL only lasts until the end of a transaction
-		return;
+		return string();
 	}
 	set<string> settings;
 	for (auto column_id : column_ids) {
@@ -432,9 +443,19 @@ static void SetTextOutputSettings(ClientContext &context, PostgresConnection &co
 			AddTextOutputSettings(bind_data.types[column_id], settings);
 		}
 	}
-	if (!settings.empty()) {
-		conn.Execute(context, StringUtil::Join(settings, "; "));
+	if (settings.empty()) {
+		return string();
 	}
+	auto statements = StringUtil::Join(settings, "; ");
+	if (conn.InTransaction()) {
+		conn.Execute(context, statements);
+		return string();
+	}
+	// The statements of one message share a transaction, parameters and a procedure that commits need their own
+	if (!bind_data.params.Empty() || CallsProcedure(bind_data.sql)) {
+		return string();
+	}
+	return statements;
 }
 
 static void HandleCatalogCache(ClientContext &context, const PostgresBindData &bind_data) {
@@ -503,7 +524,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		return std::move(result);
 	}
 
-	SetTextOutputSettings(context, con, bind_data, input.column_ids);
+	result->text_output_settings = SetTextOutputSettings(context, con, bind_data, input.column_ids);
 
 	if (bind_data.requires_materialization) {
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
@@ -680,7 +701,8 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 			return;
 		}
 		if (!exec) {
-			reader->BeginCopy(context, sql);
+			const auto &settings = gstate.text_output_settings;
+			reader->BeginCopy(context, settings.empty() ? sql : settings + "; " + sql);
 			exec = true;
 			HandleCatalogCache(context, bind_data);
 		}
