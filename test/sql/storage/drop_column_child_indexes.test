@@ -1,0 +1,183 @@
+# name: test/sql/storage/drop_column_child_indexes.test
+# description: A column that is dropped from a table takes the indexes of its children in other schemas with it
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_col_parent, drop_col_range CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS drop_col_schema, drop_col_far CASCADE')
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA drop_col_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA drop_col_far')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_col_parent (i INTEGER, j INTEGER)')
+
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE drop_col_schema.drop_col_child (k INTEGER) INHERITS (public.drop_col_parent)')
+
+# a child of the child in a third schema, with an index that Postgres has
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE drop_col_far.drop_col_grandchild () INHERITS (drop_col_schema.drop_col_child)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX drop_col_grandchild_j ON drop_col_far.drop_col_grandchild (j)')
+
+# a table in the schema of the child that is no child
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_col_schema.drop_col_other (j INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX drop_col_other_j ON drop_col_schema.drop_col_other (j)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE INDEX drop_col_parent_j ON s.public.drop_col_parent (j)
+
+statement ok
+CREATE INDEX drop_col_child_j ON s.drop_col_schema.drop_col_child (j)
+
+statement ok
+CREATE INDEX drop_col_child_k ON s.drop_col_schema.drop_col_child (k)
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_%' ORDER BY 1
+----
+drop_col_child_j
+drop_col_child_k
+drop_col_grandchild_j
+drop_col_other_j
+drop_col_parent_j
+
+# a drop that is only explained keeps the indexes
+statement ok
+EXPLAIN ALTER TABLE s.public.drop_col_parent DROP COLUMN j
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_%'
+----
+5
+
+# a transaction sees its own drop, a rollback brings the indexes back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.public.drop_col_parent DROP COLUMN j
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_%' ORDER BY 1
+----
+drop_col_child_k
+drop_col_other_j
+
+statement ok
+ROLLBACK
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_%' ORDER BY 1
+----
+drop_col_child_j
+drop_col_child_k
+drop_col_grandchild_j
+drop_col_other_j
+drop_col_parent_j
+
+# the column goes from the children in the other schemas, and their indexes with it
+statement ok
+ALTER TABLE s.public.drop_col_parent DROP COLUMN j
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_%' ORDER BY 1
+----
+drop_col_child_k
+drop_col_other_j
+
+# as in Postgres
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE indexname LIKE ''drop\_col\_%'' ORDER BY 1')
+----
+drop_col_child_k
+drop_col_other_j
+
+# the name of such an index is free again
+statement ok
+CREATE INDEX drop_col_child_j ON s.drop_col_schema.drop_col_child (k)
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_col_child_j'
+----
+drop_col_child_j	drop_col_child
+
+# a column that no index of a child uses
+statement ok
+ALTER TABLE s.public.drop_col_parent ADD COLUMN m INTEGER
+
+statement ok
+ALTER TABLE s.public.drop_col_parent DROP COLUMN m
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_%' ORDER BY 1
+----
+drop_col_child_j
+drop_col_child_k
+drop_col_other_j
+
+# a partition in another schema loses the index that Postgres created on it for the index of its table
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_col_range (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_col_far.drop_col_range_1 PARTITION OF drop_col_range DEFAULT')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX drop_col_range_j ON drop_col_range (j)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_range%' ORDER BY 1
+----
+drop_col_range_1_j_idx
+drop_col_range_j
+
+statement ok
+ALTER TABLE s.public.drop_col_range DROP COLUMN j
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_range%'
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE drop_col_parent, drop_col_range CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA drop_col_schema, drop_col_far CASCADE')
+
+endloop
