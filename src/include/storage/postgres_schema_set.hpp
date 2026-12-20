@@ -27,8 +27,10 @@ public:
 	explicit PostgresSchemaSet(Catalog &catalog, vector<string> schemas_to_load);
 
 public:
-	optional_ptr<CatalogEntry> CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info);
-	bool GetOnlyCase(PostgresTransaction &transaction, const string &schema_name, string &only_name) override;
+	optional_ptr<CatalogEntry> CreateSchema(ClientContext &context, PostgresTransaction &transaction,
+	                                        CreateSchemaInfo &info);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+	                 string &only_name) override;
 	//! A schema entry shares the dropped names of the entry it takes the place of
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
 
@@ -39,7 +41,7 @@ public:
 	//! That transaction has ended, the list is read again at the next use
 	void OlderReadEnded();
 	//! Whether Postgres has a schema of this name for the transaction
-	bool Exists(PostgresTransaction &transaction, const string &schema_name);
+	bool Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name);
 	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
 	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                 const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);

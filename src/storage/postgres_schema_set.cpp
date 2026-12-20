@@ -92,20 +92,21 @@ ORDER BY schema_name;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
-bool PostgresSchemaSet::GetOnlyCase(PostgresTransaction &transaction, const string &schema_name, string &only_name) {
-	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext());
+bool PostgresSchemaSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+                                    string &only_name) {
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
 	// also the schemas that are not loaded, a schema that was created through the attachment is one of them
 	vector<string> all_schemas;
-	auto result = transaction.Query(information_schema ? GetInitializeQueryInformationSchema(all_schemas)
-	                                                   : GetInitializeQuery(all_schemas));
+	auto result = transaction.Query(context, information_schema ? GetInitializeQueryInformationSchema(all_schemas)
+	                                                            : GetInitializeQuery(all_schemas));
 	return GetOnlyCaseInResult(*result, information_schema ? 0 : 1, schema_name, only_name);
 }
 
-bool PostgresSchemaSet::Exists(PostgresTransaction &transaction, const string &schema_name) {
+bool PostgresSchemaSet::Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name) {
 	vector<string> schemas {schema_name};
-	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(transaction.GetContext());
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
 	auto query = information_schema ? GetInitializeQueryInformationSchema(schemas) : GetInitializeQuery(schemas);
-	return transaction.Query(query)->Count() > 0;
+	return transaction.Query(context, query)->Count() > 0;
 }
 
 void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
@@ -314,13 +315,14 @@ optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &t
 	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 
-optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(ClientContext &context, PostgresTransaction &transaction,
+                                                           CreateSchemaInfo &info) {
 	string create_sql = "CREATE SCHEMA ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		create_sql += " IF NOT EXISTS";
 	}
 	create_sql += PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
-	transaction.Query(create_sql);
+	transaction.Query(context, create_sql);
 	auto info_copy = info.Copy();
 	info.internal = PostgresSchemaEntry::SchemaIsInternal(info_copy->GetQualifiedName().Schema().GetIdentifierName());
 	auto schema_entry = make_shared_ptr<PostgresSchemaEntry>(catalog, info_copy->Cast<CreateSchemaInfo>());
