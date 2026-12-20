@@ -91,9 +91,9 @@ protected:
 
 	void CreateEntries(ClientContext &context, PostgresTransaction &transaction, PostgresResult &result, idx_t start,
 	                   idx_t end);
-	//! Runs the query that loads tables (GetInitializeQuery)
+	//! Runs the query that loads tables (GetInitializeQuery). With current it may ask the pool as QueryCatalog does
 	unique_ptr<PostgresResult> RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
-	                                        const string &query);
+	                                        const string &query, optional_ptr<bool> current = nullptr);
 	//! The table that the result of GetInitializeQuery describes, nullptr if the result is empty
 	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresSchemaEntry &schema,
 	                                                  const string &table_name, PostgresResult &result);

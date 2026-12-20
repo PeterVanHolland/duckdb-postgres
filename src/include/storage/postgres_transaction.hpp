@@ -47,8 +47,9 @@ public:
 	//! Postgres. A transaction that has taken its snapshot in an earlier statement (REPEATABLE READ) reads the
 	//! catalog as it was then, while Postgres runs the statements of the transaction with the catalog as it is
 	//! now. Such a transaction reads the catalog on another connection - unless it has changed something itself:
-	//! only its own connection sees that
-	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries);
+	//! only its own connection sees that. current tells whether the results have the catalog as it is now
+	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries,
+	                                                         optional_ptr<bool> current = nullptr);
 	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when the pool has no free one, and
 	//! with one snapshot for all queries. current is false when the results have the older snapshot of the
 	//! transaction. Without use_pool the own connection reads, another one can have another role

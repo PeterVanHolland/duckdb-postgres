@@ -319,12 +319,18 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 }
 
 unique_ptr<PostgresResult> PostgresTableSet::RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
-                                                          const string &query) {
-	if (StalenessMode(context) == PostgresStalenessMode::NONE) {
+                                                          const string &query, optional_ptr<bool> current) {
+	vector<unique_ptr<PostgresResult>> results;
+	if (StalenessMode(context) != PostgresStalenessMode::NONE) {
+		// on the connection that reads the markers of the tables
+		results = transaction.ExecuteCatalogQueries(context, query, current);
+	} else if (current) {
+		// the information schema shows what the role of the transaction may see
+		results = transaction.QueryCatalog(context, query, *current,
+		                                   !PostgresUtils::UseInformationSchemaIntrospection(context));
+	} else {
 		return transaction.Query(context, query);
 	}
-	// on the connection that reads the markers of the tables
-	auto results = transaction.ExecuteCatalogQueries(context, query);
 	if (results.size() != 1) {
 		throw InternalException("PostgresTableSet: expected one result for the query that loads tables");
 	}
@@ -445,10 +451,9 @@ string PostgresTableSet::GetCurrentNameCondition(ClientContext &context, Postgre
 }
 
 static string GetReloadQuery(ClientContext &context, PostgresTransaction &transaction, PostgresSchemaEntry &schema,
-                             const string &table_name, bool &checks_name) {
+                             const string &table_name) {
 	auto condition = PostgresTableSet::GetCurrentNameCondition(context, transaction, schema);
-	checks_name = !condition.empty();
-	if (!checks_name) {
+	if (condition.empty()) {
 		return GetTableInfoQuery(context, schema, table_name);
 	}
 	auto version = schema.catalog.Cast<PostgresCatalog>().GetPostgresVersion();
@@ -488,8 +493,7 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
                                                          const string &table_name) {
 	auto mode = StalenessMode(context);
-	bool checks_name;
-	auto query = GetReloadQuery(context, transaction, schema, table_name, checks_name);
+	auto query = GetReloadQuery(context, transaction, schema, table_name);
 	unique_ptr<PostgresTableInfo> table_info;
 	PostgresStalenessCheck check;
 	if (mode == PostgresStalenessMode::PER_ENTRY) {
@@ -499,10 +503,11 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(ClientContext &context,
 		    RunStalenessCheck(context, transaction, table_name, /*use_transaction_connection=*/true, query, &result);
 		table_info = GetTableInfo(context, schema, table_name, *result);
 	} else {
-		auto result = RunLoadQuery(context, transaction, query);
+		bool current = false;
+		auto result = RunLoadQuery(context, transaction, query, current);
 		table_info = GetTableInfo(context, schema, table_name, *result);
-		if (table_info && !checks_name) {
-			// an older snapshot still has a table that was dropped since
+		if (table_info && !current) {
+			// an older snapshot still has dropped tables and the columns that a table had
 			transaction.ReloadAfterOlderRead(context, *this);
 		}
 	}

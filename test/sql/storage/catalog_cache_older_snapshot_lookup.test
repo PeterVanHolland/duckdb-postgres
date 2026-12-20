@@ -140,7 +140,7 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 
 ----
 0
 
-# a table of the name that was created after the snapshot is another table
+# a table of the name that was created after the snapshot is the one that the statements of the transaction find
 statement ok
 CREATE TABLE s.older_snap_t (i INTEGER)
 
@@ -158,10 +158,15 @@ DROP TABLE s.older_snap_t
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE older_snap_t (a VARCHAR, b VARCHAR)')
 
-statement error con1
-DESCRIBE s.older_snap_t
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_snap_t)
 ----
-Table with name older_snap_t does not exist
+a,b
+
+query I con1
+SELECT count(*) FROM s.older_snap_t
+----
+0
 
 statement ok con1
 ROLLBACK

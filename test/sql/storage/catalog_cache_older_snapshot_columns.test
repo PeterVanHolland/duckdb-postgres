@@ -1,0 +1,153 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_columns.test
+# description: A transaction with an older snapshot does not leave the columns that a table had in the catalog cache
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_cols_t, older_cols_other')
+
+statement ok
+CREATE TABLE s.older_cols_t (i INTEGER, j INTEGER)
+
+statement ok
+CREATE TABLE s.older_cols_other (i INTEGER)
+
+# the first statement of the transaction takes its snapshot
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_cols_other
+----
+0
+
+# a column is dropped outside of DuckDB, the statement that fails takes the table out of the cache
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t DROP COLUMN j')
+
+statement error
+SELECT j FROM s.older_cols_t
+----
+column "j" does not exist
+
+# a transaction that has only read loads the table as it is now
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+query I con1
+SELECT count(*) FROM s.older_cols_t
+----
+0
+
+statement ok con1
+COMMIT
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+query I
+SELECT count(*) FROM s.older_cols_t
+----
+0
+
+# a transaction that has written reads the table on its own connection, the table is loaded again after it
+foreach end COMMIT ROLLBACK
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_cols_other VALUES (1)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t RENAME COLUMN i TO m')
+
+statement error
+SELECT i FROM s.older_cols_t
+----
+column "i" does not exist
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+statement ok con1
+{end}
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+m
+
+query I
+SELECT count(m) FROM s.older_cols_t
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t RENAME COLUMN m TO i')
+
+statement error
+SELECT m FROM s.older_cols_t
+----
+column "m" does not exist
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+endloop
+
+# the information schema shows what the role of the transaction may see, so its own connection reads there as well
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_cols_other
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t RENAME COLUMN i TO m')
+
+statement error
+SELECT i FROM s.older_cols_t
+----
+column "i" does not exist
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+statement ok con1
+COMMIT
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+m
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = false
+
+statement ok
+DROP TABLE s.older_cols_t
+
+statement ok
+DROP TABLE s.older_cols_other

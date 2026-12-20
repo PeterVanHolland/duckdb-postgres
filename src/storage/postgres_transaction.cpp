@@ -199,9 +199,16 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 	return has_written;
 }
 
-vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(ClientContext &context,
-                                                                              const string &queries) {
-	if (SeesCurrentCatalog(context) || HasWritten(context)) {
+vector<unique_ptr<PostgresResult>>
+PostgresTransaction::ExecuteCatalogQueries(ClientContext &context, const string &queries, optional_ptr<bool> current) {
+	bool sees_current_catalog = SeesCurrentCatalog(context);
+	if (current) {
+		*current = true;
+	}
+	if (sees_current_catalog || HasWritten(context)) {
+		if (current) {
+			*current = sees_current_catalog;
+		}
 		return ExecuteQueries(context, queries);
 	}
 	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
