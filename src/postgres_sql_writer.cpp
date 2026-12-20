@@ -465,6 +465,11 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 }
 
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
+	vector<Identifier> names;
+	return InferQueryTypes(node, names);
+}
+
+vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node, vector<Identifier> &names) {
 	auto probe = node.Copy();
 	probe->modifiers.clear();
 	for (idx_t i = cte_scopes.size(); i > 0; i--) {
@@ -477,7 +482,9 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 	QualifyTables(*probe, catalog.GetName());
 	try {
 		auto binder = Binder::CreateBinder(context);
-		return binder->Bind(*probe).types;
+		auto bound = binder->Bind(*probe);
+		names = std::move(bound.names);
+		return std::move(bound.types);
 	} catch (std::exception &) {
 		// e.g. a correlated column reference
 		return vector<LogicalType>();
@@ -1611,6 +1618,24 @@ string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpr
 	return result;
 }
 
+optional_ptr<const string> PostgresSQLWriter::FindTableFunctionAlias(const vector<Identifier> &names) {
+	if (names.size() == 2) {
+		auto entry = table_function_aliases.find(names[0].GetIdentifierName());
+		if (entry != table_function_aliases.end() &&
+		    StringUtil::CIEquals(entry->second, names[1].GetIdentifierName())) {
+			return &entry->first;
+		}
+	}
+	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
+		for (auto &entry : table_function_aliases) {
+			if (StringUtil::CIEquals(entry.second, names[0].GetIdentifierName())) {
+				return &entry.first;
+			}
+		}
+	}
+	return nullptr;
+}
+
 string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
 	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
@@ -1625,19 +1650,10 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 			return entry->second;
 		}
 	}
-	if (names.size() == 2) {
-		auto entry = table_function_aliases.find(names[0].GetIdentifierName());
-		if (entry != table_function_aliases.end() &&
-		    StringUtil::CIEquals(entry->second, names[1].GetIdentifierName())) {
-			return WriteIdentifier(names[0]) + "." + WriteIdentifier(names[0]);
-		}
-	}
-	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
-		for (auto &entry : table_function_aliases) {
-			if (StringUtil::CIEquals(entry.second, names[0].GetIdentifierName())) {
-				return WriteIdentifier(entry.first);
-			}
-		}
+	auto function_alias = FindTableFunctionAlias(names);
+	if (function_alias) {
+		return names.size() == 2 ? WriteIdentifier(names[0]) + "." + WriteIdentifier(names[0])
+		                         : WriteIdentifier(*function_alias);
 	}
 	if (names.size() == 1 && on_conflict_target && query_depth == on_conflict_depth &&
 	    on_conflict_target->ColumnExists(names[0])) {
@@ -3089,12 +3105,7 @@ string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpre
 		auto &expr = *returning_list[i];
 		auto expr_str = WriteExpression(expr);
 		result += cast_results ? WriteResultCast(expr_str, i) : expr_str;
-		if (!expr.GetAlias().empty()) {
-			result += " AS " + WriteIdentifier(expr.GetAlias());
-		} else if (expr.GetExpressionClass() != ExpressionClass::STAR &&
-		           expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-			result += " AS " + PostgresUtils::WriteIdentifier(PostgresColumnAlias(expr.ToString(), i));
-		}
+		result += WriteResultAlias(expr, i);
 	}
 	return result;
 }
@@ -4068,14 +4079,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			auto type = InferType(select_expr);
 			result += type.id() == LogicalTypeId::INVALID ? expr_str : WriteResultCast(expr_str, type);
 		}
-		if (!select_expr.GetAlias().empty()) {
-			result += " AS " + WriteIdentifier(select_expr.GetAlias());
-		} else if (select_expr.GetExpressionClass() != ExpressionClass::STAR &&
-		           select_expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
-			// name the column the way DuckDB does - Postgres names e.g. CAST(x AS INTEGER) after "x", which can
-			// make references to "x" (e.g. in the ORDER BY) ambiguous, or break references to the column by name
-			result += " AS " + PostgresUtils::WriteIdentifier(PostgresColumnAlias(select_expr.ToString(), i));
-		}
+		result += WriteResultAlias(select_expr, i);
 	}
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
 		result += " FROM " + WriteTableRef(*node.from_table);
@@ -4130,8 +4134,153 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	return result;
 }
 
+string PostgresSQLWriter::WriteResultName(const ParsedExpression &expr, idx_t index) {
+	if (!expr.GetAlias().empty()) {
+		return WriteIdentifier(expr.GetAlias());
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto function_alias = FindTableFunctionAlias(names);
+		return function_alias ? WriteIdentifier(*function_alias) : WriteIdentifier(names.back());
+	}
+	// Postgres names CAST(x AS INTEGER) after x, a reference to x or to DuckDB's name would miss the result
+	return PostgresUtils::WriteIdentifier(PostgresColumnAlias(expr.ToString(), index));
+}
+
+string PostgresSQLWriter::WriteResultAlias(const ParsedExpression &expr, idx_t index) {
+	auto expr_class = expr.GetExpressionClass();
+	if (expr.GetAlias().empty() && (expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF)) {
+		return string();
+	}
+	return " AS " + WriteResultName(expr, index);
+}
+
+//! Whether Postgres takes the type of a result from the other branches of a set operation
+static bool PostgresIsUntypedResult(const ParsedExpression &expr) {
+	Value value;
+	if (!PostgresCapabilities::TryGetConstantValue(expr, value)) {
+		return false;
+	}
+	return value.type().id() == LogicalTypeId::SQLNULL || value.type().id() == LogicalTypeId::VARCHAR;
+}
+
+//! Whether an entry of a select list is a key of its GROUP BY, with grouping sets it is NULL in some rows
+static bool PostgresIsGroupingKey(const SelectNode &select, const ParsedExpression &entry) {
+	for (auto &key : select.groups.group_expressions) {
+		PostgresOrderedColumn column;
+		// a position behind a star can be any entry
+		bool is_entry = PostgresTryGetOrderedColumn(*key, select.select_list, column) &&
+		                (!column.entry || column.entry.get() == &entry);
+		if (is_entry || key->Equals(entry)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The entry of a select list for each result, none for the results of a star and for an entry between two stars
+static vector<optional_idx> PostgresResultEntries(const vector<unique_ptr<ParsedExpression>> &select_list,
+                                                  idx_t result_count) {
+	vector<optional_idx> entries(result_count);
+	auto first_star = PostgresFirstStar(select_list);
+	for (idx_t i = 0; i < first_star && i < result_count; i++) {
+		entries[i] = i;
+	}
+	// the entries behind the last star are the last results
+	for (idx_t i = select_list.size(); i > first_star; i--) {
+		auto offset = select_list.size() - i + 1;
+		if (select_list[i - 1]->GetExpressionClass() == ExpressionClass::STAR || offset + first_star > result_count) {
+			break;
+		}
+		entries[result_count - offset] = i - 1;
+	}
+	return entries;
+}
+
+string PostgresSQLWriter::WriteSetOperationBranch(const QueryNode &branch, const vector<LogicalType> &types,
+                                                  bool first_branch) {
+	auto branch_str = WriteQueryNode(branch);
+	bool has_exact_type = false;
+	for (auto &type : types) {
+		has_exact_type = has_exact_type || !PostgresExactNumericType(type).empty();
+	}
+	if (!has_exact_type) {
+		return branch_str;
+	}
+	vector<Identifier> bound_names;
+	auto branch_types = InferQueryTypes(branch, bound_names);
+	if (branch_types.size() != types.size()) {
+		// e.g. a branch with a column of an outer query has no types of its own
+		return branch_str;
+	}
+	// Postgres drops the width of a NUMERIC whose branches differ in type, such a result is read as DOUBLE
+	vector<bool> cast_column;
+	bool cast_branch = false;
+	for (idx_t i = 0; i < types.size(); i++) {
+		cast_column.push_back(branch_types[i] != types[i] && !PostgresExactNumericType(types[i]).empty());
+		cast_branch = cast_branch || cast_column.back();
+	}
+	if (!cast_branch) {
+		return branch_str;
+	}
+	// a value without a type is written again, behind the select around the branch it would be a TEXT
+	optional_ptr<const vector<unique_ptr<ParsedExpression>>> results;
+	vector<optional_idx> entries(types.size());
+	if (branch.type == QueryNodeType::SELECT_NODE) {
+		auto &select = branch.Cast<SelectNode>();
+		results = &select.select_list;
+		entries = PostgresResultEntries(*results, types.size());
+		idx_t untyped_count = 0;
+		bool hidden = false;
+		for (auto &expr : *results) {
+			bool untyped = PostgresIsUntypedResult(*expr);
+			untyped_count += untyped ? 1 : 0;
+			hidden =
+			    hidden || (untyped && select.groups.grouping_sets.size() > 1 && PostgresIsGroupingKey(select, *expr));
+		}
+		for (auto &entry : entries) {
+			untyped_count -= entry.IsValid() && PostgresIsUntypedResult(*(*results)[entry.GetIndex()]) ? 1 : 0;
+		}
+		if (hidden || untyped_count > 0) {
+			throw PostgresPushdownNotSupported(
+			    "a value without a type in a set operation that cannot be written again");
+		}
+	}
+	auto leftmost = first_branch ? PostgresLeftmostSelect(branch) : nullptr;
+	vector<optional_idx> named_entries(types.size());
+	if (leftmost) {
+		named_entries = PostgresResultEntries(leftmost->select_list, types.size());
+	}
+	string select_list;
+	string columns;
+	for (idx_t i = 0; i < types.size(); i++) {
+		auto column = PostgresUtils::WriteIdentifier("c" + to_string(i));
+		columns += (i > 0 ? ", " : "") + column;
+		if (cast_column[i]) {
+			column = WriteResultCast(column, types[i]);
+		} else if (entries[i].IsValid() && PostgresIsUntypedResult(*(*results)[entries[i].GetIndex()])) {
+			column = WriteExpression(*(*results)[entries[i].GetIndex()]);
+		}
+		select_list += (i > 0 ? ", " : "") + column;
+		if (!first_branch) {
+			continue;
+		}
+		if (named_entries[i].IsValid()) {
+			auto index = named_entries[i].GetIndex();
+			select_list += " AS " + WriteResultName(*leftmost->select_list[index], index);
+		} else {
+			// a star gives its results the names of DuckDB
+			select_list += " AS " + WriteIdentifier(bound_names[i]);
+		}
+	}
+	return "SELECT " + select_list + " FROM (" + branch_str + ") AS " +
+	       PostgresUtils::WriteIdentifier("branch_values") + "(" + columns + ")";
+}
+
 string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 	string result = WriteCTEMap(node.cte_map);
+	bool is_statement = query_depth == 1 && result_types;
+	auto types = is_statement ? *result_types : InferQueryTypes(node);
 	for (idx_t i = 0; i < node.children.size(); i++) {
 		if (i > 0) {
 			switch (node.setop_type) {
@@ -4149,7 +4298,7 @@ string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 				                        "SupportsPushdown");
 			}
 		}
-		result += "(" + WriteQueryNode(*node.children[i]) + ")";
+		result += "(" + WriteSetOperationBranch(*node.children[i], types, i == 0) + ")";
 	}
 	result += WriteResultModifiers(node);
 	return result;
