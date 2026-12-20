@@ -65,7 +65,7 @@ public:
 	virtual ~PostgresCatalogSet() = default;
 
 	optional_ptr<CatalogEntry> GetEntry(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	void DropEntry(PostgresTransaction &transaction, DropInfo &info);
+	void DropEntry(ClientContext &context, PostgresTransaction &transaction, DropInfo &info);
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
@@ -81,10 +81,12 @@ public:
 		return false;
 	}
 	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held
-	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name);
+	virtual optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                               const string &name);
 	//! The name of the one entry that Postgres has for the name in any case, also when it cannot be loaded. False
 	//! when there is none or more than one, or when the set cannot tell
-	virtual bool GetOnlyCase(PostgresTransaction &transaction, const string &name, string &only_name);
+	virtual bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &name,
+	                         string &only_name);
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
@@ -157,10 +159,11 @@ private:
 	idx_t FindOtherCaseLocked(const string &name, string &other_name);
 	//! The entry for a name in another case than the entry it is mapped to, after a statement has dropped that one.
 	//! It is the only entry that Postgres has for the name, the mapping stays as it is
-	optional_ptr<CatalogEntry> GetOtherCaseOfDropped(PostgresTransaction &transaction, const string &name,
-	                                                 const string &dropped_name);
+	optional_ptr<CatalogEntry> GetOtherCaseOfDropped(ClientContext &context, PostgresTransaction &transaction,
+	                                                 const string &name, const string &dropped_name);
 	//! Loads an entry that a lookup has not found in the cache. Must be called with load_lock held
-	optional_ptr<CatalogEntry> ReloadMissingEntry(PostgresTransaction &transaction, const string &name);
+	optional_ptr<CatalogEntry> ReloadMissingEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                              const string &name);
 	//! Must be called with entry_lock held
 	bool InvalidateEntryLocked(const string &name);
 	//! Makes sure that the cached entry reflects everything that was committed in Postgres before the current
@@ -205,8 +208,8 @@ public:
 
 protected:
 	//! The only entry of a query on names and oids that still exists and has the name in any case
-	bool GetOnlyCaseOfNames(PostgresTransaction &transaction, const string &names_query, const string &lookup_function,
-	                        const string &name, string &only_name);
+	bool GetOnlyCaseOfNames(ClientContext &context, PostgresTransaction &transaction, const string &names_query,
+	                        const string &lookup_function, const string &name, string &only_name);
 
 protected:
 	PostgresSchemaEntry &schema;
