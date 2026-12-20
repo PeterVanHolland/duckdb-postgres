@@ -1,0 +1,108 @@
+# name: test/sql/remote_pushdown/remote_pushdown_wide_results_returning.test
+# description: A RETURNING list hands a result with an exact type wider than 38 digits over as text
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_wide_returning')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_wide_returning (d NUMERIC(20,2), h NUMERIC(38,0), b BIGINT PRIMARY KEY)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_wide_returning VALUES (10.00, 5, 1), (2.50, 1, 2),
+    (9007199254740993.25, 12345678901234567890123456789012345678, 3)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a DECIMAL wider than 38 digits
+query II
+UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING d * d, b
+----
+81129638414606704213787141996545.5625	3
+
+query II
+EXPLAIN UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING d * d, b
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*RETURNING CAST\(CAST\(\("d" \* "d"\) AS NUMERIC\(40,4\)\) AS TEXT\).*
+
+query II
+UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING h * 10, h + d
+----
+123456789012345678901234567890123456780	12345678901234567890132463988267086671.25
+
+# an UHUGEINT that a DOUBLE cannot hold
+query I
+DELETE FROM s.rp_wide_returning WHERE b = 1 RETURNING CAST(9007199254740993 AS UHUGEINT)
+----
+9007199254740993
+
+# the other statements with a RETURNING list
+query II
+INSERT INTO s.rp_wide_returning VALUES (9007199254740993.25, 1, 4) RETURNING d * d, b
+----
+81129638414606704213787141996545.5625	4
+
+query II
+INSERT INTO s.rp_wide_returning VALUES (1.00, 7, 4) ON CONFLICT (b) DO UPDATE SET h = excluded.h RETURNING d * d, h
+----
+81129638414606704213787141996545.5625	7
+
+# behind and in front of a star, where the value keeps its place in the result
+query IIII
+UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING *, d * d
+----
+9007199254740993.25	12345678901234567890123456789012345678	3	81129638414606704213787141996545.5625
+
+query IIII
+UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING d * d, *
+----
+81129638414606704213787141996545.5625	9007199254740993.25	12345678901234567890123456789012345678	3
+
+query IIIII
+UPDATE s.rp_wide_returning SET h = h WHERE b = 2 RETURNING b + 1, *, d * d
+----
+3	2.50	1	2	6.2500
+
+# beside a star the value has no NUMERIC type of its own, which Postgres limits to 1000 digits
+query IIII
+UPDATE s.rp_wide_returning SET h = h WHERE b = 2
+RETURNING *, (h * h * h * h * h * h * h * h * h) * (h * h * h * h * h * h * h * h * h) *
+    (h * h * h * h * h * h * h * h * h)
+----
+2.50	1	2	1
+
+# between two stars the place is not known
+query IIIIIII
+UPDATE s.rp_wide_returning SET h = h WHERE b = 2 RETURNING *, d * d, *
+----
+2.50	1	2	6.2500	2.50	1	2
+
+# the RETURNING list of a CTE is no result, the statement that reads it compares numbers
+query II
+WITH moved AS (UPDATE s.rp_wide_returning SET h = h WHERE b = 2 RETURNING b + 1 AS k)
+UPDATE s.rp_wide_returning SET h = h WHERE b IN (SELECT k FROM moved)
+RETURNING CAST(9007199254740993 AS UHUGEINT), d * d
+----
+9007199254740993	81129638414606704213787141996545.5625
+
+# a result of up to 38 digits is read as a DECIMAL
+query I
+UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING d + d
+----
+18014398509481986.50
+
+query II
+EXPLAIN UPDATE s.rp_wide_returning SET h = h WHERE b = 3 RETURNING d + d
+----
+physical_plan	<!REGEX>:(?s).*AS TEXT\).*
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_wide_returning')

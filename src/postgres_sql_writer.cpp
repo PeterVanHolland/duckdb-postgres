@@ -2749,6 +2749,41 @@ static idx_t PostgresFirstStar(const vector<unique_ptr<ParsedExpression>> &selec
 	return select_list.size();
 }
 
+//! Whether the scanner reads the type through DOUBLE, an exact numeric wider than 38 digits or a list of them
+static bool PostgresIsWideNumeric(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::UHUGEINT:
+		return true;
+	case LogicalTypeId::DECIMAL:
+		return Decimal::IsWide(DecimalType::GetWidth(type));
+	case LogicalTypeId::LIST:
+		return PostgresIsWideNumeric(ListType::GetChildType(type));
+	default:
+		return false;
+	}
+}
+
+//! The text of such a result, from which DuckDB reads the value
+static string PostgresWideNumericText(const string &expr, const LogicalType &type) {
+	return "CAST(" + expr + (type.id() == LogicalTypeId::LIST ? " AS TEXT[])" : " AS TEXT)");
+}
+
+//! The place in the result of an entry of a RETURNING list, beside a star only an entry in front of the first star or
+//! behind the last one has it
+static optional_idx PostgresReturningPosition(const vector<unique_ptr<ParsedExpression>> &returning_list, idx_t entry,
+                                              idx_t result_count) {
+	if (entry < PostgresFirstStar(returning_list)) {
+		return entry < result_count ? optional_idx(entry) : optional_idx();
+	}
+	for (idx_t i = entry; i < returning_list.size(); i++) {
+		if (returning_list[i]->GetExpressionClass() == ExpressionClass::STAR) {
+			return optional_idx();
+		}
+	}
+	auto distance = returning_list.size() - entry;
+	return distance <= result_count ? optional_idx(result_count - distance) : optional_idx();
+}
+
 //! The result column an ORDER BY key refers to - false if the key is not a position or an alias but an expression
 static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
                                         const vector<unique_ptr<ParsedExpression>> &select_list,
@@ -3104,7 +3139,19 @@ string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpre
 		}
 		auto &expr = *returning_list[i];
 		auto expr_str = WriteExpression(expr);
-		result += cast_results ? WriteResultCast(expr_str, i) : expr_str;
+		if (cast_results) {
+			expr_str = WriteResultCast(expr_str, i);
+		}
+		optional_idx position;
+		if (result_types && query_depth == 1) {
+			// the list of a CTE is no result of the statement
+			position = PostgresReturningPosition(returning_list, i, result_types->size());
+		}
+		if (position.IsValid() && PostgresIsWideNumeric((*result_types)[position.GetIndex()])) {
+			// no select can be put around a statement with RETURNING, the list hands the text over itself
+			expr_str = PostgresWideNumericText(expr_str, (*result_types)[position.GetIndex()]);
+		}
+		result += expr_str;
 		if (!expr.GetAlias().empty()) {
 			result += " AS " + WriteIdentifier(expr.GetAlias());
 		} else if (expr.GetExpressionClass() != ExpressionClass::STAR &&
@@ -4175,20 +4222,6 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 	return result;
 }
 
-//! Whether the scanner reads the type through DOUBLE, an exact numeric wider than 38 digits or a list of them
-static bool PostgresIsWideNumeric(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::UHUGEINT:
-		return true;
-	case LogicalTypeId::DECIMAL:
-		return Decimal::IsWide(DecimalType::GetWidth(type));
-	case LogicalTypeId::LIST:
-		return PostgresIsWideNumeric(ListType::GetChildType(type));
-	default:
-		return false;
-	}
-}
-
 string PostgresSQLWriter::ReadWideResultsAsText(const string &sql, const QueryNode &node) {
 	// Postgres cannot read a statement with RETURNING in FROM
 	if (!result_types || (node.type != QueryNodeType::SELECT_NODE && node.type != QueryNodeType::SET_OPERATION_NODE)) {
@@ -4206,7 +4239,7 @@ string PostgresSQLWriter::ReadWideResultsAsText(const string &sql, const QueryNo
 	for (idx_t i = 0; i < types.size(); i++) {
 		auto column = PostgresQueryColumn(i);
 		if (PostgresIsWideNumeric(types[i])) {
-			column = "CAST(" + column + (types[i].id() == LogicalTypeId::LIST ? " AS TEXT[])" : " AS TEXT)");
+			column = PostgresWideNumericText(column, types[i]);
 		}
 		select_list += (i > 0 ? ", " : "") + column;
 	}
