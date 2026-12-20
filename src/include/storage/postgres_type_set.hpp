@@ -34,7 +34,8 @@ public:
 	                         unique_ptr<PostgresResultSlice> composite_type_result = nullptr);
 
 public:
-	optional_ptr<CatalogEntry> CreateType(PostgresTransaction &transaction, CreateTypeInfo &info);
+	optional_ptr<CatalogEntry> CreateType(ClientContext &context, PostgresTransaction &transaction,
+	                                      CreateTypeInfo &info);
 	//! GetEntry and Scan that read the types again when a statement has changed them
 	optional_ptr<CatalogEntry> GetType(ClientContext &context, PostgresTransaction &transaction, const string &name);
 	void ScanTypes(ClientContext &context, PostgresTransaction &transaction,
@@ -53,15 +54,17 @@ protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 
 	void CreateEnum(PostgresTransaction &transaction, PostgresResult &result, idx_t start_row, idx_t end_row);
-	void CreateCompositeType(PostgresTransaction &transaction, PostgresResult &result, idx_t start_row, idx_t end_row);
+	void CreateCompositeType(ClientContext &context, PostgresTransaction &transaction, PostgresResult &result,
+	                         idx_t start_row, idx_t end_row);
 
 	void InitializeEnums(PostgresTransaction &transaction, PostgresResultSlice &enums);
-	void InitializeCompositeTypes(PostgresTransaction &transaction, PostgresResultSlice &composite_types);
+	void InitializeCompositeTypes(ClientContext &context, PostgresTransaction &transaction,
+	                              PostgresResultSlice &composite_types);
 	//! GetEntry that creates a composite type before its turn, found is whether the entry has exactly that name
 	optional_ptr<CatalogEntry> FindType(ClientContext &context, PostgresTransaction &transaction, const string &name,
 	                                    bool &found);
-	bool CreatePendingCompositeType(PostgresTransaction &transaction, const string &name);
-	void CreatePendingCompositeTypes(PostgresTransaction &transaction);
+	bool CreatePendingCompositeType(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	void CreatePendingCompositeTypes(ClientContext &context, PostgresTransaction &transaction);
 
 protected:
 	unique_ptr<PostgresResultSlice> enum_result;
