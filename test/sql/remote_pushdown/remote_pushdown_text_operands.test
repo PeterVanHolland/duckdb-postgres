@@ -285,7 +285,7 @@ statement ok
 INSERT INTO s.rp_text_operands_key VALUES (2, NULL, 'c')
 
 statement error
-UPDATE s.rp_text_operands_key SET active = coalesce(active, 'on') WHERE id = 2 RETURNING id
+UPDATE s.rp_text_operands_key SET active = coalesce(active, 'tru') WHERE id = 2 RETURNING id
 ----
 RETURNING clause not yet supported for updates of a Postgres table
 
