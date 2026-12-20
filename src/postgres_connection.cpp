@@ -204,6 +204,12 @@ bool PostgresConnection::HasActiveCommand() {
 	return connection && PQtransactionStatus(connection) == PQTRANS_ACTIVE;
 }
 
+bool PostgresConnection::InFailedTransaction() {
+	// the server ends the transaction of a connection that is lost as well
+	auto status = connection ? PQtransactionStatus(connection) : PQTRANS_UNKNOWN;
+	return status == PQTRANS_INERROR || status == PQTRANS_UNKNOWN;
+}
+
 bool PostgresConnection::RequestCancel(WaitState &state) {
 	state.cancelled = true;
 	// the same deadline covers the request and the wait for the results of the cancelled command

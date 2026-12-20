@@ -1,0 +1,460 @@
+# name: test/sql/storage/index_definition_from_postgres.test
+# description: duckdb_indexes() shows the definition of an index that is read from Postgres
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW IF EXISTS idx_read_mv')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_read_t, idx_read_new, idx_read_keys, idx_read_parent')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_read_up_t, idx_read_mixed, idx_read_moved, idx_read_range')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_read_schema, idx_read_far, idx_read_up, "IDX_READ_UP" CASCADE')
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_t (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE UNIQUE INDEX idx_read_ab ON idx_read_t (a, (b + 1))')
+
+# a primary key, column names that DuckDB quotes, an expression that DuckDB cannot read
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE idx_read_keys (id INTEGER PRIMARY KEY, qualify INTEGER, "A b" TEXT, t TEXT, "lower(t)" TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_quoted ON idx_read_keys (qualify, "A b")')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_unread ON idx_read_keys (id, (qualify + 1))')
+
+# another access method
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_hash ON idx_read_keys USING hash (lower(t))')
+
+# a column with the name of an expression
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_same ON idx_read_keys ("lower(t)")')
+
+# a predicate, and what DuckDB has no place for
+statement ok
+CALL postgres_execute('ext',
+    'CREATE UNIQUE INDEX idx_read_part ON idx_read_keys (t text_pattern_ops DESC) INCLUDE (id) WHERE id > 0')
+
+# a partitioned table and a materialized view
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_parent_j ON idx_read_parent (j)')
+
+# a partition of a partition in another schema, both get the index of the table
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA idx_read_far')
+
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE idx_read_mid PARTITION OF idx_read_parent DEFAULT PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_far.idx_read_child PARTITION OF idx_read_mid DEFAULT')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_child_own ON idx_read_far.idx_read_child (j)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE MATERIALIZED VIEW idx_read_mv AS SELECT a, b FROM idx_read_t')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_mv_b ON idx_read_mv (b)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query TTTTT
+SELECT index_name, table_name, is_unique, is_primary, expressions
+FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'idx_read' ORDER BY 1
+----
+idx_read_ab	idx_read_t	true	false	[a, '((b + 1))']
+idx_read_child_j_idx	idx_read_child	false	false	[j]
+idx_read_child_own	idx_read_child	false	false	[j]
+idx_read_hash	idx_read_keys	false	false	['(lower(t))']
+idx_read_keys_pkey	idx_read_keys	true	true	[id]
+idx_read_mid_j_idx	idx_read_mid	false	false	[j]
+idx_read_mv_b	idx_read_mv	false	false	[b]
+idx_read_parent_j	idx_read_parent	false	false	[j]
+idx_read_part	idx_read_keys	true	false	[t]
+idx_read_quoted	idx_read_keys	false	false	['"qualify"', '"A b"']
+idx_read_same	idx_read_keys	false	false	['"lower(t)"']
+idx_read_unread	idx_read_keys	false	false	[]
+
+# as DuckDB writes an index, the default access method left out, no statement for keys that it cannot read
+query TT
+SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'idx_read' ORDER BY 1
+----
+idx_read_ab	CREATE UNIQUE INDEX idx_read_ab ON public.idx_read_t(a, ((b + 1)));
+idx_read_child_j_idx	CREATE INDEX idx_read_child_j_idx ON idx_read_far.idx_read_child(j);
+idx_read_child_own	CREATE INDEX idx_read_child_own ON idx_read_far.idx_read_child(j);
+idx_read_hash	CREATE INDEX idx_read_hash ON public.idx_read_keys USING hash ((lower(t)));
+idx_read_keys_pkey	CREATE UNIQUE INDEX idx_read_keys_pkey ON public.idx_read_keys(id);
+idx_read_mid_j_idx	CREATE INDEX idx_read_mid_j_idx ON public.idx_read_mid(j);
+idx_read_mv_b	CREATE INDEX idx_read_mv_b ON public.idx_read_mv(b);
+idx_read_parent_j	CREATE INDEX idx_read_parent_j ON public.idx_read_parent(j);
+idx_read_part	CREATE UNIQUE INDEX idx_read_part ON public.idx_read_keys(t) WHERE id > 0;
+idx_read_quoted	CREATE INDEX idx_read_quoted ON public.idx_read_keys("qualify", "A b");
+idx_read_same	CREATE INDEX idx_read_same ON public.idx_read_keys("lower(t)");
+idx_read_unread	NULL
+
+# as in Postgres
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes WHERE indexname = ''idx_read_ab''')
+----
+CREATE UNIQUE INDEX idx_read_ab ON public.idx_read_t USING btree (a, ((b + 1)))
+
+statement ok
+CREATE TEMPORARY TABLE idx_read_oids AS
+SELECT index_name, index_oid FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'idx_read'
+
+# an index of the session keeps the definition of its statement
+statement ok
+CREATE INDEX idx_read_sess ON s.idx_read_t (b)
+
+statement ok
+CREATE INDEX idx_read_child_sess ON s.idx_read_far.idx_read_child (i)
+
+# the indexes are read again after a statement that changes a table, the ones that Postgres has as before stay
+statement ok
+ALTER TABLE s.idx_read_t RENAME COLUMN b TO d
+
+query TTT
+SELECT index_name, expressions, sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_read_t'
+ORDER BY 1
+----
+idx_read_ab	[a, '((d + 1))']	CREATE UNIQUE INDEX idx_read_ab ON public.idx_read_t(a, ((d + 1)));
+idx_read_sess	[d]	CREATE INDEX idx_read_sess ON public.idx_read_t(d);
+
+query I
+SELECT index_name FROM duckdb_indexes() JOIN idx_read_oids USING (index_name, index_oid)
+WHERE database_name = 's' ORDER BY 1
+----
+idx_read_child_j_idx
+idx_read_child_own
+idx_read_hash
+idx_read_keys_pkey
+idx_read_mid_j_idx
+idx_read_mv_b
+idx_read_parent_j
+idx_read_part
+idx_read_quoted
+idx_read_same
+idx_read_unread
+
+# a column that is renamed in a partitioned table has its new name in the partitions, also in another schema
+# and beside an index of the session
+statement ok
+ALTER TABLE s.idx_read_parent RENAME COLUMN j TO k
+
+query TT
+SELECT index_name, sql FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name ~ 'idx_read_(parent_j|mid_j|child)' ORDER BY 1
+----
+idx_read_child_j_idx	CREATE INDEX idx_read_child_j_idx ON idx_read_far.idx_read_child(k);
+idx_read_child_own	CREATE INDEX idx_read_child_own ON idx_read_far.idx_read_child(k);
+idx_read_child_sess	CREATE INDEX idx_read_child_sess ON idx_read_far.idx_read_child(i);
+idx_read_mid_j_idx	CREATE INDEX idx_read_mid_j_idx ON public.idx_read_mid(k);
+idx_read_parent_j	CREATE INDEX idx_read_parent_j ON public.idx_read_parent(k);
+
+statement ok
+ALTER TABLE s.idx_read_t RENAME TO idx_read_new
+
+query TTT
+SELECT index_name, table_name, sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'idx_read_(ab|sess)'
+ORDER BY 1
+----
+idx_read_ab	idx_read_new	CREATE UNIQUE INDEX idx_read_ab ON public.idx_read_new(a, ((d + 1)));
+idx_read_sess	idx_read_new	CREATE INDEX idx_read_sess ON public.idx_read_new(d);
+
+# a rollback brings the definition back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.idx_read_new RENAME COLUMN d TO f
+
+statement ok
+ALTER TABLE s.idx_read_parent RENAME COLUMN k TO l
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name ~ 'idx_read_(ab|sess|child_j_idx)' ORDER BY 1
+----
+idx_read_ab	[a, '((f + 1))']
+idx_read_child_j_idx	[l]
+idx_read_sess	[f]
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name ~ 'idx_read_(ab|sess|child_j_idx)' ORDER BY 1
+----
+idx_read_ab	[a, '((d + 1))']
+idx_read_child_j_idx	[k]
+idx_read_sess	[d]
+
+# indexes that get another definition in Postgres under their names
+statement ok
+CALL postgres_execute('s', 'DROP INDEX idx_read_ab, idx_read_quoted, idx_read_hash, idx_read_mv_b, idx_read_part')
+
+statement ok
+CALL postgres_execute('s', 'DROP INDEX idx_read_same')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX idx_read_same ON idx_read_keys (lower(t))')
+
+statement ok
+CALL postgres_execute('s', 'DROP INDEX idx_read_far.idx_read_child_own')
+
+statement ok
+CALL postgres_execute('s', 'CREATE UNIQUE INDEX idx_read_child_own ON idx_read_far.idx_read_child (i, k)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX idx_read_ab ON idx_read_new (a, (d + 1))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX idx_read_quoted ON idx_read_keys (qualify, t)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX idx_read_hash ON idx_read_keys USING btree (lower(t))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX idx_read_mv_b ON idx_read_mv (b) WHERE b > 0')
+
+statement ok
+CALL postgres_execute('s', 'CREATE UNIQUE INDEX idx_read_part ON idx_read_keys (t) WHERE id > 1')
+
+statement ok
+ALTER TABLE s.idx_read_new ADD COLUMN e INTEGER
+
+statement ok
+CREATE TABLE s.idx_read_far.idx_read_tmp (i INTEGER)
+
+statement ok
+DROP TABLE s.idx_read_far.idx_read_tmp
+
+query TTT
+SELECT index_name, is_unique, sql FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name ~ 'idx_read_(ab|quoted|hash|mv_b|part|same|child_own)$' ORDER BY 1
+----
+idx_read_ab	false	CREATE INDEX idx_read_ab ON public.idx_read_new(a, ((d + 1)));
+idx_read_child_own	true	CREATE UNIQUE INDEX idx_read_child_own ON idx_read_far.idx_read_child(i, k);
+idx_read_hash	false	CREATE INDEX idx_read_hash ON public.idx_read_keys((lower(t)));
+idx_read_mv_b	false	CREATE INDEX idx_read_mv_b ON public.idx_read_mv(b) WHERE b > 0;
+idx_read_part	true	CREATE UNIQUE INDEX idx_read_part ON public.idx_read_keys(t) WHERE id > 1;
+idx_read_quoted	false	CREATE INDEX idx_read_quoted ON public.idx_read_keys("qualify", t);
+idx_read_same	false	CREATE INDEX idx_read_same ON public.idx_read_keys((lower(t)));
+
+# an index of the session has the same definition when it is read from Postgres after the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'idx_read_sess'
+----
+CREATE INDEX idx_read_sess ON public.idx_read_new(d);
+
+# Postgres creates the index of a partitioned table on every partition, they are read with their definitions
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_range (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_range_1 PARTITION OF idx_read_range FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_range_2 PARTITION OF idx_read_range DEFAULT')
+
+statement ok
+CREATE UNIQUE INDEX idx_read_range_ij ON s.idx_read_range (i, j)
+
+query TTTT
+SELECT index_name, table_name, is_unique, sql FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name ~ 'idx_read_range' ORDER BY 1
+----
+idx_read_range_1_i_j_idx	idx_read_range_1	true	CREATE UNIQUE INDEX idx_read_range_1_i_j_idx ON public.idx_read_range_1(i, j);
+idx_read_range_2_i_j_idx	idx_read_range_2	true	CREATE UNIQUE INDEX idx_read_range_2_i_j_idx ON public.idx_read_range_2(i, j);
+idx_read_range_ij	idx_read_range	true	CREATE UNIQUE INDEX idx_read_range_ij ON public.idx_read_range(i, j);
+
+# and they go with it
+statement ok
+DROP INDEX s.idx_read_range_ij
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ~ 'idx_read_range'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE idx_read_range')
+
+statement ok
+DROP TABLE idx_read_oids
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW idx_read_mv')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE idx_read_new, idx_read_keys, idx_read_parent')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA idx_read_far')
+
+endloop
+
+# the schema of a partition that the cache has in another case only, its indexes are not read again
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA idx_read_up')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_up_t (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "IDX_READ_UP"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "IDX_READ_UP".idx_read_up_1 PARTITION OF idx_read_up_t DEFAULT')
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+ALTER TABLE s.idx_read_up_t RENAME COLUMN j TO k
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+query II
+SELECT count(*) FILTER (query LIKE '%pg_inherits%'), count(*) FILTER (query LIKE '%pg_get_indexdef%''idx_read_up''%')
+FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE idx_read_up_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA idx_read_up, "IDX_READ_UP"')
+
+endloop
+
+# an export writes the index of a primary key as a unique index
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA idx_read_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_schema.idx_read_exp (id INTEGER PRIMARY KEY, a INTEGER)')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS exported (TYPE POSTGRES, SCHEMA 'idx_read_schema')
+
+statement ok
+USE exported.idx_read_schema
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/idx_read_export'
+
+statement ok
+USE memory
+
+query I
+SELECT count(*) FROM read_text('{TEST_DIR}/idx_read_export/schema.sql')
+WHERE content LIKE '%CREATE UNIQUE INDEX idx_read_exp_pkey ON idx_read_schema.idx_read_exp%'
+----
+1
+
+statement ok
+DETACH exported
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA idx_read_schema CASCADE')
+
+# a connection with the information schema does not read the indexes again, they follow the table of its statement
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE idx_read_mixed (id INTEGER PRIMARY KEY, a INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX idx_read_mixed_a ON idx_read_mixed (a) WHERE a > 0')
+
+statement ok con2
+SET pg_use_information_schema_introspection = true
+
+query TTTT con1
+SELECT index_name, table_name, is_primary, sql FROM duckdb_indexes() WHERE index_name ~ 'idx_read_mixed' ORDER BY 1
+----
+idx_read_mixed_a	idx_read_mixed	false	CREATE INDEX idx_read_mixed_a ON public.idx_read_mixed(a) WHERE a > 0;
+idx_read_mixed_pkey	idx_read_mixed	true	CREATE UNIQUE INDEX idx_read_mixed_pkey ON public.idx_read_mixed(id);
+
+statement ok con2
+ALTER TABLE ext.idx_read_mixed RENAME TO idx_read_moved
+
+query TTTT con1
+SELECT index_name, table_name, is_primary, sql FROM duckdb_indexes() WHERE index_name ~ 'idx_read_mixed' ORDER BY 1
+----
+idx_read_mixed_a	idx_read_moved	false	CREATE INDEX idx_read_mixed_a ON public.idx_read_moved(a) WHERE a > 0;
+idx_read_mixed_pkey	idx_read_moved	true	CREATE UNIQUE INDEX idx_read_mixed_pkey ON public.idx_read_moved(id);
+
+statement ok con2
+DROP TABLE ext.idx_read_moved
+
+query I con1
+SELECT count(*) FROM duckdb_indexes() WHERE index_name ~ 'idx_read_mixed'
+----
+0
+
+statement ok
+DETACH ext
+
+statement ok
+RESET pg_enable_remote_pushdown
