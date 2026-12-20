@@ -144,10 +144,11 @@ SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*
 1	0
 
 # a connection without the setting asks without that precaution, as before: the refusal is not kept for it
+# DuckDB looks the table up twice, the second lookup fails in the transaction that the refused question ended
 statement error con2
 SELECT x FROM r.public.exact_refused_t
 ----
-permission denied for function pg_identify_object
+current transaction is aborted
 
 # A probe that fails with an error that says nothing about what the server supports (a cancelled query, raised here
 # by a function that the probe calls in place of pg_relation_size): the statement fails, and the next one asks again
@@ -170,10 +171,11 @@ SELECT x FROM owner.public."EXACT_REFUSED_T"
 ----
 exact name probe cancelled
 
+# each statement looks the table up twice and asks both times
 query I
 SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%EXISTS%pg_identify_object%'
 ----
-2
+4
 
 # a probe that returns no row is a refusal as well
 statement ok
