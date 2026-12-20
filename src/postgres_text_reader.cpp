@@ -139,6 +139,16 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 	string current_string;
 	for (idx_t i = 1; i < size - 1; i++) {
 		auto c = str[i];
+		if (quoted && !delims.empty()) {
+			// an inner array keeps its text, with the quotes and the escapes of its elements
+			current_string += c;
+			if (c == '\\' && i + 1 < size) {
+				current_string += str[++i];
+			} else if (c == '"') {
+				quoted = false;
+			}
+			continue;
+		}
 		if (quoted) {
 			switch (c) {
 			case '"':
@@ -173,13 +183,8 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 			delims.push_back('}');
 			current_string += c;
 			break;
-		case '(':
-			delims.push_back(')');
-			current_string += c;
-			break;
 		case '}':
-		case ')':
-			if (delims.empty() || delims.back() != c) {
+			if (delims.empty()) {
 				throw InvalidInputException("Failed to convert list %s - mismatch in brackets", list.GetString());
 			}
 			delims.pop_back();
@@ -187,6 +192,10 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 			break;
 		case '"':
 			quoted = true;
+			if (!delims.empty()) {
+				current_string += c;
+				break;
+			}
 			was_quoted = true;
 			break;
 		case ',':
