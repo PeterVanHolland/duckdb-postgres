@@ -347,16 +347,71 @@ SELECT g FROM s.rp_smallint_places GROUP BY g ORDER BY max(sm + 1)
 ----
 out of range
 
-# and every key of a window function and of an ORDER BY over the rows of a table
-statement error
-SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY row_number() OVER (ORDER BY sm, sm + 1)
-----
-out of range
-
+# and every key of an ORDER BY over the rows of a table
 statement error
 SELECT i FROM s.rp_smallint_places ORDER BY i, sm + 1
 ----
 out of range
+
+# DuckDB drops a key of a window that depends on its other keys, such a key keeps its numbers
+query I
+SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY row_number() OVER (ORDER BY sm, sm + 1)
+----
+1
+32767
+
+query II
+SELECT sm, row_number() OVER (ORDER BY sm, sm + 1) FROM s.rp_smallint_places ORDER BY g
+----
+32767	2
+1	1
+
+query II
+SELECT sm, row_number() OVER (PARTITION BY sm ORDER BY sm + 1) FROM s.rp_smallint_places ORDER BY g
+----
+32767	1
+1	1
+
+query II
+SELECT sm, row_number() OVER (PARTITION BY sm, sm + 1 ORDER BY i) FROM s.rp_smallint_places ORDER BY g
+----
+32767	1
+1	1
+
+query II
+SELECT sm, sum(i) OVER (PARTITION BY sm ORDER BY sm + 1) FROM s.rp_smallint_places ORDER BY g
+----
+32767	5
+1	6
+
+query II
+SELECT sm, first_value(i) OVER (ORDER BY sm, sm + 1) FROM s.rp_smallint_places ORDER BY g
+----
+32767	6
+1	6
+
+query II
+SELECT sm, lag(i) OVER (ORDER BY sm, sm + 1) FROM s.rp_smallint_places ORDER BY g
+----
+32767	6
+1	NULL
+
+query II
+SELECT sm, rank() OVER (ORDER BY sm, -sm - 2) FROM s.rp_smallint_places ORDER BY g
+----
+32767	2
+1	1
+
+# a key that DuckDB computes takes the cast, the first one and one that depends on no other key
+statement error
+SELECT row_number() OVER (ORDER BY sm + 1, sm) FROM s.rp_smallint_places
+----
+out of range
+
+query II
+EXPLAIN SELECT row_number() OVER (PARTITION BY sm, sm + 1 ORDER BY i, sm - 1) FROM s.rp_smallint_places
+----
+physical_plan	<REGEX>:(?s).*BY "sm", \("sm" \+ 1\) ORDER BY "i" ASC NULLS LAST, \("sm" - CAST\(1 AS SMALLINT\)\).*
 
 # the keys of a DISTINCT are among its results and written like them
 query I
@@ -646,10 +701,11 @@ SELECT g FROM s.rp_smallint_places GROUP BY g ORDER BY max(sm + 1)
 ----
 Overflow in addition of INT16
 
-statement error
+query I
 SELECT sm FROM s.rp_smallint_places GROUP BY sm ORDER BY row_number() OVER (ORDER BY sm, sm + 1)
 ----
-Overflow in addition of INT16
+1
+32767
 
 statement error
 SELECT i FROM s.rp_smallint_places ORDER BY i, sm + 1

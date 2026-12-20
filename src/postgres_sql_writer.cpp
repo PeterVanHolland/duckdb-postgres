@@ -9,6 +9,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/remove_redundant_order_keys.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -56,6 +57,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
 #include "postgres_utils.hpp"
@@ -532,22 +534,82 @@ bool PostgresSQLWriter::TryBindProbe(const ParsedExpression &expr, BoundStatemen
 	return true;
 }
 
+//! The first operator of a type in the plan of a probe, below the CTEs of the query
+static optional_ptr<LogicalOperator> PostgresFindProbeOperator(LogicalOperator &plan, LogicalOperatorType type) {
+	reference<LogicalOperator> op = plan;
+	while (op.get().type != type) {
+		if (op.get().children.empty()) {
+			return nullptr;
+		}
+		bool is_cte = op.get().type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE;
+		op = *op.get().children[is_cte ? 1 : 0];
+	}
+	return op.get();
+}
+
 bool PostgresSQLWriter::IsOrderedAggregate(const FunctionExpression &func) {
 	BoundStatement bound;
 	if (!TryBindProbe(func, bound)) {
 		return false;
 	}
-	// the aggregation of the probe is the first one below the CTEs of the query
-	reference<LogicalOperator> op = *bound.plan;
-	while (op.get().type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-		if (op.get().children.empty()) {
-			return false;
-		}
-		bool is_cte = op.get().type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE;
-		op = *op.get().children[is_cte ? 1 : 0];
+	auto op = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+	if (!op) {
+		return false;
 	}
-	auto &aggregate = op.get().expressions[0]->Cast<BoundAggregateExpression>();
+	auto &aggregate = op->expressions[0]->Cast<BoundAggregateExpression>();
 	return aggregate.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
+}
+
+void PostgresSQLWriter::CollectDependentKeys(const WindowExpression &window) {
+	vector<const ParsedExpression *> keys;
+	for (auto &partition : window.Partitions()) {
+		keys.push_back(partition.get());
+	}
+	for (auto &order : window.OrderBy()) {
+		keys.push_back(order.expression.get());
+	}
+	if (keys.size() < 2 || Optimizer::OptimizerDisabled(context, OptimizerType::REDUNDANT_ORDER_KEYS)) {
+		return;
+	}
+	// a key keeps its numbers unless the probe shows that DuckDB computes it
+	dependent_keys.insert(keys.begin(), keys.end());
+	BoundStatement bound;
+	if (!TryBindProbe(window, bound)) {
+		return;
+	}
+	if (!Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER)) {
+		auto binder = Binder::CreateBinder(context);
+		Optimizer optimizer(*binder, context);
+		optimizer.rewriter.VisitOperator(*bound.plan);
+	}
+	auto op = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_WINDOW);
+	if (!op) {
+		return;
+	}
+	auto &bound_window = op->expressions[0]->Cast<BoundWindowExpression>();
+	vector<unique_ptr<Expression>> bound_keys;
+	for (auto &partition : bound_window.Partitions()) {
+		bound_keys.push_back(partition->Copy());
+	}
+	for (auto &order : bound_window.OrderBy()) {
+		bound_keys.push_back(order.expression->Copy());
+	}
+	if (bound_keys.size() != keys.size()) {
+		return;
+	}
+	RemoveRedundantOrderKeys().Optimize(*bound.plan);
+	for (idx_t i = 0; i < keys.size(); i++) {
+		bool kept = false;
+		for (auto &partition : bound_window.Partitions()) {
+			kept = kept || partition->Equals(*bound_keys[i]);
+		}
+		for (auto &order : bound_window.OrderBy()) {
+			kept = kept || order.expression->Equals(*bound_keys[i]);
+		}
+		if (kept) {
+			dependent_keys.erase(keys[i]);
+		}
+	}
 }
 
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
@@ -2591,6 +2653,9 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	auto &name = window.FunctionName().GetIdentifierName();
+	if (smallint_numbers || aggregate_numbers) {
+		CollectDependentKeys(window);
+	}
 	string result;
 	{
 		// DuckDB counts the rows of a frame as well when the argument is never NULL
@@ -2605,7 +2670,15 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	result += " OVER (";
 	string sep;
 	if (!window.Partitions().empty()) {
-		result += "PARTITION BY " + WriteExpressionList(window.Partitions());
+		result += "PARTITION BY ";
+		for (idx_t i = 0; i < window.Partitions().size(); i++) {
+			auto &partition = *window.Partitions()[i];
+			// a key that DuckDB drops keeps its numbers
+			bool kept = dependent_keys.count(&partition) == 0;
+			PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
+			PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
+			result += (i > 0 ? ", " : "") + WriteExpression(partition);
+		}
 		sep = " ";
 	}
 	if (!window.OrderBy().empty()) {
@@ -3347,7 +3420,7 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		auto null_order = config.ResolveNullOrder(context, order_type, order.null_order);
 		auto &expr = *order.expression;
 		// DuckDB computes the first key, and does not compute the aggregate of a dropped key either
-		bool kept = !node || !dropped_keys || &order == &orders[0];
+		bool kept = (!node || !dropped_keys || &order == &orders[0]) && dependent_keys.count(&expr) == 0;
 		PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
 		PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
 		Value constant;

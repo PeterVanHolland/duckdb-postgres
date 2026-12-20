@@ -160,6 +160,8 @@ private:
 	bool TryBindProbe(const ParsedExpression &expr, BoundStatement &bound);
 	//! Whether DuckDB keeps the ORDER BY of an aggregate, as its result depends on the order of its rows
 	bool IsOrderedAggregate(const FunctionExpression &func);
+	//! Collect the keys of a window that DuckDB drops, as they depend on its other keys
+	void CollectDependentKeys(const WindowExpression &window);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
@@ -307,6 +309,8 @@ private:
 	bool wide_text = false;
 	//! Whether DuckDB can drop the keys of an ORDER BY behind its first key
 	bool dropped_keys = false;
+	//! The keys of the windows that DuckDB does not compute
+	unordered_set<const ParsedExpression *> dependent_keys;
 	unordered_map<const ParsedExpression *, bool> smallint_cache;
 	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
 	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;
