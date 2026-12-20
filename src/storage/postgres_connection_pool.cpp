@@ -20,7 +20,7 @@ PostgresConnectionPool::PostgresConnectionPool(PostgresCatalog &postgres_catalog
     : dbconnector::pool::ConnectionPool<PostgresConnection>(CreateConfig(context)), postgres_catalog(postgres_catalog) {
 }
 
-PostgresPoolConnection PostgresConnectionPool::Acquire(ClientContext &context) {
+PostgresPoolConnection PostgresConnectionPool::Acquire(Context &context) {
 	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
 	return Acquire();
 }
