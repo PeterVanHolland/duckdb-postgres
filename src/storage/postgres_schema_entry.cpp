@@ -337,6 +337,15 @@ void PostgresSchemaEntry::ReloadIndexes(ClientContext &context) {
 	indexes.ReloadFromPostgres(context);
 }
 
+shared_ptr<CatalogEntry> PostgresSchemaEntry::GetCachedTable(const string &table_name) {
+	auto table = tables.GetCachedEntry(table_name);
+	if (!table || table->name.GetIdentifierName() != table_name) {
+		// the name can find a table that differs in case
+		return nullptr;
+	}
+	return table;
+}
+
 bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
 	auto table = tables.GetCachedEntry(table_name);
 	return table && table->type == CatalogType::TABLE_ENTRY && table->Cast<PostgresTableEntry>().has_children;
@@ -368,9 +377,8 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 			break;
 		}
 		const auto &table_name = index->Cast<PostgresIndexEntry>().table_name;
-		auto table = tables.GetCachedEntry(table_name);
 		// a table that is not cached under its name can have partitions
-		if (!table || table->name.GetIdentifierName() != table_name || TableHasChildren(table_name)) {
+		if (!GetCachedTable(table_name) || TableHasChildren(table_name)) {
 			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
 			indexes.ReloadAtNextUse(context);
 		}

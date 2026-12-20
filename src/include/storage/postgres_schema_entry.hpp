@@ -81,6 +81,8 @@ public:
 	void ReloadIndexes(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 	void ReloadIndexes(ClientContext &context);
 	void GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result);
+	//! The table of that name when it is in the cache, nothing is loaded
+	shared_ptr<CatalogEntry> GetCachedTable(const string &table_name);
 	void IndexedColumnsChanged(ClientContext &context, const PostgresIndexedColumns &before,
 	                           const PostgresIndexedColumns &after, bool renamed);
 

@@ -49,7 +49,7 @@ protected:
 	                                            const string &table_name,
 	                                            const vector<PostgresIndexColumn> &columns = {},
 	                                            const vector<PostgresIndexKey> &keys = vector<PostgresIndexKey>(),
-	                                            const string &predicate = string());
+	                                            const string &predicate = string(), bool covers_table = false);
 	//! Replaces the changed indexes of a table, a rollback brings the old ones back
 	void
 	ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,

@@ -26,7 +26,8 @@ string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas, const
 SELECT pg_namespace.oid, pg_class.relname, index_class.relname, indisunique, indisprimary, amname,
        table_column.attname,
        CASE WHEN table_column.attname IS NULL THEN pg_get_indexdef(indexrelid, key_column.attnum, true) END,
-       pg_get_expr(indpred, indrelid, true)
+       pg_get_expr(indpred, indrelid, true),
+       indisvalid AND (pg_class.relkind = 'p' OR NOT pg_class.relhassubclass)
 FROM pg_index
 JOIN pg_class AS index_class ON index_class.oid = indexrelid
 JOIN pg_class ON pg_class.oid = indrelid
@@ -54,6 +55,7 @@ struct PostgresIndexRows {
 	string index_type;
 	vector<PostgresIndexKey> keys;
 	string predicate;
+	bool covers_table = false;
 };
 
 struct PostgresChangedIndex {
@@ -61,6 +63,7 @@ struct PostgresChangedIndex {
 	vector<PostgresIndexColumn> columns;
 	vector<PostgresIndexKey> keys;
 	string predicate;
+	bool covers_table = false;
 };
 
 static vector<PostgresIndexRows> ReadIndexes(PostgresResult &result, idx_t start, idx_t end) {
@@ -82,6 +85,7 @@ static vector<PostgresIndexRows> ReadIndexes(PostgresResult &result, idx_t start
 			if (!result.IsNull(row, 8)) {
 				index.predicate = result.GetString(row, 8);
 			}
+			index.covers_table = result.GetBool(row, 9);
 			indexes.push_back(std::move(index));
 		}
 		PostgresIndexKey key;
@@ -257,6 +261,7 @@ void PostgresIndexSet::ChangeIndexes(
 			definition.columns = std::move(columns);
 			definition.keys = index.keys;
 			definition.predicate = index.predicate;
+			definition.covers_table = index.covers_table;
 		}
 	});
 	for (auto &index : changed) {
@@ -268,7 +273,7 @@ void PostgresIndexSet::ChangeIndexes(
 		auto &definition = index.second;
 		if (definition.info) {
 			CreateIndexEntry(transaction, definition.info->Cast<CreateIndexInfo>(), new_table_name, definition.columns,
-			                 definition.keys, definition.predicate);
+			                 definition.keys, definition.predicate, definition.covers_table);
 		}
 	}
 }
@@ -277,11 +282,12 @@ optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndexEntry(PostgresTransactio
                                                               const string &table_name,
                                                               const vector<PostgresIndexColumn> &columns,
                                                               const vector<PostgresIndexKey> &keys,
-                                                              const string &predicate) {
+                                                              const string &predicate, bool covers_table) {
 	auto entry = make_shared_ptr<PostgresIndexEntry>(catalog, schema, info, table_name);
 	entry->columns = columns;
 	entry->keys = keys;
 	entry->predicate = predicate;
+	entry->covers_table = covers_table;
 	return CreateEntry(transaction, std::move(entry));
 }
 
@@ -327,7 +333,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 			if (!index.keys.empty()) {
 				if (read.table_name != index.table_name || read.constraint_type != index.index_constraint_type ||
 				    read.index_type != index.index_type || read.keys != index.keys ||
-				    read.predicate != index.predicate) {
+				    read.predicate != index.predicate || read.covers_table != index.covers_table) {
 					return false;
 				}
 			} else if (read.table_name != index.table_name) {
@@ -370,7 +376,7 @@ void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, const vec
 		info.SetQualifiedName(
 		    QualifiedName(info.GetQualifiedName().Catalog(), schema.name, info.GetQualifiedName().Name()));
 		info.SetIndexName(Identifier(index.index_name));
-		CreateIndexEntry(transaction, info, index.table_name, {}, index.keys, index.predicate);
+		CreateIndexEntry(transaction, info, index.table_name, {}, index.keys, index.predicate, index.covers_table);
 	}
 }
 

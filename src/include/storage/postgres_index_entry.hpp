@@ -42,12 +42,18 @@ public:
 	vector<PostgresIndexKey> keys;
 	//! The text of the predicate of a partial index that was read from Postgres
 	string predicate;
+	//! Whether an index that was read from Postgres is valid and spans the children of its table
+	bool covers_table = false;
 
 public:
 	Identifier GetSchemaName() const override;
 	Identifier GetTableName() const override;
 	unique_ptr<CreateInfo> GetInfo() const override;
 	string ToSQL() const override;
+
+private:
+	//! Describes an index that was read from Postgres as DuckDB builds it, when its table is in the cache
+	void SetDuckDBIndex(CreateIndexInfo &info) const;
 };
 
 } // namespace duckdb
