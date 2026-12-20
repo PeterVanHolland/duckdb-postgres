@@ -19,8 +19,8 @@ class PostgresConnection;
 class PostgresResult;
 class PostgresSchemaEntry;
 
-//! The CREATE TABLE statement for a (bound) table definition
-string GetPostgresCreateTable(CreateTableInfo &info);
+//! The CREATE TABLE statement for a (bound) table definition in the schema of that name
+string GetPostgresCreateTable(CreateTableInfo &info, const string &schema_name);
 
 class PostgresTableSet : public PostgresInSchemaSet {
 public:
@@ -34,12 +34,24 @@ public:
 	                                                  PostgresSchemaEntry &schema, const string &table_name);
 	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresConnection &connection,
 	                                                  const string &schema_name, const string &table_name);
+	//! The condition that the relation of a pg_class row still has its name, for the queries of a transaction that
+	//! reads the catalog with its snapshot. Empty if Postgres is not asked for it
+	static string GetCurrentNameCondition(ClientContext &context, PostgresTransaction &transaction,
+	                                      PostgresSchemaEntry &schema);
 	optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
 	                                       const string &table_name) override;
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &table_name,
+	                 string &only_name) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
+	//! The tables are read again as a whole, with what is known about their names
+	void ReloadAtNextUse(changed_entries_t changed = changed_entries_t()) override;
+	using PostgresInSchemaSet::ReloadAtNextUse;
 
 	static string GetInitializeQuery(PostgresVersion version, const string &schema, const string &table = string());
+	//! The query with a further condition on pg_class and pg_namespace
+	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas, const string &table,
+	                                 const string &table_condition);
 	static string GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
 	                                 const string &table = string());
 	static string GetInitializeQueryInformationSchema(const string &schema = string(), const string &table = string());
@@ -50,6 +62,12 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void EntriesCleared() override {
+		table_result.reset();
+	}
+	bool PreloadedEntriesEmpty() const override {
+		return table_result && table_result->start == table_result->end;
+	}
 	bool SupportReload() const override {
 		return true;
 	}

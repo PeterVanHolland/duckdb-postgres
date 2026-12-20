@@ -1,0 +1,124 @@
+# name: test/sql/storage/attach_drop_type_index_failure.test
+# description: A DROP TYPE or DROP INDEX that fails or is only explained keeps the type or index in the catalog
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach leftover drop_type_uses drop_type_uses_again drop_index_table
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS {leftover}')
+
+endloop
+
+foreach leftover drop_type_used drop_type_explained
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS {leftover}')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_index_table (i INTEGER PRIMARY KEY, j INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TYPE s.drop_type_used AS ENUM ('a', 'b')
+
+statement ok
+CREATE TABLE s.drop_type_uses (m s.drop_type_used)
+
+# a column has the type, Postgres refuses the DROP
+statement error
+DROP TYPE s.drop_type_used
+----
+other objects depend on it
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_type_used'
+----
+drop_type_used
+
+statement ok
+CREATE TABLE s.drop_type_uses_again (m s.drop_type_used)
+
+# a constraint needs the index, Postgres refuses the DROP
+statement error
+DROP INDEX s.drop_index_table_pkey
+----
+requires it
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_index_table_pkey'
+----
+drop_index_table_pkey
+
+# a DROP that is only explained
+statement ok
+CREATE TYPE s.drop_type_explained AS ENUM ('x')
+
+statement ok
+EXPLAIN DROP TYPE s.drop_type_explained
+
+statement ok
+EXPLAIN DROP INDEX s.drop_index_table_pkey
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_type_explained'
+----
+drop_type_explained
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_index_table_pkey'
+----
+drop_index_table_pkey
+
+# a DROP that succeeds removes the type or the index
+statement ok
+CREATE INDEX drop_index_plain ON s.drop_index_table (j)
+
+statement ok
+DROP INDEX s.drop_index_plain
+
+statement ok
+DROP TYPE s.drop_type_explained
+
+statement ok
+DROP TYPE IF EXISTS s.drop_type_explained
+
+statement ok
+DROP TABLE s.drop_type_uses
+
+statement ok
+DROP TABLE s.drop_type_uses_again
+
+statement ok
+DROP TYPE s.drop_type_used
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's'
+AND type_name IN ('drop_type_used', 'drop_type_explained')
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_index_plain'
+----
+0
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_type
+WHERE typname IN (''drop_type_used'', ''drop_type_explained'')
+UNION ALL SELECT 1 FROM pg_class WHERE relname = ''drop_index_plain''')
+----
+0
+
+statement ok
+DROP TABLE s.drop_index_table
