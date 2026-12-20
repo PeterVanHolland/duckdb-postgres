@@ -609,7 +609,7 @@ string PostgresTableSet::GetAlterTablePrefix(const string &name, optional_ptr<Ca
 	return sql;
 }
 
-string PostgresTableSet::GetAlterTableColumnName(const string &name, optional_ptr<CatalogEntry> entry) {
+string PostgresTableSet::GetPostgresColumnName(const string &name, optional_ptr<CatalogEntry> entry) {
 	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
 		return name;
 	}
@@ -639,7 +639,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	auto entry = GetEntry(context, transaction, info.GetQualifiedName().Name().GetIdentifierName());
 	string sql = GetAlterTablePrefix(info.GetQualifiedName().Name().GetIdentifierName(), entry);
 	sql += " RENAME COLUMN  ";
-	string column_name = GetAlterTableColumnName(info.old_name.GetIdentifierName(), entry);
+	string column_name = GetPostgresColumnName(info.old_name.GetIdentifierName(), entry);
 	sql += PostgresUtils::WriteIdentifier(column_name);
 	sql += " TO ";
 	sql += PostgresUtils::WriteIdentifier(info.new_name.GetIdentifierName());
@@ -679,7 +679,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 	if (info.if_column_exists) {
 		sql += "IF EXISTS ";
 	}
-	string column_name = GetAlterTableColumnName(info.removed_column.GetIdentifierName(), entry);
+	string column_name = GetPostgresColumnName(info.removed_column.GetIdentifierName(), entry);
 	sql += PostgresUtils::WriteIdentifier(column_name);
 	transaction.Query(context, sql);
 }
