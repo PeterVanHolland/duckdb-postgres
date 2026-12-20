@@ -384,10 +384,6 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	named_parameter("prepare", Value::BOOLEAN(false));
 	// let DuckDB check that the transaction can write to the database
 	named_parameter("modifies_database", Value::BOOLEAN(true));
-	// remove the catalog entries that are modified by the statement from the cache
-	for (auto &invalidation : query.invalidations) {
-		InvalidateCacheEntry(context, invalidation);
-	}
 	if (query.changed_rows) {
 		named_parameter("return_changed_rows", Value::BOOLEAN(true));
 	} else {
@@ -395,6 +391,13 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	}
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
+	if (!query.invalidations.empty()) {
+		// the catalog entries that the statement modifies leave the cache once it has run
+		func_ref->external_dependency = make_shared_ptr<ExternalDependency>();
+		func_ref->external_dependency->AddDependency(
+		    PostgresCacheInvalidations::NAME,
+		    make_shared_ptr<PostgresCacheInvalidations>(std::move(query.invalidations)));
+	}
 	return std::move(func_ref);
 }
 
@@ -647,7 +650,18 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
-	return schemas.DropEntry(context, postgres_transaction, info);
+	auto schema_name =
+	    schemas.GetEntryName(context, postgres_transaction, info.GetQualifiedName().Name().GetIdentifierName());
+	info.SetName(Identifier(schema_name));
+	vector<PostgresIndexedColumns> columns_before;
+	if (info.cascade) {
+		columns_before = GetIndexedColumns(context);
+	}
+	schemas.DropEntry(context, postgres_transaction, info);
+	if (info.cascade) {
+		IndexedColumnsChanged(context, columns_before, false);
+		InvalidateDependents(context);
+	}
 }
 
 void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
@@ -697,10 +711,97 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	return size;
 }
 
+vector<PostgresIndexedColumns> PostgresCatalog::GetIndexedColumns(ClientContext &context, bool renames_column) {
+	vector<PostgresIndexedColumns> result;
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context) && !renames_column) {
+		// the indexes are read from Postgres again, the definitions that the session gave them are not
+		return result;
+	}
+	for (auto &schema : GetSchemaEntries(context)) {
+		schema.get().GetIndexedTables(context, result);
+	}
+	ReadIndexedColumns(context, result);
+	return result;
+}
+
+void PostgresCatalog::ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables) {
+	// a query with very many conditions can exceed the stack depth of Postgres
+	static constexpr idx_t TABLES_PER_QUERY = 50;
+	for (idx_t start = 0; start < tables.size(); start += TABLES_PER_QUERY) {
+		// the server tells which tables a row belongs to. It can cut a long name, two cached names can be one table
+		string table_indexes;
+		string condition;
+		for (idx_t i = start; i < MinValue<idx_t>(start + TABLES_PER_QUERY, tables.size()); i++) {
+			auto &table = tables[i];
+			table.exists = false;
+			table.columns.clear();
+			auto is_table = "table_schema = " + PostgresUtils::WriteLiteral(table.schema) +
+			                " AND table_name = " + PostgresUtils::WriteLiteral(table.table);
+			table_indexes += i == start ? "" : " || ";
+			table_indexes += "CASE WHEN " + is_table + " THEN '" + to_string(i) + ",' ELSE '' END";
+			condition += (i == start ? "(" : " OR (") + is_table + ")";
+		}
+		// a row for every table that Postgres has, and one for each of its columns
+		auto query = "SELECT " + table_indexes +
+		             " AS table_indexes, NULL AS column_name, 0 AS ordinal_position "
+		             "FROM information_schema.tables WHERE " +
+		             condition + " UNION ALL SELECT " + table_indexes +
+		             ", column_name, ordinal_position FROM information_schema.columns WHERE " + condition +
+		             " ORDER BY ordinal_position";
+		auto result = PostgresTransaction::Get(context, *this).Query(context, query);
+		for (idx_t row = 0; row < result->Count(); row++) {
+			for (auto &table_index : StringUtil::Split(result->GetString(row, 0), ',')) {
+				auto &table = tables[std::stoull(table_index)];
+				table.exists = true;
+				if (!result->IsNull(row, 1)) {
+					table.columns.push_back(result->GetString(row, 1));
+				}
+			}
+		}
+	}
+}
+
+void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
+                                            const vector<PostgresIndexedColumns> &columns_before, bool renamed) {
+	auto columns_after = columns_before;
+	ReadIndexedColumns(context, columns_after);
+	for (idx_t i = 0; i < columns_before.size(); i++) {
+		auto &before = columns_before[i];
+		auto &after = columns_after[i];
+		if (!before.exists || (after.exists && after.columns == before.columns)) {
+			continue;
+		}
+		// a schema that the statement dropped took its indexes with it, its name can find one in another case
+		auto schema = schemas.GetCachedEntry(before.schema);
+		if (schema && schema->name.GetIdentifierName() == before.schema) {
+			schema->Cast<PostgresSchemaEntry>().IndexedColumnsChanged(context, before, after, renamed);
+		}
+	}
+}
+
+void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation) {
+	// a table that is dropped, replaced or changed in its columns
+	bool changes_table = invalidation.indexes && !invalidation.name.empty() && invalidation.renamed_to.empty();
+	if (changes_table || invalidation.cascade) {
+		invalidation.indexed_columns = GetIndexedColumns(context, invalidation.renames_column);
+	}
+}
+
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
+	if (invalidation.type != CatalogType::SEQUENCE_ENTRY) {
+		InvalidateEntry(context, invalidation);
+	}
+	IndexedColumnsChanged(context, invalidation.indexed_columns, invalidation.renames_column);
+	if (invalidation.cascade) {
+		// the entry first, its name is found among the cached entries
+		InvalidateDependents(context);
+	}
+}
+
+void PostgresCatalog::InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
 	auto &transaction = PostgresTransaction::Get(context, *this);
 	if (invalidation.type == CatalogType::SCHEMA_ENTRY) {
-		schemas.InvalidateEntry(invalidation.name);
+		schemas.InvalidateEntry(invalidation.name, invalidation.dropped);
 		return;
 	}
 	auto schema = schemas.GetEntry(context, transaction, invalidation.schema);
@@ -713,12 +814,27 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
 	} else {
-		postgres_schema.InvalidateEntry(invalidation.type, invalidation.name);
+		postgres_schema.InvalidateEntry(context, invalidation.type, invalidation.name, invalidation.dropped);
+	}
+	if (invalidation.indexes) {
+		postgres_schema.ReloadIndexes(context, invalidation);
 	}
 }
 
 void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
+}
+
+vector<reference<PostgresSchemaEntry>> PostgresCatalog::GetSchemaEntries(ClientContext &context) {
+	vector<reference<PostgresSchemaEntry>> entries;
+	ScanSchemas(context, [&](SchemaCatalogEntry &schema) { entries.push_back(schema.Cast<PostgresSchemaEntry>()); });
+	return entries;
+}
+
+void PostgresCatalog::InvalidateDependents(ClientContext &context) {
+	for (auto &schema : GetSchemaEntries(context)) {
+		schema.get().InvalidateDependents(context);
+	}
 }
 
 void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {

@@ -33,4 +33,4 @@ ROLLBACK
 statement error
 SELECT j FROM s1.test
 ----
-does not exist
+Referenced column "j" not found in FROM clause
