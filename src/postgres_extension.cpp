@@ -81,7 +81,7 @@ public:
 				if (stale_type) {
 					db->GetCatalog().Cast<PostgresCatalog>().ClearCache();
 				} else {
-					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
+					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups(context);
 				}
 			}
 		} catch (...) { // NOLINT
@@ -103,7 +103,8 @@ private:
 class PostgresExtensionCallback : public ExtensionCallback {
 public:
 	void OnConnectionOpened(ClientContext &context) override {
-		context.registered_state->Insert("postgres_extension", make_shared_ptr<PostgresExtensionState>());
+		context.GetContext().GetRegisteredState().Insert("postgres_extension",
+		                                                 make_shared_ptr<PostgresExtensionState>());
 	}
 };
 
@@ -127,7 +128,7 @@ static void SetPostgresConnectionLimit(ClientContext &context, SetScope scope, V
 	optional_ptr<const ConfigurationOption> option;
 	auto setting_index = config.TryGetSettingIndex("pg_pool_max_connections", option);
 	if (setting_index.IsValid()) {
-		context.config.user_settings.SetUserSetting(setting_index.GetIndex(), parameter);
+		ClientConfig::GetConfig(context).user_settings.SetUserSetting(setting_index.GetIndex(), parameter);
 	}
 }
 
@@ -364,7 +365,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	ExtensionCallback::Register(config, make_shared_ptr<PostgresExtensionCallback>());
 	for (auto &connection : ConnectionManager::Get(loader.GetDatabaseInstance()).GetConnectionList()) {
-		connection->registered_state->Insert("postgres_extension", make_shared_ptr<PostgresExtensionState>());
+		connection->GetContext().GetRegisteredState().Insert("postgres_extension",
+		                                                     make_shared_ptr<PostgresExtensionState>());
 	}
 
 	auto &instance = loader.GetDatabaseInstance();

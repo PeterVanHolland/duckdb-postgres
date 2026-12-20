@@ -269,7 +269,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	} else {
 		auto &transaction = Transaction::Get(context, catalog).Cast<PostgresTransaction>();
 		if (use_transaction) {
-			con_ptr = &transaction.GetConnection();
+			con_ptr = &transaction.GetConnection(context);
 			transaction_ptr = &transaction;
 		} else {
 			con_ptr = &transaction.GetConnectionWithoutTransaction();
@@ -391,7 +391,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		}
 		type_data.type_modifier = PQfmod(describe_prepared, c);
 		auto converted_type =
-		    PostgresUtils::TypeToLogicalType(transaction_ptr, schema_entry, type_config, type_data, postgres_type);
+		    PostgresUtils::TypeToLogicalType(&context, schema_entry, type_config, type_data, postgres_type);
 		if (!type_data.type_schema.empty() && (c >= result_types.size() || converted_type != result_types[c] ||
 		                                       HasNestedTextCast(converted_type, postgres_type))) {
 			// a type that differs from the expected one or that a scan cannot read is cast from its text
