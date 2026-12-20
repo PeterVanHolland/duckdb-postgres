@@ -178,6 +178,8 @@ private:
 	bool TryBindProbe(const ParsedExpression &expr, BoundStatement &bound, optional_ptr<GroupByNode> groups = nullptr);
 	//! Whether DuckDB keeps the ORDER BY of an aggregate, as its result depends on the order of its rows
 	bool IsOrderedAggregate(const FunctionExpression &func);
+	//! Collect the keys of a window that DuckDB may skip, every key or those that depend on its other keys
+	void CollectDependentKeys(const WindowExpression &window, bool every_key);
 	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
@@ -313,8 +315,8 @@ private:
 	unordered_map<const QueryNode *, PostgresTermTypes> term_types;
 	//! Whether a BIGINT constant keeps its type, not beside a recursive CTE whose terms are written as they are
 	bool typed_constants = true;
-	//! Whether the statement has a typed UHUGEINT constant
-	bool uhugeint_constants = false;
+	//! Whether the statement keeps its types, not one with an UHUGEINT constant
+	bool typed_statement = true;
 	//! Whether the statement has a SMALLINT column or a cast to SMALLINT
 	bool smallint_values = false;
 	//! Whether the statement has a sum or a product that DuckDB computes in another order
@@ -332,8 +334,12 @@ private:
 	bool aggregate_numbers = false;
 	//! Whether the expression is in a CASE or a COALESCE with a text outside the SMALLINT range
 	bool wide_text = false;
+	//! Whether DuckDB may know the rows of the SELECT as unique, behind a GROUP BY or a derived table
+	bool unique_rows = false;
 	//! Whether DuckDB can drop the keys of an ORDER BY behind its first key
 	bool dropped_keys = false;
+	//! The keys of the windows that DuckDB does not compute
+	unordered_set<const ParsedExpression *> dependent_keys;
 	unordered_map<const ParsedExpression *, bool> smallint_cache;
 	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
 	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;

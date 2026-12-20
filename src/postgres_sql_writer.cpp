@@ -9,6 +9,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/remove_redundant_order_keys.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -58,6 +59,7 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/function/scalar/generic_functions.hpp"
 
@@ -141,8 +143,7 @@ static void PostgresEnumerateTablesExpr(ParsedExpression &expr, const identifier
 		PostgresEnumerateTablesNode(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, ctes, enumeration);
 	}
 	Value value;
-	if (expr.GetExpressionClass() == ExpressionClass::CAST && PostgresCapabilities::TryGetConstantValue(expr, value) &&
-	    value.type().id() == LogicalTypeId::UHUGEINT) {
+	if (PostgresCapabilities::TryGetConstantValue(expr, value) && value.type().id() == LogicalTypeId::UHUGEINT) {
 		enumeration.has_uhugeint_constant = true;
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
@@ -567,6 +568,62 @@ bool PostgresSQLWriter::IsOrderedAggregate(const FunctionExpression &func) {
 	return aggregate.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
 }
 
+void PostgresSQLWriter::CollectDependentKeys(const WindowExpression &window, bool every_key) {
+	vector<const ParsedExpression *> keys;
+	for (auto &partition : window.Partitions()) {
+		keys.push_back(partition.get());
+	}
+	for (auto &order : window.OrderBy()) {
+		keys.push_back(order.expression.get());
+	}
+	if (every_key) {
+		dependent_keys.insert(keys.begin(), keys.end());
+		return;
+	}
+	if (keys.size() < 2 || Optimizer::OptimizerDisabled(context, OptimizerType::REDUNDANT_ORDER_KEYS)) {
+		return;
+	}
+	// a key keeps its numbers unless the probe shows that DuckDB computes it
+	dependent_keys.insert(keys.begin(), keys.end());
+	BoundStatement bound;
+	if (!TryBindProbe(window, bound)) {
+		return;
+	}
+	if (!Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER)) {
+		auto binder = Binder::CreateBinder(context);
+		Optimizer optimizer(*binder, context);
+		optimizer.rewriter.VisitOperator(*bound.plan);
+	}
+	auto op = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_WINDOW);
+	if (!op) {
+		return;
+	}
+	auto &bound_window = op->expressions[0]->Cast<BoundWindowExpression>();
+	vector<unique_ptr<Expression>> bound_keys;
+	for (auto &partition : bound_window.Partitions()) {
+		bound_keys.push_back(partition->Copy());
+	}
+	for (auto &order : bound_window.OrderBy()) {
+		bound_keys.push_back(order.expression->Copy());
+	}
+	if (bound_keys.size() != keys.size()) {
+		return;
+	}
+	RemoveRedundantOrderKeys().Optimize(*bound.plan);
+	for (idx_t i = 0; i < keys.size(); i++) {
+		bool kept = false;
+		for (auto &partition : bound_window.Partitions()) {
+			kept = kept || partition->Equals(*bound_keys[i]);
+		}
+		for (auto &order : bound_window.OrderBy()) {
+			kept = kept || order.expression->Equals(*bound_keys[i]);
+		}
+		if (kept) {
+			dependent_keys.erase(keys[i]);
+		}
+	}
+}
+
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 	auto probe = node.Copy();
 	probe->modifiers.clear();
@@ -848,6 +905,9 @@ void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 	PostgresTableEnumeration enumeration {[](BaseTableRef &) {
 	}};
 	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
+	// DuckDB computes with an UHUGEINT as a DOUBLE beside a signed integer, a statement with one keeps no types
+	typed_statement = !enumeration.has_uhugeint_constant;
+	typed_constants = typed_statement;
 	for (auto &entry : enumeration.recursive_ctes) {
 		// the type probe takes the scopes from the last to the first, a CTE can read the ones of the scopes around it
 		cte_scopes.assign(entry.second.rbegin(), entry.second.rend());
@@ -858,7 +918,6 @@ void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 		// a CTE whose terms are written as they are can read the others, so nothing gets another type
 		term_types.clear();
 	}
-	uhugeint_constants = typed_constants && enumeration.has_uhugeint_constant;
 	smallint_values = typed_constants && (smallint_values || enumeration.has_smallint_cast);
 	has_reordered_operation = typed_constants && has_reordered_operation;
 }
@@ -1130,7 +1189,7 @@ static bool PostgresNameOperands(const ParsedExpression &expr, Expression &bound
 //! has another expression than the operands, numbers and operations of its kind
 static bool PostgresListOperands(const Expression &expr, const string &name, const PostgresBoundOperands &operands,
                                  vector<PostgresOrderedOperand> &result) {
-	auto position = operands.positions.find(expr.GetAlias().GetIdentifierName());
+	auto position = operands.positions.find(expr.HasAlias() ? expr.GetAlias().GetIdentifierName() : string());
 	if (position != operands.positions.end()) {
 		result.push_back(PostgresOrderedOperand {&operands.operands[position->second].get(), 0, false});
 		return true;
@@ -1395,8 +1454,7 @@ string PostgresSQLWriter::TypedConstantType(const ParsedExpression &expr,
 		return PostgresExactNumericType(type);
 	case LogicalTypeId::BIGINT:
 	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-		// DuckDB takes an unsigned type as a BIGINT beside a signed integer, a NUMERIC would get no cast there
+		// a result of these types gets no cast, a NUMERIC would be read as a DOUBLE there
 		return "BIGINT";
 	default:
 		return string();
@@ -2111,7 +2169,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 			// Postgres has no gcd and no lcm for two SMALLINT values, it takes a SMALLINT beside an INTEGER as one
 			auto type = InferType(child.GetExpression());
 			auto argument = WriteTypedExpression(child.GetExpression());
-			bool is_smallint = type.id() == LogicalTypeId::SMALLINT;
+			bool is_smallint = typed_statement && type.id() == LogicalTypeId::SMALLINT;
 			arguments.push_back(is_smallint ? WriteCast(argument, type, LogicalType::INTEGER) : argument);
 		}
 		result = string(name == "gcd" || name == "greatest_common_divisor" ? "gcd(" : "lcm(") +
@@ -2122,7 +2180,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 		require_types(is_integer);
 		auto operand = [&](idx_t i) {
 			// Postgres sums BIGINT values as a NUMERIC, which has no bitwise operators
-			bool numeric = InferType(arg(i)).id() == LogicalTypeId::HUGEINT;
+			bool numeric = typed_statement && InferType(arg(i)).id() == LogicalTypeId::HUGEINT;
 			return numeric ? "CAST(" + WriteExpression(arg(i)) + " AS BIGINT)" : WriteTypedExpression(arg(i));
 		};
 		auto binary_operand = [&](idx_t i) {
@@ -2664,7 +2722,7 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 		}
 		PostgresFlagScope order_scope(smallint_numbers, smallint_numbers && ordered);
 		// the ORDER BY expressions of a DISTINCT aggregate must appear in its arguments, a constant orders nothing
-		auto order_list = WriteOrderList(func.OrderBy()->orders, nullptr, func.Distinct());
+		auto order_list = WriteOrderList(func.OrderBy()->orders, nullptr, func.Distinct() && typed_statement);
 		if (!order_list.empty()) {
 			order_by = " ORDER BY " + order_list;
 		}
@@ -2771,17 +2829,6 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 				}
 			}
 			if (PostgresIsArithmeticOperator(func)) {
-				if (uhugeint_constants && typed_values && InferType(func).id() == LogicalTypeId::DOUBLE) {
-					// DuckDB computes with an UHUGEINT and a signed integer as DOUBLE values
-					if (name == "%") {
-						throw PostgresPushdownNotSupported("unsupported modulo");
-					}
-					auto operand = [&](const ParsedExpression &expr) {
-						auto expr_str = WriteExpression(expr);
-						return PostgresIsIntegerType(InferType(expr)) ? PostgresFloat8(expr_str) : expr_str;
-					};
-					return "(" + operand(left_expr) + " " + name + " " + operand(right_expr) + ")";
-				}
 				auto reordered = reordered_operands.find(&func);
 				if (reordered != reordered_operands.end()) {
 					return WriteReorderedOperation(func, reordered->second);
@@ -2866,8 +2913,37 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 	return WriteConstant(*cast_value);
 }
 
+//! Whether an offset of a frame can be zero, one that is no constant is only known to DuckDB
+static bool PostgresIsZeroOffset(const ParsedExpression &offset) {
+	Value value;
+	if (!PostgresCapabilities::TryGetConstantValue(offset, value)) {
+		return true;
+	}
+	auto bigint_value = value.DefaultTryCastAs(LogicalType::BIGINT);
+	return bigint_value && !bigint_value->IsNull() && bigint_value->GetValue<int64_t>() == 0;
+}
+
+//! Whether the frame of a window is the current row, or the current peers without the ties
+static bool PostgresIsCurrentRowFrame(const WindowExpression &window) {
+	auto start = window.WindowStart();
+	auto end = window.WindowEnd();
+	if (start == WindowBoundary::CURRENT_ROW_ROWS && end == WindowBoundary::CURRENT_ROW_ROWS) {
+		return true;
+	}
+	if (PostgresIsRowsBoundary(start) && PostgresIsRowsBoundary(end) && window.StartExpr() && window.EndExpr()) {
+		return PostgresIsZeroOffset(*window.StartExpr()) && PostgresIsZeroOffset(*window.EndExpr());
+	}
+	bool is_peers = (start == WindowBoundary::CURRENT_ROW_RANGE || start == WindowBoundary::CURRENT_ROW_GROUPS) &&
+	                (end == WindowBoundary::CURRENT_ROW_RANGE || end == WindowBoundary::CURRENT_ROW_GROUPS);
+	return is_peers && window.WindowExclude() == WindowExcludeMode::TIES;
+}
+
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	auto &name = window.FunctionName().GetIdentifierName();
+	if (smallint_numbers || aggregate_numbers) {
+		// DuckDB may skip every key of such a frame and every key behind unique rows
+		CollectDependentKeys(window, unique_rows || PostgresIsCurrentRowFrame(window));
+	}
 	string result;
 	{
 		// DuckDB counts the rows of a frame as well when the argument is never NULL
@@ -2882,7 +2958,15 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	result += " OVER (";
 	string sep;
 	if (!window.Partitions().empty()) {
-		result += "PARTITION BY " + WriteExpressionList(window.Partitions());
+		result += "PARTITION BY ";
+		for (idx_t i = 0; i < window.Partitions().size(); i++) {
+			auto &partition = *window.Partitions()[i];
+			// a key that DuckDB drops keeps its numbers
+			bool kept = dependent_keys.count(&partition) == 0;
+			PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
+			PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
+			result += (i > 0 ? ", " : "") + WriteExpression(partition);
+		}
 		sep = " ";
 	}
 	if (!window.OrderBy().empty()) {
@@ -3040,6 +3124,20 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			throw PostgresPushdownNotSupported("operands cannot be compared");
 		}
 	}
+	// Postgres ignores the trailing blanks when it compares a CHARACTER(n) column with a string constant, DuckDB
+	// reads the column without them and compares it as a string, so that it is never equal to a constant that
+	// ends with a blank. The operands that are compared with such a constant are cast to TEXT, that is the value
+	// DuckDB reads: the constant is compared as TEXT then (the cast of the constant is not enough for an IN list)
+	bool has_trailing_blanks = false;
+	if (target.id() == LogicalTypeId::VARCHAR) {
+		for (idx_t i = 0; i < operands.size(); i++) {
+			if (!is_constant[i] || values[i].IsNull() || values[i].type().id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
+			auto &str = StringValue::Get(values[i]);
+			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
+		}
+	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
 			if (values[i].type() == target || values[i].IsNull()) {
@@ -3054,7 +3152,12 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			result.push_back(types[i] == target ? expr_str : WriteCast(expr_str, types[i], target));
+			if (types[i] != target) {
+				expr_str = WriteCast(expr_str, types[i], target);
+			} else if (has_trailing_blanks) {
+				expr_str = "CAST(" + expr_str + " AS TEXT)";
+			}
+			result.push_back(std::move(expr_str));
 		}
 	}
 	if (pin_collation) {
@@ -3605,7 +3708,7 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		auto null_order = config.ResolveNullOrder(context, order_type, order.null_order);
 		auto &expr = *order.expression;
 		// DuckDB computes the first key, and does not compute the aggregate of a dropped key either
-		bool kept = !node || !dropped_keys || &order == &orders[0];
+		bool kept = (!node || !dropped_keys || &order == &orders[0]) && dependent_keys.count(&expr) == 0;
 		PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
 		PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
 		Value constant;
@@ -4875,6 +4978,13 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.from_table) {
 		table_scopes.back().push_back(node.from_table);
 	}
+	vector<reference<const BaseTableRef>> tables;
+	bool only_tables = true;
+	if (node.from_table) {
+		CollectScopeTables(*node.from_table, tables, only_tables);
+	}
+	// DuckDB drops a key of the ORDER BY behind the keys of a GROUP BY or a DISTINCT, also those of a subquery
+	PostgresFlagScope rows_scope(unique_rows, !node.groups.grouping_sets.empty() || !only_tables);
 	result += "SELECT ";
 	bool has_distinct = false;
 	for (auto &modifier : node.modifiers) {
@@ -4954,8 +5064,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		if (result_node) {
 			// nothing casts the columns of a view to the types that DuckDB binds
 			Value constant;
-			integer_constant =
-			    view_result && PostgresCapabilities::TryGetConstantValue(select_expr, constant) && !constant.IsNull();
+			integer_constant = view_result && typed_statement &&
+			                   PostgresCapabilities::TryGetConstantValue(select_expr, constant) && !constant.IsNull();
 		} else {
 			// the column of a subquery has the type of its constant
 			integer_constant = typed_constants && PostgresIsBigintConstant(select_expr);
@@ -5032,13 +5142,6 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	}
 	string modifiers;
 	{
-		vector<reference<const BaseTableRef>> tables;
-		bool only_tables = true;
-		if (node.from_table) {
-			CollectScopeTables(*node.from_table, tables, only_tables);
-		}
-		// DuckDB drops a key of the ORDER BY behind the keys of a GROUP BY or a DISTINCT, also those of a subquery
-		bool unique_rows = !node.groups.grouping_sets.empty() || !only_tables;
 		// the keys of a DISTINCT are among its results
 		PostgresFlagScope key_scope(dropped_keys, unique_rows && !has_distinct);
 		PostgresFlagScope number_scope(smallint_numbers, computed);
