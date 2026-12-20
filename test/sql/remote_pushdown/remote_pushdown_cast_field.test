@@ -1,0 +1,365 @@
+# name: test/sql/remote_pushdown/remote_pushdown_cast_field.test
+# description: A pushed statement reads a composite with a field that is read through a cast to VARCHAR like its columns
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_cf_row, rp_cf_col, rp_cf_dom_t, rp_cf_nest, rp_cf_many_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_cf_less_t, rp_cf_one_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_cf_many, rp_cf_outer, rp_cf_pair, rp_cf_less, rp_cf_less_old,
+rp_cf_one')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_cf_dom')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rp_cf_dom AS TEXT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_cf_pair AS (txt TEXT, addr INET)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_cf_outer AS (k INT, p rp_cf_pair, "Mo ""Ney" MONEY, ips INET[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_cf_many AS (k INT, ps rp_cf_pair[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_row (id BIGINT, txt TEXT, addr INET)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_row VALUES (1, ''NULL'', ''10.0.0.1''), (2, NULL, ''10.0.0.2'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_row VALUES (3, ''say "hi"'', NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_col (id BIGINT, c rp_cf_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_col VALUES (1, ROW(''NULL'', ''10.0.0.1''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_col VALUES (2, ROW(NULL, ''10.0.0.2''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_col VALUES (3, ROW(''say "hi"'', NULL)), (4, NULL), (5, ROW(NULL, NULL))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_dom_t (id BIGINT, txt rp_cf_dom)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_dom_t VALUES (1, ''NULL''), (2, NULL), (3, ''say "hi"'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_nest (id BIGINT, o rp_cf_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_nest VALUES
+(1, ROW(7, ROW(''a'', ''10.0.0.1''), 12.5, ''{10.0.0.3,NULL}''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_nest VALUES (2, ROW(8, NULL, NULL, NULL)), (3, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_many_t (id BIGINT, m rp_cf_many, a rp_cf_pair[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_many_t SELECT 1, ROW(1, a)::rp_cf_many, a
+FROM (SELECT ARRAY[ROW(''a'', ''10.0.0.1'')]::rp_cf_pair[]) v(a)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_cf_less AS (txt TEXT, gone INT, addr INET)')
+
+statement ok
+CALL postgres_execute('s', 'ALTER TYPE rp_cf_less DROP ATTRIBUTE gone')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_less_t (id BIGINT, c rp_cf_less)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_less_t VALUES (1, ROW(''a'', ''10.0.0.1''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_cf_one AS (pg_typeof INET)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cf_one_t (id BIGINT, c rp_cf_one)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cf_one_t VALUES (1, ROW(''10.0.0.1''))')
+
+# the columns of the table are what its row has to be
+query ITT
+SELECT id, txt, addr FROM s.rp_cf_row ORDER BY id
+----
+1	NULL	10.0.0.1/32
+2	NULL	10.0.0.2/32
+3	say "hi"	NULL
+
+query II
+SELECT id, txt IS NULL FROM s.rp_cf_row ORDER BY id
+----
+1	false
+2	true
+3	false
+
+# the row of a table with an inet column
+query II
+EXPLAIN SELECT t FROM s.rp_cf_row t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT t FROM s.rp_cf_row t ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'addr': 10.0.0.1/32}
+{'id': 2, 'txt': NULL, 'addr': 10.0.0.2/32}
+{'id': 3, 'txt': 'say "hi"', 'addr': NULL}
+
+# a composite column with an inet field, a NULL composite is not a composite of NULL fields
+query II
+EXPLAIN SELECT c, id + 0 AS i FROM s.rp_cf_col ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_col ORDER BY id
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32}	1
+{'txt': NULL, 'addr': 10.0.0.2/32}	2
+{'txt': 'say "hi"', 'addr': NULL}	3
+NULL	4
+{'txt': NULL, 'addr': NULL}	5
+
+# the row of a table with a column of a domain over TEXT
+query T
+SELECT t FROM s.rp_cf_dom_t t ORDER BY id
+----
+{'id': 1, 'txt': 'NULL'}
+{'id': 2, 'txt': NULL}
+{'id': 3, 'txt': 'say "hi"'}
+
+# a composite inside a composite, money under a name with a space and a quote, and a list of inet
+query TI
+SELECT o, id + 0 AS i FROM s.rp_cf_nest ORDER BY id
+----
+{'k': 7, 'p': {'txt': a, 'addr': 10.0.0.1/32}, 'Mo "Ney': $12.50, 'ips': [10.0.0.3/32, NULL]}	1
+{'k': 8, 'p': NULL, 'Mo "Ney': NULL, 'ips': NULL}	2
+NULL	3
+
+# a composite that had another field before
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
+----
+{'txt': a, 'addr': 10.0.0.1/32}	1
+
+# a composite with one field, which has the name of a function
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_one_t ORDER BY id
+----
+{'pg_typeof': 10.0.0.1/32}	1
+
+# columns with the names that the check of the fields uses
+query TI
+SELECT c AS current_fields, id + 0 AS loaded_fields FROM s.rp_cf_col WHERE id = 1
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32}	1
+
+# a result that is not read with a COPY
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_BINARY'
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32}	1
+{'txt': NULL, 'addr': 10.0.0.2/32}	2
+
+statement ok
+RESET pg_query_mode
+
+# a list of such composites is still cast from its text, as a column and inside a composite
+statement error
+SELECT a, id + 0 AS i FROM s.rp_cf_many_t ORDER BY id
+----
+can't be cast to the destination type STRUCT(txt VARCHAR, addr VARCHAR)[]
+
+statement error
+SELECT m, id + 0 AS i FROM s.rp_cf_many_t ORDER BY id
+----
+can't be cast to the destination type STRUCT(txt VARCHAR, addr VARCHAR)[]
+
+# a scan of the table keeps its error
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS rp_cf_scan (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement error
+SELECT id, c FROM rp_cf_scan.rp_cf_col ORDER BY id
+----
+cast to varchar not implemented for composite column "c"
+
+# a composite that gets a field in Postgres fails one statement and is loaded again, inside a composite
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_pair ADD ATTRIBUTE extra INT CASCADE')
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'UPDATE rp_cf_col SET c.extra = 42 WHERE id = 1')
+
+statement error
+SELECT o, id + 0 AS i FROM s.rp_cf_nest WHERE id = 1
+----
+expected 2 field(s) for a value of type STRUCT(txt VARCHAR, addr VARCHAR), got 0
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32, 'extra': 42}	1
+{'txt': NULL, 'addr': 10.0.0.2/32, 'extra': NULL}	2
+
+# and as a column
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_pair ADD ATTRIBUTE more INT CASCADE')
+
+statement error
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+expected 3 field(s) for a value of type STRUCT(txt VARCHAR, addr VARCHAR, extra INTEGER), got 0
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32, 'extra': 42, 'more': NULL}	1
+{'txt': NULL, 'addr': 10.0.0.2/32, 'extra': NULL, 'more': NULL}	2
+
+# another type takes the name of the composite
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
+----
+{'txt': a, 'addr': 10.0.0.1/32}	1
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_less RENAME TO rp_cf_less_old')
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'CREATE TYPE rp_cf_less AS (txt TEXT, addr INET, extra INT)')
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TABLE rp_cf_less_t ALTER COLUMN c TYPE rp_cf_less
+USING ROW((c).txt, (c).addr, 42)::rp_cf_less')
+
+statement error
+SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
+----
+expected 2 field(s) for a value of type STRUCT(txt VARCHAR, addr VARCHAR), got 0
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
+----
+{'txt': a, 'addr': 10.0.0.1/32, 'extra': 42}	1
+
+# a transaction with an older snapshot is asked for the fields that the composite has by now
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.rp_cf_dom_t
+----
+3
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_pair ADD ATTRIBUTE last INT CASCADE')
+
+statement error con1
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+expected 4 field(s) for a value of type STRUCT(txt VARCHAR, addr VARCHAR, extra INTEGER, more INTEGER), got 0
+
+statement ok con1
+ROLLBACK
+
+query TI con1
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32, 'extra': 42, 'more': NULL, 'last': NULL}	1
+{'txt': NULL, 'addr': 10.0.0.2/32, 'extra': NULL, 'more': NULL, 'last': NULL}	2
+
+# a field is renamed and Postgres has a function with its name, which it would call for the field
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_one RENAME ATTRIBUTE pg_typeof TO addr CASCADE')
+
+statement error
+SELECT c, id + 0 AS i FROM s.rp_cf_one_t ORDER BY id
+----
+expected 1 field(s) for a value of type STRUCT(pg_typeof VARCHAR), got 0
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_one_t ORDER BY id
+----
+{'addr': 10.0.0.1/32}	1
+
+# a field is renamed and Postgres does not know its name any more
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_pair RENAME ATTRIBUTE last TO final CASCADE')
+
+statement error
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+column "last" not found in data type rp_cf_pair
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_col WHERE id < 3 ORDER BY id
+----
+{'txt': 'NULL', 'addr': 10.0.0.1/32, 'extra': 42, 'more': NULL, 'final': NULL}	1
+{'txt': NULL, 'addr': 10.0.0.2/32, 'extra': NULL, 'more': NULL, 'final': NULL}	2
+
+# and the column of a table whose row is read, without a COPY
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TABLE rp_cf_row RENAME COLUMN addr TO ip')
+
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_BINARY'
+
+statement error
+SELECT t FROM s.rp_cf_row t ORDER BY id
+----
+column "addr" not found in data type rp_cf_row
+
+query T
+SELECT t FROM s.rp_cf_row t ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'ip': 10.0.0.1/32}
+{'id': 2, 'txt': NULL, 'ip': 10.0.0.2/32}
+{'id': 3, 'txt': 'say "hi"', 'ip': NULL}
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+DETACH rp_cf_scan
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_cf_row, rp_cf_col, rp_cf_dom_t, rp_cf_nest, rp_cf_many_t, rp_cf_less_t,
+rp_cf_one_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_cf_many, rp_cf_outer, rp_cf_pair, rp_cf_less, rp_cf_less_old, rp_cf_one')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rp_cf_dom')

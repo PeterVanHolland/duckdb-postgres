@@ -1,4 +1,5 @@
 #include "postgres_binary_parser.hpp"
+#include "postgres_type_oids.hpp"
 #include "duckdb/common/operator/double_cast_operator.hpp"
 #include "duckdb/common/types/geometry.hpp"
 
@@ -217,6 +218,10 @@ static void CheckValueLength(int32_t value_len, idx_t expected_len, const Logica
 
 static bool ReadsOidAsType(uint32_t oid, const LogicalType &type, const PostgresType &postgres_type, bool reads_file,
                            bool loaded) {
+	if (oid == RECORDOID && type.id() == LogicalTypeId::STRUCT && PostgresUtils::ContainsCastToVarchar(postgres_type)) {
+		// a composite with a field that is cast in the query is written as a row there
+		return true;
+	}
 	PostgresTypeData oid_type_data;
 	oid_type_data.type_name = PostgresUtils::PostgresOidToName(oid);
 	if (oid_type_data.type_name == "unsupported_type") {
@@ -247,6 +252,10 @@ static bool ReadsOidAsType(uint32_t oid, const LogicalType &type, const Postgres
 	if (value_info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
 		// read through a cast in Postgres
 		return false;
+	}
+	if (read_info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		// cast to VARCHAR in the query
+		read_info = PostgresTypeAnnotation::STANDARD;
 	}
 	auto read_id = read_type.get().id();
 	if (read_id == LogicalTypeId::DECIMAL) {
