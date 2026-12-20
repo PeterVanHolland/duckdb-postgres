@@ -6,6 +6,7 @@
 #include "duckdb/parser/parser.hpp"
 
 #include "postgres_utils.hpp"
+#include "storage/postgres_catalog.hpp"
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_type_entry.hpp"
 #include "storage/postgres_transaction.hpp"
@@ -156,13 +157,45 @@ void PostgresTypeSet::InitializeCompositeTypes(ClientContext &context, PostgresT
 }
 
 void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
-	if (!enum_result || !composite_type_result) {
-		throw InternalException("PostgresTypeSet::LoadEntries not defined without enum/composite type result");
+	loads_started++;
+	if (reload || !enum_result || !composite_type_result) {
+		vector<string> schemas {schema.name.GetIdentifierName()};
+		auto version = catalog.Cast<PostgresCatalog>().GetPostgresVersion();
+		// the names also have the types without a label or a field
+		string names_query = "SELECT typname FROM pg_type JOIN pg_namespace ON typnamespace = pg_namespace.oid "
+		                     "WHERE typtype IN ('e', 'c') AND nspname = " +
+		                     PostgresUtils::WriteLiteral(schemas[0]) + ";\n";
+		bool current;
+		auto results = transaction.QueryCatalog(
+		    context, names_query + GetInitializeEnumsQuery(version, schemas) + GetInitializeCompositesQuery(schemas),
+		    current);
+		if (results.size() != 3) {
+			throw InternalException("PostgresTypeSet: expected three results for the queries that load types");
+		}
+		if (!current) {
+			transaction.ReloadAtEnd(context, *this);
+		}
+		// a cached type that Postgres still has stays as it is
+		unordered_set<string> type_names;
+		for (idx_t row = 0; row < results[0]->Count(); row++) {
+			type_names.insert(results[0]->GetString(row, 0));
+		}
+		shared_ptr<PostgresResult> enums = std::move(results[1]);
+		shared_ptr<PostgresResult> composites = std::move(results[2]);
+		ReconcileEntries(transaction, current, [&](CatalogEntry &entry) {
+			return type_names.find(entry.name.GetIdentifierName()) != type_names.end();
+		});
+		auto enum_count = enums->Count();
+		enum_result = make_uniq<PostgresResultSlice>(std::move(enums), 0, enum_count);
+		auto composite_count = composites->Count();
+		composite_type_result = make_uniq<PostgresResultSlice>(std::move(composites), 0, composite_count);
+		reload = false;
 	}
 	InitializeEnums(transaction, *enum_result);
 	InitializeCompositeTypes(context, transaction, *composite_type_result);
 	enum_result.reset();
 	composite_type_result.reset();
+	loads_ended = loads_started.load();
 }
 
 string GetCreateTypeSQL(CreateTypeInfo &info) {
@@ -212,7 +245,19 @@ optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(ClientContext &context, P
 	info.type = info.type.WithAlias(info.GetTypeName().GetIdentifierName());
 	auto pg_type = PostgresUtils::CreateEmptyPostgresType(info.type);
 	auto type_entry = make_shared_ptr<PostgresTypeEntry>(catalog, schema, info, pg_type);
+	// Postgres had no type of the name, an entry that the cache still has is not this type
+	EraseEntry(info.GetTypeName().GetIdentifierName());
 	return CreateEntry(transaction, std::move(type_entry));
+}
+
+bool PostgresTypeSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &type_name,
+                                  string &only_name) {
+	// a DROP TYPE can name any type of the schema, also one that is not loaded
+	auto query = "SELECT typname, pg_type.oid FROM pg_type JOIN pg_namespace ON typnamespace = pg_namespace.oid "
+	             "WHERE nspname = " +
+	             PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()) + " AND length(typname) = length(" +
+	             PostgresUtils::WriteLiteral(type_name) + ")";
+	return GetOnlyCaseOfNames(context, transaction, query, "to_regtype", type_name, only_name);
 }
 
 } // namespace duckdb
