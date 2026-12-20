@@ -141,6 +141,11 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
+	void InvalidateDependents(ClientContext &context);
+	//! Notes what the cache needs from before the statement of an invalidation runs
+	void PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation);
+	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 
 	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
