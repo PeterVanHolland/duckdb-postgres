@@ -148,7 +148,8 @@ private:
 	string WriteOrderedExpression(const ParsedExpression &expr);
 	string WriteStringOperand(const ParsedExpression &expr);
 	string WriteCast(const ParsedExpression &child, const LogicalType &target_type);
-	string WriteCast(const string &child_str, const LogicalType &source_type, const LogicalType &target_type);
+	string WriteCast(const string &child_str, const LogicalType &source_type, const LogicalType &target_type,
+	                 bool repeatable = true);
 	string WriteLength(const string &name, const ParsedExpression &child);
 
 	string WriteQueryNode(const QueryNode &node);
@@ -175,7 +176,7 @@ private:
 	string WriteAssignment(const ParsedExpression &expr, TableCatalogEntry &table, const ColumnDefinition &column,
 	                       optional_ptr<const LogicalType> source_type_override = nullptr);
 	string WriteAssignmentCast(const string &expr_str, const LogicalType &source_type, TableCatalogEntry &table,
-	                           const ColumnDefinition &column);
+	                           const ColumnDefinition &column, bool repeatable = true);
 	string WriteColumnName(TableCatalogEntry &table, const ColumnDefinition &column);
 	string WriteReturningList(const vector<unique_ptr<ParsedExpression>> &returning_list);
 	TableCatalogEntry &GetTargetTable(const TableRef &ref);
