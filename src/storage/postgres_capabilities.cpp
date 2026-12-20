@@ -337,7 +337,7 @@ static bool PostgresSupportsAggregateArgumentCount(const string &name, idx_t arg
 	return SINGLE_ARGUMENT_AGGREGATES.count(name) == 0 || argument_count == 1;
 }
 
-static bool PostgresIsAggregateFunction(const string &name) {
+bool PostgresCapabilities::IsAggregateFunction(const string &name) {
 	return PostgresAggregateFunctions().count(name) > 0 || PostgresRewrittenAggregateFunctions().count(name) > 0;
 }
 
@@ -514,7 +514,7 @@ bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
 		// EXTRACT returns an exact NUMERIC from Postgres 14
 		return false;
 	}
-	return SCALAR_FUNCTIONS.count(function_name) > 0 || PostgresIsAggregateFunction(function_name);
+	return SCALAR_FUNCTIONS.count(function_name) > 0 || IsAggregateFunction(function_name);
 }
 
 static bool PostgresIsLikeFunction(const string &name) {
@@ -1012,7 +1012,7 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 			return false;
 		}
 		bool has_order_by = func.OrderBy() && !func.OrderBy()->orders.empty();
-		if ((func.Filter() || has_order_by) && !PostgresIsAggregateFunction(function_name)) {
+		if ((func.Filter() || has_order_by) && !IsAggregateFunction(function_name)) {
 			return false;
 		}
 		if (has_order_by && (PostgresRewrittenAggregateFunctions().count(function_name) > 0 ||
