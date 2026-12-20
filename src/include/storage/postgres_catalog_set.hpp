@@ -54,7 +54,7 @@ public:
 	virtual ~PostgresCatalogSet() = default;
 
 	optional_ptr<CatalogEntry> GetEntry(ClientContext &context, PostgresTransaction &transaction, const string &name);
-	void DropEntry(PostgresTransaction &transaction, DropInfo &info);
+	void DropEntry(ClientContext &context, PostgresTransaction &transaction, DropInfo &info);
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
@@ -71,13 +71,13 @@ public:
 	}
 	//! Loads one entry from Postgres, replacing the cached one. Must be called with load_lock held.
 	//! A lazy load is the first lookup of an entry, not a change of it
-	virtual optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &name,
-	                                               bool lazy_load = false);
+	virtual optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                               const string &name, bool lazy_load = false);
 
 protected:
 	virtual void LoadEntries(ClientContext &context, PostgresTransaction &transaction) = 0;
 	//! The names in Postgres of the entries whose name matches case insensitively
-	virtual vector<string> FindEntryNames(PostgresTransaction &transaction, const string &name);
+	virtual vector<string> FindEntryNames(ClientContext &context, PostgresTransaction &transaction, const string &name);
 	//! Whether or not the catalog set contains dependencies to itself that have
 	//! to be resolved WHILE loading
 	virtual bool HasInternalDependencies() const {

@@ -28,14 +28,15 @@ public:
 	                          bool entries_loaded = true);
 
 public:
-	optional_ptr<CatalogEntry> CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info);
+	optional_ptr<CatalogEntry> CreateTable(ClientContext &context, PostgresTransaction &transaction,
+	                                       BoundCreateTableInfo &info);
 
-	static unique_ptr<PostgresTableInfo> GetTableInfo(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
-	                                                  const string &table_name);
+	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresTransaction &transaction,
+	                                                  PostgresSchemaEntry &schema, const string &table_name);
 	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresConnection &connection,
 	                                                  const string &schema_name, const string &table_name);
-	optional_ptr<CatalogEntry> ReloadEntry(PostgresTransaction &transaction, const string &table_name,
-	                                       bool lazy_load = false) override;
+	optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
+	                                       const string &table_name, bool lazy_load = false) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
 
@@ -50,7 +51,8 @@ public:
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
-	vector<string> FindEntryNames(PostgresTransaction &transaction, const string &table_name) override;
+	vector<string> FindEntryNames(ClientContext &context, PostgresTransaction &transaction,
+	                              const string &table_name) override;
 	bool SupportReload() const override {
 		return true;
 	}
@@ -64,20 +66,21 @@ protected:
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AddColumnInfo &info);
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, RemoveColumnInfo &info);
 
-	static void AddColumn(optional_ptr<PostgresTransaction> transaction, optional_ptr<PostgresSchemaEntry> schema,
+	static void AddColumn(optional_ptr<ClientContext> context, optional_ptr<PostgresSchemaEntry> schema,
 	                      const PostgresTypeConfig &type_config, PostgresResult &result, idx_t row,
 	                      PostgresTableInfo &table_info);
 	static void AddConstraint(PostgresResult &result, idx_t row, PostgresTableInfo &table_info);
-	static void AddColumnOrConstraint(optional_ptr<PostgresTransaction> transaction,
-	                                  optional_ptr<PostgresSchemaEntry> schema, const PostgresTypeConfig &type_config,
-	                                  PostgresResult &result, idx_t row, PostgresTableInfo &table_info);
+	static void AddColumnOrConstraint(optional_ptr<ClientContext> context, optional_ptr<PostgresSchemaEntry> schema,
+	                                  const PostgresTypeConfig &type_config, PostgresResult &result, idx_t row,
+	                                  PostgresTableInfo &table_info);
 
-	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
+	void CreateEntries(ClientContext &context, PostgresTransaction &transaction, PostgresResult &result, idx_t start,
+	                   idx_t end);
 	//! Runs the query that loads tables (GetInitializeQuery)
 	unique_ptr<PostgresResult> RunLoadQuery(ClientContext &context, PostgresTransaction &transaction,
 	                                        const string &query);
 	//! The table that the result of GetInitializeQuery describes, nullptr if the result is empty
-	static unique_ptr<PostgresTableInfo> GetTableInfo(PostgresTransaction &transaction, PostgresSchemaEntry &schema,
+	static unique_ptr<PostgresTableInfo> GetTableInfo(ClientContext &context, PostgresSchemaEntry &schema,
 	                                                  const string &table_name, PostgresResult &result);
 
 private:

@@ -125,8 +125,8 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 
 void PostgresSchemaSet::LoadSchemasOnly(ClientContext &context, PostgresTransaction &transaction) {
 	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
-	auto result = transaction.Query(information_schema ? GetInitializeQueryInformationSchema(schemas_to_load)
-	                                                   : GetInitializeQuery(schemas_to_load));
+	auto result = transaction.Query(context, information_schema ? GetInitializeQueryInformationSchema(schemas_to_load)
+	                                                            : GetInitializeQuery(schemas_to_load));
 	auto rows = result->Count();
 	for (idx_t row = 0; row < rows; row++) {
 		auto schema_name = result->GetString(row, information_schema ? 0 : 1);
@@ -191,13 +191,14 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	}
 }
 
-optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(PostgresTransaction &transaction, CreateSchemaInfo &info) {
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(ClientContext &context, PostgresTransaction &transaction,
+                                                           CreateSchemaInfo &info) {
 	string create_sql = "CREATE SCHEMA ";
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		create_sql += " IF NOT EXISTS";
 	}
 	create_sql += PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
-	transaction.Query(create_sql);
+	transaction.Query(context, create_sql);
 	auto info_copy = info.Copy();
 	info.internal = PostgresSchemaEntry::SchemaIsInternal(info_copy->GetQualifiedName().Schema().GetIdentifierName());
 	auto schema_entry = make_shared_ptr<PostgresSchemaEntry>(catalog, info_copy->Cast<CreateSchemaInfo>());
