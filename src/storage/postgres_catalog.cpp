@@ -319,9 +319,14 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		    ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(preliminary_values)))));
 	}
 	// let DuckDB check that the transaction can read from / write to the database
-	args.push_back(make_uniq<ComparisonExpression>(
-	    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("modifies_database"),
-	    ConstantExpression::FromValue(Value::BOOLEAN(PostgresIsDML(*node)))));
+	bool modifies_database = PostgresIsDML(*node);
+	for (auto &cte : node->cte_map.map) {
+		// a CTE of the statement can write as well
+		modifies_database = modifies_database || (cte.second->query_node && PostgresIsDML(*cte.second->query_node));
+	}
+	args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
+	                                               make_uniq<ColumnRefExpression>("modifies_database"),
+	                                               ConstantExpression::FromValue(Value::BOOLEAN(modifies_database))));
 	if (PostgresIsDMLWithoutReturning(*node)) {
 		// the statement yields the number of changed rows
 		args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
