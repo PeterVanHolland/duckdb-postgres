@@ -13,7 +13,8 @@ statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS nested_cast, nested_cast_domain, nested_cast_node, nested_cast_seed')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS
+    nested_cast, nested_cast_domain, nested_cast_node, nested_cast_seed, nested_cast_list')
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE IF EXISTS
@@ -206,8 +207,34 @@ SELECT na, typeof(na) FROM s.nested_cast
 statement ok
 RESET pg_numeric_as_varchar
 
+# an array of a domain over a type that is sent as its bytes, with more than one dimension
 statement ok
-CALL postgres_execute('s', 'DROP TABLE nested_cast, nested_cast_domain, nested_cast_node, nested_cast_seed')
+CALL postgres_execute('s', 'CREATE TABLE nested_cast_list (two nested_cast_di[][], three nested_cast_di[][][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nested_cast_list VALUES (''{{65,66},{1,200}}'', ''{{{7,8}},{{9,300}}}'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query TTT
+SELECT two, three, upper(two[2][2]) FROM s.nested_cast_list
+----
+[[65, 66], [1, 200]]	[[[7, 8]], [[9, 300]]]	200
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE
+    nested_cast, nested_cast_domain, nested_cast_node, nested_cast_seed, nested_cast_list')
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE nested_cast_c, nested_cast_do, nested_cast_dc, nested_cast_dn, nested_cast_nc')
