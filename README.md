@@ -100,6 +100,7 @@ Known differences to executing the query in DuckDB:
 * `lower` / `ILIKE` are only pushed down when Postgres maps Unicode characters to lower case.
 * Casts of string columns to dates, timestamps or booleans use the Postgres parsing rules, which accept some inputs that DuckDB rejects (and vice versa).
 * Unqualified tables are only pushed down when the Postgres database has no schema named `main` (or when it is attached with the `SCHEMA` option).
+* The sign of a NaN can differ. For zero divided by zero, `sqrt` or `ln` of a negative number and `pow` of a negative number with a fractional exponent the query returns a NaN without the sign bit (`nan`), where DuckDB computes one that has it on x86-64 (`-nan`). A NaN with the sign bit loses it when it is divided by zero. Comparisons, ordering, grouping and `isnan` treat both alike.
 
 ### Connection Pooling
 
