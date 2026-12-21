@@ -5,6 +5,7 @@
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "postgres_type_oids.hpp"
 
 namespace duckdb {
 
@@ -294,6 +295,20 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			}
 		}
 		auto str = ReadString(value_len);
+		if (postgres_type.oid == CHAROID && value_len == 1) {
+			// the text of a "char" as Postgres casts it, empty for the code 0 and an octal escape above 127
+			auto code = static_cast<uint8_t>(str[0]);
+			const char escape[4] = {'\\', static_cast<char>('0' + (code >> 6)),
+			                        static_cast<char>('0' + ((code >> 3) & 7)), static_cast<char>('0' + (code & 7))};
+			idx_t length = code == 0 ? 0 : 1;
+			if (code > 127) {
+				str = escape;
+				length = sizeof(escape);
+			}
+			FlatVector::GetDataMutable<string_t>(out_vec)[output_offset] =
+			    StringVector::AddStringOrBlob(out_vec, str, length);
+			break;
+		}
 		if (postgres_type.info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
 			while (value_len > 0 && str[value_len - 1] == ' ') {
 				value_len--;

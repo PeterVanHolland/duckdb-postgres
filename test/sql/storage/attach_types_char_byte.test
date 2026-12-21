@@ -1,0 +1,255 @@
+# name: test/sql/storage/attach_types_char_byte.test
+# description: The single byte type "char" is read in binary as the text that Postgres casts it to
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS char_byte, char_byte_high, char_byte_comp, char_byte_del')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS char_byte_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS char_byte_other CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE char_byte (id INTEGER, c "char", cs "char"[], b CHAR(1))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO char_byte VALUES (1, ''a'', ARRAY[''a'', '' '']::"char"[], ''a''), (2, '''', ARRAY['''', ''x'', NULL]::"char"[], ''''), (3, '' '', ARRAY[NULL, '' '']::"char"[], '' ''), (4, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE char_byte_high (id INTEGER, c "char", cs "char"[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO char_byte_high VALUES (1, (-56)::"char", ARRAY[(-56)::"char", (-1)::"char"]), (2, (-128)::"char", NULL), (3, 127::"char", ARRAY[127::"char"])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE char_byte_pair AS (a INTEGER, c "char")')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE char_byte_comp (id INTEGER, p char_byte_pair, ps char_byte_pair[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO char_byte_comp VALUES (1, ROW(1, '' ''), ARRAY[ROW(1, ''''), ROW(2, '' '')]::char_byte_pair[]), (2, ROW(2, ''''), NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA char_byte_other')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN char_byte_other."char" AS CHAR(1)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE char_byte_other.named (c char_byte_other."char", cs char_byte_other."char"[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO char_byte_other.named VALUES ('' '', ARRAY['' '', ''a'']::char_byte_other."char"[])')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a table of DuckDB in the query keeps DuckDB evaluating the values that the scan reads
+statement ok
+CREATE TEMP TABLE one AS SELECT 1 AS k
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT AUTO
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+# the code 0 is an empty text and a space stays a space
+query ITIIII
+SELECT id, '[' || c || ']', length(c), c = '', c = ' ', c = chr(0) FROM s.char_byte, one ORDER BY id
+----
+1	[a]	1	false	false	false
+2	[]	0	true	false	false
+3	[ ]	1	false	true	false
+4	NULL	NULL	NULL	NULL	NULL
+
+query IT
+SELECT id, cs FROM s.char_byte, one ORDER BY id
+----
+1	[a, ' ']
+2	['', x, NULL]
+3	[NULL, ' ']
+4	NULL
+
+# a filter returns the same rows whether Postgres or DuckDB evaluates it
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown = {pushdown}
+
+query T
+SELECT list(id ORDER BY id) FROM s.char_byte, one WHERE c = ''
+----
+[2]
+
+query T
+SELECT list(id ORDER BY id) FROM s.char_byte, one WHERE c <> ''
+----
+[1, 3]
+
+query T
+SELECT list(id ORDER BY id) FROM s.char_byte, one WHERE c = ' '
+----
+[3]
+
+query T
+SELECT list(id ORDER BY id) FROM s.char_byte, one WHERE length(c) = 1
+----
+[1, 3]
+
+# a system catalog has "char" columns with the code 0
+query I
+SELECT count(*) > 0 FROM s.pg_catalog.pg_attribute, one WHERE attidentity = ''
+----
+true
+
+endloop
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+# a field of a composite and a list of composites
+query IT
+SELECT id, p FROM s.char_byte_comp, one ORDER BY id
+----
+1	{'a': 1, 'c': ' '}
+2	{'a': 2, 'c': ''}
+
+query IT
+SELECT id, ps FROM s.char_byte_comp, one ORDER BY id
+----
+1	[{'a': 1, 'c': ''}, {'a': 2, 'c': ' '}]
+2	NULL
+
+# the result of a query that Postgres runs
+query TI
+SELECT '[' || c || ']', length(c) FROM postgres_query('s', 'SELECT c FROM char_byte ORDER BY id')
+----
+[a]	1
+[]	0
+[ ]	1
+NULL	NULL
+
+endloop
+
+# a code above 127 is not a text, Postgres 16 and later cast it to a backslash and three octal digits
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query ITIT
+SELECT id, c, length(c), upper(c) FROM s.char_byte_high, one WHERE id < 3 ORDER BY id
+----
+1	\310	4	\310
+2	\200	4	\200
+
+query IT
+SELECT id, cs FROM s.char_byte_high, one WHERE id < 3 ORDER BY id
+----
+1	['\\310', '\\377']
+2	NULL
+
+query III
+SELECT id, ascii(c), length(c) FROM s.char_byte_high, one WHERE id = 3
+----
+3	127	1
+
+# a CHARACTER(1) is read without its padding as before
+query IT
+SELECT id, '[' || b || ']' FROM s.char_byte, one WHERE id < 4 ORDER BY id
+----
+1	[a]
+2	[]
+3	[]
+
+query T
+SELECT '[' || b || ']' FROM postgres_query('s', 'SELECT b FROM char_byte WHERE id < 4 ORDER BY id')
+----
+[a]
+[]
+[]
+
+# a domain of another schema that has the name char is no "char"
+query IIT
+SELECT length(c), length(cs[1]), cs[2] FROM s.char_byte_other.named, one
+----
+0	0	a
+
+# a list in the result of a query, of "char" and of CHARACTER(1)
+query IIIII
+SELECT length(a[1]), ascii(a[2]), length(a[2]), length(a[3]), a[3] = '\310' FROM postgres_query('s', 'SELECT ARRAY[0::"char", '' ''::"char", (-56)::"char"] AS a')
+----
+0	32	1	4	true
+
+query II
+SELECT length(a[1]), length(a[2]) FROM postgres_query('s', 'SELECT ARRAY['' ''::CHAR(1), ''a''::CHAR(1)] AS a')
+----
+0	1
+
+query TI
+SELECT c, length(c) FROM postgres_query('s', 'SELECT c FROM char_byte_high WHERE id < 3 ORDER BY id')
+----
+\310	4
+\200	4
+
+# the catalog read through information_schema names the type without its schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT id, length(c) FROM s.char_byte, one WHERE id IN (2, 3) ORDER BY id
+----
+2	0
+3	1
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_clear_cache()
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+# a statement that writes and filters in DuckDB
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE char_byte_del (id INTEGER, c "char")')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO char_byte_del VALUES (1, ''a''), (2, ''''), (3, '' '')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DELETE FROM s.char_byte_del WHERE length(c) = 1 AND id IN (SELECT k + 2 FROM one UNION ALL SELECT k + 1 FROM one)
+
+query I
+SELECT id FROM s.char_byte_del ORDER BY id
+----
+1
+2
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE char_byte, char_byte_high, char_byte_comp, char_byte_del')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE char_byte_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA char_byte_other CASCADE')
