@@ -10,7 +10,7 @@ ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 statement ok
 DETACH s
 
-# files with one row of one field: the header, the number of fields, the length of the field, the end of the file
+# files with one row of one field, made of the header, the number of fields, the length of the field and the file end
 statement ok
 COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || 'FFFFFFFE' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_minus_2.bin' (FORMAT BLOB);
 
@@ -46,7 +46,7 @@ SELECT 42
 
 endloop
 
-# the types with a fixed size and the ones that read a header: the same error for all of them
+# the types with a fixed size and the ones that read a header get the same error
 foreach type SMALLINT INTEGER BIGINT FLOAT DOUBLE BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ TIMETZ INTERVAL UUID DECIMAL(10,2) INTEGER[] VARCHAR[]
 
 statement error
@@ -72,7 +72,7 @@ SELECT s FROM read_postgres_binary('{TEST_DIR}/length_minus_100.bin', columns={s
 ----
 Postgres binary reader - invalid length -100 for a value of type INTEGER[]
 
-# the field of a struct and the element of a list: the bytes of the value are written as a blob
+# the field of a struct and the element of a list, where the bytes of the value are written as a blob
 statement ok
 COPY (SELECT from_hex('00000001' || '00000019' || 'FFFFFFFE')::BLOB AS s) TO '{TEST_DIR}/struct_field_length.bin' (FORMAT postgres_binary);
 
@@ -98,7 +98,7 @@ SELECT * FROM read_postgres_binary('{TEST_DIR}/second_field_length.bin', columns
 ----
 Postgres binary reader - invalid length -2 for a value of type VARCHAR
 
-# the lengths that are valid stay: a NULL, an empty text, a text, and a length behind the end of the file
+# valid lengths read as before (a NULL, an empty text, a text) and so does a length behind the end of the file
 statement ok
 COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || 'FFFFFFFF' || '0001' || '00000000' || '0001' || '00000002' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_valid.bin' (FORMAT BLOB);
 
@@ -132,7 +132,7 @@ SELECT s FROM read_postgres_binary('{TEST_DIR}/length_int_max.bin', columns={s: 
 ----
 out of buffer in ReadString
 
-# the bytes that are left are the limit: a length of one byte more is refused, a length of exactly these bytes is read
+# the bytes that are left are the limit, a length of one byte more is refused, a length of exactly these bytes is read
 statement ok
 COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '00000005' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_one_more.bin' (FORMAT BLOB);
 
