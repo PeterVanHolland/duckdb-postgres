@@ -277,7 +277,8 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 				// not from an older snapshot, a transaction may not have committed its schema yet
 				return true;
 			}
-			return names.find(name) != names.end();
+			// the information schema does not list the schemas of the system
+			return (information_schema && entry.internal) || names.find(name) != names.end();
 		});
 		if (!changing) {
 			older_entries.clear();
@@ -324,6 +325,7 @@ void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 	auto full_query =
 	    snapshot_query + schema_query + tables_query + enum_types_query + composite_types_query + index_query;
 
+	bool changing = changers > 0;
 	bool current;
 	auto results = transaction.QueryCatalog(context, full_query, current);
 	if (!current) {
@@ -357,9 +359,8 @@ void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 		if (!current) {
 			// the older snapshot of the transaction still has what was dropped since, and not what is new
 			schema->ReloadContents(context);
-			older_entries[schema_name] = schema;
 		}
-		CreateEntry(transaction, std::move(schema));
+		NoteListedSchema(transaction, std::move(schema), !current || changing);
 	}
 }
 

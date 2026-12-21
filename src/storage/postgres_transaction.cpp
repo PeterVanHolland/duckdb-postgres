@@ -341,9 +341,9 @@ void PostgresTransaction::NoteChangedSchema(const string &name, shared_ptr<Catal
 	changed_schemas.emplace(name, std::move(before));
 }
 
-void PostgresTransaction::SchemaChangeStarts(ClientContext &context) {
+void PostgresTransaction::SchemaChangeStarts() {
 	lock_guard<mutex> l(referenced_entries_lock);
-	if (!changes_schemas && PostgresUtils::UseInformationSchemaIntrospection(context)) {
+	if (!changes_schemas) {
 		changes_schemas = true;
 		postgres_catalog.SchemaChangesStarted();
 	}
