@@ -182,6 +182,17 @@ FROM postgres_query('observer', 'SELECT i FROM connect_tx_t ORDER BY i')
 42
 44
 
+# the server ends the session after the client has closed the connection, wait until it is gone
+
+statement ok con2
+CALL postgres_execute('observer', 'DO $$ BEGIN
+	FOR attempt IN 1..3000 LOOP
+		PERFORM pg_stat_clear_snapshot();
+		EXIT WHEN NOT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = ''connect_tx_session'');
+		PERFORM pg_sleep(0.01);
+	END LOOP;
+END $$')
+
 query I con2
 FROM postgres_query('observer', 'SELECT count(*) FROM pg_stat_activity WHERE application_name = ''connect_tx_session''')
 ----
