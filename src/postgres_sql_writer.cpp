@@ -530,6 +530,108 @@ LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &c
 	return LogicalType::INVALID;
 }
 
+//! The join whose condition holds the expression, nullptr if the expression is in no join condition of the table
+static optional_ptr<const JoinRef> PostgresFindConditionJoin(const TableRef &ref, const ParsedExpression &expr) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return nullptr;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	bool found = false;
+	std::function<void(const ParsedExpression &)> search = [&](const ParsedExpression &child) {
+		found = found || &child == &expr;
+		if (!found) {
+			ParsedExpressionIterator::EnumerateChildren(child, search);
+		}
+	};
+	if (join.condition) {
+		search(*join.condition);
+	}
+	if (found) {
+		return &join;
+	}
+	auto left = PostgresFindConditionJoin(*join.left, expr);
+	return left ? left : PostgresFindConditionJoin(*join.right, expr);
+}
+
+bool PostgresSQLWriter::BindsToOtherType(const ColumnRefExpression &column_ref, const string &read_type) {
+	if (table_scopes.empty()) {
+		return false;
+	}
+	// a join condition sees the two sides of its join, any other place the whole FROM clause
+	auto own_scope = table_scopes.back();
+	for (auto &table_ref : table_scopes.back()) {
+		auto join = table_ref.get() ? PostgresFindConditionJoin(*table_ref.get(), column_ref) : nullptr;
+		if (join) {
+			own_scope.clear();
+			own_scope.push_back(join->left);
+			own_scope.push_back(join->right);
+			break;
+		}
+	}
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : own_scope) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+		} else if (table->ColumnExists(column_ref.ColumnNames()[0])) {
+			matches++;
+		}
+	}
+	if (only_base_tables && matches == 1) {
+		// the column of a table that its place sees
+		return false;
+	}
+	// binds the column over the FROM clauses of the queries around it, each query as a subquery of the one around it
+	auto bind = [&](idx_t first_scope) {
+		unique_ptr<SelectNode> probe;
+		for (idx_t i = table_scopes.size(); i > first_scope; i--) {
+			auto select = make_uniq<SelectNode>();
+			if (probe) {
+				auto subquery = make_uniq<SubqueryExpression>();
+				subquery->SubqueryMutable() = make_uniq<SelectStatement>();
+				subquery->SubqueryMutable()->node = std::move(probe);
+				subquery->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+				select->select_list.push_back(std::move(subquery));
+			} else {
+				select->select_list.push_back(column_ref.Copy());
+			}
+			for (auto &table : i == table_scopes.size() ? own_scope : table_scopes[i - 1]) {
+				if (!table.get()) {
+					continue;
+				}
+				auto table_copy = table.get()->Copy();
+				if (!select->from_table) {
+					select->from_table = std::move(table_copy);
+					continue;
+				}
+				auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+				join->left = std::move(select->from_table);
+				join->right = std::move(table_copy);
+				select->from_table = std::move(join);
+			}
+			if (!select->from_table) {
+				select->from_table = make_uniq<EmptyTableRef>();
+			}
+			probe = std::move(select);
+		}
+		return InferQueryTypes(*probe);
+	};
+	// the FROM clause of its own query first, a column of it hides the columns of the queries around it
+	auto types = bind(table_scopes.size() - 1);
+	if (types.size() != 1 && table_scopes.size() > 1) {
+		types = bind(0);
+	}
+	auto read_id = read_type == "TEXT" ? LogicalTypeId::VARCHAR : LogicalTypeId::DOUBLE;
+	return types.size() == 1 && types[0].id() != read_id;
+}
+
 //===--------------------------------------------------------------------===//
 // Identifier spelling
 //===--------------------------------------------------------------------===//
@@ -558,6 +660,7 @@ void PostgresSQLWriter::AddQueryName(const Identifier &name) {
 		return;
 	}
 	auto &str = name.GetIdentifierName();
+	query_names.insert(str);
 	if (ambiguous_identifiers.count(str) > 0) {
 		return;
 	}
@@ -722,7 +825,15 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 		}
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &child) { CollectNames(*child); },
+	    node,
+	    [&](unique_ptr<ParsedExpression> &child) {
+		    CollectNames(*child);
+		    if (child->GetAlias().empty() && child->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		        child->Cast<ColumnRefExpression>().IsQualified()) {
+			    // without an alias a select list entry has the name of its last part, e.g. of a field of a row
+			    query_names.insert(child->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+		    }
+	    },
 	    [&](TableRef &ref) { CollectNames(ref); });
 }
 
@@ -1692,6 +1803,12 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 			auto entry = column_read_types.find(column_name.GetIdentifierName());
 			if (entry != column_read_types.end()) {
 				read_type = entry->second;
+			}
+			if (!read_type.empty() && read_type != "?" && query_names.count(column_name.GetIdentifierName()) > 0 &&
+			    BindsToOtherType(column_ref, read_type)) {
+				// e.g. a column of a subquery that has the name of a table column
+				RefuseStatement("column " + column_name.GetIdentifierName() +
+				                " that has the name of a table column of another type");
 			}
 		}
 		if (read_type == "?") {
