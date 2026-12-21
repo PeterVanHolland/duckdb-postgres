@@ -86,6 +86,8 @@ public:
 
 	//! Whether the transaction has written something that other connections do not see, or that is not known
 	bool HasUncommittedWrites(ClientContext &context);
+	//! Whether a command of the transaction has set a savepoint, inside one the snapshot cannot be exported
+	bool HasSavepoint();
 
 private:
 	PostgresCatalog &postgres_catalog;
@@ -99,6 +101,8 @@ private:
 	idx_t started_query = MAXIMUM_QUERY_ID;
 	//! Whether the transaction has written something in Postgres (it has a transaction id)
 	atomic<bool> has_written {false};
+	//! The savepoint count of the connection when the transaction started
+	idx_t savepoint_count;
 	AccessMode access_mode;
 	PostgresIsolationLevel isolation_level;
 	string temporary_schema;

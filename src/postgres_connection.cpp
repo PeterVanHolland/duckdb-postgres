@@ -40,6 +40,7 @@ PostgresConnection::PostgresConnection(PostgresConnection &&other) noexcept {
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
 	std::swap(stream_cancelled, other.stream_cancelled);
+	std::swap(savepoint_count, other.savepoint_count);
 }
 
 PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) noexcept {
@@ -54,6 +55,7 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
 	std::swap(stream_cancelled, other.stream_cancelled);
+	std::swap(savepoint_count, other.savepoint_count);
 	return *this;
 }
 
@@ -263,7 +265,11 @@ PGresult *PostgresConnection::GetResult(optional_ptr<ClientContext> context) {
 		}
 		ThrowInterrupted(context);
 	}
-	return PQgetResult(GetConn());
+	auto result = PQgetResult(GetConn());
+	if (result && StringUtil::CIEquals(PQcmdStatus(result), "SAVEPOINT")) {
+		savepoint_count++;
+	}
+	return result;
 }
 
 PGresult *PostgresConnection::GetLastResult(optional_ptr<ClientContext> context) {

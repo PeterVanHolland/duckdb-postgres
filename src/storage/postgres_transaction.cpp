@@ -24,6 +24,7 @@ PostgresTransaction::~PostgresTransaction() = default;
 
 void PostgresTransaction::Start() {
 	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
+	savepoint_count = GetConnectionRaw().SavepointCount();
 }
 void PostgresTransaction::Commit(ClientContext &context) {
 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
@@ -178,6 +179,12 @@ bool PostgresTransaction::HasUncommittedWrites(ClientContext &context) {
 		}
 	}
 	return HasWritten(context);
+}
+
+bool PostgresTransaction::HasSavepoint() {
+	// READ COMMITTED has no snapshot to export
+	return isolation_level != PostgresIsolationLevel::READ_COMMITTED &&
+	       GetConnectionRaw().SavepointCount() != savepoint_count;
 }
 
 bool PostgresTransaction::HasWritten(ClientContext &context) {

@@ -1,0 +1,242 @@
+# name: test/sql/storage/postgres_execute_savepoint_scan.test
+# description: Inside a savepoint of postgres_execute a parallel scan uses the connection of the transaction
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the sessions of the scans are counted
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+# scans of the table are not pushed down
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS savepoint_scan')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE savepoint_scan AS SELECT i::INTEGER AS i FROM generate_series(1, 10000) t(i)')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE savepoint_scan')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_pages_per_task = 1
+
+statement ok
+SET threads = 4
+
+statement ok
+BEGIN
+
+query I
+SELECT sum(i) FROM s.savepoint_scan
+----
+50005000
+
+statement ok
+CALL postgres_execute('s', 'SAVEPOINT a')
+
+query I
+SELECT sum(i) FROM s.savepoint_scan
+----
+50005000
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42')
+----
+42
+
+# two scans in one statement
+query II
+SELECT (SELECT sum(i) FROM s.savepoint_scan), (SELECT count(*) FROM s.savepoint_scan WHERE i % 2 = 1)
+----
+50005000	5000
+
+# the savepoint is still there
+statement ok
+CALL postgres_execute('s', 'ROLLBACK TO SAVEPOINT a')
+
+query I
+SELECT sum(i) FROM s.savepoint_scan
+----
+50005000
+
+statement ok
+ROLLBACK
+
+# a savepoint in a text of two commands at the start of a transaction, the scan opens no other connection
+statement ok
+ATTACH 'dbname=postgresscanner application_name=savepoint_first' AS f (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('f', 'savepoint b; SET LOCAL lock_timeout = 0', prepare := false)
+
+query I
+SELECT sum(i) FROM f.savepoint_scan
+----
+50005000
+
+query I
+SELECT * FROM postgres_query('f',
+	'SELECT count(*) FROM pg_stat_activity WHERE application_name = ''savepoint_first''')
+----
+1
+
+statement ok
+COMMIT
+
+# the next transaction on that connection has its readers again
+statement ok
+BEGIN
+
+query I
+SELECT sum(i) FROM f.savepoint_scan
+----
+50005000
+
+query I
+SELECT * FROM postgres_query('f',
+	'SELECT count(*) > 1 FROM pg_stat_activity WHERE application_name = ''savepoint_first''')
+----
+true
+
+statement ok
+COMMIT
+
+# a savepoint in a statement that runs in front of a query
+statement ok
+BEGIN
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', preliminary_queries=['SAVEPOINT p'])
+----
+42
+
+query I
+SELECT sum(i) FROM s.savepoint_scan
+----
+50005000
+
+statement ok
+ROLLBACK
+
+# the word in a command that is no savepoint leaves the scan its readers
+statement ok
+ATTACH 'dbname=postgresscanner application_name=savepoint_word' AS w (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('w', 'SET LOCAL lock_timeout = 0 /* savepoint */')
+
+statement ok
+CALL postgres_execute('w', 'SET LOCAL lock_timeout = 0 /* savepoint */; SELECT 1', prepare := false)
+
+query I
+SELECT * FROM postgres_query('w', 'SELECT 42', preliminary_queries=['SET LOCAL lock_timeout = 0 /* savepoint */'])
+----
+42
+
+query I
+SELECT sum(i) FROM w.savepoint_scan
+----
+50005000
+
+query I
+SELECT * FROM postgres_query('w',
+	'SELECT count(*) > 1 FROM pg_stat_activity WHERE application_name = ''savepoint_word''')
+----
+true
+
+statement ok
+ROLLBACK
+
+# READ COMMITTED exports no snapshot, the scan keeps its readers inside a savepoint
+statement ok
+ATTACH 'dbname=postgresscanner application_name=savepoint_committed' AS rc (
+	TYPE POSTGRES, SCHEMA 'public', ISOLATION_LEVEL 'READ COMMITTED')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('rc', 'SAVEPOINT r')
+
+query I
+SELECT sum(i) FROM rc.savepoint_scan
+----
+50005000
+
+query I
+SELECT * FROM postgres_query('rc',
+	'SELECT count(*) > 1 FROM pg_stat_activity WHERE application_name = ''savepoint_committed''')
+----
+true
+
+statement ok
+ROLLBACK
+
+# with a database that is attached read only
+statement ok
+ATTACH 'dbname=postgresscanner' AS ro (TYPE POSTGRES, SCHEMA 'public', READ_ONLY)
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('ro', 'SAVEPOINT c')
+
+query I
+SELECT sum(i) FROM ro.savepoint_scan
+----
+50005000
+
+query I
+SELECT * FROM postgres_query('ro', 'SELECT 42')
+----
+42
+
+statement ok
+ROLLBACK
+
+# a savepoint on a pinned connection is no savepoint of the transaction, which takes no connection for it
+statement ok
+ATTACH 'dbname=postgresscanner application_name=savepoint_pinned' AS pinned (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('pinned')
+
+statement ok
+CALL postgres_execute('pinned', 'BEGIN', connection=getvariable('conn'))
+
+statement ok
+CALL postgres_execute('pinned', 'SAVEPOINT x', connection=getvariable('conn'))
+
+query I
+SELECT * FROM postgres_query('pinned',
+	'SELECT count(*) FROM pg_stat_activity WHERE application_name = ''savepoint_pinned''',
+	connection=getvariable('conn'))
+----
+1
+
+statement ok
+CALL postgres_execute('pinned', 'ROLLBACK', connection=getvariable('conn'))
+
+statement ok
+SELECT postgres_close_pinned_connection('pinned', getvariable('conn'))
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE savepoint_scan')
