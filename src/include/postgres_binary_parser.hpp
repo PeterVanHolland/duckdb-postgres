@@ -152,7 +152,8 @@ private:
 	}
 
 	const char *ReadString(idx_t string_length) {
-		if (buffer_ptr + string_length > end) {
+		// compared with the bytes that are left: a pointer far behind the end of the buffer wraps around
+		if (string_length > static_cast<idx_t>(end - buffer_ptr)) {
 			ThrowOutOfBuffer("ReadString");
 		}
 		auto result = const_char_ptr_cast(buffer_ptr);
