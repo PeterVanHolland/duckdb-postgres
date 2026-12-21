@@ -85,16 +85,25 @@ void PostgresTypeSet::InitializeEnums(PostgresTransaction &transaction, Postgres
 	}
 }
 
+//! Whether a type of the query sends a value as its text in the binary format
+static string SendsText(const string &type) {
+	// textsend, namesend, bpcharsend, varcharsend, xml_send, json_send, enum_send, pg_node_tree_send, the one of citext
+	return "(" + type + ".typsend::oid IN (2415, 2423, 2431, 2433, 2899, 324, 3533, 198) OR " + type +
+	       ".typsend::oid IN (SELECT citext.typsend::oid FROM pg_type citext WHERE citext.typname = 'citext'))";
+}
+
 string PostgresTypeSet::GetInitializeCompositesQuery(const vector<string> &schemas) {
 	string base_query = R"(
 SELECT n.oid, t.typrelid AS id, t.typname as type, pg_attribute.attname, sub_type.typname,
-       sub_type_ns.nspname AS sub_type_schema
+       sub_type_ns.nspname AS sub_type_schema, ${TYPE_SENDS_TEXT} AS binary_is_text,
+       COALESCE(${ELEMENT_SENDS_TEXT}, false) AS element_is_text
 FROM pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_class ON pg_class.oid = t.typrelid
 JOIN pg_attribute ON attrelid=t.typrelid
 JOIN pg_type sub_type ON (pg_attribute.atttypid=sub_type.oid)
 JOIN pg_catalog.pg_namespace sub_type_ns ON sub_type_ns.oid = sub_type.typnamespace
+LEFT JOIN pg_type element_type ON element_type.oid = sub_type.typelem
 WHERE pg_class.relkind IN ('c', 'r', 'v', 'm', 'f', 'p')
 AND t.typtype='c'
 AND pg_attribute.attnum > 0
@@ -106,6 +115,8 @@ ORDER BY n.oid, t.oid, attrelid, attnum;
 	if (schemas.size() > 0) {
 		condition += "AND n.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
 	}
+	base_query = StringUtil::Replace(base_query, "${TYPE_SENDS_TEXT}", SendsText("sub_type"));
+	base_query = StringUtil::Replace(base_query, "${ELEMENT_SENDS_TEXT}", SendsText("element_type"));
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
@@ -124,9 +135,19 @@ void PostgresTypeSet::CreateCompositeType(ClientContext &context, PostgresTransa
 		type_data.type_name = result.GetString(row, 4);
 		type_data.type_schema = result.GetString(row, 5);
 		PostgresType child_type;
-		child_types.push_back(
-		    make_pair(Identifier(type_name),
-		              PostgresUtils::TypeToLogicalType(&context, &schema, type_config, type_data, child_type)));
+		auto child_logical_type =
+		    PostgresUtils::TypeToLogicalType(&context, &schema, type_config, type_data, child_type);
+		child_type.binary_is_text = result.GetBool(row, 6);
+		// the elements of every dimension of an array have its one element type
+		const_reference<LogicalType> element_type = child_logical_type;
+		reference<PostgresType> element_postgres_type = child_type;
+		while (element_type.get().id() == LogicalTypeId::LIST &&
+		       element_postgres_type.get().info == PostgresTypeAnnotation::STANDARD) {
+			element_type = ListType::GetChildType(element_type.get());
+			element_postgres_type = element_postgres_type.get().children[0];
+			element_postgres_type.get().binary_is_text = result.GetBool(row, 7);
+		}
+		child_types.push_back(make_pair(Identifier(type_name), std::move(child_logical_type)));
 		postgres_type.children.push_back(std::move(child_type));
 	}
 	info.type = LogicalType::STRUCT(std::move(child_types)).WithAlias(info.GetTypeName().GetIdentifierName());
