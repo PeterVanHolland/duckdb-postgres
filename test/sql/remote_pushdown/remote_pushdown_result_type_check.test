@@ -1,0 +1,238 @@
+# name: test/sql/remote_pushdown/remote_pushdown_result_type_check.test
+# description: A pushed statement reads a row or a composite in binary only where the scanner knows the types by OID
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rc_ch, rp_rc_case, rp_rc_comp, rp_rc_lists, rp_rc_enum, rp_rc_image,
+rp_rc_iv, rp_rc_made_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS "RP_RC_REC"')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rc_pair, rp_rc_rec, rp_rc_made, rp_rc_mood')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS rp_rc_s CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA rp_rc_s')
+
+# but for the list of two dimensions the cached row type of each table has the types of its columns
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_ch (id INT, txt TEXT, c "char", cs "char"[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_ch VALUES (1, ''NULL'', '' '', ''{" ",x}''), (2, NULL, ''x'', NULL),
+(3, ''x'', '''', ''{""}'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_case ("C" "char")')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_case VALUES ('' '')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rc_pair AS (a INT, c "char")')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_comp (id INT, p rp_rc_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_comp VALUES (1, ROW(1, '' '')), (2, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_lists (id INT, ps rp_rc_pair[], cc "char"[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_lists VALUES (1, ARRAY[ROW(1, '' '')::rp_rc_pair], ''{{" ",x}}'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rc_s.int4 AS ENUM (''abcd'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_enum (id INT, e rp_rc_s.int4)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_enum VALUES (1, ''abcd'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rc_rec AS (a INT, b TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN "RP_RC_REC" AS BYTEA')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_image (id INT, c "RP_RC_REC")')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_image VALUES (1,
+''\x00000002000000170000000400000007000000190000000178'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_iv (id INT, iv INTERVAL)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_iv VALUES (1, ''1 day'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the binary reader strips the space of a "char", Postgres casts it and a list of it to its text
+query T
+SELECT t FROM s.rp_rc_ch t ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'c': ' ', 'cs': [' ', x]}
+{'id': 2, 'txt': NULL, 'c': x, 'cs': NULL}
+{'id': 3, 'txt': x, 'c': '', 'cs': ['']}
+
+# the cast names the field as the column is named, a caller can spell it in another case
+query T
+SELECT * FROM postgres_query('s', 'SELECT t FROM rp_rc_case t', result_types = {'t': NULL::STRUCT(c VARCHAR)},
+    modifies_database = false)
+----
+{'C': ' '}
+
+# also inside a composite
+query IT
+SELECT id, p FROM s.rp_rc_comp ORDER BY id
+----
+1	{'a': 1, 'c': ' '}
+2	NULL
+
+# the cast needs a projection that names the columns, two of one name are read without the strip
+query TT
+SELECT p, p FROM s.rp_rc_comp ORDER BY id
+----
+{'a': 1, 'c': ' '}	{'a': 1, 'c': ' '}
+NULL	NULL
+
+# as is the result of a statement that writes or that is not known to read
+query T
+UPDATE s.rp_rc_comp SET id = 1 WHERE id = 1 RETURNING p
+----
+{'a': 1, 'c': ' '}
+
+query T
+SELECT * FROM postgres_query('s', 'UPDATE rp_rc_comp SET id = 1 WHERE id = 1 RETURNING p',
+    result_types = {'p': NULL::STRUCT(a INTEGER, c VARCHAR)})
+----
+{'a': 1, 'c': ' '}
+
+# a statement with a CTE that writes is one that writes
+query T
+WITH u AS (UPDATE s.rp_rc_comp SET id = 1 WHERE id = 1 RETURNING p) SELECT p FROM u
+----
+{'a': 1, 'c': ' '}
+
+statement ok
+BEGIN TRANSACTION READ ONLY
+
+statement error
+WITH u AS (UPDATE s.rp_rc_comp SET id = 1 WHERE id = 1 RETURNING p) SELECT p FROM u
+----
+transaction is launched in read-only mode
+
+statement ok
+ROLLBACK
+
+# and a list of composites or a list of two dimensions, where no cast can be written
+query T
+SELECT t FROM s.rp_rc_lists t ORDER BY id
+----
+{'id': 1, 'ps': [{'a': 1, 'c': ' '}], 'cc': [[' ', x]]}
+
+# a list that is read as its text stays cast as a whole
+statement ok
+SET pg_array_as_varchar = true
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT t FROM s.rp_rc_ch t WHERE id < 3 ORDER BY id
+----
+{'id': 1, 'txt': 'NULL', 'c': ' ', 'cs': '{" ",x}'}
+{'id': 2, 'txt': NULL, 'c': x, 'cs': NULL}
+
+statement ok
+RESET pg_array_as_varchar
+
+statement ok
+CALL postgres_clear_cache()
+
+# a type of another schema with the name of a builtin type is taken for that type, its value is cast from its text
+statement error
+SELECT t FROM s.rp_rc_enum t ORDER BY id
+----
+Could not convert string 'abcd' to INT32
+
+# a domain with the name of a composite in another case is no composite, the image of a record in it is not read
+statement error
+SELECT t FROM s.rp_rc_image t ORDER BY id
+----
+can't be cast to the destination type STRUCT(a INTEGER, b VARCHAR)
+
+# a composite that was created through DuckDB has no OID for its enum field, the row of its table is cast from its text
+statement ok
+USE s
+
+statement ok
+CREATE TYPE rp_rc_mood AS ENUM ('ok')
+
+statement ok
+CREATE TYPE rp_rc_made AS STRUCT(a INTEGER, m rp_rc_mood)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_made_t (id INT, p rp_rc_made)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_made_t VALUES (1, ROW(1, ''ok''))')
+
+query T
+SELECT t FROM rp_rc_made_t t ORDER BY id
+----
+{'id': 1, 'p': {'a': 1, 'm': ok}}
+
+statement ok
+USE memory
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rc_ch, rp_rc_case, rp_rc_comp, rp_rc_lists, rp_rc_enum, rp_rc_image,
+rp_rc_made_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN "RP_RC_REC"')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_rc_pair, rp_rc_rec, rp_rc_made, rp_rc_mood')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA rp_rc_s CASCADE')
+
+# an interval is read in binary
+query T
+SELECT t FROM s.rp_rc_iv t ORDER BY id
+----
+{'id': 1, 'iv': 1 day}
+
+# an infinite interval is refused, a server before PostgreSQL 17 has none and ends the test here
+set ignore_error_messages invalid input syntax for type interval
+
+statement ok
+CALL postgres_execute('s', 'UPDATE rp_rc_iv SET iv = ''infinity''')
+
+statement error
+SELECT t FROM s.rp_rc_iv t ORDER BY id
+----
+Unsupported INTERVAL value: infinity
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rc_iv')
