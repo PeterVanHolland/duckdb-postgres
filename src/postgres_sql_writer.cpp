@@ -310,6 +310,70 @@ void PostgresSQLWriter::QualifyTables(QueryNode &node, const Identifier &catalog
 	});
 }
 
+void PostgresSQLWriter::BindView(ClientContext &context, PostgresCatalog &catalog, const Identifier &view_schema,
+                                 CreateViewInfo &info) {
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	Binder::BindView(context, *info.query, catalog.GetName(), {view_schema}, nullptr, info.aliases, types, names,
+	                 nullptr);
+}
+
+void PostgresSQLWriter::QualifyViewTables(ClientContext &context, PostgresCatalog &catalog,
+                                          const Identifier &view_schema, CreateViewInfo &info,
+                                          const std::function<bool(const Identifier &schema)> &qualify) {
+	auto binder = Binder::CreateBinder(context);
+	binder->SetSearchPath(catalog, {view_schema});
+	vector<pair<reference<BaseTableRef>, Identifier>> schemas;
+	unordered_map<string, bool> accepted;
+	EnumerateTables(*info.query->node, [&](BaseTableRef &base) {
+		auto &name = base.GetQualifiedName();
+		if (name.Path().size() > 1) {
+			return;
+		}
+		// DuckDB does not bind a CTE that nothing reads, the lookup of a table in it can fail
+		optional_ptr<CatalogEntry> entry;
+		try {
+			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, name);
+			entry = binder->GetCatalogEntry(lookup, OnEntryNotFound::RETURN_NULL);
+		} catch (std::exception &) {
+			return;
+		}
+		// the name of an attachment finds its default table, which has another name
+		if (!entry || &entry->ParentCatalog() != &catalog || entry->name != name.Name()) {
+			return;
+		}
+		// too many column aliases fail the bind only when this reference is read
+		auto column_aliases = std::move(base.column_name_alias);
+		auto column_count = entry->Cast<TableCatalogEntry>().GetColumns().LogicalColumnCount();
+		for (idx_t i = 0; i <= column_count; i++) {
+			base.column_name_alias.emplace_back("c" + to_string(i));
+		}
+		bool is_read = false;
+		try {
+			BindView(context, catalog, view_schema, info);
+		} catch (std::exception &) {
+			is_read = true;
+		}
+		base.column_name_alias = std::move(column_aliases);
+		if (!is_read) {
+			return;
+		}
+		// Postgres has schemas whose names only differ in case
+		auto &schema = entry->ParentSchema().name;
+		auto &schema_name = schema.GetIdentifierName();
+		if (accepted.find(schema_name) == accepted.end()) {
+			accepted[schema_name] = qualify(schema);
+		}
+		if (accepted[schema_name]) {
+			schemas.emplace_back(base, schema);
+		}
+	});
+	for (auto &entry : schemas) {
+		auto &base = entry.first.get();
+		base.SetQualifiedName(base.GetQualifiedName().WithQualification({entry.second}));
+	}
+}
+
 void PostgresSQLWriter::CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables,
                                            bool &only_base_tables) {
 	switch (ref.type) {
@@ -3752,8 +3816,11 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 
 void PostgresSQLWriter::WriteCreateView(CreateViewInfo &info, PostgresWriterResult &result) {
 	auto &query = *info.query->node;
-	// bind the query to determine the types DuckDB binds the result to - the view returns these types. The query does
-	// not reference an outer query, so DuckDB reports the same error for it as for the view when it cannot be bound
+	// DuckDB raises the same error as without the pushdown when it cannot bind the view
+	Identifier view_schema(ResolveEntryName(info.GetQualifiedName()).first);
+	BindView(context, catalog, view_schema, info);
+	QualifyViewTables(context, catalog, view_schema, info, [](const Identifier &) { return true; });
+	// bind the qualified query for the result types of the view
 	auto result_types = PostgresBindQueryTypes(context, catalog.GetName(), query, CommonTableExpressionMap(), nullptr);
 	CollectNames(query);
 	// all tables must be tables of this database

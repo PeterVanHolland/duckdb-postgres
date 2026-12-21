@@ -1,0 +1,434 @@
+# name: test/sql/storage/attach_view_schema_tables.test
+# description: The query of a view reads a table without a schema where DuckDB binds it, in the schema of the view first
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS view_schema_tables CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "View_Schema_Mixed" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "current_user" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS view_schema_case CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "View_Schema_Case" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS public.view_schema_reserved_v, public.view_schema_source, public.view_schema_copied_v')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS public.view_schema_default_v')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.view_schema_both, public.view_schema_default, public.view_schema_columns')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA view_schema_tables')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.view_schema_both AS SELECT 99 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE view_schema_tables.view_schema_both AS SELECT 1 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE view_schema_tables.view_schema_only AS SELECT 7 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.view_schema_default AS SELECT 5 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.view_schema_columns AS SELECT 9 AS b')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE view_schema_tables.view_schema_columns AS SELECT 2 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "View_Schema_Mixed"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "View_Schema_Mixed".view_schema_both AS SELECT 3 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA view_schema_case')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE view_schema_case.view_schema_lower AS SELECT 11 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "View_Schema_Case"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "View_Schema_Case".view_schema_upper AS SELECT 12 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "current_user"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "current_user".view_schema_reserved AS SELECT 4 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW public.view_schema_source AS SELECT 50 AS a')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW view_schema_tables.view_schema_source AS SELECT 60 AS a')
+
+statement ok
+DETACH s
+
+# with the remote pushdown and without it
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = ${pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a table of that name in both schemas
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_both AS SELECT a FROM view_schema_both
+
+query I
+SELECT a FROM s.view_schema_tables.v_both
+----
+1
+
+# a table that is only in the schema of the view
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_only AS SELECT a FROM view_schema_only
+
+query I
+SELECT a FROM s.view_schema_tables.v_only
+----
+7
+
+# a view that names no column of the table
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_star AS SELECT * FROM view_schema_both
+
+query I
+SELECT * FROM s.view_schema_tables.v_star
+----
+1
+
+# a view of that name in both schemas
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_over_view AS SELECT a FROM view_schema_source
+
+query I
+SELECT a FROM s.view_schema_tables.v_over_view
+----
+60
+
+# beside the table of the default schema with its schema, and in a subquery
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_join AS SELECT b.a, p.a AS pa FROM view_schema_both b, public.view_schema_both p WHERE b.a IN (SELECT a FROM view_schema_both)
+
+query II
+SELECT * FROM s.view_schema_tables.v_join
+----
+1	99
+
+# a CTE of that name is not a table
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_cte AS WITH view_schema_both AS (SELECT 42 AS a) SELECT a FROM view_schema_both
+
+query I
+SELECT a FROM s.view_schema_tables.v_cte
+----
+42
+
+# and not in a subquery that reads the table beside it
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_cte_scope AS SELECT a FROM view_schema_both WHERE a NOT IN (WITH view_schema_both AS (SELECT 42 AS a) SELECT a FROM view_schema_both)
+
+query I
+SELECT a FROM s.view_schema_tables.v_cte_scope
+----
+1
+
+# a view without a schema is a view of the default schema and reads its table
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_default_v AS SELECT a FROM view_schema_both
+
+query I
+SELECT a FROM s.public.view_schema_default_v
+----
+99
+
+# DuckDB does not look in the default schema for a view of another schema
+statement error
+CREATE OR REPLACE VIEW s.view_schema_tables.v_default AS SELECT a FROM view_schema_default
+----
+does not exist
+
+# DuckDB does not bind a CTE that nothing reads
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_unused AS WITH unused AS (SELECT a FROM view_schema_default) SELECT 42 AS a
+
+query I
+SELECT a FROM s.view_schema_tables.v_unused
+----
+42
+
+# such a CTE keeps the table it had, here the one of the default schema with another column
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_unused_columns AS WITH unused AS (SELECT b FROM view_schema_columns) SELECT a FROM view_schema_columns
+
+query I
+SELECT a FROM s.view_schema_tables.v_unused_columns
+----
+2
+
+# the schemas of the session come behind the schema of the view
+statement ok
+USE s
+
+statement ok
+CREATE OR REPLACE VIEW view_schema_tables.v_default AS SELECT o.a, d.a AS da FROM view_schema_only o, view_schema_default d
+
+query II
+SELECT * FROM view_schema_tables.v_default
+----
+7	5
+
+statement ok
+USE memory
+
+# a view with deferred binding that DuckDB can bind
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_deferred_bound WITH (DEFER_BINDING) AS SELECT a FROM view_schema_both
+
+query I
+SELECT a FROM s.view_schema_tables.v_deferred_bound
+----
+1
+
+# a CTE that is read in front of one that is not, with an attachment that has the name of the default schema
+statement ok
+ATTACH ':memory:' AS public
+
+statement ok
+USE s
+
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_unused_columns AS WITH used AS (SELECT a FROM view_schema_default), unused AS (SELECT b FROM view_schema_columns) SELECT a FROM used
+
+query I
+SELECT a FROM s.view_schema_tables.v_unused_columns
+----
+5
+
+statement ok
+USE memory
+
+statement ok
+DETACH public
+
+# a copied view that only Postgres can bind is sent as it is
+statement ok
+ATTACH ':memory:' AS view_schema_copied
+
+statement ok
+CREATE SCHEMA view_schema_copied.public
+
+statement ok
+CREATE VIEW view_schema_copied.public.view_schema_copied_v WITH (DEFER_BINDING) AS SELECT pg_backend_pid() > 0 AS a
+
+statement ok
+COPY FROM DATABASE view_schema_copied TO s (SCHEMA)
+
+query I
+SELECT a FROM s.public.view_schema_copied_v
+----
+true
+
+statement ok
+DROP VIEW s.public.view_schema_copied_v
+
+statement ok
+DETACH view_schema_copied
+
+# the name of an attachment that has a default table is left as it is
+statement ok
+ATTACH 'dbname=postgresscanner' AS view_schema_default (TYPE POSTGRES, DEFAULT_TABLE 'view_schema_tables.view_schema_only')
+
+statement ok
+CREATE OR REPLACE VIEW view_schema_default.view_schema_tables.v_default_table AS SELECT a FROM view_schema_default
+
+statement ok
+DETACH view_schema_default
+
+# a temporary table of that name in a CTE that nothing reads
+statement ok
+CREATE TEMP TABLE view_schema_both AS SELECT 1000 AS a
+
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_unused AS WITH unused AS (SELECT a FROM view_schema_both) SELECT 43 AS a
+
+query I
+SELECT a FROM s.view_schema_tables.v_unused
+----
+43
+
+# a view that reads the name of a temporary table is created as before
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_temporary AS SELECT a FROM view_schema_both
+
+statement ok
+DROP TABLE temp.view_schema_both
+
+# a schema with upper case letters that the search path of the connection names
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c search_path="View_Schema_Mixed"''' AS mixed (TYPE POSTGRES)
+
+statement ok
+CREATE OR REPLACE VIEW mixed."View_Schema_Mixed".v_mixed AS SELECT a FROM view_schema_both
+
+query I
+SELECT a FROM mixed."View_Schema_Mixed".v_mixed
+----
+3
+
+statement ok
+DETACH mixed
+
+# two schemas whose names only differ in case, the search path of the connection names the one with upper case
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c search_path="View_Schema_Case"''' AS cased (TYPE POSTGRES)
+
+statement ok
+SET search_path = 'cased.View_Schema_Case'
+
+statement ok
+CREATE OR REPLACE VIEW cased.view_schema_case.v_case AS SELECT l.a, u.a AS ua FROM view_schema_lower l, view_schema_upper u
+
+query II
+SELECT * FROM cased.view_schema_case.v_case
+----
+11	12
+
+statement ok
+USE memory
+
+statement ok
+DETACH cased
+
+# a schema with a name that Postgres reserves and that the search path of the connection names
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c search_path="current_user"''' AS reserved (TYPE POSTGRES)
+
+statement ok
+SET search_path = 'reserved.current_user'
+
+statement ok
+CREATE OR REPLACE VIEW reserved.public.view_schema_reserved_v AS SELECT a FROM view_schema_reserved
+
+query I
+SELECT a FROM reserved.public.view_schema_reserved_v
+----
+4
+
+statement ok
+USE memory
+
+statement ok
+DETACH reserved
+
+# a table of that name and an attachment of that name with a default table in a CTE that nothing reads
+statement ok
+ATTACH ':memory:' AS view_schema_both (DEFAULT_TABLE 'real_t')
+
+statement ok
+CREATE TABLE view_schema_both.main.real_t (a INTEGER)
+
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_unused AS WITH unused AS (SELECT a FROM view_schema_both) SELECT 44 AS a
+
+query I
+SELECT a FROM s.view_schema_tables.v_unused
+----
+44
+
+statement ok
+DETACH view_schema_both
+
+statement ok
+DETACH s
+
+endloop
+
+# a view that only Postgres can bind is sent as it is when the statement is not pushed
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_deferred WITH (DEFER_BINDING) AS SELECT pg_backend_pid() > 0 AS a FROM view_schema_default
+
+query I
+SELECT a FROM s.view_schema_tables.v_deferred
+----
+true
+
+# and a table keeps the column aliases of its own
+statement ok
+CREATE OR REPLACE VIEW s.view_schema_tables.v_aliases AS SELECT x FROM view_schema_both AS b(x)
+
+query I
+SELECT x FROM s.view_schema_tables.v_aliases
+----
+1
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the statement that is pushed writes the schema with quotes
+statement ok
+CREATE OR REPLACE VIEW s."View_Schema_Mixed".v_quoted AS SELECT a FROM view_schema_both
+
+query I
+SELECT a FROM s."View_Schema_Mixed".v_quoted
+----
+3
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA view_schema_tables CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA "View_Schema_Mixed" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW public.view_schema_reserved_v, public.view_schema_source')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA "current_user" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA view_schema_case CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA "View_Schema_Case" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW public.view_schema_default_v')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.view_schema_both, public.view_schema_default, public.view_schema_columns')

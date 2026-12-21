@@ -111,6 +111,12 @@ public:
 	//! Qualify all base table references with the catalog name again (the optimizer strips it before
 	//! pushdown), so that the query can be bound by DuckDB itself
 	static void QualifyTables(QueryNode &node, const Identifier &catalog_name);
+	//! Bind a view of the schema as DuckDB binds it
+	static void BindView(ClientContext &context, PostgresCatalog &catalog, const Identifier &view_schema,
+	                     CreateViewInfo &info);
+	//! Qualify the tables that the view reads without a schema, if "qualify" accepts the schema DuckDB finds them in
+	static void QualifyViewTables(ClientContext &context, PostgresCatalog &catalog, const Identifier &view_schema,
+	                              CreateViewInfo &info, const std::function<bool(const Identifier &schema)> &qualify);
 
 private:
 	//! Collect the Postgres spelling of all identifiers referenced by the query
