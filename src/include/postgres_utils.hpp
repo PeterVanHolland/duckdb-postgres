@@ -135,6 +135,10 @@ public:
 	static LogicalType RemoveAlias(const LogicalType &type);
 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
 	static bool ContainsCastToVarchar(const PostgresType &type);
+	//! Writes a value with the casts to VARCHAR that its type is read through, a composite field by field with a check
+	//! of the names of its fields. Returns false for a value that cannot be written that way
+	static bool TryWriteVarcharCasts(const string &value, const LogicalType &type, const PostgresType &postgres_type,
+	                                 string &result);
 	static string QuotePostgresIdentifier(const string &text);
 
 	static PostgresVersion ExtractPostgresVersion(const string &version);

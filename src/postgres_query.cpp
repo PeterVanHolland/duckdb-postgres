@@ -204,16 +204,18 @@ static bool ReadsWithBinaryCopy(ClientContext &context, PostgresCatalog &catalog
 	return params.empty() && GetReadProtocol(context, catalog, query_mode) == PostgresReadProtocol::COPY_BINARY;
 }
 
-//! Whether a value below a column or below the elements of a list is read as text, which a scan cannot cast
-static bool HasNestedTextCast(const LogicalType &type, const PostgresType &postgres_type) {
-	auto &children = postgres_type.children;
-	bool text_elements = type.id() == LogicalTypeId::LIST && !children.empty() &&
-	                     children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR;
-	return !text_elements && PostgresUtils::ContainsCastToVarchar(postgres_type);
+//! Whether the query can write the casts to VARCHAR that a value of the type is read through
+static bool CanWriteVarcharCasts(const LogicalType &type, const PostgresType &postgres_type) {
+	string cast;
+	return PostgresUtils::TryWriteVarcharCasts(string(), type, postgres_type, cast);
 }
 
-//! Whether the row of a table reads a column with this type OID in binary
-static bool ReadsColumnInRow(idx_t type_oid) {
+//! Whether the row of a table reads a value of this type, which has the OID of its column or of its field. A builtin
+//! type is read in binary, the scanner knows it by its OID. Any other type was found by its name. A type that is cast
+//! to VARCHAR is cast in Postgres, a list of it when Postgres has the OID as an array type. An ENUM, a composite and a
+//! list of either are read in binary when Postgres has the OID as that kind of type. Both are collected as checks
+static bool ReadsValueInRow(idx_t type_oid, const LogicalType &type, const PostgresType &postgres_type,
+                            vector<string> &type_checks) {
 	switch (type_oid) {
 	case CHAROID:
 	case CHARARRAYOID:
@@ -221,15 +223,85 @@ static bool ReadsColumnInRow(idx_t type_oid) {
 	case INTERVALARRAYOID:
 		// the reader loses the space of a "char" and reads an infinite interval as a finite one
 		return false;
+	case OIDOID:
+	case OIDARRAYOID:
+	case POINTOID:
+	case POINTARRAYOID:
+	case LSEGOID:
+	case PATHOID:
+	case BOXOID:
+	case POLYGONOID:
+	case LINEOID:
+	case CIRCLEOID:
+		// builtin types that PostgresOidToName does not list, without the lists that the reader cannot read
+		return true;
 	default:
-		// the scanner knows a builtin type by its OID, any other type is read as what its name says
-		return PostgresUtils::PostgresOidToName(type_oid) != "unsupported_type";
+		break;
 	}
+	if (PostgresUtils::PostgresOidToName(type_oid) != "unsupported_type" ||
+	    postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		return true;
+	}
+	// the value or the elements of a list
+	const_reference<LogicalType> value_type = type;
+	const_reference<PostgresType> value_postgres_type = postgres_type;
+	idx_t dimensions = 0;
+	while (value_type.get().id() == LogicalTypeId::LIST &&
+	       value_postgres_type.get().info == PostgresTypeAnnotation::STANDARD &&
+	       value_postgres_type.get().children.size() == 1) {
+		value_type = ListType::GetChildType(value_type.get());
+		value_postgres_type = value_postgres_type.get().children[0];
+		dimensions++;
+	}
+	auto &fields = value_postgres_type.get().children;
+	// the kind of type that Postgres has to have under the OID, any for a list that is cast as a whole
+	string kind = "NULL";
+	if (value_postgres_type.get().info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		if (type_oid == 0 || dimensions != 1) {
+			return false;
+		}
+	} else if (type_oid == 0 || value_postgres_type.get().info != PostgresTypeAnnotation::STANDARD) {
+		return false;
+	} else if (value_type.get().id() == LogicalTypeId::ENUM) {
+		kind = "'e'";
+	} else if (value_type.get().id() == LogicalTypeId::STRUCT) {
+		auto &field_types = StructType::GetChildTypes(value_type.get());
+		if (fields.size() != field_types.size()) {
+			return false;
+		}
+		for (idx_t f = 0; f < fields.size(); f++) {
+			if (!ReadsValueInRow(fields[f].oid, field_types[f].second, fields[f], type_checks)) {
+				return false;
+			}
+		}
+		kind = "'c'";
+	} else {
+		return false;
+	}
+	type_checks.push_back(StringUtil::Format("('%llu'::pg_catalog.oid, %s::pg_catalog.\"char\", %s)", type_oid, kind,
+	                                         dimensions > 0 ? "true" : "false"));
+	return true;
+}
+
+//! Whether Postgres has each OID as the kind of type of its check, or as the array type of that kind. An ENUM and a
+//! composite of the type cache were found by their names, only the value of such a type is a label or a record whose
+//! fields the reader checks. Only an array type is cast to a list
+static bool HasRowTypes(ClientContext &context, PostgresConnection &con, const vector<string> &type_checks) {
+	// user operators can change the comparisons
+	string query = R"(
+SELECT pg_catalog.count(*)
+FROM (VALUES ${CHECKS}) AS expected(oid, kind, list)
+JOIN pg_catalog.pg_type ON CASE WHEN list THEN typarray ELSE pg_type.oid END OPERATOR(pg_catalog.=) expected.oid
+    AND (kind IS NULL OR typtype OPERATOR(pg_catalog.=) kind);
+)";
+	auto result = con.Query(context, StringUtil::Replace(query, "${CHECKS}", StringUtil::Join(type_checks, ", ")));
+	return NumericCast<idx_t>(result->GetInt64(0, 0)) == type_checks.size();
 }
 
 //! Binds the row of a table with the cached types of its columns
-static void TryBindTableRowType(PostgresSchemaEntry &schema, const PostgresTypeData &row_type_data, Oid row_oid,
-                                const LogicalType &row_type, LogicalType &type, PostgresType &postgres_type) {
+static void TryBindTableRowType(ClientContext &context, PostgresConnection &con, PostgresSchemaEntry &schema,
+                                const PostgresTypeData &row_type_data, Oid row_oid, const LogicalType &row_type,
+                                LogicalType &type, PostgresType &postgres_type) {
 	auto entry = schema.GetCachedTable(row_type_data.type_name);
 	// the catalog finds a name in any case, the row type of a table has the name of its table
 	if (!entry || entry->name.GetIdentifierName() != row_type_data.type_name ||
@@ -251,11 +323,15 @@ static void TryBindTableRowType(PostgresSchemaEntry &schema, const PostgresTypeD
 	PostgresType row;
 	row.oid = row_oid;
 	row.children = table.postgres_types;
+	vector<string> type_checks;
 	for (idx_t c = 0; c < type_oids.size(); c++) {
-		if (!ReadsColumnInRow(type_oids[c])) {
+		if (!ReadsValueInRow(type_oids[c], StructType::GetChildType(row_type, c), row.children[c], type_checks)) {
 			return;
 		}
 		row.children[c].oid = type_oids[c];
+	}
+	if (!type_checks.empty() && !HasRowTypes(context, con, type_checks)) {
+		return;
 	}
 	postgres_type = std::move(row);
 	type = row_type;
@@ -444,11 +520,12 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		auto converted_type =
 		    PostgresUtils::TypeToLogicalType(&context, schema_entry, type_config, type_data, postgres_type);
 		if (schema_entry && c < result_types.size() && converted_type != result_types[c]) {
-			TryBindTableRowType(*schema_entry, type_data, oid, result_types[c], converted_type, postgres_type);
+			TryBindTableRowType(context, con, *schema_entry, type_data, oid, result_types[c], converted_type,
+			                    postgres_type);
 		}
 		if (!type_data.type_schema.empty() && (c >= result_types.size() || converted_type != result_types[c] ||
-		                                       HasNestedTextCast(converted_type, postgres_type))) {
-			// a type that differs from the expected one or that a scan cannot read is cast from its text
+		                                       !CanWriteVarcharCasts(converted_type, postgres_type))) {
+			// a type that differs from the expected one or whose casts cannot be written is cast from its text
 			postgres_type = PostgresType();
 			postgres_type.oid = oid;
 			postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;

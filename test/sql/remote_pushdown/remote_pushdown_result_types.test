@@ -338,11 +338,11 @@ SELECT id, c FROM s.rp_rt_made_t ORDER BY id
 ----
 1	{'b': 'NULL', 'n': 9007199254740993}
 
-# a star selects a domain over a point and a composite that a table scan cannot read, which are cast from their text
+# a star selects a domain over a point, which is cast from its text, and a composite with a field that Postgres casts
 query ITTTT
 SELECT * FROM s.rp_rt_text ORDER BY id
 ----
-1	[1, 2]	[10.0.0.1/32, NULL]	(1,2)	{'a': 1, 'ip': 10.0.0.1}
+1	[1, 2]	[10.0.0.1/32, NULL]	(1,2)	{'a': 1, 'ip': 10.0.0.1/32}
 2	[]	NULL	NULL	NULL
 
 # the row of a table whose cached row type has other types than its columns is cast from its text
