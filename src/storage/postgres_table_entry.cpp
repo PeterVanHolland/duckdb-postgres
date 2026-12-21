@@ -44,6 +44,7 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 	}
 	approx_num_pages.store(info.approx_num_pages, std::memory_order_release);
 	has_children = info.has_children;
+	is_view = info.is_view;
 }
 
 const ColumnList &PostgresTableEntry::GetColumns() const {
@@ -107,6 +108,16 @@ void PostgresTableEntry::VerifyAffectedRows(const char *operation, int64_t affec
 	    "the statement (a row id has matched more than one row, or a rule of the table has changed other rows). "
 	    "The transaction is aborted, its changes are not committed.",
 	    operation, schema.name.GetIdentifierName(), name.GetIdentifierName(), affected_rows, row_id_count);
+}
+
+void PostgresTableEntry::VerifyRowIds(const char *operation) const {
+	if (!is_view || std::find(postgres_names.begin(), postgres_names.end(), "ctid") != postgres_names.end()) {
+		return;
+	}
+	throw NotImplementedException(
+	    "%s of the Postgres view \"%s\".\"%s\" is only supported when the statement is pushed down to "
+	    "Postgres as a whole: the rows of a view have no row id (ctid)",
+	    operation, schema.name.GetIdentifierName(), name.GetIdentifierName());
 }
 
 virtual_column_map_t PostgresTableEntry::GetVirtualColumns() const {

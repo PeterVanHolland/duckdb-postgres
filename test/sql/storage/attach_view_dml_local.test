@@ -1,0 +1,120 @@
+# name: test/sql/storage/attach_view_dml_local.test
+# description: UPDATE, DELETE and MERGE INTO that DuckDB runs itself address rows by row id, which a view does not have
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA IF EXISTS view_dml_local CASCADE')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE SCHEMA view_dml_local')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE TABLE view_dml_local.base (id INT, n INT)')
+
+statement ok
+CALL postgres_execute('pg', 'INSERT INTO view_dml_local.base VALUES (1, 1), (2, 2), (3, 3), (4, 4)')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE VIEW view_dml_local.plain_view AS SELECT id, n FROM view_dml_local.base')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE VIEW view_dml_local.ctid_view AS SELECT ctid, id, n FROM view_dml_local.base')
+
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES (2, 20), (9, 90)) t(id, n)
+
+# the statements below are not pushed down
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement error
+UPDATE s.view_dml_local.plain_view SET n = 0 WHERE id = 1
+----
+UPDATE of the Postgres view "view_dml_local"."plain_view" is only supported when the statement is pushed down
+
+statement error
+DELETE FROM s.view_dml_local.plain_view WHERE id = 1
+----
+DELETE of the Postgres view "view_dml_local"."plain_view" is only supported when the statement is pushed down
+
+statement error
+MERGE INTO s.view_dml_local.plain_view v USING src ON v.id = src.id WHEN MATCHED THEN UPDATE SET n = src.n
+----
+MERGE of the Postgres view "view_dml_local"."plain_view" is only supported when the statement is pushed down
+
+statement error
+MERGE INTO s.view_dml_local.plain_view v USING src ON v.id = src.id WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.n)
+----
+pushed down to Postgres as a whole: the rows of a view have no row id (ctid)
+
+# a view that is created after the tables of the schema were loaded
+statement ok
+CALL postgres_execute('pg', 'CREATE VIEW view_dml_local.late_view AS SELECT id, n FROM view_dml_local.base')
+
+statement error
+DELETE FROM s.view_dml_local.late_view
+----
+DELETE of the Postgres view "view_dml_local"."late_view" is only supported when the statement is pushed down
+
+query II
+SELECT id, n FROM s.view_dml_local.plain_view ORDER BY id
+----
+1	1
+2	2
+3	3
+4	4
+
+# a view that selects the ctid of its table has row ids
+statement ok
+UPDATE s.view_dml_local.ctid_view SET n = 10 WHERE id = 1
+
+statement ok
+DELETE FROM s.view_dml_local.ctid_view WHERE id = 3
+
+statement ok
+MERGE INTO s.view_dml_local.ctid_view v USING src ON v.id = src.id WHEN MATCHED THEN UPDATE SET n = src.n
+
+statement ok
+UPDATE s.view_dml_local.base SET n = 40 WHERE id = 4
+
+query II
+SELECT id, n FROM s.view_dml_local.base ORDER BY id
+----
+1	10
+2	20
+4	40
+
+# the kind of a relation is not known with information_schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS si (TYPE POSTGRES)
+
+statement ok
+UPDATE si.view_dml_local.base SET n = 41 WHERE id = 4
+
+statement error
+UPDATE si.view_dml_local.plain_view SET n = 0 WHERE id = 1
+----
+<REGEX>:.*column "ctid" does not exist.*
+
+query II
+SELECT id, n FROM s.view_dml_local.base ORDER BY id
+----
+1	10
+2	20
+4	41
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA view_dml_local CASCADE')

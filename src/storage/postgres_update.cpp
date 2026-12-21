@@ -237,6 +237,7 @@ PhysicalOperator &PostgresCatalog::PlanUpdate(ClientContext &context, PhysicalPl
 	if (op.return_chunk) {
 		throw BinderException("RETURNING clause not yet supported for updates of a Postgres table");
 	}
+	op.table.Cast<PostgresTableEntry>().VerifyRowIds("UPDATE");
 
 	PostgresCatalog::MaterializePostgresScans(plan);
 	auto &update = planner.Make<PostgresUpdate>(op, op.table, std::move(op.columns), std::move(op.expressions));
