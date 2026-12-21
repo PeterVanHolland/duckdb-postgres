@@ -258,30 +258,27 @@ SELECT t FROM s.rp_tr_case_t t ORDER BY n
 ----
 Could not convert string '1633837924' to ENUM('abcd')
 
-# the binary reader loses the space of a "char" and reads an infinite interval as a finite one, a table with
-# such a column or an array of it keeps the text cast
+# the binary reader strips the space of a "char", in the row Postgres casts it and a list of it to its text
 query T
 SELECT t FROM s.rp_tr_ch t ORDER BY n
 ----
 {'n': 1.50, 'c': ' '}
 
-statement error
+query T
 SELECT t FROM s.rp_tr_chs t ORDER BY n
 ----
-can't be cast to the destination type VARCHAR[]
+{'n': 1.50, 'c': [' ', x]}
 
-# an infinite interval needs PostgreSQL 17, the type of the result shows the text cast
+# an interval and a list of it are read in binary
 query T
-SELECT typeof(t) FROM postgres_query('s', 'SELECT t FROM rp_tr_iv t',
-                                     result_types = {'t': NULL::STRUCT(n DECIMAL(10,2), iv INTERVAL)})
+SELECT t FROM s.rp_tr_iv t ORDER BY n
 ----
-VARCHAR
+{'n': 1.50, 'iv': 1 day}
 
 query T
-SELECT typeof(t) FROM postgres_query('s', 'SELECT t FROM rp_tr_ivs t',
-                                     result_types = {'t': NULL::STRUCT(n DECIMAL(10,2), iv INTERVAL[])})
+SELECT t FROM s.rp_tr_ivs t ORDER BY n
 ----
-VARCHAR
+{'n': 1.50, 'iv': [1 day]}
 
 # a column that has the row type of a table is read with the cached row type, as before
 query TI

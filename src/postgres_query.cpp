@@ -210,19 +210,33 @@ static bool CanWriteVarcharCasts(const LogicalType &type, const PostgresType &po
 	return PostgresUtils::TryWriteVarcharCasts(string(), type, postgres_type, cast);
 }
 
-//! Whether the row of a table reads a value of this type, which has the OID of its column or of its field. A builtin
-//! type is read in binary, the scanner knows it by its OID. Any other type was found by its name. A type that is cast
-//! to VARCHAR is cast in Postgres, a list of it when Postgres has the OID as an array type. An ENUM, a composite and a
-//! list of either are read in binary when Postgres has the OID as that kind of type. Both are collected as checks
-static bool ReadsValueInRow(idx_t type_oid, const LogicalType &type, const PostgresType &postgres_type,
-                            vector<string> &type_checks) {
+//! Whether a row or a composite reads a value of this type, which has the OID of its column or field. A type that the
+//! scanner does not know by its OID was found by its name, the kind of type that Postgres has to have under the OID is
+//! collected as a check. A "char" is marked for a cast where the statement can write one
+static bool ReadsValueInRow(idx_t type_oid, const LogicalType &type, PostgresType &postgres_type,
+                            vector<string> &type_checks, bool writes_casts) {
+	if (postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		return true;
+	}
+	// the value or the elements of a list
+	const_reference<LogicalType> value_type = type;
+	reference<PostgresType> value_postgres_type = postgres_type;
+	idx_t dimensions = 0;
+	while (value_type.get().id() == LogicalTypeId::LIST &&
+	       value_postgres_type.get().info == PostgresTypeAnnotation::STANDARD &&
+	       value_postgres_type.get().children.size() == 1) {
+		value_type = ListType::GetChildType(value_type.get());
+		value_postgres_type = value_postgres_type.get().children[0];
+		dimensions++;
+	}
 	switch (type_oid) {
 	case CHAROID:
 	case CHARARRAYOID:
-	case INTERVALOID:
-	case INTERVALARRAYOID:
-		// the reader loses the space of a "char" and reads an infinite interval as a finite one
-		return false;
+		// the reader strips the space of a "char" like the padding of a CHAR(n). Postgres casts it and a list of one
+		// dimension to its text, where the statement cannot write the cast it is read without the strip
+		value_postgres_type.get().info = writes_casts && dimensions <= 1 ? PostgresTypeAnnotation::CAST_TO_VARCHAR
+		                                                                 : PostgresTypeAnnotation::STANDARD;
+		return true;
 	case OIDOID:
 	case OIDARRAYOID:
 	case POINTOID:
@@ -238,20 +252,8 @@ static bool ReadsValueInRow(idx_t type_oid, const LogicalType &type, const Postg
 	default:
 		break;
 	}
-	if (PostgresUtils::PostgresOidToName(type_oid) != "unsupported_type" ||
-	    postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+	if (PostgresUtils::PostgresOidToName(type_oid) != "unsupported_type") {
 		return true;
-	}
-	// the value or the elements of a list
-	const_reference<LogicalType> value_type = type;
-	const_reference<PostgresType> value_postgres_type = postgres_type;
-	idx_t dimensions = 0;
-	while (value_type.get().id() == LogicalTypeId::LIST &&
-	       value_postgres_type.get().info == PostgresTypeAnnotation::STANDARD &&
-	       value_postgres_type.get().children.size() == 1) {
-		value_type = ListType::GetChildType(value_type.get());
-		value_postgres_type = value_postgres_type.get().children[0];
-		dimensions++;
 	}
 	auto &fields = value_postgres_type.get().children;
 	// the kind of type that Postgres has to have under the OID, any for a list that is cast as a whole
@@ -264,13 +266,22 @@ static bool ReadsValueInRow(idx_t type_oid, const LogicalType &type, const Postg
 		return false;
 	} else if (value_type.get().id() == LogicalTypeId::ENUM) {
 		kind = "'e'";
+	} else if (value_type.get().id() == LogicalTypeId::GEOMETRY) {
+		kind = "'b'";
 	} else if (value_type.get().id() == LogicalTypeId::STRUCT) {
 		auto &field_types = StructType::GetChildTypes(value_type.get());
 		if (fields.size() != field_types.size()) {
 			return false;
 		}
+		// a composite that was created through DuckDB has no OID, its fields have the types of its statement
+		bool created = value_postgres_type.get().oid == 0;
 		for (idx_t f = 0; f < fields.size(); f++) {
-			if (!ReadsValueInRow(fields[f].oid, field_types[f].second, fields[f], type_checks)) {
+			if (created && fields[f].oid == 0) {
+				continue;
+			}
+			// the fields of the composites of a list cannot be cast
+			if (!ReadsValueInRow(fields[f].oid, field_types[f].second, fields[f], type_checks,
+			                     writes_casts && dimensions == 0)) {
 				return false;
 			}
 		}
@@ -298,43 +309,55 @@ JOIN pg_catalog.pg_type ON CASE WHEN list THEN typarray ELSE pg_type.oid END OPE
 	return NumericCast<idx_t>(result->GetInt64(0, 0)) == type_checks.size();
 }
 
-//! Binds the row of a table with the cached types of its columns
-static void TryBindTableRowType(ClientContext &context, PostgresConnection &con, PostgresSchemaEntry &schema,
+//! Whether a result whose type was found by its name is read as that type, see ReadsValueInRow
+static bool ReadsResultByName(ClientContext &context, PostgresConnection &con, Oid oid, const LogicalType &type,
+                              PostgresType &postgres_type, bool writes_casts) {
+	vector<string> type_checks;
+	return ReadsValueInRow(oid, type, postgres_type, type_checks, writes_casts) &&
+	       (type_checks.empty() || HasRowTypes(context, con, type_checks));
+}
+
+//! Binds the row of a table with the cached types of its columns, returns whether it is bound
+static bool TryBindTableRowType(ClientContext &context, PostgresConnection &con, PostgresSchemaEntry &schema,
                                 const PostgresTypeData &row_type_data, Oid row_oid, const LogicalType &row_type,
-                                LogicalType &type, PostgresType &postgres_type) {
+                                bool writes_casts, LogicalType &type, PostgresType &postgres_type) {
 	auto entry = schema.GetCachedTable(row_type_data.type_name);
 	// the catalog finds a name in any case, the row type of a table has the name of its table
 	if (!entry || entry->name.GetIdentifierName() != row_type_data.type_name ||
 	    schema.name.GetIdentifierName() != row_type_data.type_schema) {
-		return;
+		return false;
 	}
 	auto &table = entry->Cast<PostgresTableEntry>();
 	child_list_t<LogicalType> columns;
 	for (auto &column : table.GetColumns().Logical()) {
 		columns.emplace_back(column.GetName(), column.GetType());
 	}
-	if (LogicalType::STRUCT(std::move(columns)) != row_type) {
-		return;
+	// the expected type can spell a field in another case, the casts are written with the names of the columns
+	auto columns_type = LogicalType::STRUCT(std::move(columns));
+	if (columns_type != row_type) {
+		return false;
 	}
 	auto &type_oids = table.postgres_type_oids;
 	if (type_oids.size() != table.postgres_types.size()) {
-		return;
+		return false;
 	}
 	PostgresType row;
 	row.oid = row_oid;
 	row.children = table.postgres_types;
 	vector<string> type_checks;
 	for (idx_t c = 0; c < type_oids.size(); c++) {
-		if (!ReadsValueInRow(type_oids[c], StructType::GetChildType(row_type, c), row.children[c], type_checks)) {
-			return;
-		}
 		row.children[c].oid = type_oids[c];
+		if (!ReadsValueInRow(type_oids[c], StructType::GetChildType(row_type, c), row.children[c], type_checks,
+		                     writes_casts)) {
+			return false;
+		}
 	}
 	if (!type_checks.empty() && !HasRowTypes(context, con, type_checks)) {
-		return;
+		return false;
 	}
 	postgres_type = std::move(row);
-	type = row_type;
+	type = std::move(columns_type);
+	return true;
 }
 
 //! The names of the result types whose OID is not known and that the caller expects as a nested type
@@ -496,6 +519,13 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	if (transaction_ptr && GetReadProtocol(context, catalog, query_mode) != PostgresReadProtocol::PLAIN_QUERY_TEXT) {
 		type_names = GetResultTypeNames(context, con, describe_prepared, result_types);
 	}
+	// the cast of a field needs a projection, which reads the columns by their names from a statement that only reads
+	identifier_set_t result_names;
+	for (idx_t c = 0; c < nfields; c++) {
+		result_names.insert(Identifier(PQfname(describe_prepared, c)));
+	}
+	bool writes_casts =
+	    !ExtractFlag(input, "modifies_database", true) && result_names.size() == NumericCast<idx_t>(nfields);
 	for (idx_t c = 0; c < nfields; c++) {
 		auto oid = PQftype(describe_prepared, c);
 		PostgresType postgres_type;
@@ -519,13 +549,16 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		type_data.type_modifier = PQfmod(describe_prepared, c);
 		auto converted_type =
 		    PostgresUtils::TypeToLogicalType(&context, schema_entry, type_config, type_data, postgres_type);
-		if (schema_entry && c < result_types.size() && converted_type != result_types[c]) {
-			TryBindTableRowType(context, con, *schema_entry, type_data, oid, result_types[c], converted_type,
-			                    postgres_type);
-		}
-		if (!type_data.type_schema.empty() && (c >= result_types.size() || converted_type != result_types[c] ||
-		                                       !CanWriteVarcharCasts(converted_type, postgres_type))) {
-			// a type that differs from the expected one or whose casts cannot be written is cast from its text
+		// the row of a cached table is bound with the types of its columns
+		bool bound = schema_entry && c < result_types.size() &&
+		             TryBindTableRowType(context, con, *schema_entry, type_data, oid, result_types[c], writes_casts,
+		                                 converted_type, postgres_type);
+		if (!type_data.type_schema.empty() &&
+		    (c >= result_types.size() || converted_type != result_types[c] ||
+		     (!bound && !ReadsResultByName(context, con, oid, converted_type, postgres_type, writes_casts)) ||
+		     !CanWriteVarcharCasts(converted_type, postgres_type))) {
+			// a type that differs from the expected one, that is not read as its name found it or whose casts cannot
+			// be written is cast from its text
 			postgres_type = PostgresType();
 			postgres_type.oid = oid;
 			postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
