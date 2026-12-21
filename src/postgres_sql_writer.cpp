@@ -2107,15 +2107,15 @@ static string PostgresWriteWindowBoundary(WindowBoundary boundary, const string 
 	}
 }
 
-//! Over pairs of values that are both not NULL, Postgres returns NULL where DuckDB returns NaN: for corr without
+//! Over pairs of values that are both not NULL, Postgres returns NULL where DuckDB returns NaN, for corr without
 //! variance in one of its arguments and for regr_slope without variance in its second argument
 static bool PostgresIsNaNWithoutVariance(const Identifier &function_name) {
 	auto name = StringUtil::Lower(function_name.GetIdentifierName());
 	return name == "corr" || name == "regr_slope";
 }
 
-//! The call is the whole aggregate or window function with its ORDER BY, FILTER and OVER clauses: regr_count with
-//! the same arguments and clauses tells whether it had a pair of values that are not NULL
+//! The call is the whole aggregate or window function with its ORDER BY, FILTER and OVER clauses, and regr_count
+//! with the same arguments and clauses tells whether it had a pair of values that are not NULL
 static string PostgresWriteNoVarianceAsNaN(const Identifier &function_name, const string &call) {
 	if (!PostgresIsNaNWithoutVariance(function_name)) {
 		return call;
