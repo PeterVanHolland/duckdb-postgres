@@ -199,6 +199,265 @@ FROM s.rp_row_field_composite t
 ----
 1
 
+# Postgres cannot read a field of the row of a subquery through the row of another subquery, DuckDB runs these
+query I
+SELECT u.t.id FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT u.t.id
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# in other clauses and beside another table
+query I
+SELECT max(u.t.id)
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+WHERE u.t.b <> 'x'
+----
+2
+
+query II
+SELECT u.t.id, x.b
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+JOIN s.rp_row_field x ON x.id = u.t.id
+ORDER BY 1
+----
+1	x
+2	y
+
+# rows that a subquery hands on, rows with other names, and CTEs
+query I
+SELECT u.t.id
+FROM (SELECT u FROM (SELECT t FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS q) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+SELECT u.t.id
+FROM (SELECT u FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS q) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+SELECT r.c.id
+FROM (SELECT u AS r FROM (SELECT t AS c FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+SELECT u.t.id
+FROM (SELECT u FROM (SELECT x.t FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS x) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+WITH t AS (SELECT id, b FROM s.rp_row_field)
+SELECT u.t.id FROM (SELECT u FROM (SELECT t FROM t) AS u) AS w ORDER BY 1
+----
+1
+2
+
+query I
+SELECT u.t.id
+FROM (SELECT u FROM (WITH t AS (SELECT id, b FROM s.rp_row_field) SELECT t FROM t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+# a star, a set operation, a CTE of a query between the two rows, and a reference from a subquery
+query I
+SELECT u.t.id
+FROM (SELECT * FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS q) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+SELECT u.t.id
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u
+      UNION ALL
+      SELECT u FROM (SELECT t FROM (SELECT id + 10 AS id, b FROM s.rp_row_field) AS t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+11
+12
+
+query I
+SELECT u.t.id
+FROM (WITH t AS (SELECT id, b FROM s.rp_row_field) SELECT u FROM (SELECT t FROM t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+SELECT (SELECT u.t.id) AS v
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+query I
+SELECT (SELECT u.t.id FROM (SELECT * FROM s.rp_row_field WHERE id = 1) x) AS v
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+# a CTE that reads the CTE of that name of the query around it
+query I
+WITH t AS (SELECT id, b FROM s.rp_row_field)
+SELECT u.t.id FROM (WITH t AS (SELECT t FROM t) SELECT u FROM t AS u) AS w ORDER BY 1
+----
+1
+2
+
+# the row of a table inside the row of a subquery is pushed down, also as a column with the name of its subquery
+query I
+SELECT u.t.id
+FROM (SELECT u FROM (SELECT t FROM (SELECT x AS t FROM s.rp_row_field x) AS t) AS u) AS w
+ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT u.t.id
+FROM (SELECT u FROM (SELECT t FROM (SELECT x AS t FROM s.rp_row_field x) AS t) AS u) AS w
+ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("u"\)\."t"\)\."id".*
+
+query I
+SELECT u.t.id FROM (SELECT u FROM (SELECT t FROM s.rp_row_field AS t) AS u) AS w ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT u.t.id FROM (SELECT u FROM (SELECT t FROM s.rp_row_field AS t) AS u) AS w ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("u"\)\."t"\)\."id".*
+
+# the rows of the query around do not count when the column belongs to the subquery
+query I
+SELECT (SELECT max(u.t.id) FROM (SELECT r AS u FROM (SELECT t FROM s.rp_row_field AS t) AS r) AS v)
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+LIMIT 1
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT max(u.t.id) FROM (SELECT r AS u FROM (SELECT t FROM s.rp_row_field AS t) AS r) AS v)
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*max\(\(\("u"\)\."t"\)\."id"\).*
+
+# also behind a star
+query II
+EXPLAIN SELECT (SELECT max(u.t.id)
+                FROM (SELECT * FROM (SELECT r AS u FROM (SELECT t FROM s.rp_row_field AS t) AS r) AS v) AS x)
+FROM (SELECT u FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) AS t) AS u) AS w
+LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*max\(\(\("u"\)\."t"\)\."id"\).*
+
+# a column of a table comes before the row of a subquery of that name
+query I
+SELECT u.t.id
+FROM (SELECT u
+      FROM (SELECT t FROM s.rp_row_field_composite AS c CROSS JOIN (SELECT id, b FROM s.rp_row_field) AS t) AS u
+     ) AS w
+ORDER BY 1
+----
+100
+100
+
+query II
+EXPLAIN SELECT u.t.id
+FROM (SELECT u
+      FROM (SELECT t FROM s.rp_row_field_composite AS c CROSS JOIN (SELECT id, b FROM s.rp_row_field) AS t) AS u
+     ) AS w
+ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("u"\)\."t"\)\."id".*
+
+# a composite column that a select list names with three names
+query I
+SELECT u.t.id
+FROM (SELECT u
+      FROM (SELECT x.r.t
+            FROM (SELECT r, q AS t
+                  FROM s.rp_row_field_composite AS r, (SELECT id, b FROM s.rp_row_field) AS q) AS x) AS u
+     ) AS w
+ORDER BY 1
+----
+100
+100
+
+query II
+EXPLAIN SELECT u.t.id
+FROM (SELECT u
+      FROM (SELECT x.r.t
+            FROM (SELECT r, q AS t
+                  FROM s.rp_row_field_composite AS r, (SELECT id, b FROM s.rp_row_field) AS q) AS x) AS u
+     ) AS w
+ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("u"\)\."t"\)\."id".*
+
+# also a composite column that a CTE with the name of its table hands on
+statement ok
+USE s
+
+query I
+WITH rp_row_field_composite AS (SELECT t FROM rp_row_field_composite)
+SELECT u.t.id FROM (SELECT u FROM rp_row_field_composite AS u) AS w
+----
+100
+
+query II
+EXPLAIN WITH rp_row_field_composite AS (SELECT t FROM rp_row_field_composite)
+SELECT u.t.id FROM (SELECT u FROM rp_row_field_composite AS u) AS w
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("u"\)\."t"\)\."id".*
+
+# a CTE reads the table of its definition, not a CTE of that name of the query that reads the CTE
+query I
+WITH u AS (SELECT rp_row_field FROM rp_row_field)
+SELECT u.rp_row_field.id FROM (WITH rp_row_field AS (SELECT 1 AS z) SELECT u FROM u) AS w ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH u AS (SELECT rp_row_field FROM rp_row_field)
+SELECT u.rp_row_field.id FROM (WITH rp_row_field AS (SELECT 1 AS z) SELECT u FROM u) AS w ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("u"\)\."rp_row_field"\)\."id".*
+
+statement ok
+USE memory
+
 # the target of an INSERT is a table in RETURNING and in the SET of an upsert
 query II
 EXPLAIN INSERT INTO s.rp_row_field VALUES (3, 'z') RETURNING rp_row_field.id

@@ -658,6 +658,119 @@ static bool PostgresHasTableBinding(const TableRef &ref, const Identifier &name)
 	return PostgresTableBinding(ref) == name;
 }
 
+static optional_ptr<const SelectNode> PostgresLeftmostSelect(const QueryNode &node);
+
+//! The CTE lists that a position in a statement sees, each with the number of its CTEs that are visible there
+using PostgresVisibleCTEs = vector<pair<reference<const CommonTableExpressionMap>, idx_t>>;
+//! Whether a table of the catalog has a column
+using PostgresColumnLookup = std::function<bool(const BaseTableRef &table, const Identifier &column)>;
+
+//! The tables of a FROM clause, the sides of its joins
+static void PostgresCollectFromItems(TableRef &ref, vector<reference<TableRef>> &items) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		PostgresCollectFromItems(*join.left, items);
+		PostgresCollectFromItems(*join.right, items);
+		return;
+	}
+	items.push_back(ref);
+}
+
+//! The query of the subquery or of the CTE that a table of a FROM clause reads, null for a table. For a CTE the
+//! given CTE lists are cut down to what its definition sees
+static optional_ptr<QueryNode> PostgresReferencedQuery(TableRef &ref, PostgresVisibleCTEs &ctes) {
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		return ref.Cast<SubqueryRef>().subquery->node.get();
+	}
+	if (ref.type != TableReferenceType::BASE_TABLE || ref.Cast<BaseTableRef>().GetQualifiedName().Path().size() > 1) {
+		return nullptr;
+	}
+	for (idx_t i = ctes.size(); i > 0; i--) {
+		auto &map = ctes[i - 1].first.get().map;
+		auto entry = map.find(ref.Cast<BaseTableRef>().Table());
+		auto index = NumericCast<idx_t>(entry - map.begin());
+		if (index >= ctes[i - 1].second) {
+			continue;
+		}
+		while (ctes.size() > i) {
+			ctes.pop_back();
+		}
+		// a definition sees the CTEs in front of it, a recursive one sees itself only in its recursive term
+		ctes[i - 1].second = index;
+		return entry->second->query_node.get();
+	}
+	return nullptr;
+}
+
+//! The item of the select list of a query that returns the column of that name, null if no item has the name. A
+//! star stands for every name
+static optional_ptr<ParsedExpression> PostgresSelectItem(const SelectNode &select, const Identifier &name) {
+	optional_ptr<ParsedExpression> star;
+	for (auto &expr : select.select_list) {
+		if (expr->GetExpressionClass() == ExpressionClass::STAR) {
+			star = expr.get();
+		} else if (expr->GetName() == name) {
+			return expr.get();
+		}
+	}
+	return star;
+}
+
+//! The subquery or CTE whose row a column of a query is, null for other columns. Postgres has no named type for
+//! such a row. Follows a column that a query hands on, ctes then holds the CTE lists that the returned query sees
+static optional_ptr<QueryNode> PostgresRecordQuery(QueryNode &node, const Identifier &name, PostgresVisibleCTEs &ctes,
+                                                   const PostgresColumnLookup &has_column) {
+	auto select = PostgresLeftmostSelect(node);
+	auto item = select ? PostgresSelectItem(*select, name) : nullptr;
+	if (!item || !select->from_table) {
+		return nullptr;
+	}
+	vector<Identifier> names {name};
+	if (item->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		names = item->Cast<ColumnRefExpression>().ColumnNames();
+	} else if (item->GetExpressionClass() != ExpressionClass::STAR) {
+		return nullptr;
+	}
+	if (names.size() > 2) {
+		return nullptr;
+	}
+	auto scopes = ctes;
+	scopes.emplace_back(node.cte_map, node.cte_map.map.size());
+	if (&select->cte_map != &node.cte_map) {
+		scopes.emplace_back(select->cte_map, select->cte_map.map.size());
+	}
+	vector<reference<TableRef>> tables;
+	PostgresCollectFromItems(*select->from_table, tables);
+	for (auto &table : tables) {
+		if (names.size() == 2 && PostgresTableBinding(table.get()) != names[0]) {
+			continue;
+		}
+		// a column of a table of the FROM clause comes before the row of the table of that name
+		auto column_scopes = scopes;
+		auto query = PostgresReferencedQuery(table.get(), column_scopes);
+		auto columns = query ? PostgresLeftmostSelect(*query) : nullptr;
+		auto column = columns ? PostgresSelectItem(*columns, names.back()) : nullptr;
+		auto record = column ? PostgresRecordQuery(*query, names.back(), column_scopes, has_column) : nullptr;
+		if (record) {
+			ctes = std::move(column_scopes);
+			return record;
+		}
+		bool table_column = !query && table.get().type == TableReferenceType::BASE_TABLE &&
+		                    has_column(table.get().Cast<BaseTableRef>(), names.back());
+		if (table_column || (column && column->GetExpressionClass() != ExpressionClass::STAR)) {
+			return nullptr;
+		}
+	}
+	for (auto &table : tables) {
+		if (names.size() == 1 && item->GetExpressionClass() != ExpressionClass::STAR &&
+		    PostgresTableBinding(table.get()) == names[0]) {
+			ctes = std::move(scopes);
+			return PostgresReferencedQuery(table.get(), ctes);
+		}
+	}
+	return nullptr;
+}
+
 bool PostgresSQLWriter::BindsInQuery(unique_ptr<ParsedExpression> expr) {
 	// wrapped, so that InferTypeInternal binds it over the FROM clause of the innermost query only
 	OperatorExpression probe(ExpressionType::OPERATOR_IS_NULL, std::move(expr));
@@ -1738,6 +1851,34 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 	} else if (ambiguous_identifiers.count(names[0].GetIdentifierName()) > 0) {
 		// the column has different spellings in different tables - which one is referenced is not known
 		throw PostgresPushdownNotSupported("ambiguous column name " + names[0].GetIdentifierName());
+	}
+	// Postgres cannot read a field of a record that is itself a field of a record
+	PostgresColumnLookup has_column = [&](const BaseTableRef &base, const Identifier &column) {
+		auto table = LookupTable(base);
+		return table && table->ColumnExists(column);
+	};
+	for (idx_t i = table_scopes.size(); i > 0 && names.size() >= column_index + 3; i--) {
+		vector<reference<TableRef>> tables;
+		for (auto &table_ref : table_scopes[i - 1]) {
+			if (table_ref.get()) {
+				PostgresCollectFromItems(*table_ref.get(), tables);
+			}
+		}
+		for (auto &table : tables) {
+			PostgresVisibleCTEs scopes;
+			for (auto &scope : cte_scopes) {
+				scopes.emplace_back(scope, scope.get().map.size());
+			}
+			auto query = PostgresReferencedQuery(table.get(), scopes);
+			auto record = query ? PostgresRecordQuery(*query, names[column_index], scopes, has_column) : nullptr;
+			if (record && PostgresRecordQuery(*record, names[column_index + 1], scopes, has_column)) {
+				throw PostgresPushdownNotSupported("field of the row of a subquery inside the row of a subquery");
+			}
+		}
+		if (i > 1 && i == table_scopes.size() && BindsInQuery(column_ref.Copy())) {
+			// the reference binds in the innermost query, the queries around it are not asked
+			break;
+		}
 	}
 	string result;
 	for (idx_t i = 0; i <= column_index; i++) {
