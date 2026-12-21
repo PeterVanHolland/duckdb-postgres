@@ -533,6 +533,23 @@ LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &c
 //===--------------------------------------------------------------------===//
 // Identifier spelling
 //===--------------------------------------------------------------------===//
+//! The name of a field as its composite type has it, empty if the type has no such field. Moves on to the type of
+//! the field
+static string PostgresFieldName(LogicalType &type, const Identifier &name) {
+	if (type.id() == LogicalTypeId::STRUCT) {
+		for (auto &child : StructType::GetChildTypes(type)) {
+			if (child.first == name) {
+				auto result = child.first.GetIdentifierName();
+				auto field_type = child.second;
+				type = std::move(field_type);
+				return result;
+			}
+		}
+	}
+	type = LogicalType::INVALID;
+	return string();
+}
+
 void PostgresSQLWriter::AddCatalogColumnName(const string &name) {
 	catalog_columns.insert(name);
 	AddCatalogName(name);
@@ -1677,9 +1694,20 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 			result += WriteIdentifier(names[i]);
 		}
 	}
+	LogicalType field_type = LogicalType::INVALID;
+	if (column_index + 1 < names.size()) {
+		// only the binder of the query says which column this is, a COALESCE keeps the lookups by name out
+		vector<Identifier> column_names(names.begin(), names.begin() + column_index + 1);
+		OperatorExpression column(ExpressionType::OPERATOR_COALESCE, make_uniq<ColumnRefExpression>(column_names));
+		field_type = InferType(column);
+		// the cache keys on the address of an expression, this one ends here
+		type_cache.erase(&column);
+	}
 	for (idx_t i = column_index + 1; i < names.size(); i++) {
+		auto field_name = PostgresFieldName(field_type, names[i]);
 		// Postgres requires parentheses for field accesses
-		result = "(" + result + ")." + WriteIdentifier(names[i]);
+		result = "(" + result + ")." +
+		         (field_name.empty() ? WriteIdentifier(names[i]) : PostgresUtils::WriteIdentifier(field_name));
 	}
 	if (column_index + 1 == names.size()) {
 		string read_type;
