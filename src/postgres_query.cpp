@@ -366,7 +366,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	auto type_config = PostgresTypeConfig::FromContext(context);
 	auto result_types = ExtractResultTypes(input);
 	unordered_map<Oid, PostgresTypeData> type_names;
-	if (transaction_ptr && GetReadProtocol(context, catalog, query_mode) != PostgresReadProtocol::PLAIN_QUERY_TEXT) {
+	if (transaction_ptr) {
 		type_names = GetResultTypeNames(context, con, describe_prepared, result_types);
 	}
 	for (idx_t c = 0; c < nfields; c++) {
