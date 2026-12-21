@@ -6,6 +6,7 @@
 #include "storage/postgres_update.hpp"
 #include "storage/postgres_delete.hpp"
 #include "storage/postgres_insert.hpp"
+#include "storage/postgres_table_entry.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
@@ -108,6 +109,7 @@ PhysicalOperator &PostgresCatalog::PlanMergeInto(ClientContext &context, Physica
 	if (op.return_chunk) {
 		throw NotImplementedException("RETURNING is not implemented for Postgres yet");
 	}
+	op.table.Cast<PostgresTableEntry>().VerifyRowIds("MERGE");
 	map<MergeActionCondition, vector<unique_ptr<MergeIntoOperator>>> actions;
 
 	// plan the merge into clauses
