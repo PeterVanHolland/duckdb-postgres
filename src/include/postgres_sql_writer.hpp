@@ -195,6 +195,8 @@ private:
 	string WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children, bool distinct,
 	                         const string &order_by);
 	string WriteAggregate(const FunctionExpression &func, const string &name);
+	//! Whether an aggregate is a sum over REAL values, which is written over a cast to DOUBLE PRECISION
+	bool IsFloatSum(const string &name, const vector<FunctionArgument> &children);
 	bool TryWriteSpecialFunction(const string &name, const vector<FunctionArgument> &children, string &result);
 	string WriteDatePart(const string &part, const ParsedExpression &arg);
 	string WriteDateDiff(const string &part, const ParsedExpression &start, const ParsedExpression &end);
@@ -227,6 +229,8 @@ private:
 	case_insensitive_map_t<reference<TableCatalogEntry>> binding_tables;
 	//! The names tables are bound to in the query (table names, aliases, CTE names)
 	case_insensitive_set_t table_bindings;
+	//! Expressions that the writer built, the type cache holds their addresses
+	vector<unique_ptr<ParsedExpression>> built_expressions;
 	//! Identifiers which have multiple spellings in the Postgres catalog - written as specified in the query
 	case_insensitive_set_t ambiguous_identifiers;
 	//! The CTE names visible at the current position in the query
