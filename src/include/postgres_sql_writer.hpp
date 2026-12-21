@@ -206,6 +206,8 @@ private:
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
+	//! Whether DuckDB reads the first name of a column reference as a column, not as the table of that name
+	bool IsFieldOfTableName(const ColumnRefExpression &column_ref);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
 	string WriteConstant(const Value &value);
 	string WriteType(const LogicalType &type);
@@ -223,6 +225,9 @@ private:
 	case_insensitive_map_t<string> column_read_types;
 	//! The aliases of single-column table functions (without column aliases), and the names of the functions
 	case_insensitive_map_t<string> table_function_aliases;
+	//! Per table of a FROM clause, whether the table has a column and whether its query has a column of a name
+	unordered_map<const TableRef *, case_insensitive_map_t<bool>> binding_columns;
+	unordered_map<const TableRef *, case_insensitive_map_t<bool>> scope_columns;
 	//! The tables base table references are bound to
 	case_insensitive_map_t<reference<TableCatalogEntry>> binding_tables;
 	//! The names tables are bound to in the query (table names, aliases, CTE names)

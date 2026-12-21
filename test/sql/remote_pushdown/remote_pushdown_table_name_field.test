@@ -1,0 +1,347 @@
+# name: test/sql/remote_pushdown/remote_pushdown_table_name_field.test
+# description: A field of a column that has the name of a table of the query in remote pushdown into Postgres
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tnf_rows')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tnf_items')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tnf_named')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tnf_parts')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_tnf_outer')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_tnf_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnf_rows (id INTEGER, b VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnf_rows VALUES (1, ''x''), (2, ''y'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_tnf_pair AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_tnf_outer AS (i rp_tnf_pair, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnf_items (id INTEGER, o rp_tnf_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnf_items VALUES (1, ROW(ROW(7, 8), 1)), (2, ROW(ROW(9, 10), 1))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnf_items VALUES (5, ROW(NULL, 3))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnf_named (id INTEGER, rp_tnf_named rp_tnf_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnf_named VALUES (1, ROW(ROW(7, 8), 1)), (5, ROW(NULL, 3))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnf_parts (id INTEGER) PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnf_parts_1 PARTITION OF rp_tnf_parts FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnf_parts VALUES (1), (2)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the subquery t has one column, the row t, and no column id, so t.id is a field of that column
+query I
+SELECT t.id FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT t.id FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("t"\)\."id" FROM \(SELECT "t" FROM .* AS "t"\) AS "t".*
+
+query I
+SELECT max(t.id) FROM (SELECT t FROM (SELECT id, b FROM s.rp_tnf_rows) AS t) AS t
+----
+2
+
+# in other clauses, twice, and another field
+query III
+SELECT t.id, count(*), max(t.b)
+FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t
+WHERE t.id + 1 > 2
+GROUP BY t.id
+ORDER BY t.id
+----
+2	1	y
+
+query II
+SELECT t.id, u.b FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t JOIN s.rp_tnf_rows u ON t.id = u.id ORDER BY 1
+----
+1	x
+2	y
+
+# a CTE, a list of column aliases and two levels
+query I
+WITH t AS (SELECT t FROM s.rp_tnf_rows AS t) SELECT max(t.id) FROM t
+----
+2
+
+query I
+SELECT max(t.id) FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t(t)
+----
+2
+
+query I
+SELECT max(t.id) FROM (SELECT t FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t) AS t
+----
+2
+
+# the alias of a table is the name of its composite column
+query I
+SELECT id FROM s.rp_tnf_items AS o WHERE id >= CAST(1 AS BIGINT) AND o.y = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT id FROM s.rp_tnf_items AS o WHERE id >= CAST(1 AS BIGINT) AND o.y = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*FROM "public"\."rp_tnf_items" AS "o" WHERE .*\("o"\)\."y" = 1.*
+
+# a table without an alias that has the name of its composite column
+query I
+SELECT max(rp_tnf_named.y) FROM s.rp_tnf_named WHERE id >= CAST(1 AS BIGINT)
+----
+3
+
+# a field of a field, also beside a table with the name of the field
+query I
+SELECT max(o.i.a) FROM s.rp_tnf_items AS o WHERE id >= CAST(1 AS BIGINT)
+----
+9
+
+query I
+SELECT max(o.i.a) FROM s.rp_tnf_items AS o CROSS JOIN (SELECT 1 AS z) AS i WHERE id >= CAST(1 AS BIGINT)
+----
+9
+
+# the column belongs to another table of the query
+query I
+SELECT max(o.y) FROM s.rp_tnf_items, (SELECT 1 AS z) AS o WHERE id >= CAST(1 AS BIGINT)
+----
+3
+
+# a list of column aliases gives the table a column of that name
+query I
+SELECT max(o.y) FROM s.rp_tnf_items AS o(y, o) WHERE y >= CAST(1 AS BIGINT)
+----
+5
+
+query II
+EXPLAIN SELECT max(o.y) FROM s.rp_tnf_items AS o(y, o) WHERE y >= CAST(1 AS BIGINT)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT max\("o"\."y"\).*
+
+# or takes it away. In Postgres the row of a table keeps the names of its columns under such a list, so a field of
+# a row beside a table with a list is not pushed down
+query I
+SELECT max(o.y) FROM s.rp_tnf_items AS o(z, o) WHERE z >= CAST(1 AS BIGINT)
+----
+3
+
+query I
+SELECT t.id FROM (SELECT t FROM s.rp_tnf_rows AS t(b, id)) AS t ORDER BY 1
+----
+x
+y
+
+query II
+EXPLAIN SELECT t.id FROM (SELECT t FROM s.rp_tnf_rows AS t(b, id)) AS t ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH c AS (SELECT t FROM s.rp_tnf_rows AS t(b, id)) SELECT t.id FROM c AS t ORDER BY 1
+----
+x
+y
+
+query I
+SELECT t.id FROM (SELECT (SELECT r FROM s.rp_tnf_rows AS r(b, id) ORDER BY b LIMIT 1) AS t) AS t
+----
+x
+
+# the row of a subquery has the names of the list
+query I
+SELECT t.id FROM (SELECT t FROM (SELECT id, b FROM s.rp_tnf_rows) AS t(b, id)) AS t ORDER BY 1
+----
+x
+y
+
+query II
+EXPLAIN SELECT t.id FROM (SELECT t FROM (SELECT id, b FROM s.rp_tnf_rows) AS t(b, id)) AS t ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("t"\)\."id" FROM.*
+
+# a table that has the column is read as before
+query I
+SELECT max(t.id) FROM (SELECT id + 10 AS id, t FROM s.rp_tnf_rows AS t) AS t
+----
+12
+
+query II
+EXPLAIN SELECT max(t.id) FROM (SELECT id + 10 AS id, t FROM s.rp_tnf_rows AS t) AS t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT max\("t"\."id"\).*
+
+query I
+SELECT max(o.id) FROM s.rp_tnf_items AS o WHERE id >= CAST(1 AS BIGINT)
+----
+5
+
+query I
+SELECT max(t.t.id) FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t
+----
+2
+
+# a virtual column
+query I
+SELECT count(DISTINCT id.tableoid) FROM s.rp_tnf_parts AS id
+----
+1
+
+query II
+EXPLAIN SELECT count(DISTINCT id.tableoid) FROM s.rp_tnf_parts AS id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*count\(DISTINCT "id"\."tableoid"\).*
+
+# a table of an outer query is read as before
+query I
+WITH c AS (SELECT 10 AS id, r AS q FROM s.rp_tnf_rows r)
+SELECT (WITH c AS (SELECT r AS q FROM s.rp_tnf_rows r) SELECT q.id) AS v
+FROM c AS q
+ORDER BY 1
+----
+10
+10
+
+# also below a second list of CTEs, where a CTE can hide one that the table reads
+query I
+WITH c AS (SELECT 10 AS id), d AS (SELECT * FROM c)
+SELECT (WITH c AS (SELECT r AS d FROM s.rp_tnf_rows r)
+        SELECT d.id FROM d CROSS JOIN (SELECT r AS d FROM s.rp_tnf_rows r WHERE id = 1) z) AS v
+----
+10
+
+# a table of the query that reads a table of the outer query keeps its columns
+query I
+SELECT count(*)
+FROM s.rp_tnf_rows AS o
+WHERE EXISTS (SELECT q.x FROM (SELECT o.id AS x) AS q WHERE q.x IS NOT NULL)
+----
+2
+
+query II
+EXPLAIN SELECT count(*)
+FROM s.rp_tnf_rows AS o
+WHERE EXISTS (SELECT q.x FROM (SELECT o.id AS x) AS q WHERE q.x IS NOT NULL)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT "q"\."x" FROM.*
+
+# a table that reads the table in front of it, with a row and with the column
+query I
+SELECT max(t.id) FROM s.rp_tnf_rows AS r, LATERAL (SELECT r AS t) AS t
+----
+2
+
+query I
+SELECT max(t.id) FROM s.rp_tnf_rows AS r, LATERAL (SELECT r.id AS id) AS t
+----
+2
+
+query II
+EXPLAIN SELECT max(t.id) FROM s.rp_tnf_rows AS r, LATERAL (SELECT r.id AS id) AS t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT max\("t"\."id"\).*
+
+# the right side of a semi or anti join is no table of the query
+query I
+SELECT count(*) FROM s.rp_tnf_rows l SEMI JOIN (SELECT id FROM s.rp_tnf_rows) r ON l.id = r.id
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_tnf_rows l SEMI JOIN (SELECT id FROM s.rp_tnf_rows) r ON l.id = r.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*"l"\."id" = "r"\."id".*
+
+query I
+SELECT count(*) FROM (SELECT t FROM s.rp_tnf_rows AS t) AS t ANTI JOIN (SELECT 1 AS id) r ON t.id = r.id
+----
+1
+
+# also beside a column of that name
+query I
+SELECT count(*) FROM (SELECT 1 AS r) v SEMI JOIN (SELECT id FROM s.rp_tnf_rows) r ON v.r = r.id
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT 1 AS r) v SEMI JOIN (SELECT id FROM s.rp_tnf_rows) r ON v.r = r.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*"v"\."r" = "r"\."id".*
+
+# a DELETE and an UPDATE with a second table
+query II
+EXPLAIN DELETE FROM s.rp_tnf_items AS o USING (SELECT 5 AS k) AS q WHERE o.y = 3 AND id = q.k
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DELETE FROM .*\("o"\)\."y" = 3.*
+
+statement ok
+DELETE FROM s.rp_tnf_items AS o USING (SELECT 5 AS k) AS q WHERE o.y = 3 AND id = q.k
+
+statement ok
+UPDATE s.rp_tnf_items AS o SET id = id + 100 FROM (SELECT 2 AS k) AS q WHERE o.y = 1 AND id = q.k
+
+query I
+SELECT id FROM s.rp_tnf_items ORDER BY 1
+----
+1
+102
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tnf_rows')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tnf_items')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tnf_named')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tnf_parts')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_tnf_outer')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_tnf_pair')
