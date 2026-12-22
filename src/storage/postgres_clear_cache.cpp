@@ -6,6 +6,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "storage/postgres_time_zone.hpp"
 
 namespace duckdb {
 
@@ -31,6 +32,7 @@ void PostgresClearCacheFunction::ClearPostgresCaches(ClientContext &context) {
 		}
 		catalog.Cast<PostgresCatalog>().ClearCache();
 	}
+	PostgresTimeZone::ClearCache(context);
 }
 
 static void ClearCacheFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {

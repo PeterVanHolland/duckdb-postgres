@@ -1,0 +1,1085 @@
+# name: test/sql/remote_pushdown/remote_pushdown_time_zone_rules.test
+# description: A statement that is pushed down computes with the rules that DuckDB has for its time zone, the server can have other rules for the same name
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET TimeZone = 'Europe/Amsterdam'
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+DROP TABLE IF EXISTS s.rp_tzr
+
+statement ok
+DROP TABLE IF EXISTS s.rp_tzr_dml
+
+statement ok
+DROP TABLE IF EXISTS s.rp_tzr_kept
+
+# dates before and after the zones of Europe had one standard time, midnight is the instant that DuckDB gives the date
+statement ok
+CREATE TEMP TABLE rp_tzr_local AS SELECT id, dt, CAST(dt AS TIMESTAMP) + INTERVAL 12 HOUR AS ts, CAST(dt AS TIMESTAMPTZ) AS midnight FROM (VALUES (1, DATE '1800-01-01'), (2, DATE '1930-06-15'), (3, DATE '1975-01-15'), (4, DATE '2021-06-15'), (5, DATE '2021-03-20')) t(id, dt)
+
+statement ok
+CREATE TABLE s.rp_tzr AS SELECT * FROM rp_tzr_local
+
+# in Europe/Amsterdam the statements of the loop below are sent whole
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a, epoch(CAST(ts AS TIMESTAMPTZ)) AS b, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS c FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone.*
+
+query II
+EXPLAIN SELECT id FROM s.rp_tzr WHERE CAST(dt AS TIMESTAMPTZ) = midnight ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone.*
+
+query II
+EXPLAIN DELETE FROM s.rp_tzr WHERE CAST(dt AS TIMESTAMPTZ) < midnight
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone.*
+
+# zones with other rules on servers that keep the history of every zone (in the last century, and before it only),
+# a zone with one history, a name that only DuckDB has, a zone east of UTC, an offset that Postgres reads with the
+# other sign, and two zones without rules
+foreach zone Europe/Amsterdam Europe/Oslo Europe/Vaduz America/New_York ACT Asia/Kolkata GMT+2 Etc/GMT UTC
+
+statement ok
+SET TimeZone = '{zone}'
+
+# conversions to TIMESTAMPTZ
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a, epoch(CAST(ts AS TIMESTAMPTZ)) AS b, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS c FROM s.rp_tzr
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a, epoch(CAST(ts AS TIMESTAMPTZ)) AS b, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS c FROM rp_tzr_local
+
+query I
+SELECT count(*) FROM (SELECT * FROM rp_tzr_pushed EXCEPT SELECT * FROM rp_tzr_expected)
+----
+0
+
+# conversions of a TIMESTAMPTZ and functions that read its fields
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id, CAST(midnight AS TIMESTAMP) AS a, CAST(midnight AS DATE) AS b, CAST(midnight AS VARCHAR) AS c, extract(minute FROM midnight) AS d, extract(second FROM midnight) AS e, epoch(date_trunc('day', midnight)) AS f FROM s.rp_tzr
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT id, CAST(midnight AS TIMESTAMP) AS a, CAST(midnight AS DATE) AS b, CAST(midnight AS VARCHAR) AS c, extract(minute FROM midnight) AS d, extract(second FROM midnight) AS e, epoch(date_trunc('day', midnight)) AS f FROM rp_tzr_local
+
+query I
+SELECT count(*) FROM (SELECT * FROM rp_tzr_pushed EXCEPT SELECT * FROM rp_tzr_expected)
+----
+0
+
+# conversions that the statement does not spell out
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id, epoch(lag(midnight, 3, dt) OVER (ORDER BY id)) AS a FROM s.rp_tzr UNION ALL SELECT 10, epoch(min(x)) FROM (SELECT midnight AS x FROM s.rp_tzr WHERE id = 4 UNION ALL SELECT ts FROM s.rp_tzr WHERE id = 1)
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT id, epoch(lag(midnight, 3, dt) OVER (ORDER BY id)) AS a FROM rp_tzr_local UNION ALL SELECT 10, epoch(min(x)) FROM (SELECT midnight AS x FROM rp_tzr_local WHERE id = 4 UNION ALL SELECT ts FROM rp_tzr_local WHERE id = 1)
+
+query I
+SELECT count(*) FROM (SELECT * FROM rp_tzr_pushed EXCEPT SELECT * FROM rp_tzr_expected)
+----
+0
+
+# a filter and an aggregate
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id FROM s.rp_tzr WHERE CAST(dt AS TIMESTAMPTZ) = midnight ORDER BY id
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT id FROM rp_tzr_local WHERE CAST(dt AS TIMESTAMPTZ) = midnight ORDER BY id
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM rp_tzr_pushed) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM rp_tzr_expected)
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT epoch(min(CAST(dt AS TIMESTAMPTZ))) AS a, epoch(max(CAST(ts AS TIMESTAMPTZ))) AS b FROM s.rp_tzr
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT epoch(min(CAST(dt AS TIMESTAMPTZ))) AS a, epoch(max(CAST(ts AS TIMESTAMPTZ))) AS b FROM rp_tzr_local
+
+query I
+SELECT count(*) FROM (SELECT * FROM rp_tzr_pushed EXCEPT SELECT * FROM rp_tzr_expected)
+----
+0
+
+# statements that write
+statement ok
+CREATE OR REPLACE TABLE s.rp_tzr_dml AS SELECT * FROM rp_tzr_local
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_local_dml AS SELECT * FROM rp_tzr_local
+
+statement ok
+DELETE FROM s.rp_tzr_dml WHERE CAST(dt AS TIMESTAMPTZ) < midnight
+
+statement ok
+DELETE FROM rp_tzr_local_dml WHERE CAST(dt AS TIMESTAMPTZ) < midnight
+
+statement ok
+UPDATE s.rp_tzr_dml SET midnight = CAST(ts AS TIMESTAMPTZ) WHERE CAST(dt AS TIMESTAMPTZ) >= midnight
+
+statement ok
+UPDATE rp_tzr_local_dml SET midnight = CAST(ts AS TIMESTAMPTZ) WHERE CAST(dt AS TIMESTAMPTZ) >= midnight
+
+statement ok
+INSERT INTO s.rp_tzr_dml SELECT id + 10, dt, ts, CAST(dt AS TIMESTAMPTZ) + INTERVAL 1 HOUR FROM s.rp_tzr
+
+statement ok
+INSERT INTO rp_tzr_local_dml SELECT id + 10, dt, ts, CAST(dt AS TIMESTAMPTZ) + INTERVAL 1 HOUR FROM rp_tzr_local
+
+query I
+SELECT (SELECT list((id, epoch(midnight)) ORDER BY id) FROM s.rp_tzr_dml) IS NOT DISTINCT FROM (SELECT list((id, epoch(midnight)) ORDER BY id) FROM rp_tzr_local_dml)
+----
+true
+
+endloop
+
+# the rules of a zone are compared once, with the name as the time zone of the session. UTC is not compared
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SAVEPOINT') AND contains(query, 'unnest') AND contains(query, 'SET LOCAL TimeZone = ''Europe/Amsterdam''')
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SAVEPOINT') AND contains(query, 'unnest') AND contains(query, 'SET LOCAL TimeZone = ''America/New_York''')
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SAVEPOINT') AND contains(query, 'SET LOCAL TimeZone = ''UTC''')
+----
+0
+
+# and again after the caches are cleared
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+query I
+SELECT count(*) FROM (SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr ORDER BY id)
+----
+5
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SAVEPOINT') AND contains(query, 'unnest') AND contains(query, 'SET LOCAL TimeZone = ''America/New_York''')
+----
+2
+
+# every query of a comparison has a savepoint with a name of its own
+query I
+SELECT count(*) > 1 AND count(DISTINCT regexp_extract(query, 'SAVEPOINT (duckdb_time_zone_[A-Za-z0-9_]+)', 1)) = count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SAVEPOINT duckdb_time_zone_') AND NOT starts_with(query, 'ROLLBACK TO SAVEPOINT')
+----
+true
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# the zone that a transaction has set for an earlier statement does not answer for a name that the server does
+# not list
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET TimeZone = 'Australia/Darwin'
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_zone AS SELECT * FROM postgres_query('s', 'SELECT pg_catalog.current_setting(''TimeZone'') AS zone')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Australia/Darwin'.*
+
+# the comparison has left the time zone of the session as it was
+query I
+SELECT (SELECT zone FROM postgres_query('s', 'SELECT pg_catalog.current_setting(''TimeZone'') AS zone')) = (SELECT zone FROM rp_tzr_zone)
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+
+statement ok
+SET TimeZone = 'ACT'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+
+statement ok
+COMMIT
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM rp_tzr_local
+
+query I
+SELECT count(*) FROM (SELECT * FROM rp_tzr_pushed EXCEPT SELECT * FROM rp_tzr_expected)
+----
+0
+
+# a zone without rules keeps its name when the server reads the name without rules too, also a name that is no
+# zone file. A name that the server does not take becomes UTC
+statement ok
+SET TimeZone = 'GMT'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT'.*
+
+statement ok
+SET TimeZone = 'Etc/UTC'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/UTC'.*
+
+statement ok
+SET TimeZone = 'GMT+00:00'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+00:00'.*
+
+# a name is sent in the letter case that DuckDB has for it, and UTC stays UTC
+statement ok
+SET TimeZone = 'gmt+00:00'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'gmt\+00:00'.*
+
+statement ok
+SET TimeZone = 'UTC'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'UTC'.*
+
+statement ok
+SET TimeZone = 'Etc/Unknown'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'UTC'.*
+
+# a zone that the server has no zone for is sent with DuckDB's own name
+statement ok
+SET TimeZone = 'GMT-05:30'
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT-05:30'.*
+
+# a comparison of the rules that fails leaves the transaction as it was, and the statement is sent with DuckDB's own
+# name. Here an operator of a schema in front of pg_catalog fails. GMT+2 is Etc/GMT-2 on every server
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS rp_tzr_ops CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA rp_tzr_ops')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT (1 / 0)::bigint''')
+
+statement ok
+CALL postgres_execute('s', 'CREATE OPERATOR rp_tzr_ops.- (LEFTARG = bigint, RIGHTARG = bigint, FUNCTION = rp_tzr_ops.minus)')
+
+statement ok
+CREATE TABLE s.rp_tzr_kept (i INTEGER)
+
+statement ok
+SET TimeZone = 'GMT+2'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.rp_tzr_kept VALUES (1)
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+INSERT INTO s.rp_tzr_kept VALUES (2)
+
+statement ok
+COMMIT
+
+query I
+SELECT sum(i) FROM s.rp_tzr_kept
+----
+3
+
+# the server has answered, it is asked again when the caches are cleared
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+# another attached database asks its own server
+statement ok
+ATTACH 'dbname=postgresscanner' AS s2 (TYPE POSTGRES, SCHEMA 'public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s2.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+# and a database that is attached again under the same name asks again, here the comparison fails for it
+statement ok
+DETACH s2
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s2 (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s2', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s2.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+COMMIT
+
+# the answers of every attached database are cleared
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s2.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+statement ok
+DETACH s2
+
+# an error on a feature that is not supported or on a name that is not allowed is kept too, the next statement
+# does not ask
+foreach code 0A000 42501
+
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION ''comparison'' USING ERRCODE = ''{code}''; END$$')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+COMMIT
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+endloop
+
+# an error that says nothing on the zones of the server, here a length that is too large. The failed query is
+# rolled back once and the next statement asks again
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT pg_catalog.length(pg_catalog.repeat(12::text, 2000000000))::bigint''')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+INSERT INTO s.rp_tzr_kept VALUES (4)
+
+statement ok
+COMMIT
+
+query I
+SELECT sum(i) FROM s.rp_tzr_kept
+----
+7
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE starts_with(query, 'ROLLBACK TO SAVEPOINT')
+----
+1
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# a zone of the server that changes one second later than the zone of DuckDB is not taken, here the operator moves
+# the change of 2021-03-14 in America/New_York. The zone of that name is refused and other names are looked for
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b = 1615705200 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.-) 3600 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'America/New_York'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+# the same for the second before the change
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b = 1615705199 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 3600 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'America/New_York'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+# a zone with one change is compared to the second too, here the change of Africa/Abidjan
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b = -1830383032 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.-) 968 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+SET TimeZone = 'Africa/Abidjan'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Africa/Abidjan'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+# and the second before that change
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b = -1830383033 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 968 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Africa/Abidjan'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+# and for the last day of 2099 and the second day of 1800 with another offset on the server, the ends of the years
+# that are compared, which only the offsets of every day show
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b >= 4102358400 AND b < 4102444800 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 1 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'America/New_York'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b >= -5364576000 AND b < -5364489600 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 1 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'America/New_York'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+# a zone that is found for another name is compared in full too, here the first one that is found for US/Eastern
+# has the day of 2099 like every zone
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b >= 4102358400 AND b < 4102444800 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 1 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+SET TimeZone = 'US/Eastern'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'US/Eastern'.*
+
+statement ok
+COMMIT
+
+# the offsets of the days are compared by value, here every offset of the server is one second larger
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 1''')
+
+statement ok
+SET TimeZone = 'Etc/GMT-2'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'bool_and')
+----
+1
+
+# a zone that starts with the offset of UTC and has rules is not UTC, here Antarctica/Troll is refused for the day
+# of 2099 and keeps its name
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b >= 4102358400 AND b < 4102444800 THEN a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) 1 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+SET TimeZone = 'Antarctica/Troll'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Antarctica/Troll'.*
+
+statement ok
+COMMIT
+
+# a zone of the server with more changes than DuckDB's zone is refused, here Etc/GMT-2 with the day of 2099
+statement ok
+SET TimeZone = 'GMT+2'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+COMMIT
+
+# the names that are tried have to match all changes of the sample, here every zone has the first two offsets of
+# Australia/Darwin, and the first names of the list do not have its later ones
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS ''SELECT CASE WHEN b < -2364108200 THEN 31400 WHEN b < -2230189200 THEN 32400 ELSE a OPERATOR(pg_catalog.-) b END''')
+
+statement ok
+SET TimeZone = 'ACT'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Australia/Darwin'.*
+
+statement ok
+COMMIT
+
+# a name that is found is tried after another one that is refused. Here Australia/Darwin is one second off as the
+# zone of the session and its other name is compared. A server without that name does not show this. The session
+# starts in UTC so that the names are found with their own offsets
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS $$SELECT a OPERATOR(pg_catalog.-) b OPERATOR(pg_catalog.+) CASE WHEN pg_catalog.current_setting(''TimeZone'') = ''Australia/Darwin'' THEN 1 ELSE 0 END$$')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL TimeZone = ''UTC''')
+
+statement ok
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+
+statement ok
+COMMIT
+
+query I
+SELECT (SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_catalog.pg_timezone_names WHERE name = ''Australia/North''')) = 0 OR (SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SAVEPOINT') AND contains(query, 'SET LOCAL TimeZone = ''Australia/North''')) > 0
+----
+true
+
+# a name is compared as the time zone of the session. Here the zone CET has the offsets of Europe/Brussels before
+# 1970, like in DuckDB, and keeps its name. As an abbreviation CET is one offset. A server without a zone CET
+# does not show this
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS $$SELECT CASE WHEN b < 0 THEN pg_catalog.date_part(''epoch'', pg_catalog.timezone(''Europe/Brussels'', pg_catalog.to_timestamp(b)))::bigint OPERATOR(pg_catalog.-) b ELSE a OPERATOR(pg_catalog.-) b END$$')
+
+statement ok
+SET TimeZone = 'CET'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query I
+SELECT count(*) FROM (SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr)
+----
+5
+
+statement ok
+COMMIT
+
+query I
+SELECT (SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_catalog.pg_timezone_names WHERE name = ''CET''')) = 0 OR (SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'SET LOCAL TimeZone = ''CET''') AND NOT contains(query, 'SAVEPOINT')) > 0
+----
+true
+
+# an error of the comparison is not an answer on the name, here the operator fails with the error of a name that
+# is not a time zone and GMT keeps its name
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION rp_tzr_ops.minus(a bigint, b bigint) RETURNS bigint LANGUAGE sql AS $$SELECT pg_catalog.date_part(''epoch'', pg_catalog.timezone(''no/zone'', pg_catalog.to_timestamp(b)))::bigint$$')
+
+statement ok
+SET TimeZone = 'GMT'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = rp_tzr_ops, pg_catalog, public')
+
+query II
+EXPLAIN SELECT id, epoch(CAST(dt AS TIMESTAMPTZ)) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT'.*
+
+statement ok
+COMMIT
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA rp_tzr_ops CASCADE')
+
+statement ok
+DROP TABLE s.rp_tzr_kept
+
+# the lookup on DuckDB's side does not call a macro of the user that has the name of one of its functions, and it
+# does not follow the global sort direction
+statement ok
+CREATE MACRO range(a, b, c) AS TABLE SELECT 1577836800::BIGINT AS range
+
+statement ok
+CREATE MACRO timezone(z, t) AS system.main.timezone('UTC', t)
+
+statement ok
+CREATE MACRO to_timestamp(e) AS TIMESTAMPTZ '2020-01-01 00:00:00+00'
+
+statement ok
+CREATE MACRO epoch(t) AS 0
+
+statement ok
+CREATE MACRO lag(x) AS sum(x)
+
+statement ok
+CREATE MACRO subtract(a, b) AS 0
+
+statement ok
+CREATE MACRO add(a, b) AS CAST(error('the macro add of the user was called') AS BIGINT)
+
+statement ok
+CREATE MACRO multiply(a, b) AS CAST(error('the macro multiply of the user was called') AS BIGINT)
+
+statement ok
+CREATE MACRO "+"(a, b) AS CAST(error('the macro of the user for the sum was called') AS BIGINT)
+
+statement ok
+CREATE MACRO "*"(a, b) AS CAST(error('the macro of the user for the product was called') AS BIGINT)
+
+statement ok
+SET GLOBAL default_order = 'DESC'
+
+# a zone that starts with another offset than UTC, one that starts with the offset of UTC, and a name that no
+# server has, so that a statement with DuckDB's own name fails
+foreach zone Europe/London Antarctica/Troll ACT
+
+statement ok
+SET TimeZone = '{zone}'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_pushed AS SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a, CAST(midnight AS TIMESTAMP) AS b FROM s.rp_tzr
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_tzr_expected AS SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a, CAST(midnight AS TIMESTAMP) AS b FROM rp_tzr_local
+
+query I
+SELECT count(*) FROM (SELECT * FROM rp_tzr_pushed EXCEPT SELECT * FROM rp_tzr_expected)
+----
+0
+
+endloop
+
+statement ok
+SET GLOBAL default_order = 'ASC'
+
+statement ok
+DROP MACRO TABLE range
+
+statement ok
+DROP MACRO timezone
+
+statement ok
+DROP MACRO to_timestamp
+
+statement ok
+DROP MACRO epoch
+
+statement ok
+DROP MACRO lag
+
+statement ok
+DROP MACRO subtract
+
+statement ok
+DROP MACRO add
+
+statement ok
+DROP MACRO multiply
+
+statement ok
+DROP MACRO "+"
+
+statement ok
+DROP MACRO "*"
+
+# a lookup that fails in DuckDB is not kept, the next statement asks again. Here the queries of DuckDB's side are
+# too deep for the global setting
+statement ok
+SET TimeZone = 'GMT+2'
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET GLOBAL max_expression_depth = 10
+
+statement ok
+SET max_expression_depth = 1000
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+SET GLOBAL max_expression_depth = 1000
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+# with a global calendar that is not Gregorian the rules are not compared and no answer is kept, the statement is
+# sent with DuckDB's own name
+statement ok
+SET GLOBAL Calendar = 'japanese'
+
+statement ok
+SET Calendar = 'gregorian'
+
+statement ok
+SET TimeZone = 'GMT+2'
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'GMT\+2'.*
+
+statement ok
+SET GLOBAL Calendar = 'gregorian'
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+# the ISO calendar has the fields of the Gregorian one, the rules are compared
+statement ok
+SET GLOBAL Calendar = 'iso8601'
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+statement ok
+SET GLOBAL Calendar = 'gregorian'
+
+# the calendar of the session of the statement is not the one of the lookup
+statement ok
+SET Calendar = 'japanese'
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+statement ok
+SET Calendar = 'gregorian'
+
+# a locked configuration does not stop the lookup, it sets nothing in DuckDB
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET lock_configuration = true
+
+query II
+EXPLAIN SELECT id, CAST(CAST(dt AS TIMESTAMPTZ) AS VARCHAR) AS a FROM s.rp_tzr
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET LOCAL TimeZone = 'Etc/GMT-2'.*
+
+statement ok
+DROP TABLE s.rp_tzr
+
+statement ok
+DROP TABLE s.rp_tzr_dml
