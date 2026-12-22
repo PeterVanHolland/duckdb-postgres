@@ -554,6 +554,28 @@ static optional_ptr<const JoinRef> PostgresFindConditionJoin(const TableRef &ref
 	return left ? left : PostgresFindConditionJoin(*join.right, expr);
 }
 
+static unique_ptr<TableRef> PostgresCrossJoin(const vector<reference<const unique_ptr<TableRef>>> &tables) {
+	unique_ptr<TableRef> result;
+	for (auto &table : tables) {
+		if (!table.get()) {
+			continue;
+		}
+		auto table_copy = table.get()->Copy();
+		if (!result) {
+			result = std::move(table_copy);
+			continue;
+		}
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = std::move(result);
+		join->right = std::move(table_copy);
+		result = std::move(join);
+	}
+	if (!result) {
+		result = make_uniq<EmptyTableRef>();
+	}
+	return result;
+}
+
 vector<reference<const unique_ptr<TableRef>>> PostgresSQLWriter::ReferenceScope(const ColumnRefExpression &column_ref) {
 	// a join condition sees the two sides of its join, any other place the whole FROM clause
 	auto own_scope = table_scopes.back();
@@ -616,23 +638,7 @@ PostgresSQLWriter::InferReferenceTypes(const ColumnRefExpression &column_ref,
 			} else {
 				select->select_list.push_back(column_ref.Copy());
 			}
-			for (auto &table : i == table_scopes.size() ? own_scope : table_scopes[i - 1]) {
-				if (!table.get()) {
-					continue;
-				}
-				auto table_copy = table.get()->Copy();
-				if (!select->from_table) {
-					select->from_table = std::move(table_copy);
-					continue;
-				}
-				auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
-				join->left = std::move(select->from_table);
-				join->right = std::move(table_copy);
-				select->from_table = std::move(join);
-			}
-			if (!select->from_table) {
-				select->from_table = make_uniq<EmptyTableRef>();
-			}
+			select->from_table = PostgresCrossJoin(i == table_scopes.size() ? own_scope : table_scopes[i - 1]);
 			probe = std::move(select);
 		}
 		return InferQueryTypes(*probe);
@@ -643,6 +649,39 @@ PostgresSQLWriter::InferReferenceTypes(const ColumnRefExpression &column_ref,
 		types = bind(0);
 	}
 	return types;
+}
+
+LogicalType PostgresSQLWriter::InferColumnType(const Identifier &name,
+                                               const vector<reference<const unique_ptr<TableRef>>> &tables) {
+	// the columns of the tables, bound as InferQueryTypes binds a probe
+	auto probe = make_uniq<SelectNode>();
+	probe->select_list.push_back(make_uniq<StarExpression>());
+	probe->from_table = PostgresCrossJoin(tables);
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
+		for (auto &cte : cte_scopes[i - 1].get().map) {
+			if (probe->cte_map.map.find(cte.first) == probe->cte_map.map.end()) {
+				probe->cte_map.map.insert(cte.first, cte.second->Copy());
+			}
+		}
+	}
+	QualifyTables(*probe, catalog.GetName());
+	LogicalType result = LogicalTypeId::INVALID;
+	idx_t matches = 0;
+	try {
+		auto binder = Binder::CreateBinder(context);
+		auto bound = binder->Bind(*probe);
+		// a name that binds without a column of the tables (to a row, to a value function) is not found here
+		for (idx_t i = 0; i < bound.types.size(); i++) {
+			if (bound.names[i] == name) {
+				result = bound.types[i];
+				matches++;
+			}
+		}
+	} catch (std::exception &) {
+		// e.g. a side that reads a column of an outer query
+		matches = 0;
+	}
+	return matches == 1 ? result : LogicalType(LogicalTypeId::INVALID);
 }
 
 void PostgresSQLWriter::VerifyBindingTable(const ColumnRefExpression &column_ref, idx_t binding_index,
@@ -1779,6 +1818,7 @@ string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpr
 string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
 	VerifyTableFunctionAlias(names);
+	VerifyMergedColumn(column_ref);
 	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
 		// SQL value functions without parentheses are parsed as column references - they are evaluated by Postgres
 		// (at the start of the Postgres transaction, in the DuckDB time zone)
@@ -4161,6 +4201,130 @@ void PostgresSQLWriter::VerifyTableFunctionAlias(const vector<Identifier> &names
 		// the reference can belong to the other table, whose column keeps its name in Postgres
 		RefuseStatement(StringUtil::Format("table function alias %s that names another table of the statement",
 		                                   names[0].GetIdentifierName()));
+	}
+}
+
+static bool PostgresHasMergingJoin(const TableRef &ref, const Identifier &name) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
+		// the right side is not visible behind the join
+		return PostgresHasMergingJoin(*join.left, name);
+	}
+	if (join.ref_type == JoinRefType::NATURAL) {
+		return true;
+	}
+	for (auto &column : join.using_columns) {
+		if (column == name) {
+			return true;
+		}
+	}
+	return PostgresHasMergingJoin(*join.left, name) || PostgresHasMergingJoin(*join.right, name);
+}
+
+PostgresSQLWriter::MergedColumn PostgresSQLWriter::InferMergedColumn(const unique_ptr<TableRef> &ref,
+                                                                     const Identifier &name) {
+	MergedColumn result;
+	if (ref->type != TableReferenceType::JOIN) {
+		auto type = InferColumnType(name, {ref});
+		if (type.id() != LogicalTypeId::INVALID) {
+			result.types.push_back(type);
+			result.primary = type;
+		}
+		result.derived = ref->type != TableReferenceType::BASE_TABLE || IsCTEReference(ref->Cast<BaseTableRef>());
+		return result;
+	}
+	auto &join = ref->Cast<JoinRef>();
+	auto left = InferMergedColumn(join.left, name);
+	if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
+		return left;
+	}
+	auto right = InferMergedColumn(join.right, name);
+	if (left.types.empty() || right.types.empty()) {
+		// only one side has the column, or a side does not bind alone
+		return left.types.empty() ? right : left;
+	}
+	bool merges = join.ref_type == JoinRefType::NATURAL;
+	for (auto &column : join.using_columns) {
+		merges = merges || column == name;
+	}
+	if (!merges) {
+		// a merged column hides a column of a table, two of one kind do not bind
+		bool left_merged = left.types.size() > 1;
+		bool right_merged = right.types.size() > 1;
+		return left_merged == right_merged ? result : (left_merged ? left : right);
+	}
+	result.derived = left.derived || right.derived;
+	result.types = std::move(left.types);
+	result.types.insert(result.types.end(), right.types.begin(), right.types.end());
+	if (join.type == JoinType::RIGHT) {
+		result.primary = right.primary;
+	} else if (join.type != JoinType::OUTER) {
+		result.primary = left.primary;
+	}
+	return result;
+}
+
+void PostgresSQLWriter::VerifyMergedColumn(const ColumnRefExpression &column_ref) {
+	auto &names = column_ref.ColumnNames();
+	if (names.size() != 1 || table_scopes.empty()) {
+		return;
+	}
+	// the outermost query around the reference with a join that can merge a column of the name
+	auto own_scope = ReferenceScope(column_ref);
+	idx_t outermost = 0;
+	for (idx_t i = table_scopes.size(); i > 0; i--) {
+		for (auto &table : i == table_scopes.size() ? own_scope : table_scopes[i - 1]) {
+			if (table.get() && PostgresHasMergingJoin(*table.get(), names[0])) {
+				outermost = i;
+			}
+		}
+	}
+	for (idx_t i = table_scopes.size(); outermost > 0 && i >= outermost; i--) {
+		auto &scope = i == table_scopes.size() ? own_scope : table_scopes[i - 1];
+		bool has_column = false;
+		for (auto &table : scope) {
+			if (!table.get() || !PostgresHasMergingJoin(*table.get(), names[0])) {
+				continue;
+			}
+			auto column = InferMergedColumn(table, names[0]);
+			has_column = has_column || !column.types.empty();
+			if (column.types.size() < 2) {
+				// not merged
+				continue;
+			}
+			// Postgres converts the column to the common type of all merged columns
+			auto common_type = column.types[0];
+			bool has_common_type = true;
+			bool one_type = true;
+			bool has_oid = false;
+			for (auto &type : column.types) {
+				LogicalType max_type;
+				has_common_type =
+				    has_common_type && LogicalType::TryGetMaxLogicalType(context, common_type, type, max_type);
+				common_type = max_type;
+				one_type = one_type && type == column.types[0];
+				has_oid = has_oid || type.IsUnsigned();
+			}
+			// DuckDB reads one of the columns, or all of them through a COALESCE of the common type
+			bool other_type = column.primary.id() != LogicalTypeId::INVALID && common_type != column.primary;
+			// two NUMERIC columns of tables stay NUMERIC, and Postgres reads the side that DuckDB reads
+			bool both_decimal = !column.derived && column.types.size() == 2 &&
+			                    common_type.id() == LogicalTypeId::DECIMAL &&
+			                    column.primary.id() == LogicalTypeId::DECIMAL;
+			// Postgres prefers an OID as the common type, DuckDB reads an OID as an unsigned integer
+			bool prefers_oid = has_oid && !one_type;
+			if (!has_common_type || (other_type && !both_decimal) || prefers_oid) {
+				RefuseStatement(
+				    StringUtil::Format("column %s that a join merges from two types", names[0].GetIdentifierName()));
+			}
+		}
+		if (has_column || InferColumnType(names[0], scope).id() != LogicalTypeId::INVALID) {
+			// the reference is a column of this query
+			return;
+		}
 	}
 }
 

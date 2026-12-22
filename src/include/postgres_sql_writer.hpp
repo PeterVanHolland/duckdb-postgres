@@ -129,6 +129,18 @@ private:
 	                                        const vector<reference<const unique_ptr<TableRef>>> &own_scope);
 	//! Refuses the column of a table whose name a query of the statement has too, when DuckDB reads another type
 	void VerifyBindingTable(const ColumnRefExpression &column_ref, idx_t binding_index, TableCatalogEntry &table);
+	//! The type of the column of a name in the tables of a FROM clause, INVALID if they do not have exactly one
+	LogicalType InferColumnType(const Identifier &name, const vector<reference<const unique_ptr<TableRef>>> &tables);
+	//! The columns that joins with USING and NATURAL joins merge into the column of one name
+	struct MergedColumn {
+		//! The types of the columns, empty if the table reference does not have the column
+		vector<LogicalType> types;
+		//! The type of the column that DuckDB reads, INVALID if it reads all of them through a COALESCE
+		LogicalType primary = LogicalType(LogicalTypeId::INVALID);
+		//! Whether one of the columns is not the column of a table of the database
+		bool derived = false;
+	};
+	MergedColumn InferMergedColumn(const unique_ptr<TableRef> &ref, const Identifier &name);
 	optional_ptr<TableCatalogEntry> LookupTable(const BaseTableRef &ref);
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
 	void AddTableNames(TableCatalogEntry &table);
@@ -177,6 +189,8 @@ private:
 	void RefuseStatement(const string &reason);
 	//! Refuses the column of an aliased table function when another table of the statement has the alias
 	void VerifyTableFunctionAlias(const vector<Identifier> &names);
+	//! Refuses a column without a table name that a join with USING or a NATURAL join gives another type in Postgres
+	void VerifyMergedColumn(const ColumnRefExpression &column_ref);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
 	string WriteUpdateNode(const UpdateQueryNode &node);
