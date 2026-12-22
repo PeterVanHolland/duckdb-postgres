@@ -1,0 +1,336 @@
+# name: test/sql/remote_pushdown/remote_pushdown_table_name_of_query.test
+# description: A column of a subquery, CTE or list of values that has the name of a table of another query is not pushed down with the type of the table column
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tnq_h, rp_tnq_o, rp_tnq_l, rp_tnq_k, rp_tnq_dec, rp_tnq_f, rp_tnq_ctas')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnq_h (id INTEGER, i INTEGER, bo BOOLEAN, j JSON, d DOUBLE PRECISION, n NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnq_h VALUES (1, 10, true, ''{"a": 1}'', 1.5, 0.1), (2, 20, false, ''[2]'', 2.5, 2.5)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnq_o (id INTEGER, v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnq_o VALUES (1, 100), (2, 200)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnq_l (order_id INTEGER, price NUMERIC, st VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnq_l VALUES (1, 0.1, ''a''), (1, 0.2, ''b''), (2, 2.5, ''a'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnq_k (k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnq_k VALUES (1), (2), (3)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnq_dec (id INTEGER, c DECIMAL(10,2))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnq_dec VALUES (1, 7.25)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnq_f (generate_series NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnq_f VALUES (1.5)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a joined subquery has the alias of the table inside it, its column i is a BOOLEAN and the one of the table an INTEGER
+query I
+SELECT (SELECT CAST(x.i AS INTEGER) + 1) FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.bo AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE t.id = 1
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT CAST(x.i AS INTEGER) + 1) FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.bo AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a number under the name of a JSON column, which is read with a cast to a text
+query I
+SELECT CAST(x.j AS INTEGER) + 1 FROM s.rp_tnq_h AS t CROSS JOIN (SELECT 1 AS j FROM s.rp_tnq_h AS x) AS x WHERE t.id = 1
+----
+2
+2
+
+query II
+EXPLAIN SELECT CAST(x.j AS INTEGER) + 1 FROM s.rp_tnq_h AS t CROSS JOIN (SELECT 1 AS j FROM s.rp_tnq_h AS x) AS x WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a DOUBLE under the name of the INTEGER column, the cast of the filter is needed
+query I
+SELECT t.id FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) = 2 ORDER BY 1
+----
+1
+2
+
+query I
+SELECT t.id FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) <> 2 ORDER BY 1
+----
+
+query II
+EXPLAIN SELECT t.id FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) <> 2 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a CTE under an alias that a table of another query has
+query I
+WITH y AS (SELECT d AS i FROM s.rp_tnq_h WHERE id = 2) SELECT (SELECT CAST(o.i AS INTEGER) + 1) FROM y AS o WHERE EXISTS (SELECT 1 FROM s.rp_tnq_h AS o)
+----
+3
+
+query II
+EXPLAIN WITH y AS (SELECT d AS i FROM s.rp_tnq_h WHERE id = 2) SELECT (SELECT CAST(o.i AS INTEGER) + 1) FROM y AS o WHERE EXISTS (SELECT 1 FROM s.rp_tnq_h AS o)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a CTE that is read under its own name
+query I
+WITH x AS (SELECT d AS i FROM s.rp_tnq_h WHERE id = 2) SELECT (SELECT CAST(x.i AS INTEGER) + 1) FROM x WHERE EXISTS (SELECT 1 FROM s.rp_tnq_h AS x)
+----
+3
+
+query II
+EXPLAIN WITH x AS (SELECT d AS i FROM s.rp_tnq_h WHERE id = 2) SELECT (SELECT CAST(x.i AS INTEGER) + 1) FROM x WHERE EXISTS (SELECT 1 FROM s.rp_tnq_h AS x)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a DECIMAL of another width and scale under the name of a DECIMAL column
+query R
+SELECT (SELECT CAST(x.c AS DECIMAL(10,2))) FROM s.rp_tnq_o AS t CROSS JOIN (SELECT CAST(1.005 AS DECIMAL(18,3)) AS c FROM s.rp_tnq_dec AS x) AS x WHERE t.id = 1
+----
+1.01
+
+query II
+EXPLAIN SELECT (SELECT CAST(x.c AS DECIMAL(10,2))) FROM s.rp_tnq_o AS t CROSS JOIN (SELECT CAST(1.005 AS DECIMAL(18,3)) AS c FROM s.rp_tnq_dec AS x) AS x WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a list of values with a column name
+query I
+SELECT (SELECT CAST(x.i AS INTEGER) + 1) FROM s.rp_tnq_o AS t CROSS JOIN (VALUES (true)) AS x(i) WHERE t.id = 1 AND EXISTS (SELECT 1 FROM s.rp_tnq_h AS x)
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT CAST(x.i AS INTEGER) + 1) FROM s.rp_tnq_o AS t CROSS JOIN (VALUES (true)) AS x(i) WHERE t.id = 1 AND EXISTS (SELECT 1 FROM s.rp_tnq_h AS x)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the column of a table function under the alias of the function
+query I
+SELECT j.j + 1 FROM s.rp_tnq_o AS t CROSS JOIN generate_series(5, 5) AS j WHERE t.id = 1 AND EXISTS (SELECT 1 FROM s.rp_tnq_h AS j)
+----
+6
+
+query II
+EXPLAIN SELECT j.j + 1 FROM s.rp_tnq_o AS t CROSS JOIN generate_series(5, 5) AS j WHERE t.id = 1 AND EXISTS (SELECT 1 FROM s.rp_tnq_h AS j)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a subquery without an alias has a name in DuckDB
+query I
+SELECT unnamed_subquery.j + 1 FROM s.rp_tnq_o AS t CROSS JOIN (SELECT 1 AS j FROM s.rp_tnq_h AS unnamed_subquery WHERE id = 1) WHERE t.id = 1
+----
+2
+
+query II
+EXPLAIN SELECT unnamed_subquery.j + 1 FROM s.rp_tnq_o AS t CROSS JOIN (SELECT 1 AS j FROM s.rp_tnq_h AS unnamed_subquery WHERE id = 1) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a table function without an alias has the name of the function
+query T
+SELECT CAST(generate_series.generate_series AS VARCHAR) FROM generate_series(9007199254740993, 9007199254740993) WHERE EXISTS (SELECT 1 FROM s.rp_tnq_f AS generate_series)
+----
+9007199254740993
+
+query II
+EXPLAIN SELECT CAST(generate_series.generate_series AS VARCHAR) FROM generate_series(9007199254740993, 9007199254740993) WHERE EXISTS (SELECT 1 FROM s.rp_tnq_f AS generate_series)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a reference in the condition of a join sees the two sides of the join and not a table that is joined later
+query I
+SELECT count(*) FROM s.rp_tnq_o AS t SEMI JOIN (SELECT 0.1 AS n) AS x ON x.n + 0.2 = 0.3 CROSS JOIN s.rp_tnq_h AS x
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_tnq_o AS t SEMI JOIN (SELECT 0.1 AS n) AS x ON x.n + 0.2 = 0.3 CROSS JOIN s.rp_tnq_h AS x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a text and a number under the name of a NUMERIC column, which is read with a cast to a DOUBLE
+query IT
+SELECT o.id, l.price FROM s.rp_tnq_o o JOIN (SELECT l.order_id, l.st AS price FROM s.rp_tnq_l l) l ON l.order_id = o.id ORDER BY 1, 2
+----
+1	a
+1	b
+2	a
+
+query II
+EXPLAIN SELECT o.id, l.price FROM s.rp_tnq_o o JOIN (SELECT l.order_id, l.st AS price FROM s.rp_tnq_l l) l ON l.order_id = o.id ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT x.n + 1 FROM s.rp_tnq_o AS t CROSS JOIN (SELECT 7 AS n FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE t.id = 1
+----
+8
+
+query II
+EXPLAIN SELECT x.n + 1 FROM s.rp_tnq_o AS t CROSS JOIN (SELECT 7 AS n FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a derived table that hands the columns of its table on under the alias of the table stays pushed down
+query IIR
+SELECT o.id, l.order_id, l.total FROM s.rp_tnq_o o JOIN (SELECT l.order_id, sum(l.price) AS total FROM s.rp_tnq_l l GROUP BY l.order_id) l ON l.order_id = o.id ORDER BY 1
+----
+1	1	0.30000000000000004
+2	2	2.5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT o.id, l.order_id, l.total FROM s.rp_tnq_o o JOIN (SELECT l.order_id, sum(l.price) AS total FROM s.rp_tnq_l l GROUP BY l.order_id) l ON l.order_id = o.id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \\"o\\".\\"id\\", \\"l\\".\\"order_id\\", \\"l\\".\\"total\\" FROM.*
+
+query IR
+SELECT o.id, l.price + 0.2 FROM s.rp_tnq_o o JOIN (SELECT l.order_id, l.price FROM s.rp_tnq_l l WHERE l.st = 'a') l ON l.order_id = o.id ORDER BY 1
+----
+1	0.30000000000000004
+2	2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT o.id, l.price + 0.2 FROM s.rp_tnq_o o JOIN (SELECT l.order_id, l.price FROM s.rp_tnq_l l WHERE l.st = 'a') l ON l.order_id = o.id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(CAST\(\\"l\\".\\"price\\" AS DOUBLE PRECISION\) \+ .*
+
+# the type of the table column under the shared name, read from an inner query
+query I
+SELECT (SELECT x.i + 1) FROM s.rp_tnq_o AS t CROSS JOIN (SELECT x.i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE t.id = 1
+----
+11
+
+query II
+EXPLAIN (FORMAT JSON) SELECT (SELECT x.i + 1) FROM s.rp_tnq_o AS t CROSS JOIN (SELECT x.i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE t.id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \(SELECT \(\\"x\\".\\"i\\" \+ 1\).*
+
+# the column of a table under the name of a table function of another query
+query R
+SELECT generate_series.generate_series + 0.5 FROM s.rp_tnq_f AS generate_series WHERE EXISTS (SELECT 1 FROM generate_series(5, 5))
+----
+2.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT generate_series.generate_series + 0.5 FROM s.rp_tnq_f AS generate_series WHERE EXISTS (SELECT 1 FROM generate_series(5, 5))
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"generate_series\\".\\"generate_series\\" AS DOUBLE PRECISION\).*
+
+# another type under the shared name that is read in its own query, without a read cast of the table column
+query I
+SELECT t.id FROM s.rp_tnq_o AS t JOIN (SELECT x.d AS i, x.id FROM s.rp_tnq_h AS x) AS x ON x.id = t.id WHERE CAST(x.i AS INTEGER) = 2 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN (FORMAT JSON) SELECT t.id FROM s.rp_tnq_o AS t JOIN (SELECT x.d AS i, x.id FROM s.rp_tnq_h AS x) AS x ON x.id = t.id WHERE CAST(x.i AS INTEGER) = 2 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"x\\".\\"i\\" AS INTEGER\).*
+
+# the column of the target of a statement that writes, returned under a name that a subquery has too
+query R
+UPDATE s.rp_tnq_l AS x SET order_id = 30 WHERE x.order_id = 2 AND EXISTS (SELECT 1 FROM (SELECT 1 AS a) AS x WHERE x.a = 1) RETURNING x.price + 1
+----
+3.5
+
+query R
+DELETE FROM s.rp_tnq_l AS x WHERE x.order_id = 30 AND EXISTS (SELECT 1 FROM (SELECT 1 AS a) AS x WHERE x.a = 1) RETURNING x.price
+----
+2.5
+
+# a statement that writes fails and changes nothing
+statement error
+DELETE FROM s.rp_tnq_k WHERE k IN (SELECT t.id FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) <> 2)
+----
+column i of x, the name of a table and of a query with another type
+
+statement error
+UPDATE s.rp_tnq_k SET k = k + 10 WHERE k IN (SELECT t.id FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) <> 2)
+----
+column i of x, the name of a table and of a query with another type
+
+statement error
+DELETE FROM s.rp_tnq_k USING s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE k = t.id AND (SELECT CAST(x.i AS INTEGER)) <> 2
+----
+column i of x, the name of a table and of a query with another type
+
+statement error
+INSERT INTO s.rp_tnq_k WITH y AS (SELECT d AS i FROM s.rp_tnq_h WHERE id = 2) SELECT (SELECT CAST(o.i AS INTEGER) + 1) FROM y AS o WHERE EXISTS (SELECT 1 FROM s.rp_tnq_h AS o)
+----
+column i of o, the name of a table and of a query with another type
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_tnq_k ORDER BY 1')
+----
+1
+2
+3
+
+# a new table gets the rows of DuckDB
+statement ok
+CREATE TABLE s.rp_tnq_ctas AS SELECT t.id AS v FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) <> 2
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM rp_tnq_ctas')
+----
+0
+
+# a statement that writes over a derived table with the alias of its table is pushed down
+statement ok
+DELETE FROM s.rp_tnq_k WHERE k IN (SELECT l.id FROM s.rp_tnq_h o JOIN (SELECT l.id, l.i FROM s.rp_tnq_h l) l ON l.id = o.id WHERE l.i = 10)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_tnq_k ORDER BY 1')
+----
+2
+3
+
+# without the pushdown DuckDB removes no row
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+DELETE FROM s.rp_tnq_k WHERE k IN (SELECT t.id FROM s.rp_tnq_h AS t CROSS JOIN (SELECT x.d AS i FROM s.rp_tnq_h AS x WHERE x.id = 1) AS x WHERE (SELECT CAST(x.i AS INTEGER)) <> 2)
+
+statement ok
+SET disabled_optimizers = ''
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_tnq_k ORDER BY 1')
+----
+2
+3
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tnq_h, rp_tnq_o, rp_tnq_l, rp_tnq_k, rp_tnq_dec, rp_tnq_f, rp_tnq_ctas')
