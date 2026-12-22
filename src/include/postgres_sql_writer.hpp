@@ -168,6 +168,8 @@ private:
 	void VerifySetOperationTextTypes(const SetOperationNode &node);
 	//! Throws for a construct that is not pushed down. DuckDB executes a query instead, a statement that writes fails
 	void RefuseStatement(const string &reason);
+	//! Refuses the column of an aliased table function when another table of the statement has the alias
+	void VerifyTableFunctionAlias(const vector<Identifier> &names);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
 	string WriteUpdateNode(const UpdateQueryNode &node);
@@ -245,6 +247,8 @@ private:
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
 	//! Whether a node that writes to the database (UPDATE, DELETE, INSERT, MERGE) has been entered
 	bool modifies_data = false;
+	//! The names of the other tables of the query, and the aliases that two functions of table_function_aliases share
+	case_insensitive_set_t other_table_bindings;
 	//! Whether the query formats dates / times as text, which requires the ISO DateStyle
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone

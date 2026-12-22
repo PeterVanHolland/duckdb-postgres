@@ -1,0 +1,403 @@
+# name: test/sql/remote_pushdown/remote_pushdown_table_function_alias.test
+# description: The column of an aliased table function is not pushed down when the alias names another table of the statement
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tfa, rp_tfa_g, rp_tfa_u, rp_tfa_k, rp_tfa_c, rp_tfa_ctas')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_tfa_row')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tfa (generate_series REAL, x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tfa VALUES (0.5, 10), (20, 0)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tfa_g (generate_series INTEGER, g INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tfa_g VALUES (7, 70), (8, 80)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tfa_u (id INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tfa_u VALUES (1, 5), (2, 6)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tfa_k (k REAL)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tfa_k VALUES (0), (0.5), (10), (20)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_tfa_row AS (sub INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tfa_c (generate_series rp_tfa_row, x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tfa_c VALUES (ROW(4), 1), (ROW(5), 2)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the alias of a table is the alias of a table function of another query
+query RI
+SELECT x.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS x) FROM s.rp_tfa AS x ORDER BY 1
+----
+0.5	1
+20.0	1
+
+query II
+EXPLAIN SELECT x.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS x) FROM s.rp_tfa AS x ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT x.x FROM s.rp_tfa AS x WHERE x.generate_series < 1 AND EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+10
+
+query II
+EXPLAIN SELECT x.x FROM s.rp_tfa AS x WHERE x.generate_series < 1 AND EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the function in the outer query and the table in a subquery
+query IR
+SELECT x.generate_series, (SELECT max(x.generate_series) FROM s.rp_tfa AS x) FROM generate_series(1, 2) AS x ORDER BY 1
+----
+1	20.0
+2	20.0
+
+query II
+EXPLAIN SELECT x.generate_series, (SELECT max(x.generate_series) FROM s.rp_tfa AS x) FROM generate_series(1, 2) AS x ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the reference belongs to the function and the alias is on a table of the outer query
+query II
+SELECT x.x, (SELECT max(x.generate_series) FROM generate_series(1, 3) AS x) FROM s.rp_tfa AS x ORDER BY 1
+----
+0	3
+10	3
+
+query II
+EXPLAIN SELECT x.x, (SELECT max(x.generate_series) FROM generate_series(1, 3) AS x) FROM s.rp_tfa AS x ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a table that is read without an alias, with its name and with its schema
+query II
+SELECT rp_tfa_g.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS rp_tfa_g) FROM s.rp_tfa_g ORDER BY 1
+----
+7	1
+8	1
+
+query II
+EXPLAIN SELECT rp_tfa_g.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS rp_tfa_g) FROM s.rp_tfa_g ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT rp_tfa_g.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS rp_tfa_g) FROM s.public.rp_tfa_g ORDER BY 1
+----
+7	1
+8	1
+
+# a subquery, a CTE and a list of values under the alias
+query R
+SELECT x.generate_series FROM (SELECT generate_series, x FROM s.rp_tfa) AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+0.5
+20.0
+
+query II
+EXPLAIN SELECT x.generate_series FROM (SELECT generate_series, x FROM s.rp_tfa) AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query R
+WITH x AS (SELECT generate_series, x FROM s.rp_tfa) SELECT x.generate_series FROM x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+0.5
+20.0
+
+query II
+EXPLAIN WITH x AS (SELECT generate_series, x FROM s.rp_tfa) SELECT x.generate_series FROM x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT x.generate_series, id FROM (VALUES (5, 7)) AS x(generate_series, x), s.rp_tfa_u WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 2
+----
+5	1
+5	2
+
+query II
+EXPLAIN SELECT x.generate_series, id FROM (VALUES (5, 7)) AS x(generate_series, x), s.rp_tfa_u WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# two functions under one alias, in either order, and a function with a list of column names
+query III
+SELECT x.range, (SELECT max(x.generate_series) FROM generate_series(1, 2) AS x), id FROM range(2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+0	2	1
+0	2	2
+1	2	1
+1	2	2
+
+query II
+EXPLAIN SELECT x.range, (SELECT max(x.generate_series) FROM generate_series(1, 2) AS x), id FROM range(2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT x.generate_series, (SELECT count(*) FROM range(3) AS x), id FROM generate_series(1, 2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+1	3	1
+1	3	2
+2	3	1
+2	3	2
+
+query II
+EXPLAIN SELECT x.generate_series, (SELECT count(*) FROM range(3) AS x), id FROM generate_series(1, 2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT x.generate_series, (SELECT max(x.generate_series) FROM generate_series(5, 6) AS x(generate_series)), id FROM generate_series(1, 2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+1	6	1
+1	6	2
+2	6	1
+2	6	2
+
+query II
+EXPLAIN SELECT x.generate_series, (SELECT max(x.generate_series) FROM generate_series(5, 6) AS x(generate_series)), id FROM generate_series(1, 2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the row column itself
+query TI
+SELECT x.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS x) FROM s.rp_tfa_c AS x ORDER BY x.x
+----
+{'sub': 4}	1
+{'sub': 5}	1
+
+# the alias on either side of a join
+query II
+SELECT x.generate_series, t.g FROM s.rp_tfa_g AS x JOIN s.rp_tfa_g t ON t.g = x.g WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+7	70
+8	80
+
+query II
+SELECT x.generate_series, t.g FROM s.rp_tfa_g t JOIN s.rp_tfa_g AS x ON t.g = x.g WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+7	70
+8	80
+
+# the reference in a join condition, an aggregate, a window and ORDER BY
+query I
+SELECT x.g FROM s.rp_tfa_g AS x JOIN s.rp_tfa_u u ON u.id + 6 = x.generate_series WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+70
+80
+
+query I
+SELECT max(x.generate_series) FROM s.rp_tfa_g AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+8
+
+query II
+SELECT g, sum(x.generate_series) OVER (ORDER BY g) FROM s.rp_tfa_g AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY 1
+----
+70	7
+80	15
+
+query I
+SELECT x.g FROM s.rp_tfa_g AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x) ORDER BY x.generate_series DESC
+----
+80
+70
+
+# three queries deep, the function in a CTE, and other letter case
+query II
+SELECT (SELECT (SELECT max(x.generate_series) FROM s.rp_tfa_g AS x) FROM generate_series(1, 1) AS x), id FROM s.rp_tfa_u ORDER BY 2
+----
+8	1
+8	2
+
+query II
+WITH c AS (SELECT count(*) AS n FROM generate_series(1, 2) AS x) SELECT x.generate_series, c.n FROM s.rp_tfa_g AS x, c ORDER BY 1
+----
+7	2
+8	2
+
+query II
+SELECT X.GENERATE_SERIES, (SELECT count(*) FROM generate_series(1, 1) AS X) FROM s.rp_tfa_g AS x ORDER BY 1
+----
+7	1
+8	1
+
+query II
+EXPLAIN SELECT X.GENERATE_SERIES, (SELECT count(*) FROM generate_series(1, 1) AS X) FROM s.rp_tfa_g AS x ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a table function whose alias no other table has is pushed down with the name that Postgres gives its column
+query II
+SELECT x.generate_series + 1, t.x FROM generate_series(1, 2) AS x, s.rp_tfa t ORDER BY 1, 2
+----
+2	0
+2	10
+3	0
+3	10
+
+query II
+EXPLAIN (FORMAT JSON) SELECT x.generate_series + 1, t.x FROM generate_series(1, 2) AS x, s.rp_tfa t ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \(\\"x\\".\\"x\\" \+ 1\).*
+
+# also when two queries read the same function under the alias
+query III
+SELECT x.generate_series, (SELECT max(x.generate_series) FROM generate_series(5, 6) AS x), id FROM generate_series(1, 2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+1	6	1
+1	6	2
+2	6	1
+2	6	2
+
+query II
+EXPLAIN (FORMAT JSON) SELECT x.generate_series, (SELECT max(x.generate_series) FROM generate_series(5, 6) AS x), id FROM generate_series(1, 2) AS x, s.rp_tfa_u ORDER BY 1, 3
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \\"x\\".\\"x\\", \(SELECT max\(\\"x\\".\\"x\\"\).*
+
+# and a statement that does not read the column of the function by the shared alias
+query II
+SELECT x.x, (SELECT count(*) FROM generate_series(1, 3) AS x) FROM s.rp_tfa AS x ORDER BY 1
+----
+0	3
+10	3
+
+query II
+EXPLAIN (FORMAT JSON) SELECT x.x, (SELECT count(*) FROM generate_series(1, 3) AS x) FROM s.rp_tfa AS x ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \\"x\\".\\"x\\", \(SELECT count\(\*\).*
+
+# a field of a row column with the name of the function is not the column of the function
+query II
+SELECT x.generate_series.sub, (SELECT count(*) FROM generate_series(1, 1) AS x) FROM s.rp_tfa_c AS x ORDER BY 1
+----
+4	1
+5	1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT x.generate_series.sub, (SELECT count(*) FROM generate_series(1, 1) AS x) FROM s.rp_tfa_c AS x ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \(\\"x\\".\\"generate_series\\"\).\\"sub\\".*
+
+# a column that is written with the schema of its table keeps its name
+query II
+EXPLAIN (FORMAT JSON) SELECT public.rp_tfa_g.generate_series, (SELECT count(*) FROM generate_series(1, 1) AS rp_tfa_g) FROM s.public.rp_tfa_g ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \\"public\\".\\"rp_tfa_g\\".\\"generate_series\\".*
+
+# a statement that writes fails and changes nothing
+statement error
+DELETE FROM s.rp_tfa AS x WHERE x.generate_series < 1 AND EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+table function alias x that names another table of the statement
+
+statement error
+UPDATE s.rp_tfa AS x SET x = 99 WHERE x.generate_series < 1 AND EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+table function alias x that names another table of the statement
+
+statement error
+DELETE FROM s.rp_tfa_k WHERE k IN (SELECT x.generate_series FROM s.rp_tfa AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x))
+----
+table function alias x that names another table of the statement
+
+statement error
+DELETE FROM s.rp_tfa_k USING s.rp_tfa AS x WHERE k = x.generate_series AND EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+table function alias x that names another table of the statement
+
+statement error
+INSERT INTO s.rp_tfa_k SELECT x.generate_series + 100 FROM s.rp_tfa AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+----
+table function alias x that names another table of the statement
+
+statement error
+UPDATE s.rp_tfa_k SET k = (SELECT max(x.generate_series) FROM s.rp_tfa AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)) WHERE k = 0
+----
+table function alias x that names another table of the statement
+
+query RI
+SELECT * FROM postgres_query('s', 'SELECT generate_series, x FROM rp_tfa ORDER BY 1')
+----
+0.5	10
+20.0	0
+
+query R
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_tfa_k ORDER BY 1')
+----
+0.0
+0.5
+10.0
+20.0
+
+# a new table gets the rows of DuckDB
+statement ok
+CREATE TABLE s.rp_tfa_ctas AS SELECT x.generate_series AS v FROM s.rp_tfa AS x WHERE EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+
+query R
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_tfa_ctas ORDER BY 1')
+----
+0.5
+20.0
+
+# a statement that writes with a table function whose alias no other table has is pushed down
+statement ok
+DELETE FROM s.rp_tfa_k WHERE k IN (SELECT x.generate_series FROM generate_series(10, 10) AS x)
+
+query R
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_tfa_k ORDER BY 1')
+----
+0.0
+0.5
+20.0
+
+# without the pushdown DuckDB removes the row that the statement names
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+DELETE FROM s.rp_tfa AS x WHERE x.generate_series < 1 AND EXISTS (SELECT 1 FROM generate_series(1, 1) AS x)
+
+statement ok
+SET disabled_optimizers = ''
+
+query RI
+SELECT * FROM postgres_query('s', 'SELECT generate_series, x FROM rp_tfa ORDER BY 1')
+----
+20.0	0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tfa, rp_tfa_g, rp_tfa_u, rp_tfa_k, rp_tfa_c, rp_tfa_ctas')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_tfa_row')
