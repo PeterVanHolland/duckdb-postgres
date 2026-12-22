@@ -9,6 +9,7 @@
 
 #include "postgres_sql_writer.hpp"
 #include "postgres_utils.hpp"
+#include "storage/postgres_catalog.hpp"
 #include "storage/postgres_index_entry.hpp"
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_table_entry.hpp"
@@ -115,6 +116,16 @@ static vector<string> GetDuckDBColumnNames(const vector<string> &postgres_names)
 	return columns.GetColumnNames();
 }
 
+static void AddIndexedTables(const string &schema_name, const set<string> &table_names,
+                             vector<PostgresIndexedColumns> &result) {
+	for (auto &table_name : table_names) {
+		PostgresIndexedColumns table;
+		table.schema = schema_name;
+		table.table = table_name;
+		result.push_back(std::move(table));
+	}
+}
+
 void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result) {
 	// only an index of the session has a definition, the cache tells without a load whether there is one
 	bool has_definition = false;
@@ -132,12 +143,7 @@ void PostgresIndexSet::GetIndexedTables(ClientContext &context, vector<PostgresI
 			table_names.insert(index.table_name);
 		}
 	});
-	for (auto &table_name : table_names) {
-		PostgresIndexedColumns table;
-		table.schema = schema.name.GetIdentifierName();
-		table.table = table_name;
-		result.push_back(std::move(table));
-	}
+	AddIndexedTables(schema.name.GetIdentifierName(), table_names, result);
 }
 
 bool PostgresIndexSet::ReadsFromPostgres(ClientContext &context) {
@@ -298,7 +304,52 @@ optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndexEntry(PostgresTransactio
 
 void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	loads_started++;
-	if (RestoreWithInformationSchema(context, transaction)) {
+	// after a clear of the cache an index goes with a table or a column that Postgres no longer has
+	auto &postgres_catalog = catalog.Cast<PostgresCatalog>();
+	auto clears = postgres_catalog.CacheClears();
+	bool cleared = clears != cache_clears;
+	bool checks = cleared && !ReadsFromPostgres(context);
+	// an older snapshot lacks the tables that are new, the load after the transaction checks again
+	bool older = checks && transaction.ReloadAfterOlderRead(context, *this);
+	vector<shared_ptr<CatalogEntry>> indexes;
+	reference_set_t<CatalogEntry> gone;
+	if (checks) {
+		indexes = GetCachedEntries();
+		auto kept = GetKeptEntries();
+		indexes.insert(indexes.end(), kept.begin(), kept.end());
+		set<string> table_names;
+		for (auto &entry : indexes) {
+			table_names.insert(entry->Cast<PostgresIndexEntry>().table_name);
+		}
+		vector<PostgresIndexedColumns> tables;
+		AddIndexedTables(schema.name.GetIdentifierName(), table_names, tables);
+		postgres_catalog.ReadIndexedColumns(context, tables);
+		unordered_map<string, reference<PostgresIndexedColumns>> read_tables;
+		for (auto &table : tables) {
+			read_tables.emplace(table.table, table);
+		}
+		for (auto &entry : indexes) {
+			auto &index = entry->Cast<PostgresIndexEntry>();
+			auto &table = read_tables.at(index.table_name).get();
+			auto names = GetDuckDBColumnNames(table.columns);
+			bool stays = table.exists && index.column_ids.size() == index.columns.size();
+			for (idx_t i = 0; stays && i < index.columns.size(); i++) {
+				auto column_id = index.column_ids[i];
+				stays = column_id < names.size() && table.columns[column_id] == index.columns[i].name &&
+				        names[column_id] == index.columns[i].definition_name;
+			}
+			if (!stays) {
+				gone.insert(*entry);
+			}
+		}
+		if (!older) {
+			cache_clears = clears;
+		}
+	}
+	auto stays = [&](CatalogEntry &entry) {
+		return gone.find(entry) == gone.end();
+	};
+	if (RestoreWithInformationSchema(context, transaction, stays, !older)) {
 		return;
 	}
 	unordered_set<string> retained;
@@ -321,6 +372,8 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		read_from_postgres = true;
 		if (!current) {
 			transaction.ReloadAtEnd(context, *this);
+		} else {
+			cache_clears = clears;
 		}
 		auto indexes = ReadIndexes(*results[0], 0, results[0]->Count());
 		// the definitions of the session stay, and the ones that Postgres has as they were read
@@ -331,7 +384,8 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		auto stays = [&](CatalogEntry &entry) {
 			const auto &index_name = entry.name.GetIdentifierName();
 			auto read_index = read_indexes.find(index_name);
-			if (read_index == read_indexes.end()) {
+			// after a clear of the cache all indexes are as they were read
+			if (cleared || read_index == read_indexes.end()) {
 				return false;
 			}
 			auto &index = entry.Cast<PostgresIndexEntry>();

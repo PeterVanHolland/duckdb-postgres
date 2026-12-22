@@ -136,8 +136,24 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 	auto enums = SliceResultByName(*result, std::move(results[1]));
 	auto composite_types = SliceResultByName(*result, std::move(results[2]));
 	auto indexes = SliceResultByName(*result, std::move(results[3]));
+	if (!kept_entries.empty()) {
+		// a kept schema that Postgres no longer has goes with the ones of an older snapshot
+		older_entries.insert(kept_entries.begin(), kept_entries.end());
+		unordered_set<string> names;
+		for (idx_t row = 0; row < rows; row++) {
+			names.insert(result->GetString(row, 0));
+		}
+		if (current && older_readers == 0) {
+			RetainOlderEntries(names, true, changing);
+		}
+	}
 	for (idx_t row = 0; row < rows; row++) {
 		auto schema_name = result->GetString(row, 0);
+		auto kept = kept_entries.empty() ? nullptr : GetCachedEntry(schema_name);
+		if (kept && kept->name.GetIdentifierName() == schema_name) {
+			// it stays with its types and indexes and reads its tables itself
+			continue;
+		}
 		CreateSchemaInfo info;
 		info.SetSchema(Identifier(schema_name));
 		info.internal = PostgresSchemaEntry::SchemaIsInternal(schema_name);
@@ -200,19 +216,49 @@ void PostgresSchemaSet::UndoChanges(PostgresTransaction &transaction, const chan
 	UndoEntries(transaction, Clears() == clears ? changed : changed_entries_t(), created);
 }
 
+void PostgresSchemaSet::ClearSchemas(ClientContext &context) {
+	vector<shared_ptr<CatalogEntry>> kept;
+	reference_set_t<CatalogEntry> stay;
+	for (auto &schema : GetCachedEntries()) {
+		if (schema->Cast<PostgresSchemaEntry>().HasUnreadEntries(context)) {
+			stay.insert(*schema);
+			kept.push_back(std::move(schema));
+		}
+	}
+	ClearEntriesExcept(stay);
+	// the sets reload after the clear is counted, a load before that would not check the indexes
+	for (auto &schema : kept) {
+		schema->Cast<PostgresSchemaEntry>().ClearReadEntries();
+	}
+}
+
 void PostgresSchemaSet::EntriesCleared() {
 	list_loaded = false;
 	older_entries.clear();
+	kept_entries.clear();
+}
+
+void PostgresSchemaSet::EntryStays(const shared_ptr<CatalogEntry> &entry) {
+	kept_entries[entry->name.GetIdentifierName()] = entry;
 }
 
 void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
+	if (!kept_entries.empty() && !information_schema) {
+		// a connection that reads the types and indexes loads the schemas that a clear has left with them
+		RetainEntries([&](CatalogEntry &entry) {
+			auto kept = kept_entries.find(entry.name.GetIdentifierName());
+			return kept == kept_entries.end() || kept->second.lock().get() != &entry;
+		});
+	}
 	if (list_loaded) {
 		ReloadEntries(context, transaction);
-	} else if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+	} else if (information_schema) {
 		LoadEntriesInformationSchema(context, transaction);
 	} else {
 		LoadSchemas(context, transaction, schemas_to_load);
 	}
+	kept_entries.clear();
 	list_loaded = true;
 }
 
@@ -255,6 +301,22 @@ void PostgresSchemaSet::LoadEntry(ClientContext &context, PostgresTransaction &t
 	transaction.ReloadSchemasAtEnd();
 }
 
+void PostgresSchemaSet::RetainOlderEntries(const unordered_set<string> &names, bool information_schema, bool changing) {
+	RetainEntries([&](CatalogEntry &entry) {
+		const auto &name = entry.name.GetIdentifierName();
+		auto older = older_entries.find(name);
+		if (older == older_entries.end() || older->second.lock().get() != &entry) {
+			// not from an older snapshot, a transaction may not have committed its schema yet
+			return true;
+		}
+		// the information schema does not list the schemas of the system
+		return (information_schema && entry.internal) || names.find(name) != names.end();
+	});
+	if (!changing) {
+		older_entries.clear();
+	}
+}
+
 void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
 	auto query =
@@ -270,19 +332,7 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 	}
 	// a transaction that has not ended can have read a schema of its own with its older snapshot
 	if (current && older_readers == 0) {
-		RetainEntries([&](CatalogEntry &entry) {
-			const auto &name = entry.name.GetIdentifierName();
-			auto older = older_entries.find(name);
-			if (older == older_entries.end() || older->second.lock().get() != &entry) {
-				// not from an older snapshot, a transaction may not have committed its schema yet
-				return true;
-			}
-			// the information schema does not list the schemas of the system
-			return (information_schema && entry.internal) || names.find(name) != names.end();
-		});
-		if (!changing) {
-			older_entries.clear();
-		}
+		RetainOlderEntries(names, information_schema, changing);
 	} else if (!current) {
 		transaction.ReloadSchemasAtEnd();
 	}

@@ -66,8 +66,8 @@ public:
 	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
 	void ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set);
 	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
-	//! statement, the set is loaded again after the transaction, also after a commit
-	void ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set);
+	//! statement, the set is loaded again after the transaction, also after a commit. Returns whether it is older
+	bool ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set);
 	//! Reads the list of schemas again after the transaction, which has read it with an older snapshot
 	void ReloadSchemasAtEnd();
 	//! Notes that the transaction creates a schema or an index
@@ -153,6 +153,8 @@ private:
 	};
 	//! Protected by referenced_entries_lock
 	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
+	//! The sets that know of a change by the transaction until it ends, protected by referenced_entries_lock
+	reference_set_t<PostgresInSchemaSet> changing_sets;
 	//! Protected by referenced_entries_lock
 	bool reload_schemas = false;
 	//! The clears of the cache at the start of the transaction

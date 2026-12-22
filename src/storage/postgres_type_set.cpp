@@ -168,6 +168,8 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 		string names_query = "SELECT typname FROM pg_type JOIN pg_namespace ON typnamespace = pg_namespace.oid "
 		                     "WHERE typtype IN ('e', 'c') AND nspname = " +
 		                     PostgresUtils::WriteLiteral(schemas[0]) + ";\n";
+		// before the query, a clear while it runs is one for the next load
+		auto clears = catalog.Cast<PostgresCatalog>().CacheClears();
 		bool current;
 		auto results = transaction.QueryCatalog(
 		    context, names_query + GetInitializeEnumsQuery(version, schemas) + GetInitializeCompositesQuery(schemas),
@@ -178,7 +180,12 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 		if (!current) {
 			transaction.ReloadAtEnd(context, *this);
 		}
-		// a cached type that Postgres still has stays as it is
+		// a cached type that Postgres still has stays as it is, after a clear of the cache all types are read again
+		bool cleared = clears != cache_clears;
+		if (current) {
+			// an older snapshot leaves that to the next load
+			cache_clears = clears;
+		}
 		unordered_set<string> type_names;
 		for (idx_t row = 0; row < results[0]->Count(); row++) {
 			type_names.insert(results[0]->GetString(row, 0));
@@ -186,7 +193,7 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 		shared_ptr<PostgresResult> enums = std::move(results[1]);
 		shared_ptr<PostgresResult> composites = std::move(results[2]);
 		ReconcileEntries(transaction, current, [&](CatalogEntry &entry) {
-			return type_names.find(entry.name.GetIdentifierName()) != type_names.end();
+			return !cleared && type_names.find(entry.name.GetIdentifierName()) != type_names.end();
 		});
 		auto enum_count = enums->Count();
 		enum_result = make_uniq<PostgresResultSlice>(std::move(enums), 0, enum_count);

@@ -23,6 +23,9 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
 PostgresTransaction::~PostgresTransaction() {
 	// a commit that has failed is a rollback
 	ReloadSets(false);
+	for (auto &set : changing_sets) {
+		set.get().ChangeEnded();
+	}
 	if (changes_schemas) {
 		// the transaction has ended in Postgres, a load of the list of schemas can wait there for its locks
 		postgres_catalog.SchemaChangesEnded();
@@ -248,6 +251,9 @@ void PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSe
 		if (removed) {
 			noted.removed.insert(changed_name);
 		}
+		if (changing_sets.insert(set).second) {
+			set.ChangeStarted();
+		}
 	}
 }
 
@@ -307,13 +313,14 @@ void PostgresTransaction::ReloadAfterOlderSnapshot(ClientContext &context, Postg
 	}
 }
 
-void PostgresTransaction::ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set) {
+bool PostgresTransaction::ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set) {
 	if (SeesCurrentCatalog(context)) {
-		return;
+		return false;
 	}
 	ReloadAtEnd(context, set);
 	lock_guard<mutex> l(referenced_entries_lock);
 	reload_sets.at(set).older_read = true;
+	return true;
 }
 
 void PostgresTransaction::ReloadSchemasAtEnd() {
@@ -388,7 +395,7 @@ void PostgresTransaction::ReloadSets(bool committed) {
 	}
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();
-		if (!committed && entry.second.undo_at_once && !entry.second.reload_after_undo) {
+		if (!committed && entry.second.undo_at_once && !entry.second.reload_after_undo && !entry.second.older_read) {
 			continue;
 		}
 		if (!committed) {
