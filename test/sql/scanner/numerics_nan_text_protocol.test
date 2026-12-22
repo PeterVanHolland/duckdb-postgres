@@ -1,0 +1,113 @@
+# name: test/sql/scanner/numerics_nan_text_protocol.test
+# description: pg_numeric_nan_as_null for the values that are read as text
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS nan_text_protocol')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nan_text_protocol(id INTEGER, n NUMERIC(10,2), l NUMERIC(10,2)[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nan_text_protocol VALUES
+	(1, ''NaN'', ''{NaN,1.5,NULL}''), (2, 0, ''{}''), (3, NULL, NULL), (4, 5, ''{2}'')')
+
+statement ok
+SET pg_use_text_protocol = true
+
+# without the setting a NaN cannot be read
+statement error
+SELECT id, n FROM s.nan_text_protocol ORDER BY id
+----
+Could not convert string "NaN" to DECIMAL(10,2)
+
+statement ok
+SET pg_numeric_nan_as_null = true
+
+query IIT
+SELECT id, n, l FROM s.nan_text_protocol ORDER BY id
+----
+1	NULL	[NULL, 1.50, NULL]
+2	0.00	[]
+3	NULL	NULL
+4	5.00	[2.00]
+
+foreach type NUMERIC(4,3) NUMERIC(9,3) NUMERIC(18,3) NUMERIC(38,19)
+
+query I
+FROM postgres_query('s', 'SELECT ''NaN''::{type}')
+----
+NULL
+
+endloop
+
+statement ok
+RESET pg_use_text_protocol
+
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query II
+SELECT id, n FROM s.nan_text_protocol ORDER BY id
+----
+1	NULL
+2	0.00
+3	NULL
+4	5.00
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+DETACH s
+
+# a column that another session has changed to a NUMERIC without a precision can hold an infinite value
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
+
+query II
+SELECT id, n FROM s.nan_text_protocol ORDER BY id
+----
+1	NULL
+2	0.00
+3	NULL
+4	5.00
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE nan_text_protocol ALTER COLUMN n TYPE NUMERIC')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE nan_text_protocol SET n = ''Infinity'' WHERE id = 2')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE nan_text_protocol SET n = ''-Infinity'' WHERE id = 4')
+
+query II
+SELECT id, n FROM s.nan_text_protocol ORDER BY id
+----
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+
+statement ok
+RESET pg_numeric_nan_as_null
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE nan_text_protocol')
+
+statement ok
+DETACH s
