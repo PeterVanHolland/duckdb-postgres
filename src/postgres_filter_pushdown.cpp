@@ -126,6 +126,42 @@ static bool IsBuiltinType(const string &type_name, const string &name) {
 	return type_name == quoted_name || type_name == "\"pg_catalog\"." + quoted_name;
 }
 
+//! Writes the constants of a filter text that have a backslash in the escape string syntax, which Postgres reads the
+//! same with standard_conforming_strings on and off. Names and constants are quoted with their quotes doubled.
+static string WriteEscapeStrings(const string &filter_text) {
+	string result;
+	result.reserve(filter_text.size());
+	idx_t pos = 0;
+	while (pos < filter_text.size()) {
+		auto quote = filter_text[pos];
+		if (quote != '\'' && quote != '"') {
+			result += filter_text[pos++];
+			continue;
+		}
+		// the end of the quoted text, a doubled quote is part of it
+		bool has_backslash = false;
+		auto end = pos + 1;
+		for (; end < filter_text.size(); end++) {
+			if (filter_text[end] == '\\') {
+				has_backslash = true;
+			} else if (filter_text[end] == quote) {
+				if (end + 1 == filter_text.size() || filter_text[end + 1] != quote) {
+					break;
+				}
+				end++;
+			}
+		}
+		auto quoted = filter_text.substr(pos, end + 1 - pos);
+		if (quote == '\'' && has_backslash) {
+			result += "E" + StringUtil::Replace(quoted, "\\", "\\\\");
+		} else {
+			result += quoted;
+		}
+		pos = end + 1;
+	}
+	return result;
+}
+
 //! DuckDB reads the values of many Postgres types as strings (VARCHAR) and compares them as strings, while Postgres
 //! compares a column with a string constant as values of the type of the column: CITEXT ignores the case,
 //! CHARACTER(n) the trailing blanks, INET the notation of the address, JSON has no comparison operators. The
@@ -240,7 +276,11 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		}
 		result += filter_text;
 	}
-	return result;
+	if (bind_data.instance_type == PostgresInstanceType::REDSHIFT) {
+		// another dialect
+		return result;
+	}
+	return WriteEscapeStrings(result);
 }
 
 } // namespace duckdb
