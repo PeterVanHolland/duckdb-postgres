@@ -40,6 +40,8 @@ public:
 	void ChangesEnded();
 	//! Whether Postgres has a schema of this name for the transaction
 	bool Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name);
+	//! Clears the cache, the schemas with types or indexes that the connection does not read from Postgres stay
+	void ClearSchemas(ClientContext &context);
 	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
 	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                 const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
@@ -58,7 +60,10 @@ protected:
 	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
 	//! Drops the schemas of an older snapshot that Postgres no longer has and loads the ones that are missing
 	void ReloadEntries(ClientContext &context, PostgresTransaction &transaction);
+	//! Drops the schemas that are noted as older and that the list does not have
+	void RetainOlderEntries(const unordered_set<string> &names, bool information_schema, bool changing);
 	void EntriesCleared() override;
+	void EntryStays(const shared_ptr<CatalogEntry> &entry) override;
 
 protected:
 	//! Schema to load - if empty loads all schemas (default behavior)
@@ -77,6 +82,8 @@ protected:
 	//! The schemas that were read with an older snapshot or beside such a change and not looked at again since,
 	//! with the load lock held
 	unordered_map<string, weak_ptr<CatalogEntry>> older_entries;
+	//! The schemas that a clear has left in the cache until the list is loaded, with the load lock held
+	unordered_map<string, weak_ptr<CatalogEntry>> kept_entries;
 };
 
 } // namespace duckdb

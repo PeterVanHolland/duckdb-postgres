@@ -781,9 +781,28 @@ shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) 
 	return entry ? *entry : nullptr;
 }
 
+vector<shared_ptr<CatalogEntry>> PostgresCatalogSet::GetCachedEntries() {
+	lock_guard<mutex> l(entry_lock);
+	vector<shared_ptr<CatalogEntry>> result;
+	for (auto &entry : entries) {
+		result.push_back(entry.second);
+	}
+	return result;
+}
+
+bool PostgresCatalogSet::HasCachedEntries() {
+	lock_guard<mutex> l(entry_lock);
+	return !entries.empty();
+}
+
 void PostgresCatalogSet::ClearEntries(bool keep_names) {
 	lock_guard<mutex> load_guard(load_lock);
 	ClearEntriesLocked(keep_names);
+}
+
+void PostgresCatalogSet::ClearEntriesExcept(const reference_set_t<CatalogEntry> &stay) {
+	lock_guard<mutex> load_guard(load_lock);
+	ClearEntriesLocked(false, stay);
 }
 
 bool PostgresCatalogSet::IsEmpty() {
@@ -792,13 +811,16 @@ bool PostgresCatalogSet::IsEmpty() {
 	return entries.empty() && (is_loaded || PreloadedEntriesEmpty());
 }
 
-void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
+void PostgresCatalogSet::ClearEntriesLocked(bool keep_names, optional_ptr<const reference_set_t<CatalogEntry>> stay) {
 	lock_guard<mutex> entry_guard(entry_lock);
 	if (!keep_names) {
 		entry_map.clear();
 		dropped_since_clear.clear();
 	}
-	entries.clear();
+	for (auto entry = entries.begin(); entry != entries.end();) {
+		bool stays = stay && stay->find(*entry->second) != stay->end();
+		entry = stays ? std::next(entry) : entries.erase(entry);
+	}
 	invalidated_entries.clear();
 	entry_staleness.clear();
 	set_signature.clear();
@@ -807,10 +829,15 @@ void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {
 	is_loaded = false;
 	clears++;
 	EntriesCleared();
+	for (auto &entry : entries) {
+		entry_map.insert(make_pair(entry.first, entry.first));
+		EntryStays(entry.second);
+	}
 }
 
 PostgresInSchemaSet::PostgresInSchemaSet(PostgresSchemaEntry &schema, bool is_loaded)
-    : PostgresCatalogSet(schema.ParentCatalog(), is_loaded), schema(schema) {
+    : PostgresCatalogSet(schema.ParentCatalog(), is_loaded), schema(schema),
+      cache_clears(catalog.Cast<PostgresCatalog>().CacheClears()) {
 }
 
 void PostgresInSchemaSet::ReloadAtNextUse(ClientContext &context) {
@@ -854,6 +881,17 @@ bool PostgresInSchemaSet::HasKeptEntries() {
 	return !changed_entries.empty();
 }
 
+vector<shared_ptr<CatalogEntry>> PostgresInSchemaSet::GetKeptEntries() {
+	lock_guard<mutex> l(changed_lock);
+	vector<shared_ptr<CatalogEntry>> result;
+	for (auto &entry : changed_entries) {
+		if (entry.second) {
+			result.push_back(entry.second);
+		}
+	}
+	return result;
+}
+
 void PostgresInSchemaSet::ReconcileEntries(PostgresTransaction &transaction, bool current,
                                            const std::function<bool(CatalogEntry &)> &stays) {
 	// held to the end, a change of a name by another connection comes before or after all of this
@@ -885,11 +923,12 @@ bool PostgresInSchemaSet::ReadsFromPostgres(ClientContext &context) {
 	return !PostgresUtils::UseInformationSchemaIntrospection(context);
 }
 
-bool PostgresInSchemaSet::RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
+bool PostgresInSchemaSet::RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction,
+                                                       const std::function<bool(CatalogEntry &)> &stays, bool current) {
 	if (!reload || ReadsFromPostgres(context)) {
 		return false;
 	}
-	ReconcileEntries(transaction, true, [](CatalogEntry &) { return true; });
+	ReconcileEntries(transaction, current, stays);
 	reload = false;
 	loads_ended = loads_started.load();
 	return true;
@@ -899,6 +938,14 @@ void PostgresInSchemaSet::UndoChanges(PostgresTransaction &transaction, const ch
                                       const vector<shared_ptr<CatalogEntry>> &created) {
 	// held to the end, another rollback comes before or after all of this
 	lock_guard<mutex> l(changed_lock);
+	for (auto &entry : created) {
+		// also out of what a reload has kept for the next one
+		auto kept = changed_entries.find(entry->name.GetIdentifierName());
+		if (kept != changed_entries.end() && kept->second == entry) {
+			removed_names.erase(kept->first);
+			changed_entries.erase(kept);
+		}
+	}
 	UndoEntries(transaction, removed, created);
 }
 

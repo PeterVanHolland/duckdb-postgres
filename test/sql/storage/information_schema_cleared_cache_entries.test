@@ -1,0 +1,733 @@
+# name: test/sql/storage/information_schema_cleared_cache_entries.test
+# description: With the information schema a clear of the catalog cache keeps the indexes and types of the session
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS iscc_t, iscc_gone, iscc_typed, iscc_late, iscc_early CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS iscc_open, iscc_cascade, iscc_col, iscc_solo, iscc_writer')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS iscc_solo_gone, iscc_twin, iscc_roll')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS iscc_mood, iscc_other_mood')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS iscc_dropped, iscc_new, iscc_own, iscc_single CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS iscc_defs CASCADE')
+
+# the indexes and the types are not read from Postgres in this mode, the cache has the ones that the session created
+statement ok
+SET pg_use_information_schema_introspection = true
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+# a second connection with the setting, the setting clears the cache
+statement ok con3
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TYPE s.iscc_mood AS ENUM ('sad', 'ok')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'iscc%'
+----
+iscc_mood
+
+statement ok
+CREATE TABLE s.iscc_t (i INTEGER, j INTEGER)
+
+statement ok
+CREATE INDEX iscc_t_i ON s.iscc_t (i)
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+iscc_t_i	iscc_t
+
+# a statement that names a column that does not exist clears the cache before it is bound again
+statement error
+SELECT missing_column FROM s.iscc_t
+----
+missing_column
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+iscc_t_i	iscc_t
+
+query I
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'iscc%'
+----
+iscc_mood
+
+# the tables are read again, a column that another session has added is found, also by a name of the schema in
+# another case
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE iscc_t ADD COLUMN k INTEGER')
+
+statement ok
+SELECT k FROM s.PUBLIC.iscc_t
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+iscc_t_i	iscc_t
+
+# the index can be dropped and created again, the type can be used
+statement ok
+DROP INDEX s.iscc_t_i
+
+statement ok
+CREATE INDEX iscc_t_i ON s.iscc_t (i)
+
+statement ok
+CREATE TABLE s.iscc_typed (m s.iscc_mood)
+
+statement ok
+INSERT INTO s.iscc_typed VALUES ('ok')
+
+query TT
+SELECT typeof(m), m FROM s.iscc_typed
+----
+ENUM('sad', 'ok')	ok
+
+# the same for a clear by the function and by a setting
+statement ok
+CALL postgres_clear_cache()
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+iscc_t_i	iscc_t
+
+statement ok
+SET pg_array_as_varchar = true
+
+statement ok
+RESET pg_array_as_varchar
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+iscc_t_i	iscc_t
+
+query I
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'iscc%'
+----
+iscc_mood
+
+# the changes of a transaction stay its own beside a clear
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX iscc_t_j ON s.iscc_t (j)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+COMMIT
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_t_i
+iscc_t_j
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.iscc_t_j
+
+statement ok
+CREATE INDEX iscc_t_k ON s.iscc_t (k)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_t_i
+iscc_t_k
+
+statement ok
+ROLLBACK
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_t_i
+iscc_t_j
+
+# an index of a transaction that also drops a column in front of it does not come back after the rollback
+statement ok
+CREATE TABLE s.iscc_roll (a INTEGER, b INTEGER)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX iscc_roll_b ON s.iscc_roll (b)
+
+statement ok
+ALTER TABLE s.iscc_roll DROP COLUMN a
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP INDEX IF EXISTS s.iscc_none
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'iscc_roll'
+----
+0
+
+statement ok
+DROP TABLE s.iscc_roll
+
+# the index of a table or of a column that another session has dropped goes with the clear, and one of a column
+# that has another place then
+statement ok
+CREATE TABLE s.iscc_gone (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_gone_i ON s.iscc_gone (i)
+
+statement ok
+CREATE TABLE s.iscc_col (a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+CREATE INDEX iscc_col_a ON s.iscc_col (a)
+
+statement ok
+CREATE INDEX iscc_col_b ON s.iscc_col (b)
+
+statement ok
+CREATE INDEX iscc_col_c ON s.iscc_col (c)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE iscc_gone')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE iscc_col DROP COLUMN b')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_col_a
+iscc_t_i
+iscc_t_j
+
+statement ok
+DROP TABLE s.iscc_col
+
+# and one of a column that DuckDB names anew, it calls the second of two columns that differ only in case A_1
+statement ok
+CREATE TABLE s.iscc_twin (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX iscc_twin_b ON s.iscc_twin (b)
+
+statement ok
+ALTER TABLE s.iscc_twin RENAME COLUMN b TO "A"
+
+statement ok
+CALL postgres_clear_cache()
+
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'iscc_twin'
+----
+iscc_twin_b	[A_1]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE iscc_twin RENAME COLUMN a TO z')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'iscc_twin'
+----
+0
+
+statement ok
+DROP TABLE s.iscc_twin
+
+# the last index of a schema that the transaction has dropped comes back when the statement ends it
+statement ok
+CREATE SCHEMA s.iscc_single
+
+statement ok
+CREATE TABLE s.iscc_single.t (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_single_i ON s.iscc_single.t (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX s.iscc_single.iscc_single_i
+
+statement error
+SELECT missing_column FROM s.iscc_t
+----
+missing_column
+
+statement ok
+ROLLBACK
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'iscc_single'
+----
+iscc_single_i
+
+# the same when another connection clears the cache
+statement ok con3
+BEGIN
+
+statement ok con3
+DROP INDEX s.iscc_single.iscc_single_i
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con3
+ROLLBACK
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'iscc_single'
+----
+iscc_single_i
+
+# and after the rollback of a connection without the setting, which keeps the index for the next load
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP INDEX s.iscc_single.iscc_single_i
+
+statement ok con2
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'iscc_single'
+----
+iscc_single_i
+
+statement ok
+DROP SCHEMA s.iscc_single CASCADE
+
+# a schema that another session has dropped goes with its index, a new schema is found
+statement ok
+CREATE SCHEMA s.iscc_dropped
+
+statement ok
+CREATE TABLE s.iscc_dropped.t (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_dropped_i ON s.iscc_dropped.t (i)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA iscc_dropped CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA iscc_new')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'iscc%'
+----
+iscc_new
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_t_i
+iscc_t_j
+
+# the schema of a transaction stays with its index until the transaction ends
+statement ok
+BEGIN
+
+statement ok
+CREATE SCHEMA s.iscc_own
+
+statement ok
+CREATE TABLE s.iscc_own.t (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_own_i ON s.iscc_own.t (i)
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_own_i
+iscc_t_i
+iscc_t_j
+
+statement ok
+ROLLBACK
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'iscc%'
+----
+iscc_new
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_t_i
+iscc_t_j
+
+# a transaction with an older snapshot lists the indexes of the tables that it sees, the indexes are looked at
+# again after it
+statement ok
+CREATE TABLE s.iscc_early (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_early_i ON s.iscc_early (i)
+
+statement ok con3
+BEGIN
+
+query I con3
+SELECT count(*) FROM s.iscc_t
+----
+0
+
+statement ok
+CREATE TABLE s.iscc_late (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_late_i ON s.iscc_late (i)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE iscc_early')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con3
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_early_i
+iscc_t_i
+iscc_t_j
+
+statement ok con3
+COMMIT
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_late_i
+iscc_t_i
+iscc_t_j
+
+statement ok
+DROP TABLE s.iscc_late
+
+# also after a rollback of a transaction that has changed an index itself
+statement ok
+CREATE TABLE s.iscc_early (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_early_i ON s.iscc_early (i)
+
+statement ok con3
+BEGIN
+
+query I con3
+SELECT count(*) FROM s.iscc_t
+----
+0
+
+statement ok con3
+CREATE INDEX iscc_t_own ON s.iscc_t (i, j)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE iscc_early')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con3
+DROP INDEX IF EXISTS s.iscc_none
+
+statement ok con3
+ROLLBACK
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_t_i
+iscc_t_j
+
+# an index from before a transaction of a connection without the setting that did not commit stays too, with
+# its table
+statement ok
+CREATE TABLE s.iscc_solo (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_solo_i ON s.iscc_solo (i)
+
+statement ok
+CREATE TABLE s.iscc_solo_gone (i INTEGER)
+
+statement ok
+CREATE INDEX iscc_solo_gone_i ON s.iscc_solo_gone (i)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP INDEX s.iscc_solo_i
+
+statement ok con2
+DROP INDEX s.iscc_solo_gone_i
+
+statement ok con2
+ROLLBACK
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE iscc_solo_gone')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'iscc_solo%'
+----
+iscc_solo_i
+
+statement ok
+DROP TABLE s.iscc_solo
+
+# a reload that does not follow a clear leaves the index of a table that the connection does not see yet
+statement ok con3
+BEGIN
+
+statement ok con3
+CREATE TABLE s.iscc_open (i INTEGER)
+
+statement ok con3
+CREATE INDEX iscc_open_i ON s.iscc_open (i)
+
+statement ok
+CREATE TABLE s.iscc_cascade (i INTEGER)
+
+statement ok
+DROP TABLE s.iscc_cascade CASCADE
+
+statement ok
+DROP INDEX IF EXISTS s.iscc_none
+
+statement ok con3
+COMMIT
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+iscc_open_i
+iscc_t_i
+iscc_t_j
+
+statement ok
+DROP TABLE s.iscc_open
+
+# a connection without the setting that loads the schemas first after the clear loads them with their indexes
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX iscc_t_ext ON iscc_t (i, j)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con2
+SELECT count(*) FROM s.iscc_t
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'iscc_t' ORDER BY ALL
+----
+iscc_t_ext
+iscc_t_i
+iscc_t_j
+
+query I
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'iscc%mood'
+----
+iscc_mood
+
+# after the connection with the setting, it reads the types and the indexes of a schema that has stayed
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX iscc_t_late ON iscc_t (j, i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE iscc_other_mood AS ENUM (''up'')')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE iscc_mood ADD VALUE ''new''')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'public'
+----
+1
+
+query I con2
+SELECT typeof(m) FROM s.iscc_typed
+----
+ENUM('sad', 'ok', 'new')
+
+query I con2
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'iscc_t' ORDER BY ALL
+----
+iscc_t_ext
+iscc_t_i
+iscc_t_j
+iscc_t_late
+
+query I con2
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'iscc%mood' ORDER BY ALL
+----
+iscc_mood
+iscc_other_mood
+
+# a transaction of that connection that has written reads the types with its older snapshot, the next read is new
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE TABLE s.iscc_writer (i INTEGER)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE iscc_mood ADD VALUE ''newer''')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'public'
+----
+1
+
+query I con2
+SELECT enum_range(NULL::s.iscc_mood)
+----
+[sad, ok, new]
+
+statement ok con2
+ROLLBACK
+
+query I con2
+SELECT enum_range(NULL::s.iscc_mood)
+----
+[sad, ok, new, newer]
+
+# and it reads an index of the session as Postgres has it now, also after a transaction that has written
+statement ok
+CREATE SCHEMA s.iscc_defs
+
+statement ok
+CREATE TABLE s.iscc_defs.t (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX iscc_defs_i ON s.iscc_defs.t (a)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE TABLE s.iscc_writer (i INTEGER)
+
+statement ok
+CALL postgres_execute('ext', 'DROP INDEX iscc_defs.iscc_defs_i')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX iscc_defs_i ON iscc_defs.t (b)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'iscc_defs'
+----
+1
+
+statement ok con2
+DROP INDEX IF EXISTS s.iscc_defs.iscc_none
+
+statement ok con2
+ROLLBACK
+
+query I con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'iscc_defs'
+----
+CREATE INDEX iscc_defs_i ON iscc_defs.t(b);
+
+statement ok
+DROP SCHEMA s.iscc_defs CASCADE
+
+statement ok
+DROP TABLE s.iscc_typed
+
+statement ok
+DROP TABLE s.iscc_t
+
+statement ok
+DROP TYPE s.iscc_mood
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE iscc_other_mood')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA iscc_new')
+
+endloop

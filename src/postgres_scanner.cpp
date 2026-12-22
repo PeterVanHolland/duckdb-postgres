@@ -389,7 +389,7 @@ static void HandleCatalogCache(ClientContext &context, const PostgresBindData &b
 	}
 	auto attached_catalog = PostgresCatalog::Lookup(context, bind_data.catalog_name);
 	PostgresCatalog &catalog = attached_catalog.Get<PostgresCatalog>();
-	catalog.ClearCache();
+	catalog.ClearCache(context);
 }
 
 static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,

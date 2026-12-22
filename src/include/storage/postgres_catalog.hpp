@@ -141,9 +141,11 @@ public:
 
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
-	void ClearCache();
+	void ClearCache(ClientContext &context);
 	//! The number of times that the cache was cleared
 	idx_t CacheClears() const;
+	//! Reads whether Postgres has the tables, and their columns
+	void ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables);
 	//! The start and the end of a transaction's read of the list of schemas with an older snapshot
 	void OlderSchemaReadStarted();
 	void OlderSchemaReadEnded();
@@ -195,8 +197,6 @@ private:
 	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
 	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
-	//! Reads whether Postgres has the tables, and their columns
-	void ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables);
 	//! The schemas as a list, a load of one of their sets must not run inside a scan of the schemas
 	vector<reference<PostgresSchemaEntry>> GetSchemaEntries(ClientContext &context);
 
