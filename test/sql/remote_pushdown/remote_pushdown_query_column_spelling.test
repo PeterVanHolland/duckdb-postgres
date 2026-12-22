@@ -1,0 +1,1521 @@
+# name: test/sql/remote_pushdown/remote_pushdown_query_column_spelling.test
+# description: A column of a subquery or CTE whose name has two spellings in the tables of the statement is pushed down only with the spelling that the query has
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_qcs_lo, rp_qcs_up, rp_qcs_sink, rp_qcs_del, rp_qcs_upd, rp_qcs_ctas')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_qcs_lo (id INTEGER, a INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_lo VALUES (1, 100), (2, 101)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_qcs_up ("ID" INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_up VALUES (1, 200), (2, 201)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_qcs_sink (v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_qcs_del (k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_del VALUES (1), (2), (3)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_qcs_upd (k INTEGER, v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_upd VALUES (1, 10), (2, 20), (3, 30)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the subquery has the column "ID", the reference is spelled like the column of the other table
+query I
+SELECT q.id + 0 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# with the spelling of the subquery the statement is pushed down
+query I
+SELECT q."ID" + 0 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.iD + 0 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.iD + 0 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the subquery has id and "ID", DuckDB reads the first column for either spelling
+query I
+SELECT q."ID" + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.Id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT q.Id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the name of the subquery or CTE in another case
+query I
+SELECT Q.id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT Q.id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT Q."ID" + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT Q."ID" + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT Q."ID" + 0 FROM q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT Q."ID" + 0 FROM q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT Q.id + 0 FROM q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT Q.id + 0 FROM q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the columns in the other order
+query I
+SELECT q.id + 0 FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q."ID" + 0 FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a name with one spelling in the statement is written with it
+query I
+SELECT q.id + q.B FROM (SELECT * FROM s.rp_qcs_up) q ORDER BY 1
+----
+201
+203
+
+query II
+EXPLAIN SELECT q.id + q.B FROM (SELECT * FROM s.rp_qcs_up) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the column of the subquery beside the other spelling in a table
+query I
+SELECT q.id + c."ID" FROM (SELECT * FROM s.rp_qcs_lo) q JOIN s.rp_qcs_up c ON q.id = c."ID" ORDER BY 1
+----
+2
+4
+
+query II
+EXPLAIN SELECT q.id + c."ID" FROM (SELECT * FROM s.rp_qcs_lo) q JOIN s.rp_qcs_up c ON q.id = c."ID" ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a column behind the first one of the subquery
+query I
+SELECT q."ID" + 0 FROM (SELECT c.b, c."ID" FROM s.rp_qcs_up c) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT c.b, c."ID" FROM s.rp_qcs_up c) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a field behind the column
+query I
+SELECT q."ID".a + 0 FROM (SELECT l AS id FROM s.rp_qcs_lo l) q, s.rp_qcs_up c WHERE c."ID" = 1 ORDER BY 1
+----
+100
+101
+
+query II
+EXPLAIN SELECT q."ID".a + 0 FROM (SELECT l AS id FROM s.rp_qcs_lo l) q, s.rp_qcs_up c WHERE c."ID" = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id.a + 0 FROM (SELECT l AS id FROM s.rp_qcs_lo l) q, s.rp_qcs_up c WHERE c."ID" = 1 ORDER BY 1
+----
+100
+101
+
+query II
+EXPLAIN SELECT q.id.a + 0 FROM (SELECT l AS id FROM s.rp_qcs_lo l) q, s.rp_qcs_up c WHERE c."ID" = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the subquery inside a join on the right side of a join
+query I
+SELECT q."ID" + 0 FROM s.rp_qcs_lo l CROSS JOIN (s.rp_qcs_lo x CROSS JOIN (SELECT * FROM s.rp_qcs_up) q) WHERE l.id = 1 AND x.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM s.rp_qcs_lo l CROSS JOIN (s.rp_qcs_lo x CROSS JOIN (SELECT * FROM s.rp_qcs_up) q) WHERE l.id = 1 AND x.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the subquery behind a table with the other spelling
+query I
+SELECT q."ID" + 0 FROM s.rp_qcs_lo l, (SELECT * FROM s.rp_qcs_up) q WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM s.rp_qcs_lo l, (SELECT * FROM s.rp_qcs_up) q WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id + 0 FROM s.rp_qcs_lo l, (SELECT * FROM s.rp_qcs_up) q WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.id + 0 FROM s.rp_qcs_lo l, (SELECT * FROM s.rp_qcs_up) q WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a CTE
+query I
+WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q."ID" + 0 FROM q
+----
+1
+
+query II
+EXPLAIN WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q."ID" + 0 FROM q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q.id + 0 FROM q
+----
+1
+
+query II
+EXPLAIN WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q.id + 0 FROM q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT q.id + 0 FROM q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT q.id + 0 FROM q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a CTE under an alias
+query I
+WITH w AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q."ID" + 0 FROM w AS q
+----
+1
+
+query II
+EXPLAIN WITH w AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q."ID" + 0 FROM w AS q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH w AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q.id + 0 FROM w AS q
+----
+1
+
+query II
+EXPLAIN WITH w AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q.id + 0 FROM w AS q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE with a list of column names
+query I
+WITH q(id, "ID") AS (SELECT l.a, l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) SELECT q."ID" + 0 FROM q ORDER BY 1
+----
+100
+101
+
+query II
+EXPLAIN WITH q(id, "ID") AS (SELECT l.a, l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) SELECT q."ID" + 0 FROM q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q(id, "ID") AS (SELECT l.a, l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) SELECT q.id + 0 FROM q ORDER BY 1
+----
+100
+101
+
+query II
+EXPLAIN WITH q(id, "ID") AS (SELECT l.a, l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) SELECT q.id + 0 FROM q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE that reads a CTE, a CTE in a query inside, a CTE that hides one of the same name
+query I
+WITH a AS (SELECT * FROM s.rp_qcs_up), b AS (SELECT a.id AS z FROM a, s.rp_qcs_lo l WHERE l.id = 1) SELECT z FROM b ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH a AS (SELECT * FROM s.rp_qcs_up), b AS (SELECT a.id AS z FROM a, s.rp_qcs_lo l WHERE l.id = 1) SELECT z FROM b ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH a AS (SELECT * FROM s.rp_qcs_up), b AS (SELECT a."ID" AS z FROM a, s.rp_qcs_lo l WHERE l.id = 1) SELECT z FROM b ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH a AS (SELECT * FROM s.rp_qcs_up), b AS (SELECT a."ID" AS z FROM a, s.rp_qcs_lo l WHERE l.id = 1) SELECT z FROM b ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT (SELECT q.id + l.id FROM q WHERE q."ID" = 1) FROM s.rp_qcs_lo l ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT (SELECT q.id + l.id FROM q WHERE q."ID" = 1) FROM s.rp_qcs_lo l ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT (SELECT q."ID" + l.id FROM q WHERE q."ID" = 1) FROM s.rp_qcs_lo l ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT (SELECT q."ID" + l.id FROM q WHERE q."ID" = 1) FROM s.rp_qcs_lo l ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_lo) SELECT (WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT q.id FROM q WHERE q."ID" = 1) FROM q ORDER BY 1
+----
+1
+1
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_lo) SELECT (WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT q.id FROM q WHERE q."ID" = 1) FROM q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_lo) SELECT (WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT q."ID" FROM q WHERE q."ID" = 1) FROM q ORDER BY 1
+----
+1
+1
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_lo) SELECT (WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT q."ID" FROM q WHERE q."ID" = 1) FROM q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE that is declared again in a query inside is not the CTE of the FROM clause around that query
+query I
+WITH w AS (SELECT * FROM s.rp_qcs_up) SELECT (WITH w AS (SELECT * FROM s.rp_qcs_lo) SELECT q.id) FROM w q ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH w AS (SELECT * FROM s.rp_qcs_up) SELECT (WITH w AS (SELECT * FROM s.rp_qcs_lo) SELECT q.id) FROM w q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH w AS (SELECT * FROM s.rp_qcs_lo) SELECT (WITH w AS (SELECT * FROM s.rp_qcs_up) SELECT q.id) FROM w q ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN WITH w AS (SELECT * FROM s.rp_qcs_lo) SELECT (WITH w AS (SELECT * FROM s.rp_qcs_up) SELECT q.id) FROM w q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE under an alias does not have its own name
+query I
+WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT (SELECT q.id + x.b FROM q AS x WHERE x."ID" = 1) FROM (SELECT * FROM s.rp_qcs_lo) q ORDER BY 1
+----
+201
+202
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_qcs_up) SELECT (SELECT q.id + x.b FROM q AS x WHERE x."ID" = 1) FROM (SELECT * FROM s.rp_qcs_lo) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a recursive CTE that reads itself
+query I
+WITH RECURSIVE q AS (SELECT c."ID", 1 AS n FROM s.rp_qcs_up c WHERE c."ID" = 1 UNION ALL SELECT q.id + 1, q.n + 1 FROM q, s.rp_qcs_lo l WHERE l.id = 1 AND q.n < 3) SELECT q."ID" FROM q ORDER BY 1
+----
+1
+2
+3
+
+query II
+EXPLAIN WITH RECURSIVE q AS (SELECT c."ID", 1 AS n FROM s.rp_qcs_up c WHERE c."ID" = 1 UNION ALL SELECT q.id + 1, q.n + 1 FROM q, s.rp_qcs_lo l WHERE l.id = 1 AND q.n < 3) SELECT q."ID" FROM q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH RECURSIVE q AS (SELECT c."ID", 1 AS n FROM s.rp_qcs_up c WHERE c."ID" = 1 UNION ALL SELECT q."ID" + 1, q.n + 1 FROM q, s.rp_qcs_lo l WHERE l.id = 1 AND q.n < 3) SELECT q."ID" FROM q ORDER BY 1
+----
+1
+2
+3
+
+query II
+EXPLAIN WITH RECURSIVE q AS (SELECT c."ID", 1 AS n FROM s.rp_qcs_up c WHERE c."ID" = 1 UNION ALL SELECT q."ID" + 1, q.n + 1 FROM q, s.rp_qcs_lo l WHERE l.id = 1 AND q.n < 3) SELECT q."ID" FROM q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# an alias inside the subquery
+query I
+SELECT q.id + 0 FROM (SELECT l.a AS "ID", l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) q ORDER BY 1
+----
+100
+101
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (SELECT l.a AS "ID", l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q."ID" + 0 FROM (SELECT l.a AS "ID", l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) q ORDER BY 1
+----
+100
+101
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT l.a AS "ID", l.id FROM s.rp_qcs_lo l, s.rp_qcs_up c WHERE c."ID" = 1) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the column of the subquery has the spelling of the table, not the one of its reference
+query I
+SELECT q.id + 0 FROM (SELECT c.id FROM s.rp_qcs_up c) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (SELECT c.id FROM s.rp_qcs_up c) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q."ID" + 0 FROM (SELECT c.id FROM s.rp_qcs_up c) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT c.id FROM s.rp_qcs_up c) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery in a subquery
+query I
+SELECT q2."ID" + 0 FROM (SELECT q.id FROM (SELECT * FROM s.rp_qcs_up) q) q2, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q2."ID" + 0 FROM (SELECT q.id FROM (SELECT * FROM s.rp_qcs_up) q) q2, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q2.id + 0 FROM (SELECT q."ID" FROM (SELECT * FROM s.rp_qcs_up) q) q2, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q2.id + 0 FROM (SELECT q."ID" FROM (SELECT * FROM s.rp_qcs_up) q) q2, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q2."ID" + 0 FROM (SELECT q."ID" FROM (SELECT * FROM s.rp_qcs_up) q) q2, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q2."ID" + 0 FROM (SELECT q."ID" FROM (SELECT * FROM s.rp_qcs_up) q) q2, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the places of a reference
+query I
+SELECT count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE q."ID" = 2
+----
+0
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE q."ID" = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT q."ID", count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q GROUP BY q."ID"
+----
+1	1
+
+query II
+EXPLAIN SELECT q."ID", count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q GROUP BY q."ID"
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q ORDER BY q."ID"
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q ORDER BY q."ID"
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT sum(q."ID") OVER (ORDER BY q."ID") FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT sum(q."ID") OVER (ORDER BY q."ID") FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT q.id, count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE q.id = 1 GROUP BY q.id ORDER BY q.id
+----
+1	1
+
+query II
+EXPLAIN SELECT q.id, count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE q.id = 1 GROUP BY q.id ORDER BY q.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q GROUP BY q.id HAVING max(q."ID") = 1
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q GROUP BY q.id HAVING max(q."ID") = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FILTER (WHERE q."ID" = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE q."ID" = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT string_agg(CAST(q.id AS VARCHAR), ',' ORDER BY q."ID") FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q
+----
+1,2
+
+query II
+EXPLAIN SELECT string_agg(CAST(q.id AS VARCHAR), ',' ORDER BY q."ID") FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + c."ID" = 3) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT CASE WHEN q."ID" = 1 THEN 'one' ELSE 'other' END FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+one
+
+query II
+EXPLAIN SELECT CASE WHEN q."ID" = 1 THEN 'one' ELSE 'other' END FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT DISTINCT ON (q.id) 7 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1
+----
+7
+7
+
+query II
+EXPLAIN SELECT DISTINCT ON (q.id) 7 FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FILTER (WHERE q.id = 1) OVER () FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1
+----
+1
+1
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE q.id = 1) OVER () FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 GROUP BY GROUPING SETS ((q.id), ()) ORDER BY 1
+----
+1
+1
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 GROUP BY GROUPING SETS ((q.id), ()) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT row_number() OVER (ORDER BY q.id) FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT row_number() OVER (ORDER BY q.id) FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) OVER (PARTITION BY q.id) FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+1
+
+query II
+EXPLAIN SELECT count(*) OVER (PARTITION BY q.id) FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT CASE WHEN l.id = 1 THEN q.id ELSE 0 END FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT CASE WHEN l.id = 1 THEN q.id ELSE 0 END FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT CASE WHEN l.id = 0 THEN 0 ELSE q.id END FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT CASE WHEN l.id = 0 THEN 0 ELSE q.id END FROM (SELECT * FROM s.rp_qcs_up) q, s.rp_qcs_lo l WHERE l.id = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id IN (SELECT l.id FROM s.rp_qcs_lo l) FROM (SELECT * FROM s.rp_qcs_up) q ORDER BY 1
+----
+true
+true
+
+query II
+EXPLAIN SELECT q.id IN (SELECT l.id FROM s.rp_qcs_lo l) FROM (SELECT * FROM s.rp_qcs_up) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a join condition
+query I
+SELECT x.a FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q JOIN s.rp_qcs_lo x ON x.id = q."ID"
+----
+100
+
+query II
+EXPLAIN SELECT x.a FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q JOIN s.rp_qcs_lo x ON x.id = q."ID"
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT x.a FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q JOIN s.rp_qcs_lo x ON x.id = q.id
+----
+100
+
+query II
+EXPLAIN SELECT x.a FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q JOIN s.rp_qcs_lo x ON x.id = q.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_qcs_lo x SEMI JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" + 1
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_qcs_lo x SEMI JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" + 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_qcs_lo x SEMI JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q.id + 1
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_qcs_lo x SEMI JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q.id + 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_qcs_lo x ANTI JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" + 1
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_qcs_lo x ANTI JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" + 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT x.a FROM s.rp_qcs_lo x LEFT JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" ORDER BY x.id
+----
+100
+101
+
+query II
+EXPLAIN SELECT x.a FROM s.rp_qcs_lo x LEFT JOIN (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" ORDER BY x.id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the right side of a SEMI JOIN is not visible behind the join, the reference belongs to the query around it
+query I
+SELECT (SELECT q.id + x.id FROM s.rp_qcs_lo x SEMI JOIN (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" - 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q.id + x.id FROM s.rp_qcs_lo x SEMI JOIN (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" - 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q."ID" + x.id FROM s.rp_qcs_lo x SEMI JOIN (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" - 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q."ID" + x.id FROM s.rp_qcs_lo x SEMI JOIN (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON x.id = q."ID" - 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q.id + x.id FROM s.rp_qcs_lo x ANTI JOIN (SELECT * FROM s.rp_qcs_up) q ON x.id = q."ID" + 1) FROM (SELECT * FROM s.rp_qcs_lo) q ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT (SELECT q.id + x.id FROM s.rp_qcs_lo x ANTI JOIN (SELECT * FROM s.rp_qcs_up) q ON x.id = q."ID" + 1) FROM (SELECT * FROM s.rp_qcs_lo) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery in the condition of a SEMI JOIN that reads its right side is not looked up, the statement is not pushed down
+query I
+SELECT count(*) FROM s.rp_qcs_lo x SEMI JOIN (SELECT * FROM s.rp_qcs_up) q ON x.id = (SELECT q."ID")
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_qcs_lo x SEMI JOIN (SELECT * FROM s.rp_qcs_up) q ON x.id = (SELECT q."ID")
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a reference from a query inside
+query I
+SELECT (SELECT q."ID" + x.id FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q."ID" + x.id FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q.id + x.id FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q.id + x.id FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE EXISTS (SELECT 1 FROM s.rp_qcs_lo x WHERE x.id = q."ID" + 1)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE EXISTS (SELECT 1 FROM s.rp_qcs_lo x WHERE x.id = q."ID" + 1)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT (SELECT q."ID" + x.id + y.id FROM s.rp_qcs_lo y WHERE y.id = 1) FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+3
+
+query II
+EXPLAIN SELECT (SELECT (SELECT q."ID" + x.id + y.id FROM s.rp_qcs_lo y WHERE y.id = 1) FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT (SELECT q.id + x.id + y.id FROM s.rp_qcs_lo y WHERE y.id = 1) FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+3
+
+query II
+EXPLAIN SELECT (SELECT (SELECT q.id + x.id + y.id FROM s.rp_qcs_lo y WHERE y.id = 1) FROM s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery with the name and without the column, Postgres looks no further
+query I
+SELECT (SELECT q.id + x.id FROM (SELECT 99 AS z) q, s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q.id + x.id FROM (SELECT 99 AS z) q, s.rp_qcs_lo x WHERE x.id = 1) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a subquery beside the reference hides one of the same name around it
+query I
+SELECT (SELECT q.id FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q.id FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q."ID" FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q."ID" FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT (SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+1
+
+query II
+EXPLAIN SELECT (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery that reads the subquery in front of it
+query I
+SELECT t.z FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q, (SELECT q.id + 0 AS z) t
+----
+2
+
+query II
+EXPLAIN SELECT t.z FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q, (SELECT q.id + 0 AS z) t
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT t.z FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q, (SELECT q."ID" + 0 AS z) t
+----
+2
+
+query II
+EXPLAIN SELECT t.z FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q, (SELECT q."ID" + 0 AS z) t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT t.z FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q LEFT JOIN LATERAL (SELECT q.id + 0 AS z) t ON true
+----
+2
+
+query II
+EXPLAIN SELECT t.z FROM (SELECT c."ID", l.id FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q LEFT JOIN LATERAL (SELECT q.id + 0 AS z) t ON true
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a list of values, a table function and a set operation
+query I
+SELECT q."ID" + 0 FROM (VALUES (1, 2)) q(id, "ID"), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1
+----
+1
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (VALUES (1, 2)) q(id, "ID"), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id + 0 FROM (VALUES (1, 2)) q(id, "ID"), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1
+----
+1
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (VALUES (1, 2)) q(id, "ID"), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q."ID" + 0 FROM generate_series(1, 2) q(id), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM generate_series(1, 2) q(id), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id + 0 FROM generate_series(1, 2) q(id), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.id + 0 FROM generate_series(1, 2) q(id), s.rp_qcs_lo l, s.rp_qcs_up c WHERE l.id = 1 AND c."ID" = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q."ID" + 0 FROM (SELECT l.id FROM s.rp_qcs_lo l UNION ALL SELECT c."ID" FROM s.rp_qcs_up c) q ORDER BY 1
+----
+1
+1
+2
+2
+
+query II
+EXPLAIN SELECT q."ID" + 0 FROM (SELECT l.id FROM s.rp_qcs_lo l UNION ALL SELECT c."ID" FROM s.rp_qcs_up c) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.id + 0 FROM (SELECT l.id FROM s.rp_qcs_lo l UNION ALL SELECT c."ID" FROM s.rp_qcs_up c) q ORDER BY 1
+----
+1
+1
+2
+2
+
+query II
+EXPLAIN SELECT q.id + 0 FROM (SELECT l.id FROM s.rp_qcs_lo l UNION ALL SELECT c."ID" FROM s.rp_qcs_up c) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery without an alias under the name that DuckDB gives it
+query I
+SELECT unnamed_subquery."ID" + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID")
+----
+1
+
+query II
+EXPLAIN SELECT unnamed_subquery."ID" + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID")
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT unnamed_subquery.id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID")
+----
+1
+
+query II
+EXPLAIN SELECT unnamed_subquery.id + 0 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID")
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a field of a column that has the name DuckDB gives a subquery
+query I
+SELECT unnamed_subquery.id + 0 FROM (SELECT l AS unnamed_subquery FROM s.rp_qcs_lo l WHERE l.id = 1) t CROSS JOIN (SELECT c.b FROM s.rp_qcs_up c WHERE c."ID" = 1)
+----
+1
+
+query II
+EXPLAIN SELECT unnamed_subquery.id + 0 FROM (SELECT l AS unnamed_subquery FROM s.rp_qcs_lo l WHERE l.id = 1) t CROSS JOIN (SELECT c.b FROM s.rp_qcs_up c WHERE c."ID" = 1)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT unnamed_subquery.id + 0 FROM (SELECT l AS unnamed_subquery FROM s.rp_qcs_lo l WHERE l.id = 1) t WHERE EXISTS (SELECT 1 FROM (SELECT c.b FROM s.rp_qcs_up c WHERE c."ID" = 1))
+----
+1
+
+query II
+EXPLAIN SELECT unnamed_subquery.id + 0 FROM (SELECT l AS unnamed_subquery FROM s.rp_qcs_lo l WHERE l.id = 1) t WHERE EXISTS (SELECT 1 FROM (SELECT c.b FROM s.rp_qcs_up c WHERE c."ID" = 1))
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery without an alias that reads a column of the query around it is not looked up
+query I
+SELECT (SELECT unnamed_subquery.id + 0 FROM (SELECT c."ID" FROM s.rp_qcs_up c WHERE c.b = l.a + 100)) FROM s.rp_qcs_lo l ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT (SELECT unnamed_subquery.id + 0 FROM (SELECT c."ID" FROM s.rp_qcs_up c WHERE c.b = l.a + 100)) FROM s.rp_qcs_lo l ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a subquery without an alias beside the reference does not have the name
+query I
+SELECT (SELECT q.id + x FROM (SELECT 1 AS x)) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q.id + x FROM (SELECT 1 AS x)) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q."ID" + x FROM (SELECT 1 AS x)) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT q."ID" + x FROM (SELECT 1 AS x)) FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a subquery that reads a column of a query around it is not looked up, the statement is not pushed down
+query I
+SELECT (SELECT q.id FROM (SELECT c."ID", q.x AS id FROM s.rp_qcs_up c WHERE c."ID" = 1) q) FROM (SELECT l.id, 5 AS x FROM s.rp_qcs_lo l WHERE l.id = 2) q
+----
+1
+
+query II
+EXPLAIN SELECT (SELECT q.id FROM (SELECT c."ID", q.x AS id FROM s.rp_qcs_up c WHERE c."ID" = 1) q) FROM (SELECT l.id, 5 AS x FROM s.rp_qcs_lo l WHERE l.id = 2) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q."ID" FROM (SELECT c."ID", q.x AS id FROM s.rp_qcs_up c WHERE c."ID" = 1) q) FROM (SELECT l.id, 5 AS x FROM s.rp_qcs_lo l WHERE l.id = 2) q
+----
+1
+
+query II
+EXPLAIN SELECT (SELECT q."ID" FROM (SELECT c."ID", q.x AS id FROM s.rp_qcs_up c WHERE c."ID" = 1) q) FROM (SELECT l.id, 5 AS x FROM s.rp_qcs_lo l WHERE l.id = 2) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a statement that writes is not handed to DuckDB
+statement error
+INSERT INTO s.rp_qcs_sink SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q)
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+UPDATE s.rp_qcs_upd SET v = (SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) WHERE k = 1
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+UPDATE s.rp_qcs_upd SET v = 99 WHERE k IN (SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q)
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+UPDATE s.rp_qcs_upd SET v = q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE k = 1
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+DELETE FROM s.rp_qcs_del USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE k = q."ID"
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+CREATE TABLE s.rp_qcs_ctas AS SELECT q."ID" AS v FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q."ID" FROM q)
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+INSERT INTO s.rp_qcs_sink WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") SELECT q."ID" FROM q
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q."ID" FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) RETURNING k
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+statement error
+UPDATE s.rp_qcs_upd SET v = (SELECT q."ID" + k FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) WHERE k = 1
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+# MERGE requires Postgres 15, on older versions the regular MERGE of DuckDB executes the statement
+statement maybe
+MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q."ID" WHEN MATCHED THEN UPDATE SET v = 99
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT (count(*) = 0) = (current_setting(''server_version_num'')::int >= 150000) FROM rp_qcs_upd WHERE (k, v) NOT IN ((1, 10), (2, 20), (3, 30))')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM rp_qcs_upd')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_upd VALUES (1, 10), (2, 20), (3, 30)')
+
+statement maybe
+MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q.id WHEN MATCHED THEN UPDATE SET v = q."ID" + 50
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT (count(*) = 0) = (current_setting(''server_version_num'')::int >= 150000) FROM rp_qcs_upd WHERE (k, v) NOT IN ((1, 10), (2, 20), (3, 30))')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM rp_qcs_upd')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_upd VALUES (1, 10), (2, 20), (3, 30)')
+
+statement maybe
+MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q.id + 5 WHEN NOT MATCHED THEN INSERT VALUES (q."ID" + 7, 0)
+----
+column ID of q, a name with two spellings in the tables of the statement
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT (count(*) = 0) = (current_setting(''server_version_num'')::int >= 150000) FROM rp_qcs_upd WHERE (k, v) NOT IN ((1, 10), (2, 20), (3, 30))')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM rp_qcs_upd')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_upd VALUES (1, 10), (2, 20), (3, 30)')
+
+statement maybe
+MERGE INTO s.rp_qcs_upd t USING (SELECT c."ID" FROM s.rp_qcs_up c, s.rp_qcs_lo l WHERE l.id = 1) q ON t.k = q."ID" WHEN MATCHED AND q.id = 1 THEN UPDATE SET v = 99
+----
+column id of q, a name with two spellings in the tables of the statement
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT (count(*) = 0) = (current_setting(''server_version_num'')::int >= 150000) FROM rp_qcs_upd WHERE (k, v) NOT IN ((1, 10), (2, 20), (3, 30))')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM rp_qcs_upd')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_qcs_upd VALUES (1, 10), (2, 20), (3, 30)')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+1
+2
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	10
+2	20
+3	30
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_tables WHERE tablename = ''rp_qcs_ctas''')
+----
+0
+
+# with the spelling of the subquery the statements are pushed down
+query II
+EXPLAIN INSERT INTO s.rp_qcs_sink SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+INSERT INTO s.rp_qcs_sink SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+1
+2
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	10
+2	20
+3	30
+
+query II
+EXPLAIN DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+2
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	10
+2	20
+3	30
+
+query II
+EXPLAIN UPDATE s.rp_qcs_upd SET v = (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) WHERE k = 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+UPDATE s.rp_qcs_upd SET v = (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q) WHERE k = 2
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+2
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	10
+2	1
+3	30
+
+query II
+EXPLAIN UPDATE s.rp_qcs_upd SET v = 99 WHERE k IN (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+UPDATE s.rp_qcs_upd SET v = 99 WHERE k IN (SELECT q.id FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+2
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	99
+2	1
+3	30
+
+query II
+EXPLAIN UPDATE s.rp_qcs_upd SET v = q.id + 6 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE k = 3
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+UPDATE s.rp_qcs_upd SET v = q.id + 6 FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE k = 3
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+2
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	99
+2	1
+3	7
+
+query II
+EXPLAIN DELETE FROM s.rp_qcs_del USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE k = q.id + 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_qcs_del USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q WHERE k = q.id + 1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	99
+2	1
+3	7
+
+query II
+EXPLAIN MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q.id + 1 WHEN MATCHED THEN UPDATE SET v = 98
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query|Merge Into).*
+
+statement ok
+MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q.id + 1 WHEN MATCHED THEN UPDATE SET v = 98
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	99
+2	98
+3	7
+
+query II
+EXPLAIN MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q.id + 2 WHEN MATCHED THEN UPDATE SET v = q.id + 50
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query|Merge Into).*
+
+statement ok
+MERGE INTO s.rp_qcs_upd t USING (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q ON t.k = q.id + 2 WHEN MATCHED THEN UPDATE SET v = q.id + 50
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+3
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	99
+2	98
+3	51
+
+query II
+EXPLAIN WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q.id + 2 FROM q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+WITH q AS (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") DELETE FROM s.rp_qcs_del WHERE k IN (SELECT q.id + 2 FROM q)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_sink ORDER BY 1')
+----
+1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_qcs_del ORDER BY 1')
+----
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_qcs_upd ORDER BY 1')
+----
+1	99
+2	98
+3	51
+
+statement ok
+CREATE TABLE s.rp_qcs_ctas AS SELECT q.id AS v FROM (SELECT l.id, c."ID" FROM s.rp_qcs_lo l JOIN s.rp_qcs_up c ON l.id + 1 = c."ID") q
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_qcs_ctas')
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_qcs_lo, rp_qcs_up, rp_qcs_sink, rp_qcs_del, rp_qcs_upd, rp_qcs_ctas')

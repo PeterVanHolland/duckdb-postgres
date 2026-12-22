@@ -651,13 +651,18 @@ PostgresSQLWriter::InferReferenceTypes(const ColumnRefExpression &column_ref,
 	return types;
 }
 
-LogicalType PostgresSQLWriter::InferColumnType(const Identifier &name,
-                                               const vector<reference<const unique_ptr<TableRef>>> &tables) {
+bool PostgresSQLWriter::InferColumns(const vector<reference<const unique_ptr<TableRef>>> &tables,
+                                     const Identifier &binding, idx_t scope_count, vector<Identifier> &names,
+                                     vector<LogicalType> &types) {
 	// the columns of the tables, bound as InferQueryTypes binds a probe
 	auto probe = make_uniq<SelectNode>();
-	probe->select_list.push_back(make_uniq<StarExpression>());
+	probe->select_list.push_back(make_uniq<StarExpression>(binding));
 	probe->from_table = PostgresCrossJoin(tables);
 	for (idx_t i = cte_scopes.size(); i > 0; i--) {
+		if (cte_scope_levels[i - 1] >= scope_count) {
+			// the CTEs of a query inside the query of the tables
+			continue;
+		}
 		for (auto &cte : cte_scopes[i - 1].get().map) {
 			if (probe->cte_map.map.find(cte.first) == probe->cte_map.map.end()) {
 				probe->cte_map.map.insert(cte.first, cte.second->Copy());
@@ -665,21 +670,31 @@ LogicalType PostgresSQLWriter::InferColumnType(const Identifier &name,
 		}
 	}
 	QualifyTables(*probe, catalog.GetName());
-	LogicalType result = LogicalTypeId::INVALID;
-	idx_t matches = 0;
 	try {
 		auto binder = Binder::CreateBinder(context);
 		auto bound = binder->Bind(*probe);
-		// a name that binds without a column of the tables (to a row, to a value function) is not found here
-		for (idx_t i = 0; i < bound.types.size(); i++) {
-			if (bound.names[i] == name) {
-				result = bound.types[i];
-				matches++;
-			}
-		}
+		names = std::move(bound.names);
+		types = std::move(bound.types);
+		return true;
 	} catch (std::exception &) {
 		// e.g. a side that reads a column of an outer query
-		matches = 0;
+		return false;
+	}
+}
+
+LogicalType PostgresSQLWriter::InferColumnType(const Identifier &name,
+                                               const vector<reference<const unique_ptr<TableRef>>> &tables) {
+	vector<Identifier> names;
+	vector<LogicalType> types;
+	InferColumns(tables, Identifier(), NumericLimits<idx_t>::Maximum(), names, types);
+	LogicalType result = LogicalTypeId::INVALID;
+	idx_t matches = 0;
+	// a name that binds without a column of the tables (to a row, to a value function) is not found here
+	for (idx_t i = 0; i < types.size(); i++) {
+		if (names[i] == name) {
+			result = types[i];
+			matches++;
+		}
 	}
 	return matches == 1 ? result : LogicalType(LogicalTypeId::INVALID);
 }
@@ -1868,9 +1883,15 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		if (binding_table && !binding_table->ColumnExists(names[column_index])) {
 			binding_table = nullptr;
 		}
+		if (!binding_table) {
+			VerifyQueryColumnSpelling(column_ref, column_index);
+		}
 	} else if (ambiguous_identifiers.count(names[0].GetIdentifierName()) > 0) {
 		// the column has different spellings in different tables - which one is referenced is not known
 		throw PostgresPushdownNotSupported("ambiguous column name " + names[0].GetIdentifierName());
+	} else if (names.size() >= 2 && query_bindings.count(names[0].GetIdentifierName()) > 0) {
+		// a query without an alias under the name that DuckDB gives it
+		VerifyQueryColumnSpelling(column_ref, 1);
 	}
 	string result;
 	for (idx_t i = 0; i <= column_index; i++) {
@@ -4328,6 +4349,66 @@ void PostgresSQLWriter::VerifyMergedColumn(const ColumnRefExpression &column_ref
 	}
 }
 
+//! Whether a table of a FROM clause has this name for its columns
+static bool PostgresHasBinding(const TableRef &ref, const Identifier &binding) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
+			// the right side is not visible behind the join
+			return PostgresHasBinding(*join.left, binding);
+		}
+		return PostgresHasBinding(*join.left, binding) || PostgresHasBinding(*join.right, binding);
+	}
+	if (!ref.alias.empty()) {
+		return ref.alias == binding;
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		return ref.Cast<BaseTableRef>().Table() == binding;
+	}
+	// the name that DuckDB gives a subquery without an alias
+	return ref.type == TableReferenceType::SUBQUERY && binding == "unnamed_subquery";
+}
+
+void PostgresSQLWriter::VerifyQueryColumnSpelling(const ColumnRefExpression &column_ref, idx_t column_index) {
+	auto &names = column_ref.ColumnNames();
+	auto &binding = names[column_index - 1];
+	auto &name = names[column_index].GetIdentifierName();
+	if (ambiguous_identifiers.count(name) == 0) {
+		return;
+	}
+	// Postgres finds the column of a query by its spelling, DuckDB also by another spelling
+	// behind the name that DuckDB gives a subquery the reference can be a field of a column
+	bool is_field = table_bindings.count(binding.GetIdentifierName()) == 0;
+	for (idx_t i = table_scopes.size(); i > 0; i--) {
+		auto scope = i == table_scopes.size() ? ReferenceScope(column_ref) : table_scopes[i - 1];
+		bool has_binding = false;
+		for (auto &table : scope) {
+			has_binding = has_binding || (table.get() && PostgresHasBinding(*table.get(), binding));
+		}
+		if (!has_binding) {
+			continue;
+		}
+		// Postgres looks no further than this query, DuckDB gives no two columns of it the same letters
+		vector<Identifier> columns;
+		vector<LogicalType> types;
+		bool bound = InferColumns(scope, binding, i, columns, types);
+		is_field = is_field && bound;
+		for (auto &column : columns) {
+			if (column.GetIdentifierName() == name) {
+				return;
+			}
+			// the subquery has the column in another spelling
+			is_field = is_field && column != names[column_index];
+		}
+		break;
+	}
+	if (is_field) {
+		return;
+	}
+	RefuseStatement(StringUtil::Format("column %s of %s, a name with two spellings in the tables of the statement",
+	                                   name, binding.GetIdentifierName()));
+}
+
 void PostgresSQLWriter::VerifySetOperationTextTypes(const SetOperationNode &node) {
 	// DuckDB converts the branches of a set operation to one type, also to a text - Postgres does not convert a value
 	// to a text, and it reads a text constant as a value of the type of the other branches
@@ -4612,6 +4693,7 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 	modifies_data = modifies_data || PostgresModifiesData(node);
 	if (has_ctes) {
 		cte_scopes.push_back(node.cte_map);
+		cte_scope_levels.push_back(table_scopes.size());
 	}
 	string result;
 	switch (node.type) {
@@ -4642,6 +4724,7 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 	}
 	if (has_ctes) {
 		cte_scopes.pop_back();
+		cte_scope_levels.pop_back();
 	}
 	query_depth--;
 	return result;
