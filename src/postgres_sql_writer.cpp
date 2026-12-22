@@ -737,7 +737,17 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 		// DuckDB names the column of an aliased table function after the function and the alias, Postgres only
 		// after the alias
 		auto &function_name = ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName();
+		auto entry = table_function_aliases.find(ref.alias.GetIdentifierName());
+		if (entry != table_function_aliases.end() &&
+		    !StringUtil::CIEquals(entry->second, function_name.GetIdentifierName())) {
+			// a second function gives the column of the alias another name
+			other_table_bindings.insert(ref.alias.GetIdentifierName());
+		}
 		table_function_aliases[ref.alias.GetIdentifierName()] = function_name.GetIdentifierName();
+	} else if (!ref.alias.empty()) {
+		other_table_bindings.insert(ref.alias.GetIdentifierName());
+	} else if (ref.type == TableReferenceType::BASE_TABLE) {
+		other_table_bindings.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
 	}
 	if (ref.type == TableReferenceType::BASE_TABLE) {
 		auto table = LookupTable(ref.Cast<BaseTableRef>());
@@ -1724,6 +1734,7 @@ string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpr
 
 string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
+	VerifyTableFunctionAlias(names);
 	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
 		// SQL value functions without parentheses are parsed as column references - they are evaluated by Postgres
 		// (at the start of the Postgres transaction, in the DuckDB time zone)
@@ -4092,6 +4103,18 @@ void PostgresSQLWriter::RefuseStatement(const string &reason) {
 		                              reason);
 	}
 	throw PostgresPushdownNotSupported(reason);
+}
+
+void PostgresSQLWriter::VerifyTableFunctionAlias(const vector<Identifier> &names) {
+	if (names.size() != 2 || other_table_bindings.count(names[0].GetIdentifierName()) == 0) {
+		return;
+	}
+	auto entry = table_function_aliases.find(names[0].GetIdentifierName());
+	if (entry != table_function_aliases.end() && StringUtil::CIEquals(entry->second, names[1].GetIdentifierName())) {
+		// the reference can belong to the other table, whose column keeps its name in Postgres
+		RefuseStatement(StringUtil::Format("table function alias %s that names another table of the statement",
+		                                   names[0].GetIdentifierName()));
+	}
 }
 
 void PostgresSQLWriter::VerifySetOperationTextTypes(const SetOperationNode &node) {
