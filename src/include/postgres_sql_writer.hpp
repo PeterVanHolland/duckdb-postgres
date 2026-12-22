@@ -122,6 +122,13 @@ private:
 	void AddQueryName(const Identifier &name);
 	//! Whether DuckDB binds an unqualified column to another type than the read type of the table column of its name
 	bool BindsToOtherType(const ColumnRefExpression &column_ref, const string &read_type);
+	//! The FROM clause that a column reference sees, inside a join condition the two sides of the join
+	vector<reference<const unique_ptr<TableRef>>> ReferenceScope(const ColumnRefExpression &column_ref);
+	//! The type of a column reference that is bound over the FROM clauses around it, empty if it does not bind
+	vector<LogicalType> InferReferenceTypes(const ColumnRefExpression &column_ref,
+	                                        const vector<reference<const unique_ptr<TableRef>>> &own_scope);
+	//! Refuses the column of a table whose name a query of the statement has too, when DuckDB reads another type
+	void VerifyBindingTable(const ColumnRefExpression &column_ref, idx_t binding_index, TableCatalogEntry &table);
 	optional_ptr<TableCatalogEntry> LookupTable(const BaseTableRef &ref);
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
 	void AddTableNames(TableCatalogEntry &table);
@@ -249,6 +256,8 @@ private:
 	bool modifies_data = false;
 	//! The names of the other tables of the query, and the aliases that two functions of table_function_aliases share
 	case_insensitive_set_t other_table_bindings;
+	//! The names of the subqueries, CTEs, lists of values and table functions that the query reads
+	case_insensitive_set_t query_bindings;
 	//! Whether the query formats dates / times as text, which requires the ISO DateStyle
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone

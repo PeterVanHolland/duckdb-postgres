@@ -489,6 +489,7 @@ LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &c
 	if (names.size() == 2) {
 		auto table = FindBindingTable(names[0]);
 		if (table && table->ColumnExists(names[1])) {
+			VerifyBindingTable(column_ref, 0, *table);
 			return table->GetColumn(names[1]).Type();
 		}
 		return LogicalType::INVALID;
@@ -553,10 +554,7 @@ static optional_ptr<const JoinRef> PostgresFindConditionJoin(const TableRef &ref
 	return left ? left : PostgresFindConditionJoin(*join.right, expr);
 }
 
-bool PostgresSQLWriter::BindsToOtherType(const ColumnRefExpression &column_ref, const string &read_type) {
-	if (table_scopes.empty()) {
-		return false;
-	}
+vector<reference<const unique_ptr<TableRef>>> PostgresSQLWriter::ReferenceScope(const ColumnRefExpression &column_ref) {
 	// a join condition sees the two sides of its join, any other place the whole FROM clause
 	auto own_scope = table_scopes.back();
 	for (auto &table_ref : table_scopes.back()) {
@@ -568,6 +566,14 @@ bool PostgresSQLWriter::BindsToOtherType(const ColumnRefExpression &column_ref, 
 			break;
 		}
 	}
+	return own_scope;
+}
+
+bool PostgresSQLWriter::BindsToOtherType(const ColumnRefExpression &column_ref, const string &read_type) {
+	if (table_scopes.empty()) {
+		return false;
+	}
+	auto own_scope = ReferenceScope(column_ref);
 	vector<reference<const BaseTableRef>> tables;
 	bool only_base_tables = true;
 	for (auto &table_ref : own_scope) {
@@ -588,6 +594,14 @@ bool PostgresSQLWriter::BindsToOtherType(const ColumnRefExpression &column_ref, 
 		// the column of a table that its place sees
 		return false;
 	}
+	auto types = InferReferenceTypes(column_ref, own_scope);
+	auto read_id = read_type == "TEXT" ? LogicalTypeId::VARCHAR : LogicalTypeId::DOUBLE;
+	return types.size() == 1 && types[0].id() != read_id;
+}
+
+vector<LogicalType>
+PostgresSQLWriter::InferReferenceTypes(const ColumnRefExpression &column_ref,
+                                       const vector<reference<const unique_ptr<TableRef>>> &own_scope) {
 	// binds the column over the FROM clauses of the queries around it, each query as a subquery of the one around it
 	auto bind = [&](idx_t first_scope) {
 		unique_ptr<SelectNode> probe;
@@ -628,8 +642,22 @@ bool PostgresSQLWriter::BindsToOtherType(const ColumnRefExpression &column_ref, 
 	if (types.size() != 1 && table_scopes.size() > 1) {
 		types = bind(0);
 	}
-	auto read_id = read_type == "TEXT" ? LogicalTypeId::VARCHAR : LogicalTypeId::DOUBLE;
-	return types.size() == 1 && types[0].id() != read_id;
+	return types;
+}
+
+void PostgresSQLWriter::VerifyBindingTable(const ColumnRefExpression &column_ref, idx_t binding_index,
+                                           TableCatalogEntry &table) {
+	auto &names = column_ref.ColumnNames();
+	if (query_bindings.count(names[binding_index].GetIdentifierName()) == 0) {
+		return;
+	}
+	auto types = InferReferenceTypes(column_ref, ReferenceScope(column_ref));
+	if (types.size() == 1 && types[0] != table.GetColumn(names[binding_index + 1]).Type()) {
+		// the reference belongs to a query that has the name of the table
+		RefuseStatement(StringUtil::Format("column %s of %s, the name of a table and of a query with another type",
+		                                   names[binding_index + 1].GetIdentifierName(),
+		                                   names[binding_index].GetIdentifierName()));
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -744,10 +772,22 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 			other_table_bindings.insert(ref.alias.GetIdentifierName());
 		}
 		table_function_aliases[ref.alias.GetIdentifierName()] = function_name.GetIdentifierName();
+		query_bindings.insert(ref.alias.GetIdentifierName());
 	} else if (!ref.alias.empty()) {
 		other_table_bindings.insert(ref.alias.GetIdentifierName());
+		if (ref.type != TableReferenceType::BASE_TABLE) {
+			query_bindings.insert(ref.alias.GetIdentifierName());
+		}
 	} else if (ref.type == TableReferenceType::BASE_TABLE) {
 		other_table_bindings.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
+	} else if (ref.type == TableReferenceType::SUBQUERY) {
+		// the name that DuckDB gives a subquery without an alias
+		query_bindings.insert("unnamed_subquery");
+	} else if (ref.type == TableReferenceType::TABLE_FUNCTION &&
+	           ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// a table function without an alias has the name of the function
+		query_bindings.insert(
+		    ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
 	}
 	if (ref.type == TableReferenceType::BASE_TABLE) {
 		auto table = LookupTable(ref.Cast<BaseTableRef>());
@@ -755,6 +795,10 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 			AddTableNames(*table);
 			auto binding = ref.alias.empty() ? ref.Cast<BaseTableRef>().Table() : ref.alias;
 			binding_tables.emplace(binding.GetIdentifierName(), *table);
+		} else {
+			// a CTE
+			auto &binding = ref.alias.empty() ? ref.Cast<BaseTableRef>().Table() : ref.alias;
+			query_bindings.insert(binding.GetIdentifierName());
 		}
 	}
 }
@@ -1809,6 +1853,9 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		if (column_index > 0) {
 			if (binding_table) {
 				read_type = PostgresColumnReadType(*binding_table, binding_table->GetColumn(column_name));
+				if (!read_type.empty()) {
+					VerifyBindingTable(column_ref, column_index - 1, *binding_table);
+				}
 			}
 		} else {
 			auto entry = column_read_types.find(column_name.GetIdentifierName());
