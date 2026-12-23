@@ -124,6 +124,11 @@ private:
 	void AddDefaultNames();
 	//! Write the name of a column of a subquery, refused if the expression it is named after has another spelling
 	string WriteQueryColumnName(const Identifier &name);
+	//! The names that DuckDB can find in one side of a join with the names of these columns in Postgres, empty if not
+	//! known. There are no names if the side cannot be bound alone
+	identifier_map_t<string> InferJoinColumns(TableRef &side);
+	//! Refuse a USING clause, or a NATURAL JOIN if there are no columns, that compares other columns in Postgres
+	void VerifyJoinColumns(TableRef &left, TableRef &right, vector<Identifier> columns);
 	void AddCatalogName(const string &name);
 	void AddCatalogColumnName(const string &name);
 	void AddQueryName(const Identifier &name);
@@ -228,6 +233,10 @@ private:
 	vector<string> default_names;
 	//! The spelling of the result columns named after their expression, e.g. "(a + 1)", empty if there are several
 	case_insensitive_map_t<string> expression_names;
+	//! The names that columns can have in several spellings in Postgres
+	case_insensitive_set_t mixed_names;
+	//! The CTEs whose queries are being written, the outermost first
+	vector<reference<const CommonTableExpressionInfo>> open_ctes;
 	//! The names of the fields of the composite columns of the tables referenced by the query
 	case_insensitive_set_t composite_fields;
 	//! The names of the columns of the tables referenced by the query
