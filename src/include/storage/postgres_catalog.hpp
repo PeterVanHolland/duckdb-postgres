@@ -152,6 +152,9 @@ public:
 	//! See PostgresSchemaSet::ChangesStarted
 	void SchemaChangesStarted();
 	void SchemaChangesEnded();
+	//! The schema with exactly the name that Postgres has given for a column type. A list of schemas without it is
+	//! read again, with or without the staleness check
+	optional_ptr<SchemaCatalogEntry> GetTypeSchema(ClientContext &context, const string &schema_name);
 	//! The schemas that a transaction has dropped or created and not committed, see PostgresSchemaSet::UndoChanges
 	void UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                       const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);

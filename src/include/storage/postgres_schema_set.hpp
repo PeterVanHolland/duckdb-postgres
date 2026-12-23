@@ -40,6 +40,10 @@ public:
 	void ChangesEnded();
 	//! Whether Postgres has a schema of this name for the transaction
 	bool Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name);
+	//! Reads the list of schemas again, once per statement unless always is set
+	void ReloadList(ClientContext &context, PostgresTransaction &transaction, bool always = false);
+	//! Whether the attachment loads a schema of this name
+	bool Loads(const string &schema_name) const;
 	//! With the staleness check, reads the list of schemas again, once per statement. Returns whether the check is on
 	bool ReloadStaleList(ClientContext &context, PostgresTransaction &transaction);
 	//! Clears the cache, the schemas with types or indexes that the connection does not read from Postgres stay

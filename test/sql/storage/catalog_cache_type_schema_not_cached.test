@@ -1,0 +1,148 @@
+# name: test/sql/storage/catalog_cache_type_schema_not_cached.test
+# description: A column type in a schema that the cached list of schemas does not have, without the staleness check
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database, the cache of s does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS type_schema_person')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS type_schema_pair')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS type_schema_case_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS type_schema_cached_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS type_schema_new CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS type_schema_case CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "Type_Schema_Case" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "Type_Schema_Case"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE "Type_Schema_Case".mood AS ENUM (''upper'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE type_schema_cached_t AS SELECT 1 AS i')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the list of schemas and the tables of public are cached
+query I
+SELECT i FROM s.public.type_schema_cached_t
+----
+1
+
+# another connection creates a schema with types and tables of public with columns of them
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA type_schema_new')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE type_schema_new.mood AS ENUM (''sad'', ''ok'', ''happy'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE type_schema_new.pair AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE type_schema_person (name TEXT, m type_schema_new.mood)')
+
+statement ok
+CALL postgres_execute('ext',
+'INSERT INTO type_schema_person VALUES (''a'', ''sad''), (''b'', ''ok''), (''c'', ''happy'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE type_schema_pair AS SELECT ROW(1, 2)::type_schema_new.pair AS p')
+
+query TT
+SELECT typeof(m), max(m) FROM s.public.type_schema_person GROUP BY ALL
+----
+ENUM('sad', 'ok', 'happy')	happy
+
+statement ok
+DELETE FROM s.public.type_schema_person WHERE m = (SELECT max(m) FROM s.public.type_schema_person)
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT string_agg(m::text, '','' ORDER BY m) FROM type_schema_person')
+----
+sad,ok
+
+query TI
+SELECT typeof(p), p.b FROM s.public.type_schema_pair
+----
+STRUCT(a INTEGER, b INTEGER)	2
+
+# an attachment of one schema does not load the types of another schema
+statement ok
+ATTACH 'dbname=postgresscanner' AS only_public (TYPE POSTGRES, SCHEMA 'public')
+
+query TT
+SELECT typeof(m), max(m) FROM only_public.public.type_schema_person GROUP BY ALL
+----
+VARCHAR	sad
+
+statement ok
+DETACH only_public
+
+# a new schema beside a cached one in another case, each with a type of the same name
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA type_schema_case')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE type_schema_case.mood AS ENUM (''lower'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE type_schema_case_t AS SELECT ''lower''::type_schema_case.mood AS m')
+
+query TT
+SELECT typeof(m), m FROM s.public.type_schema_case_t
+----
+ENUM('lower')	lower
+
+# a table of the cached schema with a column type of the schema in the other case
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Type_Schema_Case".t AS SELECT ''lower''::type_schema_case.mood AS m')
+
+query TT
+SELECT typeof(m), m FROM s."Type_Schema_Case".t
+----
+ENUM('lower')	lower
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE type_schema_person')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE type_schema_pair')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE type_schema_case_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE type_schema_cached_t')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA type_schema_new CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA type_schema_case CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA "Type_Schema_Case" CASCADE')

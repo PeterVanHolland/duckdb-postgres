@@ -109,15 +109,25 @@ bool PostgresSchemaSet::Exists(ClientContext &context, PostgresTransaction &tran
 	return transaction.Query(context, query)->Count() > 0;
 }
 
+void PostgresSchemaSet::ReloadList(ClientContext &context, PostgresTransaction &transaction, bool always) {
+	auto query_number = PostgresTransaction::GetActiveQuery(context);
+	// a read with a current snapshot counts for the statements before it, an older one for its own statement
+	LoadEntriesAgain(context, transaction, [&]() {
+		return always ||
+		       (list_read_before <= query_number && transaction.ReconciledAt(*this, string()) <= query_number);
+	});
+}
+
+bool PostgresSchemaSet::Loads(const string &schema_name) const {
+	return schemas_to_load.empty() ||
+	       std::find(schemas_to_load.begin(), schemas_to_load.end(), schema_name) != schemas_to_load.end();
+}
+
 bool PostgresSchemaSet::ReloadStaleList(ClientContext &context, PostgresTransaction &transaction) {
 	if (!PostgresUtils::StalenessQueryEnabled(context)) {
 		return false;
 	}
-	auto query_number = PostgresTransaction::GetActiveQuery(context);
-	// a read with a current snapshot counts for the statements before it, an older one for its own statement
-	LoadEntriesAgain(context, transaction, [&]() {
-		return list_read_before <= query_number && transaction.ReconciledAt(*this, string()) <= query_number;
-	});
+	ReloadList(context, transaction);
 	return true;
 }
 
