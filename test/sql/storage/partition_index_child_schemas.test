@@ -1,0 +1,133 @@
+# name: test/sql/storage/partition_index_child_schemas.test
+# description: The index of a partitioned table comes and goes with the indexes of its partitions in other schemas
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS part_idx_parent CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS part_idx_schema, part_idx_far CASCADE')
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA part_idx_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA part_idx_far')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE part_idx_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+# a partition in another schema that has a partition of its own in a third schema
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE part_idx_schema.part_idx_child PARTITION OF part_idx_parent
+    FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE part_idx_far.part_idx_grandchild PARTITION OF part_idx_schema.part_idx_child DEFAULT')
+
+# a table in the schema of the partition that is no partition
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE part_idx_schema.part_idx_other (j INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX part_idx_other_j ON part_idx_schema.part_idx_other (j)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'part_idx_%'
+----
+part_idx_other_j
+
+# Postgres creates an index on every partition
+statement ok
+CREATE INDEX part_idx_parent_j ON s.public.part_idx_parent (j)
+
+query III
+SELECT schema_name, index_name, table_name FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name LIKE 'part_idx_%' ORDER BY 2
+----
+part_idx_schema	part_idx_child_j_idx	part_idx_child
+part_idx_far	part_idx_grandchild_j_idx	part_idx_grandchild
+part_idx_schema	part_idx_other_j	part_idx_other
+public	part_idx_parent_j	part_idx_parent
+
+# and drops them with the index of the table
+statement ok
+DROP INDEX s.public.part_idx_parent_j
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'part_idx_%'
+----
+part_idx_other_j
+
+# the name of an index that went with it is free
+statement ok
+CREATE INDEX part_idx_grandchild_j_idx ON s.part_idx_far.part_idx_grandchild (j)
+
+# an index of the partition in the middle
+statement ok
+CREATE INDEX part_idx_child_i ON s.part_idx_schema.part_idx_child (i)
+
+query III
+SELECT schema_name, index_name, table_name FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name LIKE 'part_idx_%' ORDER BY 2
+----
+part_idx_schema	part_idx_child_i	part_idx_child
+part_idx_far	part_idx_grandchild_i_idx	part_idx_grandchild
+part_idx_far	part_idx_grandchild_j_idx	part_idx_grandchild
+part_idx_schema	part_idx_other_j	part_idx_other
+
+statement ok
+DROP INDEX s.part_idx_schema.part_idx_child_i
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'part_idx_%' ORDER BY 1
+----
+part_idx_grandchild_j_idx
+part_idx_other_j
+
+# a clear of the cache inside the transaction of the index
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX part_idx_parent_j ON s.public.part_idx_parent (j)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+ROLLBACK
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'part_idx_%' ORDER BY 1
+----
+part_idx_grandchild_j_idx
+part_idx_other_j
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE part_idx_parent CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA part_idx_schema, part_idx_far CASCADE')
+
+endloop
