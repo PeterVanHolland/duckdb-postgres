@@ -2469,9 +2469,10 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		auto &cast_expr = expr.Cast<CastExpression>();
 		auto target_type = PostgresCapabilities::ResolveType(cast_expr.TargetType());
 		if (cast_expr.Child().GetExpressionClass() == ExpressionClass::CONSTANT) {
-			// casts of literals are evaluated locally and serialized as the resulting value
+			// casts of literals are evaluated locally with the settings of the session (e.g. the time zone) and
+			// serialized as the resulting value
 			auto value = cast_expr.Child().Cast<ConstantExpression>().GetLiteral().ToValue();
-			auto cast_result = value.DefaultTryCastAs(target_type);
+			auto cast_result = value.TryCastAs(context, target_type);
 			if (!cast_result) {
 				throw InternalException("PostgresSQLWriter: cast of literal failed - should have been blocked by "
 				                        "SupportsPushdown");
@@ -2723,7 +2724,7 @@ string PostgresSQLWriter::WriteOrderingKey(const ParsedExpression &expr) {
 	Value value;
 	if (expr.GetExpressionClass() != ExpressionClass::CONSTANT &&
 	    PostgresCapabilities::TryGetConstantValue(expr, value)) {
-		return "CAST(" + WriteConstant(value) + " AS " + WriteType(value.type()) + ")";
+		return "CAST(" + WriteExpression(expr) + " AS " + WriteType(value.type()) + ")";
 	}
 	return WriteExpression(expr);
 }
