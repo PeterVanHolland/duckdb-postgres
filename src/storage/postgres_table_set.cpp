@@ -595,7 +595,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 
 optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(PostgresTransaction &transaction, BoundCreateTableInfo &info) {
 	auto create_sql = GetPostgresCreateTable(info.Base());
-	transaction.Query(create_sql);
+	transaction.ExecuteDefinition(create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));
 	SetEntryModified(*transaction.GetContext(), transaction, result->name.GetIdentifierName(), /*dropped=*/false);
@@ -669,7 +669,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 		sql += sql_str;
 	}
 
-	transaction.Query(sql);
+	transaction.ExecuteDefinition(sql);
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, RemoveColumnInfo &info) {

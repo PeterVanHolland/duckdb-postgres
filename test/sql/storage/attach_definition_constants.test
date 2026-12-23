@@ -1,0 +1,234 @@
+# name: test/sql/storage/attach_definition_constants.test
+# description: Tables, columns, views, indexes and types keep the constants of their definition, also when the session of Postgres reads a backslash as an escape (standard_conforming_strings = off) or a leading minus for the whole interval (IntervalStyle = sql_standard)
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+foreach interval_style postgres sql_standard postgres_verbose iso_8601
+
+foreach conforming on off
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL IntervalStyle = ''{interval_style}''')
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL standard_conforming_strings = {conforming}')
+
+# defaults with a type, without a type and inside of an expression
+statement ok
+CREATE OR REPLACE TABLE s.definition_tbl (
+	id INTEGER,
+	iv INTERVAL DEFAULT INTERVAL '-1 day 2 hours',
+	untyped INTERVAL DEFAULT '-1 month 2 days',
+	ts TIMESTAMP DEFAULT TIMESTAMP '2020-01-10 00:00:00' + INTERVAL '-1 day 2 hours',
+	vc VARCHAR DEFAULT 'a\nb',
+	last VARCHAR DEFAULT 'c\'
+)
+
+statement ok
+INSERT INTO s.definition_tbl (id) VALUES (1)
+
+query IIIIII
+SELECT id, epoch(iv), epoch(untyped), ts, vc, last FROM s.definition_tbl
+----
+1	-79200.0	-2419200.0	2020-01-09 02:00:00	a\nb	c\
+
+# default of an added column
+statement ok
+ALTER TABLE s.definition_tbl ADD COLUMN added_iv INTERVAL DEFAULT '-1 day 2 hours'
+
+statement ok
+ALTER TABLE s.definition_tbl ADD COLUMN added_vc VARCHAR DEFAULT 'd\'
+
+query II
+SELECT epoch(added_iv), added_vc FROM s.definition_tbl
+----
+-79200.0	d\
+
+# the constraints accept this row with the constants of the definition only
+statement ok
+CREATE TABLE s.definition_check (
+	iv INTERVAL CHECK (iv < INTERVAL '-1 day 2 hours'),
+	vc VARCHAR,
+	CHECK (iv < '-1 day 2 hours' AND vc IN ('a\nb', 'c\'))
+)
+
+statement ok
+INSERT INTO s.definition_check VALUES (INTERVAL '-23 hours', 'a\nb')
+
+# a view that Postgres gets from DuckDB as it is, there is no CREATE VIEW IF NOT EXISTS in Postgres
+statement ok
+CREATE VIEW IF NOT EXISTS s.definition_view AS SELECT INTERVAL '-1 day 2 hours' AS iv, 'a\nb' AS vc, 'c\' AS last
+
+query III
+SELECT epoch(iv), vc, last FROM s.definition_view
+----
+-79200.0	a\nb	c\
+
+statement ok
+CREATE INDEX definition_idx ON s.definition_tbl ((ts + INTERVAL '-1 day 2 hours'), (vc || 'a\nb'))
+
+statement ok
+CREATE TYPE s.definition_enum AS ENUM ('a\nb', 'c\')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT enumlabel::text FROM pg_enum WHERE enumtypid = ''public.definition_enum''::regtype ORDER BY enumsortorder')
+----
+a\nb
+c\
+
+# the settings are the ones of the session again
+query I
+SELECT * FROM postgres_query('s', 'SELECT current_setting(''IntervalStyle'') = ''{interval_style}'' AND current_setting(''standard_conforming_strings'') = ''{conforming}''')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL IntervalStyle = ''postgres''')
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL standard_conforming_strings = on')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT pg_get_indexdef(''public.definition_idx''::regclass)')
+----
+CREATE INDEX definition_idx ON public.definition_tbl USING btree (((ts + '-1 days +02:00:00'::interval)), (((vc)::text || 'a\nb'::text)))
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+endloop
+
+endloop
+
+# a direct connection gets the settings from its options and every definition has a transaction of its own
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c IntervalStyle=sql_standard -c standard_conforming_strings=off''' AS settings (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE settings.definition_tbl (iv INTERVAL DEFAULT INTERVAL '-1 day 2 hours', vc VARCHAR)
+
+statement ok
+ALTER TABLE settings.definition_tbl ADD COLUMN last VARCHAR DEFAULT 'a\nb\'
+
+statement ok
+INSERT INTO settings.definition_tbl (vc) VALUES ('c')
+
+query III
+SELECT epoch(iv), vc, last FROM settings.definition_tbl
+----
+-79200.0	c	a\nb\
+
+statement ok
+DETACH settings
+
+# values that were set for the transaction only end with it
+foreach session_strings on off
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET IntervalStyle = ''iso_8601''')
+
+statement ok
+CALL postgres_execute('s', 'SET standard_conforming_strings = {session_strings}')
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL IntervalStyle = ''sql_standard''')
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL standard_conforming_strings = off')
+
+statement ok
+CREATE TYPE s.definition_enum AS ENUM ('a')
+
+statement ok
+DROP TYPE s.definition_enum
+
+statement ok
+CALL postgres_execute('s', 'COMMIT; BEGIN', prepare := false)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT current_setting(''IntervalStyle'') = ''iso_8601'' AND current_setting(''standard_conforming_strings'') = ''{session_strings}''')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'RESET IntervalStyle; RESET standard_conforming_strings; COMMIT; BEGIN', prepare := false)
+
+statement ok
+ROLLBACK
+
+endloop
+
+# Postgres gets the definition alone when it reads the constants like DuckDB
+foreach interval_style postgres postgres_verbose iso_8601
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL IntervalStyle = ''{interval_style}''')
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL standard_conforming_strings = on')
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CREATE TABLE s.definition_log (iv INTERVAL DEFAULT INTERVAL '-1 day 2 hours', vc VARCHAR DEFAULT 'a\nb')
+
+query II
+SELECT count(*) FILTER (WHERE contains(query, 'CREATE TABLE')), count(*) FILTER (WHERE contains(query, 'SET LOCAL'))
+FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the first message of the definition starts the transaction
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CREATE TYPE s.definition_enum AS ENUM ('a')
+
+query II
+SELECT count(*) FILTER (WHERE starts_with(query, 'BEGIN')), count(*) FILTER (WHERE starts_with(query, 'BEGIN') AND contains(query, ';'))
+FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	1
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+DROP TYPE s.definition_enum
+
+statement ok
+DROP TABLE s.definition_tbl

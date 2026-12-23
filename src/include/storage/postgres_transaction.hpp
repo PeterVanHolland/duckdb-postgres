@@ -40,6 +40,8 @@ public:
 
 	string GetDSN();
 	unique_ptr<PostgresResult> Query(const string &query);
+	//! Runs a definition with the string and interval syntax of DuckDB
+	void ExecuteDefinition(const string &query);
 	unique_ptr<PostgresResult> QueryWithoutTransaction(const string &query);
 	vector<unique_ptr<PostgresResult>> ExecuteQueries(ClientContext &context, const string &queries);
 	//! Runs queries that read the catalog of Postgres for a catalog cache that is checked for changes made in

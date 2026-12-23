@@ -203,10 +203,7 @@ string GetCreateTypeSQL(CreateTypeInfo &info) {
 }
 
 optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(PostgresTransaction &transaction, CreateTypeInfo &info) {
-	auto &conn = transaction.GetConnection();
-
-	auto create_sql = GetCreateTypeSQL(info);
-	conn.Execute(transaction.GetContext(), create_sql);
+	transaction.ExecuteDefinition(GetCreateTypeSQL(info));
 	info.type = info.type.WithAlias(info.GetTypeName().GetIdentifierName());
 	auto pg_type = PostgresUtils::CreateEmptyPostgresType(info.type);
 	auto type_entry = make_shared_ptr<PostgresTypeEntry>(catalog, schema, info, pg_type);

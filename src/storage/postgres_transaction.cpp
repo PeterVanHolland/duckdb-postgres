@@ -133,6 +133,24 @@ unique_ptr<PostgresResult> PostgresTransaction::Query(const string &query) {
 	return con.Query(GetContext(), query);
 }
 
+void PostgresTransaction::ExecuteDefinition(const string &query) {
+	auto &con = GetConnectionRaw();
+	bool same_syntax = con.GetReportedSetting("standard_conforming_strings") != "off" &&
+	                   con.GetReportedSetting("IntervalStyle") != "sql_standard";
+	if (same_syntax || postgres_catalog.GetPostgresVersion().type_v == PostgresInstanceType::REDSHIFT) {
+		Query(query);
+		return;
+	}
+	// Postgres would read a backslash as an escape or apply a leading minus to all fields of an interval
+	auto settings = ExecuteQueries(*GetContext(), "SHOW standard_conforming_strings;SHOW IntervalStyle;"
+	                                              "SET LOCAL standard_conforming_strings = on;"
+	                                              "SET LOCAL IntervalStyle = 'postgres'");
+	// Postgres reads the strings of a message before it runs the first statement of the message
+	Query(query);
+	Query("SET LOCAL standard_conforming_strings = " + PostgresUtils::WriteLiteral(settings[0]->GetString(0, 0)) +
+	      ";SET LOCAL IntervalStyle = " + PostgresUtils::WriteLiteral(settings[1]->GetString(0, 0)));
+}
+
 unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const string &query) {
 	auto &con = GetConnectionRaw();
 	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
