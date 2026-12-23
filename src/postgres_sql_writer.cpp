@@ -1125,6 +1125,8 @@ struct PostgresOperationChain {
 	idx_t constant_count = 0;
 	//! The position of the last constant among the operands
 	idx_t last_constant = 0;
+	//! The position of the first operand that is not known to be a number
+	idx_t first_operand = DConstants::INVALID_INDEX;
 };
 
 static bool PostgresIsOperation(const ParsedExpression &expr, const string &name) {
@@ -1135,18 +1137,50 @@ static bool PostgresIsOperation(const ParsedExpression &expr, const string &name
 	return func.GetArguments().size() == 2 && func.FunctionName().GetIdentifierName() == name;
 }
 
-static void PostgresCollectChain(const ParsedExpression &expr, const string &name, PostgresOperationChain &chain) {
+static bool PostgresHasConstant(const ParsedExpression &expr);
+
+//! Whether DuckDB might fold an operand to a number
+static bool PostgresCanFold(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	bool is_operator =
+	    expr.GetExpressionClass() == ExpressionClass::FUNCTION && expr.Cast<FunctionExpression>().IsOperator();
+	if (!is_operator && expr.GetExpressionClass() != ExpressionClass::CAST) {
+		return PostgresHasConstant(expr);
+	}
+	bool result = true;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result && PostgresCanFold(child); });
+	return result;
+}
+
+//! Collects the operands of a sum or a product, folded counts what DuckDB might fold and looks behind casts
+static void PostgresCollectChain(const ParsedExpression &expr, const string &name, PostgresOperationChain &chain,
+                                 bool folded = false) {
 	if (PostgresIsOperation(expr, name)) {
 		chain.operations.push_back(&expr);
 		for (auto &child : expr.Cast<FunctionExpression>().GetArguments()) {
-			PostgresCollectChain(child.GetExpression(), name, chain);
+			PostgresCollectChain(child.GetExpression(), name, chain, folded);
 		}
 		return;
 	}
+	reference<const ParsedExpression> uncast = expr;
+	while (folded && uncast.get().GetExpressionClass() == ExpressionClass::CAST) {
+		uncast = uncast.get().Cast<CastExpression>().Child();
+	}
+	if (&uncast.get() != &expr && PostgresIsOperation(uncast.get(), name)) {
+		PostgresCollectChain(uncast.get(), name, chain, folded);
+		return;
+	}
 	Value value;
-	if (PostgresCapabilities::TryGetConstantValue(expr, value)) {
+	bool is_number = PostgresCapabilities::TryGetConstantValue(expr, value);
+	if (is_number || (folded && PostgresCanFold(expr))) {
 		chain.constant_count++;
 		chain.last_constant = chain.operand_count;
+	}
+	if (!is_number && chain.first_operand == DConstants::INVALID_INDEX) {
+		chain.first_operand = chain.operand_count;
 	}
 	chain.operand_count++;
 }
@@ -1167,11 +1201,18 @@ static bool PostgresCollectOperation(const ParsedExpression &expr, PostgresOpera
 static bool PostgresIsReordered(const PostgresOperationChain &chain, const string &name) {
 	if (name == "+") {
 		// DuckDB adds the numbers of a sum first, unless they are its first operands
-		return chain.constant_count > 1 && chain.last_constant != chain.constant_count - 1;
+		return chain.constant_count > 1 && chain.first_operand < chain.last_constant;
 	}
 	// DuckDB multiplies the numbers of a product first and moves a single number behind the other operands
 	bool is_last = chain.constant_count == 1 && chain.last_constant == chain.operand_count - 1;
 	return chain.constant_count > 0 && chain.operand_count > 2 && !is_last;
+}
+
+//! Whether DuckDB has another order for a sum or a product once it has folded an operand or dropped a cast
+static bool PostgresIsFoldedOrder(const ParsedExpression &expr, const string &name) {
+	PostgresOperationChain chain;
+	PostgresCollectChain(expr, name, chain, true);
+	return PostgresIsReordered(chain, name);
 }
 
 void PostgresSQLWriter::CollectOperation(const ParsedExpression &expr) {
@@ -1181,7 +1222,8 @@ void PostgresSQLWriter::CollectOperation(const ParsedExpression &expr) {
 	}
 	collected_operations.insert(chain.operations.begin(), chain.operations.end());
 	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-	has_reordered_operation = has_reordered_operation || PostgresIsReordered(chain, name);
+	has_reordered_operation =
+	    has_reordered_operation || PostgresIsReordered(chain, name) || PostgresIsFoldedOrder(expr, name);
 }
 
 //! Whether an expression has a constant that DuckDB folded before, which has lost its type by that
@@ -1283,7 +1325,7 @@ static GroupByNode PostgresResolveGroups(const SelectNode &node,
                                          const std::function<bool(const ParsedExpression &key)> &is_column);
 
 bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const string &name,
-                                        const vector<const ParsedExpression *> &operations) {
+                                        const vector<const ParsedExpression *> &operations, bool tentative) {
 	// DuckDB computes with a GROUP BY key of the query as one operand, but not in the arguments of an aggregate
 	GroupByNode groups;
 	if (key_operands && computed_node) {
@@ -1300,21 +1342,26 @@ bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const stri
 	PostgresOperationOrder order;
 	PostgresBoundOperands operands;
 	bool ordered = false;
+	// a sum that only a folded operand or a dropped cast can reorder is written as before when DuckDB keeps it
+	bool changed = !tentative;
 	if (projection) {
 		auto &root = projection->expressions[0];
 		order.type = root->GetReturnType();
-		if (order.type.id() != LogicalTypeId::SMALLINT && order.type.id() != LogicalTypeId::INTEGER &&
-		    order.type.id() != LogicalTypeId::BIGINT) {
+		bool is_integer = order.type.id() == LogicalTypeId::SMALLINT || order.type.id() == LogicalTypeId::INTEGER ||
+		                  order.type.id() == LogicalTypeId::BIGINT;
+		if (!is_integer && !tentative) {
 			return false;
 		}
 		// only an operand has an alias, the rewriter gives an expression the alias of the one that it replaces
 		ExpressionIterator::EnumerateExpression(root, [](Expression &child) { child.ClearAlias(); });
-		ordered = PostgresNameOperands(expr, *root, name, operands);
+		ordered = PostgresNameOperands(expr, *root, name, operands) && is_integer;
 		if (ordered) {
 			auto binder = Binder::CreateBinder(context);
 			Optimizer optimizer(*binder, context);
 			optimizer.rewriter.VisitOperator(*bound.plan);
 			ordered = PostgresListOperands(*root, name, operands, order.operands);
+			// DuckDB has another sum when its own cannot be listed
+			changed = changed || !ordered;
 		}
 		// DuckDB computes nothing for a sum with a NULL
 		if (root->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
@@ -1324,12 +1371,20 @@ bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const stri
 		}
 		// an operand that DuckDB has folded is not written, an aggregate in it still reads the rows of its group
 		idx_t operand_count = 0;
+		bool moved = false;
 		for (auto &operand : order.operands) {
-			operand_count += operand.expr ? 1 : 0;
+			if (!operand.expr) {
+				continue;
+			}
+			bool is_written = operand_count < operands.operands.size() &&
+			                  operand.expr.get() == &operands.operands[operand_count].get();
+			moved = moved || !is_written;
+			operand_count++;
 		}
 		bool folded = ordered && operand_count != operands.operands.size();
+		changed = changed || (ordered && (folded || moved || operands.dropped_cast));
 		// Postgres wants the key of a DISTINCT aggregate written like one of its arguments
-		ordered = ordered && (folded_sums || !(folded || operands.dropped_cast));
+		ordered = ordered && changed && (folded_sums || !(folded || operands.dropped_cast));
 		// DuckDB computes an aggregate or a window that it has folded away when it does not prune the columns
 		ordered = ordered && (!folded || !Optimizer::OptimizerDisabled(context, OptimizerType::UNUSED_COLUMNS));
 		// a subquery can hide an aggregate of the query
@@ -1342,11 +1397,21 @@ bool PostgresSQLWriter::TryCollectOrder(const ParsedExpression &expr, const stri
 		folded_aggregate = folded_aggregate || has_aggregate;
 	}
 	if (!ordered) {
-		if (order_required) {
+		if (order_required && changed) {
 			throw PostgresPushdownNotSupported("a sum or a product in an order of DuckDB that cannot be written");
 		}
 		// the sum and the operations in it keep the order in which they are written
 		unordered_operations.insert(operations.begin(), operations.end());
+		if (!changed) {
+			// a sum that DuckDB takes as one operand of an unchanged sum is probed on its own
+			for (auto &operand : operands.operands) {
+				PostgresOperationChain nested;
+				PostgresCollectChain(operand.get(), name, nested);
+				for (auto &operation : nested.operations) {
+					unordered_operations.erase(operation);
+				}
+			}
+		}
 		return false;
 	}
 	reordered_operands[&expr] = std::move(order);
@@ -1359,13 +1424,15 @@ void PostgresSQLWriter::CollectReorderedOperations(const ParsedExpression &expr)
 		return;
 	}
 	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-	bool reordered = PostgresIsReordered(chain, name);
-	reordered = reordered && !Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER);
-	if (reordered && unordered_operations.count(&expr) == 0) {
+	bool rewritten = !Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER);
+	bool reordered = rewritten && PostgresIsReordered(chain, name);
+	// only the probe shows whether DuckDB folds an operand to a number or drops a cast
+	bool tentative = rewritten && !reordered && PostgresIsFoldedOrder(expr, name);
+	if ((reordered || tentative) && unordered_operations.count(&expr) == 0) {
 		if (PostgresHasFoldedConstant(expr)) {
 			// the probe would bind the sum and its nested operations with other types than the statement had
 			unordered_operations.insert(chain.operations.begin(), chain.operations.end());
-		} else if (TryCollectOrder(expr, name, chain.operations)) {
+		} else if (TryCollectOrder(expr, name, chain.operations, tentative)) {
 			return;
 		}
 	}
@@ -1374,7 +1441,9 @@ void PostgresSQLWriter::CollectReorderedOperations(const ParsedExpression &expr)
 		return;
 	}
 	for (auto &operation : chain.operations) {
-		reordered_operations[operation] = reordered ? &expr : nullptr;
+		if (!tentative || unordered_operations.count(operation) > 0) {
+			reordered_operations[operation] = reordered ? &expr : nullptr;
+		}
 	}
 }
 

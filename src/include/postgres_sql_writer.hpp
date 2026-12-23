@@ -175,7 +175,7 @@ private:
 	void CollectOperation(const ParsedExpression &expr);
 	void CollectReorderedOperations(const ParsedExpression &expr);
 	bool TryCollectOrder(const ParsedExpression &expr, const string &name,
-	                     const vector<const ParsedExpression *> &operations);
+	                     const vector<const ParsedExpression *> &operations, bool tentative);
 	string WriteReorderedOperation(const FunctionExpression &func, const PostgresOperationOrder &order);
 	//! Whether the operations of an expression make it NULL when a column of a table is NULL
 	bool IsNullWithColumn(const ParsedExpression &expr);
