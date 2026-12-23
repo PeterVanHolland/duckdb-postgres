@@ -151,6 +151,8 @@ private:
 	void CollectResultNodes(const QueryNode &node);
 	//! Collect the names of a statement and decide whether its integer constants keep their type
 	void CollectStatement(QueryNode &node);
+	//! Mark the query of a statement when DuckDB computes its results for every row
+	void SetComputedQuery(const QueryNode &node, bool plain_only);
 	string WriteResultCast(const string &expr, idx_t column_index, bool integer_constant = false);
 	string WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant = false);
 	//! Collect the types of the terms of a recursive CTE, false when the terms cannot be cast
@@ -159,6 +161,10 @@ private:
 	//! Whether the statement has a number or a sum that is written as DuckDB computes it
 	bool HasComputedValues() const {
 		return smallint_values || has_reordered_operation;
+	}
+	//! Whether DuckDB can run a statement that changes a table itself
+	bool CanRunLocally(const QueryNode &node, const vector<unique_ptr<ParsedExpression>> &returning_list) const {
+		return query_depth == 1 && returning_list.empty() && node.cte_map.map.empty();
 	}
 	//! Whether an expression has only columns of tables, whole numbers and sums, differences and products of them
 	bool IsPlainArithmetic(const ParsedExpression &expr);
@@ -315,6 +321,8 @@ private:
 	optional_ptr<const QueryNode> computed_node;
 	//! The query whose aggregates read the same rows in DuckDB and in Postgres
 	optional_ptr<const QueryNode> aggregate_node;
+	//! Whether only a result of plain arithmetic is computed, in the query of a statement and in one with a LIMIT
+	bool plain_results = false;
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! Whether the result is the columns of a view, which have the types that Postgres infers
 	bool view_result = false;
