@@ -872,7 +872,7 @@ statement ok
 MERGE INTO s.rp_jc_lower t USING (SELECT x."ID", x.b AS a FROM s.rp_jc_caps x) src USING (id, a) WHEN MATCHED THEN UPDATE SET a = 102
 
 statement ok
-MERGE INTO s.rp_jc_lower t USING (SELECT x."ID", 102 AS a FROM s.rp_jc_caps x) src USING (a, id) WHEN MATCHED THEN UPDATE SET a = 103
+MERGE INTO s.rp_jc_lower t USING (SELECT x."ID", x.b + 1 AS a FROM s.rp_jc_caps x) src USING (a, id) WHEN MATCHED THEN UPDATE SET a = 103
 
 query II
 SELECT * FROM postgres_query('s', 'SELECT id, a FROM rp_jc_lower ORDER BY 1')
@@ -916,7 +916,7 @@ SELECT * FROM postgres_query('s', 'SELECT "ID", id, t FROM rp_jc_both ORDER BY 1
 5	1	91
 
 statement ok
-MERGE INTO s.rp_jc_expr USING (SELECT a + 1 FROM (SELECT 100 AS a)) src USING ("(a + 1)") WHEN MATCHED THEN UPDATE SET o = 0
+MERGE INTO s.rp_jc_expr USING (SELECT a + 1 FROM (SELECT b AS a FROM s.rp_jc_caps)) src USING ("(a + 1)") WHEN MATCHED THEN UPDATE SET o = 0
 
 query II
 SELECT * FROM postgres_query('s', 'SELECT * FROM rp_jc_expr ORDER BY o')
