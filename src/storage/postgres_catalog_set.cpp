@@ -628,6 +628,17 @@ void PostgresCatalogSet::SetNotLoaded() {
 	is_loaded = false;
 }
 
+void PostgresCatalogSet::LoadEntriesAgain(ClientContext &context, PostgresTransaction &transaction,
+                                          const std::function<bool()> &needed) {
+	lock_guard<mutex> load_guard(load_lock);
+	if (!needed()) {
+		return;
+	}
+	// a load that fails leaves the entries to the next use
+	is_loaded = false;
+	LoadEntriesLocked(context, transaction);
+}
+
 vector<shared_ptr<CatalogEntry>> PostgresCatalogSet::RetainEntries(const std::function<bool(CatalogEntry &)> &keep) {
 	vector<shared_ptr<CatalogEntry>> removed;
 	lock_guard<mutex> l(entry_lock);
