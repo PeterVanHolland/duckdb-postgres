@@ -75,20 +75,43 @@ PostgresSQLWriter::PostgresSQLWriter(ClientContext &context, PostgresCatalog &ca
     : context(context), catalog(catalog) {
 }
 
+//! Whether a number of rows can be zero, one that is no constant is only known to DuckDB
+static bool PostgresCanBeZero(const ParsedExpression &count) {
+	Value value;
+	if (!PostgresCapabilities::TryGetConstantValue(count, value)) {
+		return true;
+	}
+	auto bigint_value = value.DefaultTryCastAs(LogicalType::BIGINT);
+	return bigint_value && !bigint_value->IsNull() && bigint_value->GetValue<int64_t>() == 0;
+}
+
 //! Whether DuckDB computes the results of a query for every row that the query returns
 static bool PostgresIsComputedQuery(const QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE) {
 		// Postgres takes a text in a SELECT of a set operation in the type of the other SELECTs
 		return false;
 	}
+	bool has_limit = false;
 	for (auto &modifier : node.modifiers) {
-		// Postgres can compute rows that a LIMIT or an OFFSET cuts off
-		if (modifier->type != ResultModifierType::ORDER_MODIFIER &&
-		    modifier->type != ResultModifierType::DISTINCT_MODIFIER) {
+		switch (modifier->type) {
+		case ResultModifierType::ORDER_MODIFIER:
+		case ResultModifierType::DISTINCT_MODIFIER:
+			break;
+		case ResultModifierType::LIMIT_MODIFIER: {
+			// Postgres computes the rows that an OFFSET skips and, while it plans, constants behind a LIMIT 0
+			auto &limit = modifier->Cast<LimitModifier>();
+			if (limit.offset || (limit.limit && PostgresCanBeZero(*limit.limit))) {
+				return false;
+			}
+			has_limit = true;
+			break;
+		}
+		default:
 			return false;
 		}
 	}
-	return true;
+	// behind a LIMIT DuckDB leaves out rows of the groups that it does not return
+	return !has_limit || node.Cast<SelectNode>().groups.group_expressions.empty();
 }
 
 //! Whether the aggregates of a query read the same rows in DuckDB and in Postgres
@@ -97,17 +120,40 @@ static bool PostgresComputesAggregates(const QueryNode &node) {
 	return PostgresIsComputedQuery(node) && !node.Cast<SelectNode>().having;
 }
 
+static bool PostgresHasModifier(const QueryNode &node, ResultModifierType type) {
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == type) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void PostgresSQLWriter::SetComputedQuery(const QueryNode &node, bool plain_only) {
+	plain_results = plain_only || PostgresHasModifier(node, ResultModifierType::LIMIT_MODIFIER);
+	// a CTE can change a table, DuckDB cannot run such a statement instead
+	bool kept = !node.cte_map.map.empty();
+	// Postgres wants the ORDER BY keys of a DISTINCT written like its results
+	kept = kept || PostgresHasModifier(node, ResultModifierType::DISTINCT_MODIFIER);
+	if (plain_results && kept) {
+		return;
+	}
+	if (!plain_results && PostgresComputesAggregates(node)) {
+		aggregate_node = &node;
+	}
+	if (PostgresIsComputedQuery(node)) {
+		computed_node = &node;
+	}
+}
+
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
                                                    optional_ptr<const vector<LogicalType>> result_types) {
 	PostgresSQLWriter writer(context, catalog);
 	writer.CollectStatement(node);
 	writer.CollectResultNodes(node);
-	if (PostgresComputesAggregates(node)) {
-		writer.aggregate_node = &node;
-	}
-	if (PostgresIsComputedQuery(node)) {
-		writer.computed_node = &node;
-	}
+	// DuckDB computes every row of the query of an INSERT as well
+	bool has_query = node.type == QueryNodeType::INSERT_QUERY_NODE && node.Cast<InsertQueryNode>().select_statement;
+	writer.SetComputedQuery(has_query ? *node.Cast<InsertQueryNode>().select_statement->node : node, has_query);
 	writer.result_types = result_types;
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
@@ -2942,16 +2988,6 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 	return WriteConstant(*cast_value);
 }
 
-//! Whether an offset of a frame can be zero, one that is no constant is only known to DuckDB
-static bool PostgresIsZeroOffset(const ParsedExpression &offset) {
-	Value value;
-	if (!PostgresCapabilities::TryGetConstantValue(offset, value)) {
-		return true;
-	}
-	auto bigint_value = value.DefaultTryCastAs(LogicalType::BIGINT);
-	return bigint_value && !bigint_value->IsNull() && bigint_value->GetValue<int64_t>() == 0;
-}
-
 //! Whether the frame of a window is the current row, or the current peers without the ties
 static bool PostgresIsCurrentRowFrame(const WindowExpression &window) {
 	auto start = window.WindowStart();
@@ -2960,7 +2996,7 @@ static bool PostgresIsCurrentRowFrame(const WindowExpression &window) {
 		return true;
 	}
 	if (PostgresIsRowsBoundary(start) && PostgresIsRowsBoundary(end) && window.StartExpr() && window.EndExpr()) {
-		return PostgresIsZeroOffset(*window.StartExpr()) && PostgresIsZeroOffset(*window.EndExpr());
+		return PostgresCanBeZero(*window.StartExpr()) && PostgresCanBeZero(*window.EndExpr());
 	}
 	bool is_peers = (start == WindowBoundary::CURRENT_ROW_RANGE || start == WindowBoundary::CURRENT_ROW_GROUPS) &&
 	                (end == WindowBoundary::CURRENT_ROW_RANGE || end == WindowBoundary::CURRENT_ROW_GROUPS);
@@ -3684,9 +3720,7 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		if (leftmost) {
 			select_list = &leftmost->select_list;
 		}
-		for (auto &modifier : node->modifiers) {
-			has_distinct = has_distinct || modifier->type == ResultModifierType::DISTINCT_MODIFIER;
-		}
+		has_distinct = PostgresHasModifier(*node, ResultModifierType::DISTINCT_MODIFIER);
 	}
 	// the type of a result column - binding the whole query also expands its stars and determines the types of
 	// aggregates and GROUPING() entries
@@ -4045,6 +4079,8 @@ string PostgresSQLWriter::WriteReturningList(const vector<unique_ptr<ParsedExpre
 	bool computed = query_depth == 1 && HasComputedValues();
 	// DuckDB cannot run a statement with a RETURNING list itself
 	PostgresFlagScope order_scope(order_required, false);
+	// the GROUP BY of the query of an INSERT is not the one of its results
+	PostgresFlagScope key_scope(key_operands, false);
 	string result = " RETURNING ";
 	for (idx_t i = 0; i < returning_list.size(); i++) {
 		if (i > 0) {
@@ -4116,9 +4152,7 @@ string PostgresSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 		table_scopes.back().push_back(node.from_table);
 	}
 	result += "UPDATE " + WriteTableRef(*node.table);
-	// DuckDB can run an UPDATE that is the statement itself, without a RETURNING list and without a CTE
-	bool is_statement = query_depth == 1 && node.returning_list.empty() && node.cte_map.map.empty();
-	PostgresFlagScope fallback_scope(has_local_fallback, is_statement);
+	PostgresFlagScope fallback_scope(has_local_fallback, CanRunLocally(node, node.returning_list));
 	result += " SET " + WriteSetClause(*node.set_info, table, false);
 	if (node.from_table) {
 		result += " FROM " + WriteTableRef(*node.from_table);
@@ -4310,6 +4344,7 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 				requires_casts = true;
 			}
 		}
+		PostgresFlagScope order_scope(order_required, CanRunLocally(node, node.returning_list));
 		auto select_str = WriteQueryNode(select);
 		if (!requires_casts) {
 			result += " " + select_str;
@@ -4694,6 +4729,9 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	result.preliminary_queries.push_back(std::move(create_sql));
 	auto &query = *info.query->node;
 	CollectStatement(query);
+	SetComputedQuery(query, true);
+	// DuckDB cannot run the statement instead
+	PostgresFlagScope order_scope(order_required, false);
 	auto query_str = WriteQueryNode(query);
 	string columns;
 	string select_list;
@@ -5016,6 +5054,9 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	bool computed_values = HasComputedValues();
 	PostgresFlagScope aggregate_scope(aggregate_numbers, computed_values && aggregate_node.get() == &node);
 	bool computed = computed_values && computed_node.get() == &node && PostgresHasPlainKeys(node);
+	// more than plain arithmetic can hold a constant that Postgres computes with while it plans the statement
+	bool plain_only = computed && plain_results;
+	computed = computed && !plain_results;
 	string result = WriteCTEMap(node.cte_map);
 	table_scopes.emplace_back();
 	if (node.from_table) {
@@ -5100,7 +5141,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += ", ";
 		}
 		auto &select_expr = *node.select_list[i];
-		PostgresFlagScope number_scope(smallint_numbers, computed);
+		PostgresFlagScope number_scope(smallint_numbers, computed || (plain_only && IsPlainArithmetic(select_expr)));
 		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
 		bool integer_constant;
