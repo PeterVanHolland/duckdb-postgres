@@ -711,6 +711,21 @@ optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransactio
 	return reinterpret_cast<SchemaCatalogEntry *>(entry.get());
 }
 
+optional_ptr<SchemaCatalogEntry> PostgresCatalog::GetTypeSchema(ClientContext &context, const string &schema_name) {
+	auto &transaction = PostgresTransaction::Get(context, *this);
+	auto lookup = [&]() -> optional_ptr<CatalogEntry> {
+		auto entry = schemas.GetEntry(context, transaction, schema_name);
+		return entry && entry->name.GetIdentifierName() == schema_name ? entry : nullptr;
+	};
+	auto entry = lookup();
+	if (!entry && schemas.Loads(schema_name)) {
+		// the column is newer than a list without its schema, also than one that this statement has read
+		schemas.ReloadList(context, transaction, true);
+		entry = lookup();
+	}
+	return reinterpret_cast<SchemaCatalogEntry *>(entry.get());
+}
+
 bool PostgresCatalog::InMemory() {
 	return false;
 }
