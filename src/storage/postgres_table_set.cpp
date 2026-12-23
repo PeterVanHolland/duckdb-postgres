@@ -355,8 +355,9 @@ ORDER BY pg_class.oid;
 	if (!table_name.empty()) {
 		condition = " AND relname = " + PostgresUtils::WriteLiteral(table_name);
 	}
-	base_query = StringUtil::Replace(base_query, "${CONDITION}", condition);
-	return StringUtil::Replace(base_query, "${SCHEMA}", PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()));
+	// both names in one replacement, a name that is put in is not searched for a placeholder
+	return StringUtil::Replace(base_query, "${SCHEMA}${CONDITION}",
+	                           PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()) + condition);
 }
 
 string PostgresTableSet::GetSnapshotQuery(ClientContext &context, PostgresVersion version) {

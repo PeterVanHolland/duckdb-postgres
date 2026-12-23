@@ -1,0 +1,101 @@
+# name: test/sql/storage/catalog_cache_staleness_placeholder_names.test
+# description: The staleness check of a table or schema whose name has the text of a placeholder of the check
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database, the cache of s does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "staleness_${CONDITION}" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "staleness_${SCHEMA}"')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "staleness_${SCHEMA}${CONDITION}"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "staleness_${SCHEMA}" AS SELECT 1 AS i')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "staleness_${SCHEMA}${CONDITION}" AS SELECT 2 AS i')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "staleness_${CONDITION}"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "staleness_${CONDITION}".t AS SELECT 3 AS i')
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+# the first read loads the tables of the schema
+query I
+SELECT i FROM s.public."staleness_${SCHEMA}"
+----
+1
+
+# from here on each statement checks the tables that it names
+query I
+SELECT i FROM s.public."staleness_${SCHEMA}"
+----
+1
+
+query I
+SELECT i FROM s.public."staleness_${SCHEMA}${CONDITION}"
+----
+2
+
+query I
+SELECT i FROM s."staleness_${CONDITION}".t
+----
+3
+
+query I
+SELECT i FROM s."staleness_${CONDITION}".t
+----
+3
+
+# a listing checks every table
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'staleness\_$%' ESCAPE '\'
+ORDER BY ALL
+----
+staleness_${SCHEMA}
+staleness_${SCHEMA}${CONDITION}
+
+# the check finds what another connection has changed, a listing loads the changed table again
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE "staleness_${SCHEMA}" ADD COLUMN j INTEGER DEFAULT 7')
+
+query I
+SELECT column_name FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'staleness_${SCHEMA}'
+ORDER BY ALL
+----
+i
+j
+
+query II
+SELECT i, j FROM s.public."staleness_${SCHEMA}"
+----
+1	7
+
+statement ok
+INSERT INTO s.public."staleness_${SCHEMA}" VALUES (4, 8)
+
+statement ok
+DROP TABLE s.public."staleness_${SCHEMA}"
+
+statement ok
+DROP TABLE s.public."staleness_${SCHEMA}${CONDITION}"
+
+statement ok
+DROP SCHEMA s."staleness_${CONDITION}" CASCADE
