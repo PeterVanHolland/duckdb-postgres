@@ -131,6 +131,10 @@ private:
 	void VerifyBindingTable(const ColumnRefExpression &column_ref, idx_t binding_index, TableCatalogEntry &table);
 	//! The type of the column of a name in the tables of a FROM clause, INVALID if they do not have exactly one
 	LogicalType InferColumnType(const Identifier &name, const vector<reference<const unique_ptr<TableRef>>> &tables);
+	//! The columns of the tables of a FROM clause, of one table with a binding, false if the tables do not bind.
+	//! The tables see the CTEs that were declared with fewer than scope_count entries in table_scopes
+	bool InferColumns(const vector<reference<const unique_ptr<TableRef>>> &tables, const Identifier &binding,
+	                  idx_t scope_count, vector<Identifier> &names, vector<LogicalType> &types);
 	//! The columns that joins with USING and NATURAL joins merge into the column of one name
 	struct MergedColumn {
 		//! The types of the columns, empty if the table reference does not have the column
@@ -191,6 +195,8 @@ private:
 	void VerifyTableFunctionAlias(const vector<Identifier> &names);
 	//! Refuses a column without a table name that a join with USING or a NATURAL join gives another type in Postgres
 	void VerifyMergedColumn(const ColumnRefExpression &column_ref);
+	//! Refuses the column of a query when its name has two spellings and the query has another one than the reference
+	void VerifyQueryColumnSpelling(const ColumnRefExpression &column_ref, idx_t column_index);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
 	string WriteUpdateNode(const UpdateQueryNode &node);
@@ -272,6 +278,8 @@ private:
 	case_insensitive_set_t other_table_bindings;
 	//! The names of the subqueries, CTEs, lists of values and table functions that the query reads
 	case_insensitive_set_t query_bindings;
+	//! The number of entries of table_scopes around each entry of cte_scopes
+	vector<idx_t> cte_scope_levels;
 	//! Whether the query formats dates / times as text, which requires the ISO DateStyle
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone
