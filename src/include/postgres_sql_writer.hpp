@@ -117,6 +117,13 @@ private:
 	void CollectNames(QueryNode &node);
 	void CollectNames(TableRef &ref);
 	void CollectNames(ParsedExpression &expr);
+	//! Collect the names that DuckDB gives the tables and columns of the query without an alias
+	void CollectDefaultNames(const QueryNode &node);
+	void CollectDefaultNames(const TableRef &ref);
+	void CollectExpressionNames(const vector<unique_ptr<ParsedExpression>> &expressions);
+	void AddDefaultNames();
+	//! Write the name of a column of a subquery, refused if the expression it is named after has another spelling
+	string WriteQueryColumnName(const Identifier &name);
 	void AddCatalogName(const string &name);
 	void AddCatalogColumnName(const string &name);
 	void AddQueryName(const Identifier &name);
@@ -217,6 +224,12 @@ private:
 	PostgresCatalog &catalog;
 	//! The Postgres spelling of identifiers, keyed case-insensitively
 	case_insensitive_map_t<string> identifier_spelling;
+	//! The names DuckDB gives tables and columns, e.g. "ordinality"
+	vector<string> default_names;
+	//! The spelling of the result columns named after their expression, e.g. "(a + 1)", empty if there are several
+	case_insensitive_map_t<string> expression_names;
+	//! The names of the fields of the composite columns of the tables referenced by the query
+	case_insensitive_set_t composite_fields;
 	//! The names of the columns of the tables referenced by the query
 	case_insensitive_set_t catalog_columns;
 	//! The types columns are read as by DuckDB, if they differ from their Postgres type ("?" if ambiguous)
