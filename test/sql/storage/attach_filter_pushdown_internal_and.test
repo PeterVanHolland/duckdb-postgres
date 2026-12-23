@@ -13,6 +13,9 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS filter_pushdown_and')
 
 statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS filter_pushdown_top_keys')
+
+statement ok
 CALL postgres_execute('ext', 'DROP TYPE IF EXISTS filter_pushdown_and_kind')
 
 statement ok
@@ -103,6 +106,36 @@ SELECT id, t FROM s.filter_pushdown_and ORDER BY id
 2	changed
 4	NULL
 5	w
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_top_keys AS
+SELECT r % 100 AS k, r AS v FROM generate_series(0, 999) t(r)')
+
+# the scan estimates the number of rows from the pages that an ANALYZE counts
+statement ok
+CALL postgres_execute('s', 'ANALYZE filter_pushdown_top_keys')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the filter of a Top N and the filter of the first groups of a GROUP BY, both on the key column
+query II
+SELECT k, max(v) FROM s.filter_pushdown_top_keys GROUP BY ALL ORDER BY k LIMIT 1
+----
+0	900
+
+query II
+SELECT k, count(*) FROM s.filter_pushdown_top_keys, ids WHERE id = 1 GROUP BY k ORDER BY k LIMIT 1
+----
+0	10
+
+query I
+SELECT DISTINCT k FROM s.filter_pushdown_top_keys, ids WHERE id = 1 ORDER BY k LIMIT 1
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE filter_pushdown_top_keys')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE filter_pushdown_and')
