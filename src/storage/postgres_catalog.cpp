@@ -818,12 +818,15 @@ void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const stri
 	             " UNION SELECT pg_inherits.inhrelid FROM pg_inherits JOIN children ON inhparent = children.inhrelid) "
 	             "SELECT DISTINCT nspname FROM children JOIN pg_class ON pg_class.oid = inhrelid "
 	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
-	auto result = PostgresTransaction::Get(context, *this).Query(context, query);
+	auto &transaction = PostgresTransaction::Get(context, *this);
+	auto result = transaction.Query(context, query);
 	for (idx_t row = 0; row < result->Count(); row++) {
 		auto child_schema = result->GetString(row, 0);
 		// the name of a schema that is not cached can find one in another case
 		auto schema = schemas.GetCachedEntry(child_schema);
 		if (schema && schema->name.GetIdentifierName() == child_schema) {
+			// the transaction reloads the set at its end, so it keeps the schema until then
+			transaction.ReferenceEntry(schema);
 			schema->Cast<PostgresSchemaEntry>().ReloadIndexes(context);
 		}
 	}

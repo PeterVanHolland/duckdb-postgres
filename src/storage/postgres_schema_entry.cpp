@@ -396,6 +396,9 @@ void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, Cat
 		if (!GetCachedTable(table_name) || TableHasChildren(table_name)) {
 			// the index of a partitioned table: the partitions have indexes that are created and dropped with it
 			indexes.ReloadAtNextUse(context);
+			// a partition of another schema has its index in the set of that schema
+			auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+			postgres_catalog.ReloadIndexesOfChildren(context, this->name.GetIdentifierName(), table_name);
 		}
 		break;
 	}
