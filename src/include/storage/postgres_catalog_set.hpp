@@ -160,6 +160,9 @@ protected:
 	void EraseEntry(const string &name);
 	//! Runs LoadEntries again at the next use, the cached entries stay
 	void SetNotLoaded();
+	//! Takes load_lock, calls needed and runs LoadEntries when that returns true. The cached entries stay
+	void LoadEntriesAgain(ClientContext &context, PostgresTransaction &transaction,
+	                      const std::function<bool()> &needed);
 	//! Runs LoadEntries again at the next use as a reload, the flag is set with the load lock held
 	void SetNotLoaded(atomic<bool> &reload);
 	//! Removes the cached entries that are not kept and returns them, their names can then mean entries in

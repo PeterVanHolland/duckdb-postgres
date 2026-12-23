@@ -40,6 +40,8 @@ public:
 	void ChangesEnded();
 	//! Whether Postgres has a schema of this name for the transaction
 	bool Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name);
+	//! With the staleness check, reads the list of schemas again, once per statement. Returns whether the check is on
+	bool ReloadStaleList(ClientContext &context, PostgresTransaction &transaction);
 	//! Clears the cache, the schemas with types or indexes that the connection does not read from Postgres stay
 	void ClearSchemas(ClientContext &context);
 	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
@@ -55,11 +57,18 @@ protected:
 	//! Caches a schema, older marks it for the check at a later read of the list. The rollback of the transaction
 	//! undoes a schema that it has created instead
 	void NoteListedSchema(PostgresTransaction &transaction, shared_ptr<CatalogEntry> schema, bool older);
-	//! Loads these schemas with their tables, types and indexes, all schemas for an empty list
-	void LoadSchemas(ClientContext &context, PostgresTransaction &transaction, const vector<string> &schemas);
-	void LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
-	//! Drops the schemas of an older snapshot that Postgres no longer has and loads the ones that are missing
-	void ReloadEntries(ClientContext &context, PostgresTransaction &transaction);
+	//! Loads these schemas with their tables, types and indexes, all schemas for an empty list. Returns whether the
+	//! snapshot of the read is a current one
+	bool LoadSchemas(ClientContext &context, PostgresTransaction &transaction, const vector<string> &schemas);
+	//! Returns whether the snapshot of the read is a current one
+	bool LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction);
+	//! Drops the schemas of an older snapshot that Postgres no longer has and loads the ones that are missing.
+	//! Returns whether the snapshots of its reads are current ones
+	bool ReloadEntries(ClientContext &context, PostgresTransaction &transaction);
+	//! Whether no transaction has changed a schema since the statement of the context has started
+	bool ChangesEndedBefore(ClientContext &context);
+	//! Notes the start or the end of a transaction that changes a schema
+	void NoteChange();
 	//! Drops the schemas that are noted as older and that the list does not have
 	void RetainOlderEntries(const unordered_set<string> &names, bool information_schema, bool changing);
 	void EntriesCleared() override;
@@ -77,6 +86,10 @@ protected:
 	atomic<idx_t> older_readers {0};
 	//! The transactions that change a schema and have not ended
 	atomic<idx_t> changers {0};
+	//! The number of the next query when a transaction that changes a schema last started or ended
+	atomic<idx_t> changed_at {0};
+	//! The statements below this number have the list of a current snapshot, with the load lock held
+	idx_t list_read_before = 0;
 	//! Whether the cache has the list of schemas, a cleared cache is loaded as a whole. Used with the load lock held
 	bool list_loaded = false;
 	//! The schemas that were read with an older snapshot or beside such a change and not looked at again since,

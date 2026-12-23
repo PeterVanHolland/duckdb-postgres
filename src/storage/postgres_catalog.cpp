@@ -680,6 +680,7 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 
 void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
+	schemas.ReloadStaleList(context, postgres_transaction);
 	schemas.Scan(context, postgres_transaction,
 	             [&](CatalogEntry &schema) { callback(schema.Cast<PostgresSchemaEntry>()); });
 }
@@ -693,6 +694,12 @@ optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransactio
 		schema_name = postgres_transaction.GetTemporarySchema(transaction.GetContext());
 	}
 	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction, schema_name);
+	// a cached schema matches in any case, a new schema can have the name as it is written
+	bool exact = entry && entry->name.GetIdentifierName() == schema_name;
+	if (!exact && schemas.ReloadStaleList(transaction.GetContext(), postgres_transaction)) {
+		// another statement can have read the list since the lookup
+		entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction, schema_name);
+	}
 	if (!entry && schema_name == DEFAULT_SCHEMA) {
 		// DuckDB's default schema name - resolve it to the default schema of the Postgres database,
 		// unless a schema with that name exists in Postgres
