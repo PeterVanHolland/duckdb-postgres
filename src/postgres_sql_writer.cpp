@@ -568,6 +568,27 @@ void PostgresSQLWriter::AddQueryName(const Identifier &name) {
 	}
 }
 
+static string PostgresColumnAlias(const string &name, idx_t index);
+
+//! The SQL value function that a column reference stands for, if any
+static string PostgresValueFunction(const ParsedExpression &expr) {
+	static const case_insensitive_map_t<string> VALUE_FUNCTIONS = {{"current_date", "CURRENT_DATE"},
+	                                                               {"current_timestamp", "CURRENT_TIMESTAMP"},
+	                                                               {"localtimestamp", "LOCALTIMESTAMP"}};
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return string();
+	}
+	auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+	auto entry = VALUE_FUNCTIONS.find(names[0].GetIdentifierName());
+	return names.size() == 1 && entry != VALUE_FUNCTIONS.end() ? entry->second : string();
+}
+
+//! The start of the name of a column that is left when Postgres or the writer cuts it, names that share it can be equal
+static string PostgresNameStart(const Identifier &name, const string &postgres_name) {
+	return (postgres_name.empty() ? PostgresUtils::WriteIdentifier(name.GetIdentifierName()) : postgres_name)
+	    .substr(0, 50);
+}
+
 //! The name DuckDB gives the column that WITH ORDINALITY adds
 static string PostgresOrdinalityName(const TableRef &ref) {
 	auto &aliases = ref.column_name_alias;
@@ -590,9 +611,12 @@ void PostgresSQLWriter::CollectDefaultNames(const TableRef &ref) {
 		break;
 	case TableReferenceType::TABLE_FUNCTION: {
 		auto &table_function = ref.Cast<TableFunctionRef>();
+		auto &function_name = table_function.function->Cast<FunctionExpression>().FunctionName().GetIdentifierName();
 		if (ref.alias.empty()) {
-			auto &function = table_function.function->Cast<FunctionExpression>();
-			default_names.push_back(function.FunctionName().GetIdentifierName());
+			default_names.push_back(function_name);
+		} else if (alias_count == 0) {
+			// DuckDB finds the column of the function by both names
+			mixed_names.insert(function_name);
 		}
 		if (table_function.with_ordinality == OrdinalityType::WITH_ORDINALITY && alias_count < 2) {
 			default_names.push_back(PostgresOrdinalityName(ref));
@@ -606,6 +630,13 @@ void PostgresSQLWriter::CollectDefaultNames(const TableRef &ref) {
 
 void PostgresSQLWriter::CollectDefaultNames(const QueryNode &node) {
 	for (auto &cte : node.cte_map.map) {
+		for (auto &alias : cte.second->aliases) {
+			auto &name = alias.GetIdentifierName();
+			if (identifier_spelling.count(name) == 0) {
+				// the column names in the WITH clause of a subquery can keep their spelling
+				mixed_names.insert(name);
+			}
+		}
 		CollectDefaultNames(*cte.second->query_node);
 	}
 	switch (node.type) {
@@ -643,6 +674,10 @@ void PostgresSQLWriter::CollectDefaultNames(const QueryNode &node) {
 void PostgresSQLWriter::CollectExpressionNames(const vector<unique_ptr<ParsedExpression>> &expressions) {
 	for (auto &expr : expressions) {
 		auto expression_class = expr->GetExpressionClass();
+		auto value_function = PostgresValueFunction(*expr);
+		if (!value_function.empty()) {
+			default_names.push_back(StringUtil::Lower(value_function));
+		}
 		if (!expr->GetAlias().empty() || expression_class == ExpressionClass::COLUMN_REF ||
 		    expression_class == ExpressionClass::STAR) {
 			continue;
@@ -659,9 +694,29 @@ void PostgresSQLWriter::CollectExpressionNames(const vector<unique_ptr<ParsedExp
 
 void PostgresSQLWriter::AddDefaultNames() {
 	for (auto &name : default_names) {
-		// a field with such a name keeps its spelling
-		if (composite_fields.count(name) == 0) {
+		auto field = composite_fields.find(name);
+		if (field == composite_fields.end()) {
 			AddQueryName(Identifier(name));
+		} else if (*field != name) {
+			// a field with such a name keeps its spelling
+			mixed_names.insert(name);
+		}
+	}
+	mixed_names.insert(ambiguous_identifiers.begin(), ambiguous_identifiers.end());
+	for (auto &entry : identifier_spelling) {
+		if (PostgresColumnAlias(entry.first, 0) != entry.first) {
+			// Postgres cuts the name
+			mixed_names.insert(entry.first);
+		}
+	}
+	for (auto &name : composite_fields) {
+		if (WriteIdentifier(name) != PostgresUtils::WriteIdentifier(name)) {
+			mixed_names.insert(name);
+		}
+	}
+	for (auto &entry : expression_names) {
+		if (WriteIdentifier(entry.first) != PostgresUtils::WriteIdentifier(entry.second)) {
+			mixed_names.insert(entry.first);
 		}
 	}
 }
@@ -673,6 +728,119 @@ string PostgresSQLWriter::WriteQueryColumnName(const Identifier &name) {
 		throw PostgresPushdownNotSupported("column name " + name.GetIdentifierName() + " with several spellings");
 	}
 	return result;
+}
+
+identifier_map_t<string> PostgresSQLWriter::InferJoinColumns(TableRef &side) {
+	identifier_map_t<string> result;
+	SelectNode probe;
+	probe.select_list.push_back(make_uniq<StarExpression>());
+	probe.from_table = side.Copy();
+	auto &ctes = probe.cte_map.map;
+	for (auto &scope : cte_scopes) {
+		for (auto &entry : scope.get().map) {
+			auto &cte = *entry.second;
+			bool is_open = false;
+			for (auto &open_cte : open_ctes) {
+				is_open = is_open || &open_cte.get() == &cte;
+			}
+			if (!is_open || cte.query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+				if (ctes.find(entry.first) != ctes.end()) {
+					// the probe has one scope for all CTEs
+					return result;
+				}
+				ctes.insert(entry.first, cte.Copy());
+			}
+			if (is_open) {
+				// a CTE does not see the ones behind it
+				break;
+			}
+		}
+	}
+	QualifyTables(probe, catalog.GetName());
+	// the column of a table function with an alias can have the name of the function in DuckDB
+	vector<pair<Identifier, Identifier>> functions;
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    probe, [](unique_ptr<ParsedExpression> &) {},
+	    [&](TableRef &ref) {
+		    if (ref.type == TableReferenceType::TABLE_FUNCTION && !ref.alias.empty()) {
+			    auto &function = ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>();
+			    functions.emplace_back(function.FunctionName(), ref.alias);
+		    }
+	    });
+	vector<Identifier> names;
+	try {
+		auto binder = Binder::CreateBinder(context);
+		names = binder->Bind(probe).names;
+	} catch (std::exception &) {
+		// e.g. a correlated column reference
+		return result;
+	}
+	for (auto &name : names) {
+		auto &str = name.GetIdentifierName();
+		auto column = WriteIdentifier(str);
+		if (expression_names.count(str) > 0 && column != PostgresUtils::WriteIdentifier(PostgresColumnAlias(str, 0))) {
+			// e.g. the name of an expression that is too long for Postgres
+			column.clear();
+		}
+		auto field = composite_fields.find(str);
+		if (field != composite_fields.end() && (*field != str || mixed_names.count(str) > 0)) {
+			// the column can be a field with another spelling
+			column.clear();
+		}
+		auto entry = result.emplace(name, column);
+		if (!entry.second) {
+			// e.g. the merged column of another join and "ID"
+			entry.first->second.clear();
+		}
+	}
+	for (auto &function : functions) {
+		if (result.count(function.first) > 0) {
+			// the column can have the alias in Postgres
+			result.emplace(function.second, string());
+		}
+		if (result.count(function.second) > 0) {
+			// DuckDB can find the column by both names
+			result[function.first].clear();
+		}
+	}
+	return result;
+}
+
+void PostgresSQLWriter::VerifyJoinColumns(TableRef &left, TableRef &right, vector<Identifier> columns) {
+	bool is_natural = columns.empty();
+	bool is_mixed = is_natural && !mixed_names.empty();
+	for (auto &column : columns) {
+		auto &name = column.GetIdentifierName();
+		// a name without a known spelling is written as it is
+		is_mixed = is_mixed || identifier_spelling.count(name) == 0 || mixed_names.count(name) > 0;
+	}
+	if (!is_mixed) {
+		return;
+	}
+	auto left_columns = InferJoinColumns(left);
+	auto right_columns = InferJoinColumns(right);
+	if (left_columns.empty() || right_columns.empty()) {
+		throw PostgresPushdownNotSupported("unknown join columns");
+	}
+	if (is_natural) {
+		// DuckDB compares the columns that match, Postgres the ones with the same name
+		unordered_set<string> right_names;
+		for (auto &entry : right_columns) {
+			right_names.insert(PostgresNameStart(entry.first, entry.second));
+		}
+		for (auto &entry : left_columns) {
+			if (right_columns.count(entry.first) > 0 ||
+			    right_names.count(PostgresNameStart(entry.first, entry.second)) > 0) {
+				columns.push_back(entry.first);
+			}
+		}
+	}
+	for (auto &column : columns) {
+		auto name = WriteIdentifier(column);
+		if (left_columns[column] != name || right_columns[column] != name) {
+			throw PostgresPushdownNotSupported("ambiguous join column " + column.GetIdentifierName());
+		}
+	}
 }
 
 optional_ptr<TableCatalogEntry> PostgresSQLWriter::LookupTable(const BaseTableRef &ref) {
@@ -807,7 +975,10 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 		TypeVisitor::Contains(column.Type(), [&](const LogicalType &type) {
 			if (type.id() == LogicalTypeId::STRUCT) {
 				for (auto &field : StructType::GetChildTypes(type)) {
-					composite_fields.insert(field.first.GetIdentifierName());
+					auto &field_name = field.first.GetIdentifierName();
+					if (*composite_fields.insert(field_name).first != field_name) {
+						mixed_names.insert(field_name);
+					}
 				}
 			}
 			return false;
@@ -1735,13 +1906,10 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
 		// SQL value functions without parentheses are parsed as column references - they are evaluated by Postgres
 		// (at the start of the Postgres transaction, in the DuckDB time zone)
-		static const case_insensitive_map_t<string> VALUE_FUNCTIONS = {{"current_date", "CURRENT_DATE"},
-		                                                               {"current_timestamp", "CURRENT_TIMESTAMP"},
-		                                                               {"localtimestamp", "LOCALTIMESTAMP"}};
-		auto entry = VALUE_FUNCTIONS.find(names[0].GetIdentifierName());
-		if (entry != VALUE_FUNCTIONS.end()) {
+		auto value_function = PostgresValueFunction(column_ref);
+		if (!value_function.empty()) {
 			requires_time_zone = true;
-			return entry->second;
+			return value_function;
 		}
 	}
 	if (names.size() == 2) {
@@ -2685,6 +2853,14 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		}
 		string result = "(" + WriteTableRef(*join.left) + " ";
 		bool lateral_right = false;
+		if (join.ref_type == JoinRefType::NATURAL || !join.using_columns.empty()) {
+			VerifyJoinColumns(*join.left, *join.right, join.using_columns);
+		}
+		identifier_set_t unique_columns(join.using_columns.begin(), join.using_columns.end());
+		if (unique_columns.size() < join.using_columns.size()) {
+			// DuckDB ignores the second one, Postgres does not accept it
+			throw PostgresPushdownNotSupported("duplicate column in a USING clause");
+		}
 		if (join.ref_type == JoinRefType::CROSS) {
 			result += "CROSS JOIN ";
 			lateral_right = true;
@@ -3638,6 +3814,7 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 		if (node.source->alias.empty()) {
 			throw PostgresPushdownNotSupported("MERGE USING with an unnamed source");
 		}
+		VerifyJoinColumns(*node.target, *node.source, node.using_columns);
 		for (idx_t i = 0; i < node.using_columns.size(); i++) {
 			auto &column = node.using_columns[i];
 			result += (i > 0 ? " AND " : "") + WriteIdentifier(target_binding) + "." + WriteIdentifier(column) + " = " +
@@ -4127,7 +4304,9 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 		default:
 			break;
 		}
+		open_ctes.push_back(cte);
 		result += "(" + WriteQueryNode(*cte.query_node) + ")";
+		open_ctes.pop_back();
 		first_cte = false;
 	}
 	result += " ";
@@ -4197,6 +4376,13 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		auto expr_class = select_expr.GetExpressionClass();
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
+			auto column_name = select_expr.GetName();
+			if (result_nodes.count(&node) == 0 && select_expr.GetAlias().empty() &&
+			    !PostgresValueFunction(select_expr).empty() &&
+			    composite_fields.count(column_name.GetIdentifierName()) == 0) {
+				// other parts of the query can spell the name of the column in another way
+				result += " AS " + WriteIdentifier(column_name);
+			}
 		} else if (use_result_types) {
 			result += WriteResultCast(expr_str, i);
 		} else {

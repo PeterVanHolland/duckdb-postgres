@@ -1,0 +1,1030 @@
+# name: test/sql/remote_pushdown/remote_pushdown_join_columns.test
+# description: NATURAL JOIN, USING and MERGE USING over column names that differ only in letter case
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_jc_lower, rp_jc_lower2, rp_jc_caps, rp_jc_caps2, rp_jc_sink, rp_jc_both, rp_jc_range, rp_jc_expr, rp_jc_field, rp_jc_field2, rp_jc_made CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_jc_comp, rp_jc_comp2')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_lower (id INTEGER, a INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_lower VALUES (1, 100), (2, 101)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_lower2 (id INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_lower2 VALUES (1, 1000), (2, 1001), (3, 1002)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_caps ("ID" INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_caps VALUES (1, 200), (2, 201), (4, 203)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_caps2 ("ID" INTEGER, d INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_caps2 VALUES (1, 2), (4, 3)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_sink (v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_sink VALUES (300), (301), (302)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_both ("ID" INTEGER, id INTEGER, t INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_both VALUES (1, 2, 90), (5, 1, 91)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_range (range BIGINT, ordinality BIGINT, k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_range VALUES (1, 1, 10), (2, 2, 20), (3, 1, 40)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_expr ("(A + 1)" INTEGER, o INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_expr VALUES (101, 80), (9, 81)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_jc_comp AS (v INTEGER, range INTEGER, "current_date" DATE)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_jc_comp2 AS ("V" INTEGER, "RANGE" INTEGER, "COL0" INTEGER, "CURRENT_DATE" DATE)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_field (c rp_jc_comp)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_field VALUES (ROW(70, 1, ''2000-01-01'')), (ROW(90, 5, ''2000-01-01''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_jc_field2 (d rp_jc_comp2)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_jc_field2 VALUES (ROW(70, 5, 1, ''2000-01-01'')), (ROW(91, 6, 5, ''2000-01-01''))')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB joins on id and "ID", Postgres finds no common column
+query I
+SELECT a + b FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_caps ORDER BY 1
+----
+300
+302
+
+query I
+SELECT a + b FROM s.rp_jc_lower JOIN s.rp_jc_caps USING (id) ORDER BY 1
+----
+300
+302
+
+foreach join_type RIGHT FULL
+
+query II
+SELECT count(*), sum(b) FROM s.rp_jc_lower NATURAL {join_type} JOIN s.rp_jc_caps
+----
+3	604
+
+query II
+SELECT count(*), sum(b) FROM s.rp_jc_lower {join_type} JOIN s.rp_jc_caps USING (id)
+----
+3	604
+
+endloop
+
+query II
+SELECT count(*), sum(b) FROM s.rp_jc_caps NATURAL LEFT JOIN s.rp_jc_lower
+----
+3	604
+
+query II
+SELECT count(*), sum(b) FROM s.rp_jc_caps LEFT JOIN s.rp_jc_lower USING ("Id")
+----
+3	604
+
+query I
+SELECT count(*) FROM s.rp_jc_caps2, (s.rp_jc_lower NATURAL JOIN s.rp_jc_caps)
+----
+4
+
+query I
+SELECT count(*) FROM s.rp_jc_lower JOIN (s.rp_jc_caps CROSS JOIN s.rp_jc_range) USING (id)
+----
+6
+
+query I
+SELECT count(*) FROM range(1, 4) r(id) NATURAL JOIN s.rp_jc_caps, s.rp_jc_lower2
+----
+6
+
+query I
+SELECT count(*) FROM range(1, 4) r(id) JOIN s.rp_jc_caps USING (id), s.rp_jc_lower2
+----
+6
+
+query I
+SELECT count(*) FROM (VALUES (1), (2)) v(id) NATURAL JOIN s.rp_jc_caps, s.rp_jc_lower2
+----
+6
+
+query I
+SELECT count(*) FROM s.rp_jc_caps JOIN (VALUES (1), (2)) v(id) USING (id), s.rp_jc_lower2
+----
+6
+
+query I
+SELECT count(*) FROM s.rp_jc_lower x JOIN (SELECT 100 AS a, z."ID" FROM s.rp_jc_caps z) y USING (id, a)
+----
+1
+
+statement ok
+DELETE FROM s.rp_jc_sink WHERE v IN (SELECT a + b FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_caps)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_jc_sink ORDER BY v')
+----
+301
+
+statement ok
+INSERT INTO s.rp_jc_sink SELECT a + b FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_caps
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_jc_sink ORDER BY v')
+----
+300
+301
+302
+
+statement ok
+UPDATE s.rp_jc_sink SET v = v + 1000 FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_caps WHERE v = a + b
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_jc_sink ORDER BY v')
+----
+301
+1300
+1302
+
+# both sides have the same spelling, another table of the statement has "ID"
+query II
+SELECT a, c FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_lower2, s.rp_jc_caps2 WHERE d = 2 ORDER BY a
+----
+100	1000
+101	1001
+
+query II
+EXPLAIN SELECT a, c FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_lower2, s.rp_jc_caps2 WHERE d = 2 ORDER BY a
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_jc_lower2 NATURAL LEFT JOIN s.rp_jc_lower, s.rp_jc_caps2 WHERE d = 2
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_jc_lower2 NATURAL LEFT JOIN s.rp_jc_lower, s.rp_jc_caps2 WHERE d = 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT a, c FROM s.rp_jc_lower JOIN s.rp_jc_lower2 USING (id), s.rp_jc_caps2 WHERE d = 2 ORDER BY a
+----
+100	1000
+101	1001
+
+query II
+EXPLAIN SELECT a, c FROM s.rp_jc_lower JOIN s.rp_jc_lower2 USING (id), s.rp_jc_caps2 WHERE d = 2 ORDER BY a
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_jc_caps x NATURAL JOIN s.rp_jc_caps y, s.rp_jc_lower WHERE a = 100
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_jc_caps x NATURAL JOIN s.rp_jc_caps y, s.rp_jc_lower WHERE a = 100
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the clause has another spelling than both sides
+query II
+SELECT a, c FROM s.rp_jc_lower JOIN s.rp_jc_lower2 USING ("ID"), s.rp_jc_caps2 WHERE d = 2 ORDER BY a
+----
+100	1000
+101	1001
+
+# DuckDB joins once on a column that is listed twice
+query I
+SELECT count(*) FROM s.rp_jc_lower JOIN s.rp_jc_lower2 USING (id, "ID")
+----
+2
+
+# subqueries, CTEs, column aliases and joins in parentheses
+query I
+SELECT a + b FROM (SELECT * FROM s.rp_jc_lower) x NATURAL JOIN (SELECT z.b, z."ID" FROM s.rp_jc_caps z) y ORDER BY 1
+----
+300
+302
+
+query I
+WITH w AS (SELECT * FROM s.rp_jc_caps) SELECT a + b FROM s.rp_jc_lower NATURAL JOIN w ORDER BY 1
+----
+300
+302
+
+query I
+SELECT count(*) FROM s.rp_jc_caps x("Id", y) JOIN s.rp_jc_caps2 USING (id), s.rp_jc_lower
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT a AS "Id" FROM s.rp_jc_lower) x NATURAL JOIN (SELECT a AS "Id" FROM s.rp_jc_lower) y, s.rp_jc_caps
+----
+6
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT a AS "Id" FROM s.rp_jc_lower) x NATURAL JOIN (SELECT a AS "Id" FROM s.rp_jc_lower) y, s.rp_jc_caps
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (s.rp_jc_caps NATURAL JOIN s.rp_jc_caps2) NATURAL JOIN s.rp_jc_lower
+----
+1
+
+# two columns that differ only in letter case, DuckDB renames the second one
+query I
+WITH w AS (SELECT x.id, y."ID" FROM s.rp_jc_lower x, s.rp_jc_caps y) SELECT count(*) FROM w x NATURAL JOIN w y
+----
+6
+
+query I
+SELECT count(*) FROM s.rp_jc_both x NATURAL JOIN s.rp_jc_both y, s.rp_jc_lower
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_jc_both x NATURAL JOIN s.rp_jc_both y, s.rp_jc_lower
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# Postgres compares the column id of both sides too, it has the name id_1 in DuckDB
+query I
+SELECT count(*) FROM (SELECT z.t, z.id_1 FROM s.rp_jc_both z) x NATURAL JOIN (SELECT z.id, 90 AS t FROM s.rp_jc_lower z) y
+----
+2
+
+# CTEs with the name of a table or of another CTE
+statement ok
+USE s
+
+query I
+WITH rp_jc_lower2 AS (SELECT l.id, a + 1 AS a FROM rp_jc_lower l) SELECT (WITH v AS (SELECT * FROM rp_jc_lower2) SELECT count(*) FROM v NATURAL JOIN rp_jc_lower) FROM rp_jc_caps WHERE b = 200
+----
+0
+
+query II
+EXPLAIN WITH rp_jc_lower2 AS (SELECT l.id, a + 1 AS a FROM rp_jc_lower l) SELECT (WITH v AS (SELECT * FROM rp_jc_lower2) SELECT count(*) FROM v NATURAL JOIN rp_jc_lower) FROM rp_jc_caps WHERE b = 200
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH v AS (SELECT l.id FROM rp_jc_lower l) SELECT (WITH w AS (SELECT 1 AS z) SELECT count(*) FROM v NATURAL JOIN rp_jc_lower2) FROM rp_jc_caps WHERE b = 200
+----
+2
+
+query II
+EXPLAIN WITH v AS (SELECT l.id FROM rp_jc_lower l) SELECT (WITH w AS (SELECT 1 AS z) SELECT count(*) FROM v NATURAL JOIN rp_jc_lower2) FROM rp_jc_caps WHERE b = 200
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH v AS (SELECT count(*) AS n FROM rp_jc_lower2 NATURAL JOIN rp_jc_lower), rp_jc_lower2 AS (SELECT l.id, a + 1 AS a FROM rp_jc_lower l) SELECT v.n FROM v, rp_jc_caps WHERE b = 200
+----
+2
+
+query II
+EXPLAIN WITH v AS (SELECT count(*) AS n FROM rp_jc_lower2 NATURAL JOIN rp_jc_lower), rp_jc_lower2 AS (SELECT l.id, a + 1 AS a FROM rp_jc_lower l) SELECT v.n FROM v, rp_jc_caps WHERE b = 200
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH rp_jc_lower2 AS (SELECT count(*) AS n FROM rp_jc_lower2 NATURAL JOIN rp_jc_lower) SELECT q.n FROM rp_jc_lower2 q, rp_jc_caps WHERE b = 200
+----
+2
+
+query II
+EXPLAIN WITH rp_jc_lower2 AS (SELECT count(*) AS n FROM rp_jc_lower2 NATURAL JOIN rp_jc_lower) SELECT q.n FROM rp_jc_lower2 q, rp_jc_caps WHERE b = 200
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH rp_jc_lower AS (SELECT a + b AS n FROM rp_jc_lower NATURAL JOIN rp_jc_caps UNION ALL SELECT 5) SELECT q.n FROM rp_jc_lower q ORDER BY 1
+----
+5
+300
+302
+
+query II
+EXPLAIN WITH RECURSIVE u AS (SELECT 1 AS z), v AS (SELECT l.id FROM rp_jc_lower l UNION ALL SELECT 3), w AS (SELECT 1 AS id UNION SELECT w.id + 1 FROM w WHERE w.id < 3) SELECT count(*) FROM v NATURAL JOIN w NATURAL JOIN rp_jc_lower2, rp_jc_caps
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+query I
+WITH v AS (SELECT a + b AS n FROM rp_jc_lower NATURAL JOIN rp_jc_caps), rp_jc_lower AS (SELECT 1 AS z) SELECT v.n FROM v ORDER BY 1
+----
+300
+302
+
+query I
+WITH w AS (SELECT l.id FROM rp_jc_lower l) SELECT (WITH w AS (SELECT c."ID" FROM rp_jc_caps c, w WHERE c."ID" = w.id) SELECT count(*) FROM w NATURAL JOIN rp_jc_lower) FROM rp_jc_caps WHERE b = 200
+----
+2
+
+query I
+WITH w AS (SELECT c."ID" FROM rp_jc_caps c), v AS (SELECT * FROM w) SELECT (WITH w AS (SELECT 1 AS id) SELECT count(*) FROM v NATURAL JOIN rp_jc_lower) FROM rp_jc_caps WHERE b = 200
+----
+2
+
+query I
+WITH rp_jc_lower2 AS (SELECT c."ID" FROM rp_jc_caps c UNION ALL SELECT 9), v AS (SELECT count(*) AS n FROM rp_jc_lower2 NATURAL JOIN rp_jc_lower) SELECT v.n FROM v
+----
+2
+
+query I
+WITH RECURSIVE w AS (SELECT 1 AS id UNION SELECT w.id + 1 FROM w NATURAL JOIN rp_jc_lower WHERE w.id < 9) SELECT max(w.id) FROM w, rp_jc_caps
+----
+3
+
+query II
+EXPLAIN WITH RECURSIVE w AS (SELECT 1 AS id UNION SELECT w.id + 1 FROM w NATURAL JOIN rp_jc_lower WHERE w.id < 9) SELECT max(w.id) FROM w, rp_jc_caps
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+USE memory
+
+# a CTE that reads a CTE with the name of a table, in the WITH clause of a subquery
+query I
+WITH rp_jc_caps AS (SELECT l.id FROM s.rp_jc_lower l) SELECT n FROM (WITH v AS (SELECT * FROM rp_jc_caps) SELECT count(*) AS n FROM v NATURAL JOIN s.rp_jc_caps2) q
+----
+1
+
+# a CTE inside of a CTE does not see the ones behind the outer one
+query I
+WITH v AS (WITH w AS (SELECT count(*) AS n FROM s.rp_jc_range NATURAL JOIN range(1, 3)) SELECT n FROM w), z AS (SELECT r FROM range(1, 2) r) SELECT n FROM v
+----
+2
+
+query II
+EXPLAIN WITH v AS (WITH w AS (SELECT count(*) AS n FROM s.rp_jc_range NATURAL JOIN range(1, 3)) SELECT n FROM w), z AS (SELECT r FROM range(1, 2) r) SELECT n FROM v
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+query II
+EXPLAIN WITH RECURSIVE w AS (SELECT 1 AS range UNION SELECT w.range + 1 FROM w NATURAL JOIN s.rp_jc_range WHERE w.range < 3), z AS (SELECT r FROM range(1, 2) r) SELECT max(w.range) FROM w
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+query I
+WITH z AS (SELECT l.id FROM s.rp_jc_lower l), v AS (WITH w AS (SELECT count(*) AS n FROM z NATURAL JOIN s.rp_jc_lower2), z AS (SELECT 5 AS y) SELECT n + y AS n FROM w, z) SELECT v.n FROM v, s.rp_jc_caps WHERE b = 200
+----
+7
+
+query II
+EXPLAIN WITH z AS (SELECT l.id FROM s.rp_jc_lower l), v AS (WITH w AS (SELECT count(*) AS n FROM z NATURAL JOIN s.rp_jc_lower2), z AS (SELECT 5 AS y) SELECT n + y AS n FROM w, z) SELECT v.n FROM v, s.rp_jc_caps WHERE b = 200
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+# column names in the WITH clause of a subquery
+query I
+SELECT n FROM (WITH x("J") AS (SELECT id FROM s.rp_jc_lower), y(j) AS (SELECT id FROM s.rp_jc_lower2) SELECT count(*) AS n FROM x NATURAL JOIN y) q
+----
+2
+
+query I
+SELECT n FROM (WITH x("J") AS (SELECT id FROM s.rp_jc_lower), y(j) AS (SELECT id FROM s.rp_jc_lower2) SELECT count(*) AS n FROM x JOIN y USING (j)) q
+----
+2
+
+query I
+SELECT n FROM (WITH x(id, "J") AS (SELECT id, c FROM s.rp_jc_lower2), y(id, j) AS (SELECT id, c + 1 FROM s.rp_jc_lower2) SELECT count(*) AS n FROM x NATURAL JOIN y) q
+----
+0
+
+query I
+SELECT n FROM (WITH x("J", j) AS (SELECT id, a FROM s.rp_jc_lower) SELECT count(*) AS n FROM x JOIN x y USING ("J")) q
+----
+2
+
+query II
+EXPLAIN SELECT n FROM (WITH x("J", j) AS (SELECT id, a FROM s.rp_jc_lower) SELECT count(*) AS n FROM x JOIN x y USING ("J")) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a side that reads a column of the query around it
+query II
+SELECT d, (SELECT count(*) AS n FROM (SELECT x.id FROM s.rp_jc_lower x WHERE x.id < d) q NATURAL JOIN s.rp_jc_caps) AS n FROM s.rp_jc_caps2 ORDER BY d
+----
+2	1
+3	2
+
+query II
+SELECT o.a, q.n FROM s.rp_jc_lower o, LATERAL (WITH x("J") AS (SELECT l.id FROM s.rp_jc_lower l WHERE l.a <= o.a), y(j) AS (SELECT l.id FROM s.rp_jc_lower2 l) SELECT count(*) AS n FROM x NATURAL JOIN y) q ORDER BY 1
+----
+100	1
+101	2
+
+query II
+SELECT o.a, (SELECT count(*) AS n FROM (SELECT f.c.v FROM s.rp_jc_field f WHERE f.c.v < o.a) x NATURAL JOIN (SELECT g.d."V" FROM s.rp_jc_field2 g) y) AS n FROM s.rp_jc_lower o ORDER BY 1
+----
+100	1
+101	1
+
+query II
+SELECT d, (SELECT count(*) FROM (SELECT x.id FROM s.rp_jc_lower x WHERE x.id < d) q JOIN s.rp_jc_caps USING (id)) FROM s.rp_jc_caps2 ORDER BY d
+----
+2	1
+3	2
+
+query II
+SELECT o.k, (SELECT count(*) FROM s.rp_jc_range NATURAL JOIN (range(1, 4) CROSS JOIN (SELECT o.k AS k) z)) FROM s.rp_jc_range o, s.rp_jc_caps2, s.rp_jc_lower WHERE d = 2 AND a = 100 ORDER BY 1
+----
+10	1
+20	1
+40	1
+
+query I
+SELECT count(*) FROM s.rp_jc_lower o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z, CASE WHEN id > 1 THEN 100 WHEN id = 1 THEN 10 ELSE 0 END + a * 1000 FROM (SELECT l.id + 1 AS id, l.a FROM s.rp_jc_lower l) w) r NATURAL JOIN (SELECT CASE WHEN id > 1 THEN 100 WHEN id = 1 THEN 10 ELSE 0 END + a * 1000 FROM s.rp_jc_lower x WHERE x.a = o.a) q)
+----
+1
+
+# such a side does not matter when every name has one spelling
+query II
+EXPLAIN WITH w(z) AS (SELECT 5) SELECT a + z FROM s.rp_jc_lower o, w, range(1, 2) r(y), s.rp_jc_field WHERE EXISTS (SELECT 1 FROM (SELECT x.id FROM s.rp_jc_lower x WHERE x.a = o.a) q NATURAL JOIN s.rp_jc_lower2)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT a + 1 FROM s.rp_jc_lower o WHERE EXISTS (SELECT 1 FROM (SELECT x.id FROM s.rp_jc_lower x WHERE x.a = o.a) q JOIN s.rp_jc_lower2 USING (id))
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT a + 1 FROM s.rp_jc_lower o, (SELECT r AS q FROM range(1, 3) r) w WHERE EXISTS (SELECT 1 FROM (SELECT x.id FROM s.rp_jc_lower x WHERE x.a = o.a) q JOIN s.rp_jc_lower2 USING (id))
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# one side has the name twice, DuckDB takes the column that the inner join merges
+query I
+SELECT count(*) FROM (s.rp_jc_caps w CROSS JOIN (s.rp_jc_lower2 x JOIN s.rp_jc_lower2 y USING (id))) JOIN s.rp_jc_caps z USING (id)
+----
+6
+
+query I
+SELECT count(*) FROM s.rp_jc_caps2 z NATURAL JOIN (s.rp_jc_caps w CROSS JOIN (s.rp_jc_lower2 x JOIN s.rp_jc_lower2 y USING (id)))
+----
+3
+
+query I
+SELECT count(*) FROM (s.rp_jc_lower2 x JOIN s.rp_jc_lower2 y USING (id) CROSS JOIN s.rp_jc_caps w) NATURAL JOIN s.rp_jc_lower z
+----
+6
+
+query I
+SELECT count(*) FROM (s.rp_jc_lower w CROSS JOIN (s.rp_jc_lower2 x JOIN (SELECT id FROM s.rp_jc_lower2) y USING (id))) NATURAL JOIN (SELECT id FROM s.rp_jc_lower) z, s.rp_jc_caps
+----
+12
+
+# DuckDB finds the column of a table function with an alias by the name of the function
+query I
+SELECT k FROM s.rp_jc_range NATURAL JOIN range(1, 4) WITH ORDINALITY r ORDER BY k
+----
+10
+20
+
+query I
+SELECT k FROM s.rp_jc_range NATURAL JOIN (range(1, 4) WITH ORDINALITY r CROSS JOIN (SELECT 5 AS y)) ORDER BY k
+----
+10
+20
+
+query I
+SELECT k FROM s.rp_jc_range NATURAL JOIN ((SELECT 5 AS y) CROSS JOIN range(1, 4) WITH ORDINALITY r) ORDER BY k
+----
+10
+20
+
+query I
+SELECT k FROM s.rp_jc_range JOIN range(1, 3) r USING ("range") ORDER BY k
+----
+10
+20
+
+query I
+SELECT count(*) FROM (SELECT id AS generate_series FROM s.rp_jc_lower2) x JOIN generate_series(1, 2) r USING (generate_series)
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id AS generate_series FROM s.rp_jc_lower2) x NATURAL JOIN (range(1, 2) r CROSS JOIN generate_series(1, 2) q)
+----
+2
+
+query I
+SELECT count(*) FROM s.rp_jc_range NATURAL JOIN ((SELECT id AS stop FROM s.rp_jc_lower) q CROSS JOIN range(1, q.stop + 1) WITH ORDINALITY r)
+----
+3
+
+query I
+SELECT count(*) FROM (SELECT r.range FROM range(1, 3) r) x NATURAL JOIN (SELECT id AS range FROM s.rp_jc_lower) y
+----
+2
+
+query I
+WITH w AS (SELECT r.range FROM range(1, 3) r) SELECT count(*) FROM w JOIN (SELECT id AS range FROM s.rp_jc_lower) y USING (range)
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT r.range, 1 AS z FROM range(1, 3) r) x NATURAL JOIN (SELECT id AS r, 1 AS z FROM s.rp_jc_lower) y
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT r AS q, 1 AS z FROM range(1, 3) r) x NATURAL JOIN (SELECT id AS r, 1 AS z FROM s.rp_jc_lower) y
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT r AS q, 1 AS z FROM range(1, 3) r) x NATURAL JOIN (SELECT id AS r, 1 AS z FROM s.rp_jc_lower) y
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT k FROM s.rp_jc_range NATURAL JOIN range(1, 3), range(5, 6) r ORDER BY k
+----
+10
+20
+
+query II
+EXPLAIN SELECT k FROM s.rp_jc_range NATURAL JOIN range(1, 3), range(5, 6) r ORDER BY k
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_jc_range NATURAL JOIN range(8, 12) r(k), s.rp_jc_caps, s.rp_jc_lower
+----
+6
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_jc_range NATURAL JOIN range(8, 12) r(k), s.rp_jc_caps, s.rp_jc_lower
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT a, id AS r FROM s.rp_jc_lower) x NATURAL JOIN range(1, 3) r
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT a, id AS r FROM s.rp_jc_lower) x NATURAL JOIN range(1, 3) r
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH w AS (SELECT r AS q FROM range(1, 3) r) SELECT count(*) FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_lower2, w
+----
+4
+
+query II
+EXPLAIN WITH w AS (SELECT r AS q FROM range(1, 3) r) SELECT count(*) FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_lower2, w
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT id + 1 AS "RANGE" FROM s.rp_jc_lower) x NATURAL JOIN range(1, 3), range(5, 8) r
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id + 1 AS "RANGE" FROM s.rp_jc_lower) x NATURAL JOIN range(1, 3), range(5, 8) r
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (range(1, 3) r CROSS JOIN (VALUES (7)) v(range)) NATURAL JOIN (SELECT id AS r FROM s.rp_jc_lower) t
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (range(1, 3) r CROSS JOIN (VALUES (7)) v(range)) NATURAL JOIN (SELECT id AS r FROM s.rp_jc_lower) t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+# a column alias list replaces both names
+query I
+SELECT a FROM s.rp_jc_lower NATURAL JOIN range(1, 4) r(id) ORDER BY a
+----
+100
+101
+
+query II
+EXPLAIN SELECT a FROM s.rp_jc_lower NATURAL JOIN range(1, 4) r(id) ORDER BY a
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+# two table functions with the same alias
+query I
+SELECT k FROM s.rp_jc_range NATURAL JOIN range(1, 3) q WHERE k IN (SELECT q * 10 FROM generate_series(1, 2) q) ORDER BY k
+----
+10
+20
+
+query I
+SELECT k FROM s.rp_jc_range NATURAL JOIN range(1, 3) q, (SELECT max(q) FROM generate_series(1, 1) q) w ORDER BY k
+----
+10
+20
+
+# the names of expressions
+query I
+SELECT count(*) FROM (SELECT a + 1 FROM s.rp_jc_lower) x NATURAL JOIN (SELECT A + 1 FROM s.rp_jc_lower) y
+----
+2
+
+query I
+SELECT o FROM (SELECT a + 1 FROM s.rp_jc_lower) x NATURAL JOIN s.rp_jc_expr
+----
+80
+
+query I
+SELECT count(*) FROM (SELECT a + 1, a + 2 FROM s.rp_jc_lower) x JOIN (SELECT 101 AS "(A + 1)", 103 AS "(A + 2)") y USING ("(a + 1)")
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT a + 1, a + 2 FROM s.rp_jc_lower) x JOIN (SELECT 101 AS "(A + 1)", 103 AS "(A + 2)") y USING ("(a + 2)")
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT CASE WHEN id > 1 THEN 100 WHEN id = 1 THEN 10 ELSE 0 END + a * 1000 FROM s.rp_jc_lower) x NATURAL JOIN (SELECT 1 AS z, CASE WHEN id > 1 THEN 100 WHEN id = 1 THEN 10 ELSE 0 END + a * 1000 FROM s.rp_jc_lower) y
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id, CASE WHEN id > 1 THEN 100 WHEN id = 1 THEN 10 ELSE 0 END + 1000 * 1 FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, CASE WHEN id > 1 THEN 100 WHEN id = 1 THEN 10 ELSE 0 END + 1000 * 2 FROM s.rp_jc_lower) y
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT a + 1 FROM s.rp_jc_lower) x NATURAL JOIN (SELECT a + 1 FROM s.rp_jc_lower) y, s.rp_jc_caps, s.rp_jc_lower2
+----
+18
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT a + 1 FROM s.rp_jc_lower) x NATURAL JOIN (SELECT a + 1 FROM s.rp_jc_lower) y, s.rp_jc_caps, s.rp_jc_lower2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# Postgres cuts long names
+query II
+EXPLAIN SELECT count(*) FROM (SELECT l.id, a AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU_l" FROM s.rp_jc_lower l) x NATURAL JOIN (SELECT l.id, c AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU_r" FROM s.rp_jc_lower2 l) y, s.rp_jc_caps
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+query I
+SELECT count(*) FROM (SELECT id, a AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_l" FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, c AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_r" FROM s.rp_jc_lower2) y
+----
+2
+
+query II
+SELECT o.a, (SELECT count(*) FROM (SELECT x.id, x.a AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_l" FROM s.rp_jc_lower x WHERE x.a <= o.a) q NATURAL JOIN (SELECT id, c AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_r" FROM s.rp_jc_lower2) y) AS n FROM s.rp_jc_lower o ORDER BY 1
+----
+100	1
+101	2
+
+query I
+SELECT count(*) FROM (SELECT id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, 'z' AS "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1" FROM s.rp_jc_lower) y
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa🦆aaa' FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, 'z' AS "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_1" FROM s.rp_jc_lower) y
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id, 0 AS p1, 0 AS p2, 0 AS p3, 0 AS p4, 0 AS p5, 0 AS p6, 0 AS p7, 0 AS p8, 0 AS p9, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa🦆aaa' FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, 'z' AS "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_10" FROM s.rp_jc_lower) y
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' FROM s.rp_jc_lower) y
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' FROM s.rp_jc_lower) y
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' FROM s.rp_jc_lower) x JOIN (SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' FROM s.rp_jc_lower) y USING ("'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'")
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' FROM s.rp_jc_lower) x JOIN (SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' FROM s.rp_jc_lower) y USING ("'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'")
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT id, a AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_l" FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, c AS "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_r" FROM s.rp_jc_lower2) y
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id, a AS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_l" FROM s.rp_jc_lower) x NATURAL JOIN (SELECT id, c AS "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_r" FROM s.rp_jc_lower2) y
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the names of the fields of composite columns
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x NATURAL JOIN (SELECT d."V" FROM s.rp_jc_field2) y
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x JOIN (SELECT d."V" FROM s.rp_jc_field2) y USING (v)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.range AS range FROM s.rp_jc_field) x JOIN (SELECT d."RANGE" FROM s.rp_jc_field2) y USING (range)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x NATURAL JOIN (SELECT d.v FROM s.rp_jc_field2) y
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT d."COL0" FROM s.rp_jc_field2) x NATURAL JOIN (VALUES (1), (2)) y
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.range FROM s.rp_jc_field) x NATURAL JOIN range(1, 3)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT c.range FROM s.rp_jc_field) x NATURAL JOIN range(1, 3)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x NATURAL JOIN (SELECT a - 30 AS "V" FROM s.rp_jc_lower) y
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x JOIN (SELECT a - 30 AS "V" FROM s.rp_jc_lower) y USING (v)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x JOIN (SELECT c.v FROM s.rp_jc_field) y USING ("V")
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT c."V" FROM s.rp_jc_field) x JOIN (SELECT c."V" FROM s.rp_jc_field) y USING ("V")
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x JOIN (SELECT c.v FROM s.rp_jc_field) y USING (v)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT c.v FROM s.rp_jc_field) x JOIN (SELECT 70 AS "V", 1 AS "RANGE") y USING (v)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT c.range FROM s.rp_jc_field) x JOIN (SELECT 70 AS "V", 1 AS "RANGE") y USING (range)
+----
+1
+
+query I
+SELECT v."COL1" FROM s.rp_jc_field2, (VALUES (1, 70)) v
+----
+70
+70
+
+# MERGE USING
+statement ok
+MERGE INTO s.rp_jc_caps USING s.rp_jc_lower src USING (id) WHEN MATCHED THEN UPDATE SET b = src.a
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT "ID", b FROM rp_jc_caps ORDER BY 1')
+----
+1	100
+2	101
+4	203
+
+statement ok
+MERGE INTO s.rp_jc_lower t USING (SELECT x."ID", x.d FROM s.rp_jc_caps2 x) src USING (id) WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (src."ID", src.d)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT id, a FROM rp_jc_lower ORDER BY 1')
+----
+2	101
+4	3
+
+statement ok
+MERGE INTO s.rp_jc_lower t USING (SELECT x."ID", x.b AS a FROM s.rp_jc_caps x) src USING (id, a) WHEN MATCHED THEN UPDATE SET a = 102
+
+statement ok
+MERGE INTO s.rp_jc_lower t USING (SELECT x."ID", x.b + 1 AS a FROM s.rp_jc_caps x) src USING (a, id) WHEN MATCHED THEN UPDATE SET a = 103
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT id, a FROM rp_jc_lower ORDER BY 1')
+----
+2	103
+4	3
+
+# both sides have the same spelling, Postgres executes the statement from version 15 on
+query II
+EXPLAIN MERGE INTO s.rp_jc_lower t USING (SELECT x.id, x.c FROM s.rp_jc_lower2 x, s.rp_jc_caps2 WHERE d = 2) src USING (id) WHEN MATCHED THEN UPDATE SET a = src.c
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query.*MERGE INTO|Merge Into.*Pg Update).*
+
+statement ok
+MERGE INTO s.rp_jc_lower t USING (SELECT x.id, 1001 AS c, a.range FROM s.rp_jc_lower2 x, s.rp_jc_caps2, range(1, 2) a WHERE d = 2) src USING (id) WHEN MATCHED THEN UPDATE SET a = src.c
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT id, a FROM rp_jc_lower ORDER BY 1')
+----
+2	1001
+4	3
+
+statement ok
+MERGE INTO s.rp_jc_range USING range(3, 5) src USING (range) WHEN MATCHED THEN UPDATE SET k = 50
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_jc_range ORDER BY 1')
+----
+10
+20
+50
+
+# DuckDB gives the column id of the target another name
+statement ok
+MERGE INTO s.rp_jc_both USING s.rp_jc_lower2 src USING (id) WHEN MATCHED THEN UPDATE SET t = src.c
+
+query III
+SELECT * FROM postgres_query('s', 'SELECT "ID", id, t FROM rp_jc_both ORDER BY 1')
+----
+1	2	1000
+5	1	91
+
+statement ok
+MERGE INTO s.rp_jc_expr USING (SELECT a + 1 FROM (SELECT b AS a FROM s.rp_jc_caps)) src USING ("(a + 1)") WHEN MATCHED THEN UPDATE SET o = 0
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT * FROM rp_jc_expr ORDER BY o')
+----
+101	0
+9	81
+
+# a statement that DuckDB cannot execute itself
+statement error
+CREATE TABLE s.rp_jc_made AS SELECT a + b AS v FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_caps
+----
+ambiguous join column id
+
+statement error
+CREATE VIEW s.rp_jc_made AS SELECT a + b AS v FROM s.rp_jc_lower JOIN s.rp_jc_caps USING (id)
+----
+ambiguous join column id
+
+statement ok
+CREATE TABLE s.rp_jc_made AS SELECT a + c AS v FROM s.rp_jc_lower NATURAL JOIN s.rp_jc_lower2, s.rp_jc_caps2 WHERE d = 2
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_jc_made')
+----
+2002
+
+# Postgres names the column of CURRENT_DATE in small letters
+require icu
+
+# loads ICU when the test runner loads extensions by itself
+statement ok
+SET TimeZone = 'UTC'
+
+query I
+SELECT count(*) FROM (SELECT CURRENT_DATE FROM s.rp_jc_lower) x NATURAL JOIN (SELECT DATE '0001-01-01' AS "CURRENT_DATE") y
+----
+0
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT CURRENT_DATE FROM s.rp_jc_lower) x NATURAL JOIN (SELECT DATE '0001-01-01' AS "CURRENT_DATE") y
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*NATURAL.*
+
+query I
+WITH x AS (SELECT a, CURRENT_TIMESTAMP FROM s.rp_jc_lower) SELECT count(*) FROM x NATURAL JOIN (SELECT TIMESTAMPTZ '2000-01-01 00:00:00+00' AS "CURRENT_TIMESTAMP") y
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT LOCALTIMESTAMP FROM s.rp_jc_lower) x NATURAL JOIN (SELECT TIMESTAMP '2000-01-01 00:00:00' AS "LOCALTIMESTAMP") y
+----
+0
+
+# the field of a composite column with this name keeps its spelling
+query I
+SELECT count(*) FROM (SELECT CURRENT_DATE FROM s.rp_jc_lower) x NATURAL JOIN (SELECT c."current_date" FROM s.rp_jc_field) y
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT CURRENT_DATE FROM s.rp_jc_lower) x NATURAL JOIN (SELECT d."CURRENT_DATE" FROM s.rp_jc_field2) y
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT CURRENT_DATE FROM s.rp_jc_lower) x, s.rp_jc_field2 WHERE x.current_date > DATE '2000-01-01'
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT CURRENT_DATE FROM s.rp_jc_lower) x JOIN (SELECT current_date FROM s.rp_jc_lower2) y USING ("Current_Date")
+----
+6
+
+query I
+SELECT least(x."LOCALTIMESTAMP", x.localtimestamp) > TIMESTAMP '2000-01-01 00:00:00' FROM (SELECT a, LOCALTIMESTAMP FROM s.rp_jc_lower) x
+----
+true
+true
+
+query I
+SELECT count(*) FROM (SELECT CURRENT_DATE AS d FROM s.rp_jc_lower) x WHERE d > DATE '2000-01-01'
+----
+2
+
+query I
+SELECT count("current_date".id) FROM s.rp_jc_lower "current_date"
+----
+2
+
+statement ok
+CREATE VIEW s.rp_jc_view AS SELECT CURRENT_DATE, x.*, LOCALTIMESTAMP FROM (SELECT CURRENT_TIMESTAMP FROM s.rp_jc_lower) x WHERE EXISTS (SELECT 1 AS "CURRENT_DATE") UNION ALL SELECT CURRENT_DATE, CURRENT_TIMESTAMP, LOCALTIMESTAMP FROM s.rp_jc_lower
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT attname::TEXT, atttypid::REGTYPE::TEXT FROM pg_attribute WHERE attrelid = ''rp_jc_view''::REGCLASS ORDER BY attnum')
+----
+current_date	date
+current_timestamp	timestamp with time zone
+localtimestamp	timestamp without time zone
+
+# these functions use the time zone of DuckDB
+statement ok
+SET TimeZone = 'Pacific/Kiritimati'
+
+statement ok
+SET VARIABLE start_time = CAST(CURRENT_TIMESTAMP AS TIMESTAMP)
+
+query I
+SELECT count(*) FROM (SELECT LOCALTIMESTAMP FROM s.rp_jc_lower) x WHERE x.localtimestamp >= getvariable('start_time')
+----
+2
