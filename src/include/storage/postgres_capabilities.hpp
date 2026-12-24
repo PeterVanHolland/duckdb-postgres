@@ -64,6 +64,8 @@ public:
 	static bool SupportsValue(const Value &value);
 	//! Get the value of a constant expression (or of a cast of a constant)
 	static bool TryGetConstantValue(const ParsedExpression &expr, Value &result);
+	//! The name of a SEMI or ANTI join, which is written as a subquery over its left side
+	static Identifier SemiJoinName(const TableRef &left);
 
 private:
 	bool SupportsFunction(const FunctionExpression &func);
