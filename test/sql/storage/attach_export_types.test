@@ -1,0 +1,155 @@
+# name: test/sql/storage/attach_export_types.test
+# description: EXPORT DATABASE and COPY FROM DATABASE take the definition of a composite type
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS export_types CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA export_types')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE export_types.pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE export_types.mood AS ENUM (''sad'', ''happy'')')
+
+# a composite type with the name of a type that DuckDB knows
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE export_types.json AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE export_types.holder AS (p export_types.pair, m export_types.mood,
+tags TEXT[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE export_types.t (a INTEGER, p export_types.pair, h export_types.holder)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO export_types.t
+VALUES (1, ROW(1, 2), ROW(ROW(3, 4), ''happy'', ARRAY[''a'', ''b'']))')
+
+statement ok
+DETACH ext
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'export_types')
+
+# types created in this session keep the names of their field types
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = export_types')
+
+statement ok
+CREATE TYPE s.export_types.made AS STRUCT(i INTEGER, t VARCHAR)
+
+statement ok
+CREATE TYPE s.export_types.nested AS STRUCT(m s.export_types.made, p s.export_types.pair, e s.export_types.mood,
+l s.export_types.pair[])
+
+statement ok
+COMMIT
+
+statement ok
+EXPORT DATABASE s TO '{TEST_DIR}/attach_export_types'
+
+query I
+SELECT count(*) FROM read_text('{TEST_DIR}/attach_export_types/schema.sql')
+WHERE contains(content, 'CREATE TYPE export_types.pair AS STRUCT(x INTEGER, y INTEGER);')
+AND contains(content, 'CREATE TYPE export_types.holder AS STRUCT(p STRUCT(x INTEGER, y INTEGER), ')
+AND contains(content, 'CREATE TYPE export_types.mood AS ENUM ( ''sad'', ''happy'' );')
+AND contains(content, 'CREATE TYPE export_types.made AS STRUCT(i INTEGER, t VARCHAR);')
+AND contains(content, 'CREATE TYPE export_types."json" AS STRUCT(x INTEGER);')
+AND contains(content, 'CREATE TYPE export_types.nested AS STRUCT(m STRUCT(i INTEGER, t VARCHAR), ' ||
+'p STRUCT(x INTEGER, y INTEGER), e ENUM(''sad'', ''happy''), l STRUCT(x INTEGER, y INTEGER)[]);')
+----
+1
+
+statement ok
+ATTACH ':memory:' AS imported
+
+statement ok
+USE imported
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/attach_export_types'
+
+statement ok
+USE memory
+
+# the row type of a table is a type of the attached database too
+query TT
+SELECT type_name, logical_type FROM duckdb_types() WHERE database_name = 'imported' AND NOT internal ORDER BY 1
+----
+holder	STRUCT
+json	STRUCT
+made	STRUCT
+mood	ENUM
+nested	STRUCT
+pair	STRUCT
+t	STRUCT
+
+query ITT
+SELECT * FROM imported.export_types.t
+----
+1	{'x': 1, 'y': 2}	{'p': {'x': 3, 'y': 4}, 'm': happy, 'tags': [a, b]}
+
+query TT
+SELECT {'x': 5, 'y': 6}::imported.export_types.pair, typeof(NULL::imported.export_types.holder)
+----
+{'x': 5, 'y': 6}	STRUCT(p STRUCT(x INTEGER, y INTEGER), m ENUM('sad', 'happy'), tags VARCHAR[])
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+COPY FROM DATABASE s TO copied
+
+statement ok
+EXPORT DATABASE copied TO '{TEST_DIR}/attach_export_types_copied'
+
+statement ok
+ATTACH ':memory:' AS imported_copy
+
+statement ok
+USE imported_copy
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/attach_export_types_copied'
+
+statement ok
+USE memory
+
+query TT
+SELECT type_name, logical_type FROM duckdb_types() WHERE database_name = 'imported_copy' AND NOT internal ORDER BY 1
+----
+holder	STRUCT
+json	STRUCT
+made	STRUCT
+mood	ENUM
+nested	STRUCT
+pair	STRUCT
+t	STRUCT
+
+query ITT
+SELECT * FROM imported_copy.export_types.t
+----
+1	{'x': 1, 'y': 2}	{'p': {'x': 3, 'y': 4}, 'm': happy, 'tags': [a, b]}
+
+# the session still knows the type by its name
+query TI
+SELECT typeof(NULL::s.export_types.pair), (ROW(7, 8)::s.export_types.pair).y
+----
+pair	8
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA export_types CASCADE')
