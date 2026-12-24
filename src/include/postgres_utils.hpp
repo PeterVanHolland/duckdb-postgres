@@ -142,6 +142,8 @@ public:
 	static uint32_t TypeNameToPostgresOid(const string &type_name);
 	static bool SupportedPostgresOid(const LogicalType &input);
 	static LogicalType RemoveAlias(const LogicalType &type);
+	//! The type of a type entry, which carries its name and the schema it is in
+	static LogicalType UserType(const LogicalType &type, const string &schema_name, const string &type_name);
 	static PostgresType CreateEmptyPostgresType(const LogicalType &type);
 	static string QuotePostgresIdentifier(const string &text);
 
