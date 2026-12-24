@@ -1,0 +1,531 @@
+# name: test/sql/storage/catalog_cache_external_composite_field_type.test
+# description: A composite value with a field of another type than its cached type (an attribute was replaced outside of DuckDB) is an error, not wrong data
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the tables are scanned, a statement that is pushed down reads a composite value as text and casts it in DuckDB
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# a second attachment of the same database, the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS composite_field, composite_field_list, composite_field_nested, composite_field_domain_list, composite_field_created_tbl')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_field_outer')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_field_type')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_field_created')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_field_enum')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_field_domain_type')
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN IF EXISTS composite_field_domain')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_field_enum AS ENUM (''abcd'', ''efgh'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN composite_field_domain AS TEXT')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_field_domain_type AS (f composite_field_domain)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_field_type AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_field_outer AS (i composite_field_type, k INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_field (id INTEGER, c composite_field_type)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_field_list (l composite_field_type[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_field_nested (o composite_field_outer)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_field_domain_list (l composite_field_domain_type[])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_field VALUES (1, ROW(1, 2))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_field_list VALUES (ARRAY[ROW(1, 2)::composite_field_type])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_field_nested VALUES (ROW(ROW(1, 2), 9))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_field_domain_list VALUES (ARRAY[ROW(''abcd'')::composite_field_domain_type])')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': 2}
+
+query T
+SELECT * FROM s.composite_field_list
+----
+[{'a': 1, 'b': 2}]
+
+query T
+SELECT * FROM s.composite_field_nested
+----
+{'i': {'a': 1, 'b': 2}, 'k': 9}
+
+# the INTEGER attribute is replaced by a TEXT attribute, its four bytes were read as an INTEGER
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b TEXT CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''abcd'')')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field_list SET l = ARRAY[ROW(1, ''abcd'')::composite_field_type]')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field_nested SET o = ROW(ROW(1, ''abcd''), 9)')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
+
+statement error
+SELECT * FROM s.composite_field_list
+----
+expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
+
+statement error
+SELECT * FROM s.composite_field_nested
+----
+expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
+
+# an UPDATE that reads the field stores nothing
+statement error
+UPDATE s.composite_field SET id = c.b
+----
+expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT id FROM composite_field')
+----
+1
+
+# the type is read again once the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': abcd}
+
+query T
+SELECT * FROM s.composite_field_list
+----
+[{'a': 1, 'b': abcd}]
+
+query T
+SELECT * FROM s.composite_field_nested
+----
+{'i': {'a': 1, 'b': abcd}, 'k': 9}
+
+# a VARCHAR and a CHAR attribute are read like the TEXT attribute they replace, the CHAR with its padding
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b VARCHAR CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''efgh'')')
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': efgh}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b CHAR(5) CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''ij'')')
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': 'ij   '}
+
+# a JSONB value has a version before its text
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b JSONB CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''"kl"'')')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type VARCHAR for field "b", got a value of the Postgres type with OID 3802
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': '"kl"'}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b CHAR(5) CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''mn'')')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type VARCHAR for field "b", got a value of the Postgres type with OID 1042
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': mn}
+
+# a type the scanner has no name for is not the type that was loaded for the field
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b composite_field_enum CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''efgh'')')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type VARCHAR for field "b", got a value of the Postgres type with OID
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': efgh}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b DOUBLE PRECISION CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, 1.5)')
+
+statement error
+SELECT * FROM s.composite_field
+----
+for field "b", got a value of the Postgres type with OID 701
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': 1.5}
+
+# a NUMERIC that is read as a DOUBLE is not sent as one
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b NUMERIC(10,2) CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, 0)')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type DOUBLE for field "b", got a value of the Postgres type with OID 1700
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': 0.0}
+
+# a value of the element type is not a list
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b UUID[] CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ARRAY[''00000000-0000-0000-0000-000000000000''::UUID])')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type DOUBLE for field "b", got a value of the Postgres type with OID 2951
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': [00000000-0000-0000-0000-000000000000]}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b UUID CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''00000000-0000-0000-0000-000000000000'')')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type UUID[] for field "b", got a value of the Postgres type with OID 2950
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': 00000000-0000-0000-0000-000000000000}
+
+# a list is checked by the type of its elements
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b INTEGER[] CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ARRAY[3, 4])')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type UUID for field "b", got a value of the Postgres type with OID 1007
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': [3, 4]}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b REAL[] CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ARRAY[1.5, 2.5])')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type INTEGER[] for field "b", got a value of the Postgres type with OID 1021
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': [1.5, 2.5]}
+
+# a LINE is a list of its own format
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b LINE CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ''{1,2,3}'')')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type FLOAT[] for field "b", got a value of the Postgres type with OID 628
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT * FROM s.composite_field
+----
+1	{'a': 1, 'b': [1.0, 2.0, 3.0]}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_type ADD ATTRIBUTE b DOUBLE PRECISION[] CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field SET c = ROW(1, ARRAY[1, 2, 3])')
+
+statement error
+SELECT * FROM s.composite_field
+----
+expected a value of type DOUBLE[] for field "b", got a value of the Postgres type with OID 1022
+
+# a field of a domain is read from its text in a list, a BIT is read through a cast
+query T
+SELECT * FROM s.composite_field_domain_list
+----
+[{'f': abcd}]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_domain_type DROP ATTRIBUTE f CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_domain_type ADD ATTRIBUTE f BIT(32) CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field_domain_list SET l = ARRAY[ROW(B''00000000000000000000000000000001'')::composite_field_domain_type]')
+
+statement error
+SELECT * FROM s.composite_field_domain_list
+----
+expected a value of type VARCHAR for field "f", got a value of the Postgres type with OID 1560
+
+# the fields of a type that is created through DuckDB are declared, not loaded from Postgres
+statement ok
+CREATE TYPE s.composite_field_created AS STRUCT(a INTEGER, d DECIMAL(10,2), e s.composite_field_enum, l INTEGER[], b INTEGER)
+
+statement ok
+CREATE TABLE s.composite_field_created_tbl (c s.composite_field_created)
+
+statement ok
+INSERT INTO s.composite_field_created_tbl VALUES ({'a': 1, 'd': 1.25, 'e': 'abcd', 'l': [3, 4], 'b': 2})
+
+query T
+SELECT * FROM s.composite_field_created_tbl
+----
+{'a': 1, 'd': 1.25, 'e': abcd, 'l': [3, 4], 'b': 2}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_created DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_created ADD ATTRIBUTE b REAL CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field_created_tbl SET c.b = 2.5')
+
+statement error
+SELECT * FROM s.composite_field_created_tbl
+----
+expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 700
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM s.composite_field_created_tbl
+----
+{'a': 1, 'd': 1.25, 'e': abcd, 'l': [3, 4], 'b': 2.5}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_created DROP ATTRIBUTE b CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_field_created ADD ATTRIBUTE b CHAR(4) CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE composite_field_created_tbl SET c.b = ''abcd''')
+
+statement error
+SELECT * FROM s.composite_field_created_tbl
+----
+expected a value of type FLOAT for field "b", got a value of the Postgres type with OID 1042
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE composite_field, composite_field_list, composite_field_nested, composite_field_domain_list, composite_field_created_tbl')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_field_domain_type')
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN composite_field_domain')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_field_outer')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_field_type')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_field_created')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_field_enum')
