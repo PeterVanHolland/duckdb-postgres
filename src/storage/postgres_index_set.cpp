@@ -2,6 +2,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/execution/index/art/art.hpp"
 
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -100,6 +101,9 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 	sql += " ON ";
 	sql += PostgresUtils::QuotePostgresIdentifier(tbl.schema.name.GetIdentifierName()) + ".";
 	sql += PostgresUtils::QuotePostgresIdentifier(tbl.name.GetIdentifierName());
+	if (info.index_type != ART::TYPE_NAME) {
+		sql += " USING " + PostgresUtils::WriteIdentifier(info.index_type);
+	}
 	sql += "(";
 	for (idx_t i = 0; i < info.parsed_expressions.size(); i++) {
 		if (i > 0) {
@@ -112,8 +116,31 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 	return sql;
 }
 
+//! The name that Postgres has for an access method, the exact spelling first, then lower case, then any case
+static string PGGetAccessMethod(ClientContext &context, PostgresTransaction &transaction, const string &name) {
+	auto result = transaction.Query(context, "SELECT amname::TEXT FROM pg_catalog.pg_am ORDER BY amname");
+	auto lower_name = StringUtil::Lower(name);
+	string found;
+	for (idx_t row = 0; row < result->Count(); row++) {
+		auto method = result->GetString(row, 0);
+		if (method == name) {
+			return method;
+		}
+		if (StringUtil::CIEquals(method, name) && (found.empty() || method == lower_name)) {
+			found = method;
+		}
+	}
+	return found.empty() ? name : found;
+}
+
 optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(ClientContext &context, PostgresTransaction &transaction,
                                                          CreateIndexInfo &info, TableCatalogEntry &table) {
+	if (StringUtil::CIEquals(info.index_type, ART::TYPE_NAME)) {
+		// DuckDB uses ART when USING is omitted
+		info.index_type = ART::TYPE_NAME;
+	} else {
+		info.index_type = PGGetAccessMethod(context, transaction, info.index_type);
+	}
 	transaction.Query(context, PGGetCreateIndexSQL(info, table));
 	auto index_entry =
 	    make_shared_ptr<PostgresIndexEntry>(schema.ParentCatalog(), schema, info, table.name.GetIdentifierName());
