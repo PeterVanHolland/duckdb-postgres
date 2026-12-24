@@ -972,6 +972,12 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
 	return version;
 }
 
+string PostgresConnection::GetReportedSetting(const string &name) {
+	lock_guard<mutex> guard(connection_lock);
+	auto value = PQparameterStatus(GetConn(), name.c_str());
+	return value ? string(value) : string();
+}
+
 bool PostgresConnection::IsOpen() {
 	return connection != nullptr;
 }

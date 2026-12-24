@@ -115,6 +115,8 @@ public:
 	vector<unique_ptr<PostgresResult>> ExecuteQueries(ClientContext &context, const string &queries);
 
 	PostgresVersion GetPostgresVersion(ClientContext &context);
+	//! The value of a setting that the server has reported last, empty if it does not report the setting
+	string GetReportedSetting(const string &name);
 
 	vector<IndexInfo> GetIndexInfo(const string &table_name);
 
