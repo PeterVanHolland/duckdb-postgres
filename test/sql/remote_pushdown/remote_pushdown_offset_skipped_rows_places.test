@@ -1,0 +1,252 @@
+# name: test/sql/remote_pushdown/remote_pushdown_offset_skipped_rows_places.test
+# description: Results are not computed for the rows that an OFFSET skips, wherever the OFFSET stands in a statement
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_offset_places')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_offset_places_target')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_offset_places_copy')
+
+statement ok
+CREATE TABLE s.rp_offset_places (vc VARCHAR, sm SMALLINT, i INTEGER)
+
+statement ok
+INSERT INTO s.rp_offset_places VALUES ('abc', 32767, 1), ('7', 1, 2), ('8', 2, 3)
+
+statement ok
+CREATE TABLE s.rp_offset_places_target (z INTEGER PRIMARY KEY)
+
+# the table scan takes a filter with the OFFSET
+query I
+SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i > 0 OFFSET 1
+----
+7
+8
+
+query II
+EXPLAIN SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i > 0 OFFSET 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+# DuckDB computes the results behind a LIMIT, also above a filter of its own
+query I
+SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i <> sm LIMIT 2 OFFSET 1
+----
+7
+8
+
+# an OFFSET below a sort, an aggregate and a join
+query I
+SELECT z FROM (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places OFFSET 1) q ORDER BY z
+----
+7
+8
+
+query I
+SELECT sum(z) FROM (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places OFFSET 1) q
+----
+15
+
+query I
+SELECT q.z FROM (SELECT CAST(vc AS INTEGER) AS z, i FROM s.rp_offset_places OFFSET 1) q
+JOIN s.rp_offset_places t ON q.i = t.i ORDER BY 1
+----
+7
+8
+
+# in a CTE and in a set operation
+query I
+WITH c AS (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places OFFSET 1) SELECT z FROM c
+----
+7
+8
+
+query I rowsort
+(SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places OFFSET 1) UNION ALL SELECT 5
+----
+5
+7
+8
+
+# an OFFSET above a CTE, DuckDB reads the CTE in the place of its reference
+query I
+WITH c AS (SELECT vc FROM s.rp_offset_places) SELECT CAST(vc AS INTEGER) FROM c OFFSET 1
+----
+7
+8
+
+query I
+WITH c AS (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places), d AS (SELECT z FROM c) SELECT z FROM d OFFSET 1
+----
+7
+8
+
+# also behind a CTE that is defined in a subquery
+query I
+SELECT z FROM (WITH d AS (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places) SELECT z FROM d) q OFFSET 1
+----
+7
+8
+
+# a LIMIT with an OFFSET above a join
+query II
+EXPLAIN SELECT CAST(a.vc AS INTEGER) FROM s.rp_offset_places a JOIN s.rp_offset_places b ON a.i = b.i LIMIT 2 OFFSET 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# an INSERT and a CREATE TABLE AS
+statement ok
+INSERT INTO s.rp_offset_places_target SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places OFFSET 1
+
+query I
+SELECT z FROM s.rp_offset_places_target ORDER BY z
+----
+7
+8
+
+statement ok
+CREATE TABLE s.rp_offset_places_copy AS SELECT (sm + sm) - sm AS z FROM s.rp_offset_places OFFSET 1
+
+query I
+SELECT z FROM s.rp_offset_places_copy ORDER BY z
+----
+1
+2
+
+statement ok
+DROP TABLE s.rp_offset_places_copy
+
+# DuckDB cannot run a statement with a RETURNING list or with a CTE that changes a table, it stays in Postgres
+query I
+INSERT INTO s.rp_offset_places_target SELECT CAST(vc AS INTEGER) + 10 FROM s.rp_offset_places WHERE i > 1 OFFSET 1
+RETURNING z
+----
+18
+
+query I
+WITH u AS (UPDATE s.rp_offset_places SET i = i WHERE i > 1 RETURNING vc)
+SELECT CAST(vc AS INTEGER) FROM u LIMIT 1 OFFSET 1
+----
+8
+
+# an UPDATE stays in Postgres as well, DuckDB does not know the defaults of the table
+query II
+EXPLAIN UPDATE s.rp_offset_places SET sm = DEFAULT
+WHERE i IN (SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i > 1 LIMIT 1 OFFSET 1)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*UPDATE.*OFFSET 1.*
+
+# so does an INSERT with an ON CONFLICT clause
+query II
+EXPLAIN INSERT INTO s.rp_offset_places_target SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i > 1 OFFSET 1
+ON CONFLICT DO NOTHING
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO.*OFFSET 1.*ON CONFLICT.*
+
+# DuckDB computes the results in front of a LIMIT of 8192 rows or more, like Postgres
+query II
+EXPLAIN SELECT a.i + 1 FROM s.rp_offset_places a JOIN s.rp_offset_places b ON a.i = b.i LIMIT 8192 OFFSET 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*LIMIT 8192 OFFSET 1.*
+
+# so does it in front of an OFFSET above a CTE with an aggregate
+query II
+EXPLAIN WITH c AS (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places WHERE i > 1),
+d AS (SELECT max(z) AS m FROM c) SELECT m + 1 FROM d OFFSET 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*OFFSET 1.*
+
+# and above a CTE that is materialized
+query II
+EXPLAIN WITH c AS MATERIALIZED (SELECT vc FROM s.rp_offset_places) SELECT CAST(vc AS INTEGER) FROM c OFFSET 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*OFFSET 1.*
+
+# a statement whose results are columns stays in Postgres, also with a filter
+query II
+EXPLAIN SELECT vc FROM s.rp_offset_places WHERE i + 0 > 0 OFFSET 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*OFFSET 1.*
+
+# an OFFSET alone above a join skips rows whose results DuckDB computes as well
+statement error
+SELECT CAST(a.vc AS INTEGER) FROM s.rp_offset_places a JOIN s.rp_offset_places b ON a.i = b.i OFFSET 1
+----
+invalid input syntax for type integer
+
+# so does an OFFSET above a filter with a result that is no column
+statement error
+SELECT z FROM (SELECT CAST(vc AS INTEGER) AS z, i FROM s.rp_offset_places ORDER BY i) q WHERE i > 0 OFFSET 1
+----
+invalid input syntax for type integer
+
+# a CREATE TABLE AS without an OFFSET that skips rows is one statement, a view keeps its OFFSET
+query II
+EXPLAIN CREATE TABLE s.rp_offset_places_copy AS SELECT i + 1 AS z FROM s.rp_offset_places LIMIT 2 OFFSET 0
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO "public"\."rp_offset_places_copy".*OFFSET 0.*
+
+statement ok
+CREATE VIEW s.rp_offset_places_view AS SELECT i + 1 AS z FROM s.rp_offset_places OFFSET 1
+
+statement ok
+DROP VIEW s.rp_offset_places_view
+
+# an INSERT without an OFFSET is one statement too
+query II
+EXPLAIN INSERT INTO s.rp_offset_places_target SELECT i + 1 FROM s.rp_offset_places LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO "public"\."rp_offset_places_target".*
+
+# DuckDB itself returns these rows
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i > 0 OFFSET 1
+----
+7
+8
+
+query I
+SELECT CAST(vc AS INTEGER) FROM s.rp_offset_places WHERE i <> sm LIMIT 2 OFFSET 1
+----
+7
+8
+
+query I
+SELECT z FROM (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places OFFSET 1) q ORDER BY z
+----
+7
+8
+
+query I
+WITH c AS (SELECT CAST(vc AS INTEGER) AS z FROM s.rp_offset_places OFFSET 1) SELECT z FROM c
+----
+7
+8
+
+statement error
+SELECT CAST(a.vc AS INTEGER) FROM s.rp_offset_places a JOIN s.rp_offset_places b ON a.i = b.i OFFSET 1
+----
+Could not convert string 'abc' to INT32
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP TABLE s.rp_offset_places
+
+statement ok
+DROP TABLE s.rp_offset_places_target

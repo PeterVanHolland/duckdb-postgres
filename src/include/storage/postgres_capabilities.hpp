@@ -86,6 +86,8 @@ private:
 	}
 
 private:
+	//! Whether a query with an OFFSET that skips rows is pushed down
+	bool offset_supported = true;
 	PostgresPushdownInfo info;
 	//! Whether the writer pins the C collation for string ordering (and falls back to local execution where it
 	//! cannot) - not possible for statements, which cannot be executed locally instead
