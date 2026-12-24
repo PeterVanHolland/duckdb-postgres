@@ -326,6 +326,46 @@ SELECT (SELECT count(*) FROM secrets.raw_write_scan_secrets), (SELECT count(*) F
 statement ok
 ROLLBACK
 
+# a scan behind a raw write of a part of a table returns every row once
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS raw_write_scan_part')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE raw_write_scan_part AS SELECT g AS id, 0 AS v, repeat(''x'', 200) AS pad
+FROM generate_series(1, 2000) g')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE raw_write_scan_part')
+
+statement ok
+CREATE TABLE raw_write_scan_ids AS SELECT id FROM s.raw_write_scan_part
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'UPDATE raw_write_scan_part SET v = v + 1 WHERE id BETWEEN 1001 AND 1500')
+
+query II
+SELECT count(*), count(DISTINCT id) FROM s.raw_write_scan_part
+----
+2000	2000
+
+# a DELETE that keeps the ids of the scan removes nothing
+query I
+DELETE FROM raw_write_scan_ids WHERE id NOT IN (SELECT id FROM s.raw_write_scan_part)
+----
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+DROP TABLE raw_write_scan_ids
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE raw_write_scan_part')
+
 statement ok
 CALL postgres_execute('s', 'DROP VIEW raw_write_scan_view')
 
