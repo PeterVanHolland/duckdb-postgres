@@ -989,9 +989,8 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		}
 		auto target_type = ResolveType(cast_expr.TargetType());
 		if (cast_expr.Child().GetExpressionClass() == ExpressionClass::CONSTANT) {
-			// casts of literals are evaluated locally and serialized as the resulting value - note that casting
-			// a string without an explicit UTC offset to TIMESTAMP WITH TIME ZONE fails here (it requires the
-			// session time zone), so those are not pushed down
+			// casts of literals are evaluated locally and serialized as the resulting value
+			// the writer casts them again with the settings of the session, which are not known here
 			Value cast_result;
 			return TryGetConstantValue(expr, cast_result) && PostgresSupportsValue(cast_result);
 		}

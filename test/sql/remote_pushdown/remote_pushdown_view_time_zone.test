@@ -1,0 +1,126 @@
+# name: test/sql/remote_pushdown/remote_pushdown_view_time_zone.test
+# description: Test that a pushed down view reads TIMESTAMP WITH TIME ZONE constants in the time zone of the session
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_zone AS SELECT * FROM (
+	VALUES (1, TIMESTAMPTZ '2020-01-10 00:00:00-05'), (2, TIMESTAMPTZ '2020-01-10 00:00:00+00')
+) v(id, t)
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_zone_filter AS SELECT id FROM s.rp_zone WHERE t = TIMESTAMPTZ '2020-01-10 00:00:00'
+
+query I
+SELECT id FROM s.rp_zone_filter
+----
+1
+
+query II
+EXPLAIN CREATE OR REPLACE VIEW s.rp_zone_filter AS SELECT id FROM s.rp_zone WHERE t = TIMESTAMPTZ '2020-01-10 00:00:00'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*CREATE VIEW .*"t" = TIMESTAMPTZ '2020-01-10 05:00:00\+00'.*
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_zone_values AS
+SELECT TIMESTAMPTZ '2020-01-10 00:00:00' AS winter, CAST('2020-07-10' AS TIMESTAMPTZ) AS summer,
+       TIMESTAMPTZ '2020-01-10 00:00:00+00' AS with_offset, t
+FROM (VALUES (TIMESTAMPTZ '9999-12-31 23:59:59')) v(t)
+
+# the first year begins in the year before it in UTC
+statement ok
+SET TimeZone = 'Asia/Tokyo'
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_zone_first AS SELECT TIMESTAMPTZ '0001-01-01 00:00:00' AS t
+
+# the text is a date of the calendar of the session
+statement ok
+SET Calendar = 'buddhist'
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_zone_calendar AS SELECT TIMESTAMPTZ '2563-01-10 00:00:00' AS t
+
+statement ok
+RESET Calendar
+
+statement ok
+SET TimeZone = 'UTC'
+
+query I
+SELECT id FROM s.rp_zone_filter
+----
+1
+
+query IIII
+SELECT * FROM s.rp_zone_values
+----
+2020-01-10 05:00:00+00	2020-07-10 04:00:00+00	2020-01-10 00:00:00+00	10000-01-01 04:59:59+00
+
+query I
+SELECT t FROM s.rp_zone_first
+----
+0001-12-31 (BC) 14:41:01+00
+
+query I
+SELECT t FROM s.rp_zone_calendar
+----
+2020-01-09 15:00:00+00
+
+foreach name filter values first calendar
+
+statement ok
+DROP VIEW s.rp_zone_{name}
+
+endloop
+
+statement ok
+DROP TABLE s.rp_zone
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE IF EXISTS rp_zone_binary WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute(
+	's',
+	'CREATE DATABASE rp_zone_binary TEMPLATE template0 ENCODING ''UTF8'' LC_COLLATE ''C'' LC_CTYPE ''C''',
+	use_transaction = false
+)
+
+statement ok
+ATTACH 'dbname=rp_zone_binary' AS c (TYPE POSTGRES)
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+# Postgres refuses the DISTINCT when a constant of the ORDER BY is not the one of the select list
+statement ok
+CREATE VIEW c.zone AS
+SELECT DISTINCT id, TIMESTAMPTZ '2020-01-10 00:00:00' AS t FROM (VALUES (1), (2)) v(id)
+ORDER BY TIMESTAMPTZ '2020-01-10 00:00:00', id
+
+query II
+SELECT id, epoch(t) FROM c.zone ORDER BY id
+----
+1	1578632400.0
+2	1578632400.0
+
+statement ok
+DETACH c
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE rp_zone_binary WITH (FORCE)', use_transaction = false)
