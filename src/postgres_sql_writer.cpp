@@ -2107,6 +2107,27 @@ static string PostgresWriteWindowBoundary(WindowBoundary boundary, const string 
 	}
 }
 
+//! Over pairs of values that are both not NULL, Postgres returns NULL where DuckDB returns NaN, for corr without
+//! variance in one of its arguments and for regr_slope without variance in its second argument
+static bool PostgresIsNaNWithoutVariance(const Identifier &function_name) {
+	auto name = StringUtil::Lower(function_name.GetIdentifierName());
+	return name == "corr" || name == "regr_slope";
+}
+
+//! The call is the whole aggregate or window function with its ORDER BY, FILTER and OVER clauses, and regr_count
+//! with the same arguments and clauses tells whether it had a pair of values that are not NULL
+static string PostgresWriteNoVarianceAsNaN(const Identifier &function_name, const string &call) {
+	if (!PostgresIsNaNWithoutVariance(function_name)) {
+		return call;
+	}
+	auto name = StringUtil::Lower(function_name.GetIdentifierName());
+	if (!StringUtil::StartsWith(call, name + "(")) {
+		throw PostgresPushdownNotSupported("unsupported call of " + name);
+	}
+	auto pair_count = "regr_count" + call.substr(name.size());
+	return "(CASE WHEN " + pair_count + " > 0 THEN COALESCE(" + call + ", CAST('NaN' AS DOUBLE PRECISION)) END)";
+}
+
 static bool PostgresIsRowsBoundary(WindowBoundary boundary) {
 	return boundary == WindowBoundary::CURRENT_ROW_ROWS || boundary == WindowBoundary::EXPR_PRECEDING_ROWS ||
 	       boundary == WindowBoundary::EXPR_FOLLOWING_ROWS;
@@ -2198,7 +2219,7 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 		}
 	}
 	result += ")";
-	return result;
+	return PostgresWriteNoVarianceAsNaN(window.FunctionName(), result);
 }
 
 string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
@@ -2438,6 +2459,10 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		return "*";
 	}
 	case ExpressionClass::FUNCTION: {
+		auto &function_name = expr.Cast<FunctionExpression>().FunctionName();
+		if (PostgresIsNaNWithoutVariance(function_name)) {
+			return PostgresWriteNoVarianceAsNaN(function_name, WriteFunction(expr.Cast<FunctionExpression>()));
+		}
 		interval_t interval;
 		if (PostgresCapabilities::TryGetIntervalLiteral(expr, interval)) {
 			return WriteConstant(Value::INTERVAL(interval));
