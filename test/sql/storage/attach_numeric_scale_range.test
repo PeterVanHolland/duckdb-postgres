@@ -1,0 +1,149 @@
+# name: test/sql/storage/attach_numeric_scale_range.test
+# description: NUMERIC columns with a negative scale or a scale above the precision (PostgreSQL 15 and later)
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS numeric_scale_range')
+
+# before PostgreSQL 15 the scale is between 0 and the precision: the columns there have a precision above 38, which
+# is read the same way and prints the same text
+statement ok
+CALL postgres_execute('s', 'DO $$ BEGIN IF current_setting(''server_version_num'')::int >= 150000 THEN EXECUTE ''CREATE TABLE numeric_scale_range(id INTEGER, negative NUMERIC(10,-2), high NUMERIC(1,19), plain NUMERIC(10,2), arr NUMERIC(10,-2)[])''; ELSE EXECUTE ''CREATE TABLE numeric_scale_range(id INTEGER, negative NUMERIC(40,0), high NUMERIC(40,19), plain NUMERIC(10,2), arr NUMERIC(40,0)[])''; END IF; END $$')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO numeric_scale_range VALUES (1, 1234500, 1e-19, 12345.67, ARRAY[1234500, -700]), (2, -700, -3e-19, -0.5, ARRAY[]::NUMERIC[]), (3, NULL, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a scale that DECIMAL does not have is read as DOUBLE, like a NUMERIC without a precision
+query IIII
+SELECT typeof(negative), typeof(high), typeof(plain), typeof(arr) FROM s.numeric_scale_range LIMIT 1
+----
+DOUBLE	DOUBLE	DECIMAL(10,2)	DOUBLE[]
+
+query II
+SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'numeric_scale_range' ORDER BY column_index
+----
+id	INTEGER
+negative	DOUBLE
+high	DOUBLE
+plain	DECIMAL(10,2)
+arr	DOUBLE[]
+
+statement ok
+CREATE TEMP TABLE expected AS SELECT * FROM (VALUES (1, 1234500::DOUBLE, 1e-19::DOUBLE, [1234500::DOUBLE, -700]), (2, -700, -3e-19, []), (3, NULL, NULL, NULL)) t(id, negative, high, arr)
+
+# the three ways to read, the values compared in DuckDB: the test runner compares a DOUBLE with a tolerance
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement ok
+CREATE OR REPLACE TEMP TABLE read_values AS SELECT * FROM s.numeric_scale_range
+
+query IIIII
+SELECT id, r.negative IS NOT DISTINCT FROM e.negative, r.high IS NOT DISTINCT FROM e.high, r.plain, r.arr IS NOT DISTINCT FROM e.arr FROM read_values r JOIN expected e USING (id) ORDER BY id
+----
+1	true	true	12345.67	true
+2	true	true	-0.50	true
+3	true	true	NULL	true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE read_values AS SELECT * FROM postgres_query('s', 'SELECT id, negative, high FROM numeric_scale_range')
+
+query IIIII
+SELECT id, typeof(r.negative), typeof(r.high), r.negative IS NOT DISTINCT FROM e.negative, r.high IS NOT DISTINCT FROM e.high FROM read_values r JOIN expected e USING (id) ORDER BY id
+----
+1	DOUBLE	DOUBLE	true	true
+2	DOUBLE	DOUBLE	true	true
+3	DOUBLE	DOUBLE	true	true
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+# values written through the scanner
+statement ok
+INSERT INTO s.numeric_scale_range VALUES (4, 800, 2e-19, 1.25, [900, 0])
+
+statement ok
+CREATE OR REPLACE TEMP TABLE read_values AS SELECT * FROM s.numeric_scale_range WHERE id = 4
+
+query IIII
+SELECT negative = 800, high = 2e-19, plain, arr = [900, 0] FROM read_values
+----
+true	true	1.25	true
+
+query III
+SELECT * FROM postgres_query('s', 'SELECT negative::VARCHAR, high::VARCHAR, arr::VARCHAR FROM numeric_scale_range WHERE id = 4')
+----
+800	0.0000000000000000002	{900,0}
+
+# as VARCHAR with pg_numeric_as_varchar
+statement ok
+SET pg_numeric_as_varchar=true
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT typeof(negative), typeof(high), typeof(plain), typeof(arr) FROM s.numeric_scale_range LIMIT 1
+----
+VARCHAR	VARCHAR	DECIMAL(10,2)	VARCHAR[]
+
+query IIIII
+SELECT * FROM s.numeric_scale_range WHERE id <= 2 ORDER BY id
+----
+1	1234500	0.0000000000000000001	12345.67	[1234500, -700]
+2	-700	-0.0000000000000000003	-0.50	[]
+
+statement ok
+RESET pg_numeric_as_varchar
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE numeric_scale_range')
+
+# the scales next to the ones that DECIMAL has: one below zero, zero, the precision, one above the precision
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS numeric_scale_edges')
+
+statement ok
+CALL postgres_execute('s', 'DO $$ BEGIN IF current_setting(''server_version_num'')::int >= 150000 THEN EXECUTE ''CREATE TABLE numeric_scale_edges(below NUMERIC(5,-1), zero NUMERIC(5,0), equal NUMERIC(5,5), above NUMERIC(5,6))''; ELSE EXECUTE ''CREATE TABLE numeric_scale_edges(below NUMERIC(40,0), zero NUMERIC(5,0), equal NUMERIC(5,5), above NUMERIC(40,6))''; END IF; END $$')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO numeric_scale_edges VALUES (12340, 12345, 0.12345, 0.012345)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT typeof(below), typeof(zero), typeof(equal), typeof(above) FROM s.numeric_scale_edges
+----
+DOUBLE	DECIMAL(5,0)	DECIMAL(5,5)	DOUBLE
+
+statement ok
+CREATE OR REPLACE TEMP TABLE read_values AS SELECT * FROM s.numeric_scale_edges
+
+query IIII
+SELECT below = 12340, zero, equal, above = 0.012345 FROM read_values
+----
+true	12345	0.12345	true
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE numeric_scale_edges')
+
+# the session still works
+query I
+SELECT 42
+----
+42
