@@ -346,6 +346,11 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 		}
 	}
 
+	if (pgtypename == "char" && (type_info.type_schema.empty() || type_info.type_schema == "pg_catalog")) {
+		// the binary reader tells the single byte type "char" from CHARACTER(n) by its OID
+		postgres_type.oid = CHAROID;
+	}
+
 	// postgres array types start with an _
 	if (StringUtil::StartsWith(pgtypename, "_")) {
 		if (type_config.array_as_varchar) {
@@ -725,8 +730,9 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
 	case FLOAT8OID:
 		return "float8";
 	case CHAROID:
-	case BPCHAROID:
 		return "char";
+	case BPCHAROID:
+		return "bpchar";
 	case TEXTOID:
 	case VARCHAROID:
 		return "varchar";
@@ -757,8 +763,9 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
 	case BOOLARRAYOID:
 		return "_bool";
 	case CHARARRAYOID:
-	case BPCHARARRAYOID:
 		return "_char";
+	case BPCHARARRAYOID:
+		return "_bpchar";
 	case INT8ARRAYOID:
 		return "_int8";
 	case INT2ARRAYOID:
