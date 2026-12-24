@@ -18,16 +18,21 @@ namespace duckdb {
 
 struct PostgresOperators {
 	std::map<string, vector<reference<LogicalGet>>> scans;
-	//! The attachments that a postgres_execute of the statement runs on
+	//! The attachments that a command of the statement runs on
 	std::set<string> executes;
 };
 
 static void GatherPostgresExecutes(LogicalOperator &op, PostgresOperators &result) {
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
 		auto &get = op.Cast<LogicalGet>();
-		if (get.function.GetName().GetIdentifierName() == "postgres_execute") {
+		auto function_name = get.function.GetName().GetIdentifierName();
+		bool is_execute = function_name == "postgres_execute";
+		if (is_execute || function_name == "postgres_query") {
 			auto &bind_data = get.bind_data->Cast<PostgresBindData>();
-			result.executes.insert(bind_data.catalog_name.GetIdentifierName());
+			// a command without a pinned connection runs on the connection of the transaction
+			if (is_execute || (bind_data.command_only && bind_data.pinned_connection_id == 0)) {
+				result.executes.insert(bind_data.catalog_name.GetIdentifierName());
+			}
 		}
 	}
 	// a table function can have its input plan in its children
@@ -135,7 +140,7 @@ void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<Logi
 	GatherPostgresExecutes(*plan, operators);
 	for (auto &entry : operators.scans) {
 		auto multiple_scans = entry.second.size() > 1;
-		// a postgres_execute can write or lock on the connection of the transaction between two reads of a scan
+		// a command can write or lock on the connection of the transaction beside a scan
 		auto beside_execute = operators.executes.count(entry.first) > 0;
 		for (auto &scan : entry.second) {
 			auto &bind_data = scan.get().bind_data.write().Cast<PostgresBindData>();
