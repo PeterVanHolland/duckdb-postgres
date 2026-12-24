@@ -150,6 +150,9 @@ public:
 	static string WriteLiteral(const string &identifier);
 	static string WriteLiteralsCommaSeparated(const vector<string> &literals);
 	static string WriteIdentifier(const string &identifier);
+	//! The text of an INTERVAL, which Postgres reads the same under every IntervalStyle
+	static string IntervalToString(const interval_t &interval);
+	static void CastIntervalToVarchar(Vector &input, Vector &result, idx_t count);
 
 	static PostgresQueryMode ExtractQueryMode(ClientContext &ctx);
 	static PostgresQueryMode ExtractQueryMode(Value &value);
