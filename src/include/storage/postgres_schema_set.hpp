@@ -26,6 +26,12 @@ public:
 
 	static string GetInitializeQuery(const vector<string> &schemas);
 	static string GetInitializeQueryInformationSchema(const vector<string> &schemas);
+	const vector<string> &GetSchemasToLoad() const {
+		return schemas_to_load;
+	}
+	//! Reads the enum and composite types of every schema again, in one round trip. Returns whether no type has
+	//! changed during the round trip
+	bool ReloadTypes(ClientContext &context, PostgresTransaction &transaction);
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;

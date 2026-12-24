@@ -728,13 +728,136 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 	postgres_schema.InvalidateDependentEntries(context, invalidation.type, invalidation.name);
 	if (invalidation.all_tables) {
 		postgres_schema.InvalidateTables();
+		postgres_schema.InvalidateRowType(invalidation.type, invalidation.name);
 	} else {
 		postgres_schema.InvalidateEntry(invalidation.type, invalidation.name);
 	}
+	if (invalidation.altered) {
+		InvalidateRowTypes(context);
+	}
+}
+
+void PostgresCatalog::InvalidateRowTypes(ClientContext &context) {
+	auto cached_schemas = GetSchemas(context);
+	{
+		// the altered table can have descendants in any schema, and no type is looked up between two schemas
+		lock_guard<std::recursive_mutex> l(types_lock);
+		for (auto &schema : cached_schemas) {
+			schema.get().Cast<PostgresSchemaEntry>().InvalidateCompositeTypes();
+		}
+	}
+	// the lock of the types is released before a load of tables is waited for
+	for (auto &schema : cached_schemas) {
+		schema.get().Cast<PostgresSchemaEntry>().InvalidateCompositeHolders();
+	}
+}
+
+void PostgresCatalog::SetTypeRows(PostgresResult &result, const vector<string> &schemas, bool all_schemas) {
+	unordered_map<string, PostgresTypeRows> loaded_rows;
+	for (idx_t row = 0; row < result.Count(); row++) {
+		auto &loaded = loaded_rows[result.GetString(row, 1)];
+		loaded.schema = result.GetString(row, 0);
+		loaded.revision = result.GetString(row, 2);
+	}
+	lock_guard<mutex> l(type_rows_lock);
+	if (all_schemas) {
+		type_rows.clear();
+		type_rows_changed = false;
+	}
+	// what was kept for these schemas retires
+	idx_t retired = 0;
+	idx_t unchanged = 0;
+	for (auto kept = type_rows.begin(); kept != type_rows.end();) {
+		auto loaded = loaded_rows.find(kept->first);
+		bool retires = std::find(schemas.begin(), schemas.end(), kept->second.schema) != schemas.end();
+		if (loaded == loaded_rows.end() && !retires) {
+			kept++;
+			continue;
+		}
+		if (loaded != loaded_rows.end() && loaded->second.revision == kept->second.revision) {
+			unchanged++;
+		}
+		retired++;
+		kept = type_rows.erase(kept);
+	}
+	// When it is not exactly what was read now, a cached type of another schema can have an older type as a field,
+	// or VARCHAR for a type that it did not find. A type that is gone can have moved
+	if (!all_schemas && (unchanged != retired || unchanged != loaded_rows.size())) {
+		type_rows_changed = true;
+	}
+	for (auto &loaded : loaded_rows) {
+		type_rows[loaded.first] = std::move(loaded.second);
+	}
+}
+
+void PostgresCatalog::DropTypeRows(const vector<string> &schemas, bool all_schemas) {
+	lock_guard<mutex> l(type_rows_lock);
+	if (all_schemas) {
+		type_rows.clear();
+		type_rows_changed = false;
+		return;
+	}
+	for (auto kept = type_rows.begin(); kept != type_rows.end();) {
+		bool retires = std::find(schemas.begin(), schemas.end(), kept->second.schema) != schemas.end();
+		kept = retires ? type_rows.erase(kept) : std::next(kept);
+	}
+	// a cached type of another schema can have a type of these schemas as a field
+	type_rows_changed = true;
+}
+
+bool PostgresCatalog::TypeRowsAreCurrent(const unordered_map<string, string> &column_type_rows) {
+	lock_guard<mutex> l(type_rows_lock);
+	if (type_rows_changed) {
+		return false;
+	}
+	for (auto &type : column_type_rows) {
+		auto kept = type_rows.find(type.first);
+		if (type.second == PostgresTypeSet::OUTSIDE_TYPE_ROWS) {
+			// a cached type that has it as a field is older
+			if (kept != type_rows.end()) {
+				return false;
+			}
+			continue;
+		}
+		if (kept == type_rows.end() || kept->second.revision != type.second) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool PostgresCatalog::VerifyTypes(ClientContext &context, PostgresTransaction &transaction,
+                                  const unordered_map<string, string> &column_type_rows) {
+	if (TypeRowsAreCurrent(column_type_rows)) {
+		return true;
+	}
+	if (transaction.ReadsOlderCatalog(context)) {
+		return false;
+	}
+	bool unchanged;
+	{
+		lock_guard<std::recursive_mutex> l(types_lock);
+		unchanged = schemas.ReloadTypes(context, transaction);
+	}
+	// A type can also have changed between the check and this load of the types: the revisions are compared again
+	// when the columns are created
+	return unchanged;
+}
+
+vector<string> PostgresCatalog::GetTypeSchemas(ClientContext &context) {
+	vector<string> result;
+	if (schemas.GetSchemasToLoad().empty()) {
+		return result;
+	}
+	for (auto &schema : GetSchemas(context)) {
+		result.push_back(schema.get().name.GetIdentifierName());
+	}
+	return result;
 }
 
 void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
+	follows_column_types = false;
 }
 
 void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {

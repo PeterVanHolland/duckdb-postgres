@@ -1,0 +1,1398 @@
+# name: test/sql/storage/catalog_cache_external_type_changes.test
+# description: With the staleness check, a cached table follows the enum and composite types of its columns that someone else changes or creates
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_type_a, ext_type_b, ext_type_plain, ext_type_new, ext_type_swap, ext_type_ns, ext_type_nested, ext_type_list, ext_type_w_t, ext_type_tree')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS ext_type_changes, ext_type_first, ext_type_second, ext_type_third, ext_type_fourth, ext_type_added, ext_type_ns_a, ext_type_ns_b, ext_type_ns_tmp, ext_type_p, ext_type_q, ext_type_r, "ext_type_${SCHEMA}" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS ext_type_outer, ext_type_inner, ext_type_enum, ext_type_late, ext_type_later, ext_type_left, ext_type_right, ext_type_spare, ext_type_one, ext_type_two, ext_type_pending, ext_type_created, ext_type_w, ext_type_w2')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_changes')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_enum AS ENUM (''x'', ''y'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_inner AS (a INTEGER, e ext_type_enum)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_outer AS (i ext_type_inner, l INTEGER[])')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_changes.far AS (p INTEGER, q INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_a (id INTEGER, c ext_type_outer, arr ext_type_inner[], e ext_type_enum, f ext_type_changes.far)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_b (id INTEGER, i ext_type_inner)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_plain AS SELECT 1 AS i')
+
+# two schemas whose tables are first used late, each with a type that no other table has
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_first')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_second')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_one AS ENUM (''one'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_two AS ENUM (''two'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_first.t AS SELECT ''one''::ext_type_one AS e')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_second.t AS SELECT ''two''::ext_type_two AS e')
+
+# a type with a table in public and a table in a schema whose tables are first used late
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_fourth')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_w AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_w_t AS SELECT ROW(10, 20)::ext_type_w AS c')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_fourth.t AS SELECT ROW(30, 40)::ext_type_w AS c')
+
+# a schema whose types are first used late, with a table that has a column of a domain
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_third')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN ext_type_third.dom AS INTEGER')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_third.t AS SELECT 1::ext_type_third.dom AS d, 2 AS i')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_first.inside AS ENUM (''in'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_first.u AS SELECT ''in''::ext_type_first.inside AS e')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_first.leaf2 AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_first.parent2 AS (f ext_type_first.leaf2)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_first.v AS SELECT ROW(ROW(7)::ext_type_first.leaf2)::ext_type_first.parent2 AS c')
+
+# a type whose field has a type of another schema
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_second.pair AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_first.holder AS (p ext_type_second.pair)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_nested AS SELECT ROW(ROW(10, 20)::ext_type_second.pair)::ext_type_first.holder AS c')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_type_a VALUES (1, ROW(ROW(1, ''x''), ARRAY[1, 2]), ARRAY[ROW(3, ''y'')::ext_type_inner], ''x'', ROW(7, 8))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_type_b VALUES (1, ROW(5, ''y''))')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_list AS SELECT ARRAY[ROW(3, ''y'')::ext_type_inner] AS arr')
+
+# the tables and their types are cached
+query IIIII
+SELECT * FROM s.public.ext_type_a
+----
+1	{'i': {'a': 1, 'e': x}, 'l': [1, 2]}	[{'a': 3, 'e': y}]	x	{'p': 7, 'q': 8}
+
+query II
+SELECT * FROM s.public.ext_type_b
+----
+1	{'a': 5, 'e': y}
+
+query I
+SELECT * FROM s.public.ext_type_list
+----
+[{'a': 3, 'e': y}]
+
+# a label is added to the enum, which is also a field of a field
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_enum ADD VALUE ''z''')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE ext_type_a SET e = ''z'', c = ROW(ROW(1, ''z''), ARRAY[1])')
+
+query IIIII
+SELECT * FROM s.public.ext_type_a
+----
+1	{'i': {'a': 1, 'e': z}, 'l': [1]}	[{'a': 3, 'e': y}]	z	{'p': 7, 'q': 8}
+
+query II
+SELECT typeof(e), typeof(c) FROM s.public.ext_type_a
+----
+ENUM('x', 'y', 'z')	STRUCT(i STRUCT(a INTEGER, e ENUM('x', 'y', 'z')), l INTEGER[])
+
+# a field is dropped and added again: the type has the same fields in another order
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_inner DROP ATTRIBUTE a CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_inner ADD ATTRIBUTE a INTEGER CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE ext_type_b SET i = ROW(''x'', 9)')
+
+query II
+SELECT * FROM s.public.ext_type_b
+----
+1	{'e': x, 'a': 9}
+
+# also where the type is the field of another type and the element of an array
+query IIIII
+SELECT * FROM s.public.ext_type_a
+----
+1	{'i': {'e': z, 'a': NULL}, 'l': [1]}	[{'e': y, 'a': NULL}]	z	{'p': 7, 'q': 8}
+
+query I
+SELECT typeof(arr) FROM s.public.ext_type_a
+----
+STRUCT(e ENUM('x', 'y', 'z'), a INTEGER)[]
+
+# and where it is only the element of an array
+query II
+SELECT arr, typeof(arr) FROM s.public.ext_type_list
+----
+[{'e': y, 'a': NULL}]	STRUCT(e ENUM('x', 'y', 'z'), a INTEGER)[]
+
+# a field is renamed
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_outer RENAME ATTRIBUTE l TO m')
+
+query I
+SELECT c.m FROM s.public.ext_type_a
+----
+[1]
+
+# a type of another schema gets a field and loses one
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_changes.far ADD ATTRIBUTE r INTEGER')
+
+query I
+SELECT f FROM s.public.ext_type_a
+----
+{'p': 7, 'q': 8, 'r': NULL}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_changes.far DROP ATTRIBUTE p')
+
+query I
+SELECT f FROM s.public.ext_type_a
+----
+{'q': 8, 'r': NULL}
+
+# a table that is created with a type that did not exist when the types were read
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_late AS (x INTEGER, y TEXT)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_new (id INTEGER, l ext_type_late)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_type_new VALUES (1, ROW(1, ''one''))')
+
+query II
+SELECT * FROM s.public.ext_type_new
+----
+1	{'x': 1, 'y': one}
+
+query I
+SELECT typeof(l) FROM s.public.ext_type_new
+----
+STRUCT(x INTEGER, y VARCHAR)
+
+# a column of a cached table gets such a type
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_type_b ALTER COLUMN i TYPE ext_type_late USING ROW(1, ''b'')::ext_type_late')
+
+query II
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'y': b}
+
+# a label is renamed
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_enum RENAME VALUE ''z'' TO ''zz''')
+
+query II
+SELECT e, c FROM s.public.ext_type_a
+----
+zz	{'i': {'e': zz, 'a': NULL}, 'm': [1]}
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+# a table with such types that has not changed is not read again, and neither are the types
+query IIIII
+SELECT * FROM s.public.ext_type_a
+----
+1	{'i': {'e': zz, 'a': NULL}, 'm': [1]}	[{'e': y, 'a': NULL}]	zz	{'q': 8, 'r': NULL}
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%' OR query LIKE '%enumlabel%'
+----
+0
+
+# a change of a table that leaves the types of its columns alone does not read the types again
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_type_b ADD COLUMN plain INTEGER DEFAULT 4')
+
+query III
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'y': b}	4
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+0
+
+# a change of a type does, once
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_late RENAME ATTRIBUTE y TO z')
+
+query III
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'z': b}	4
+
+# the table was read once for each of the two changes, the types once
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%attnotnull%'), count(*) FILTER (WHERE query LIKE '%enumlabel%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+2	1
+
+# and not again for the next change of the table
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_b IS ''again''')
+
+query III
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'z': b}	4
+
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%attnotnull%'), count(*) FILTER (WHERE query LIKE '%enumlabel%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+3	1
+
+# an attachment that has read the types and not yet the tables of two schemas that use one type
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_changes.late (l ext_type_late)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_type_changes.late VALUES (ROW(2, ''c''))')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS lazy (TYPE POSTGRES)
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'lazy' AND schema_name = 'public' AND type_name = 'ext_type_late'
+----
+1
+
+# types that have not changed are not read again for the first use of the tables of a schema
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_type_changes.late VALUES (ROW(3, ''d''))')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT * FROM lazy.ext_type_first.t
+----
+one
+
+query I
+SELECT * FROM lazy.ext_type_second.t
+----
+two
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_late RENAME ATTRIBUTE z TO w')
+
+query III
+SELECT * FROM lazy.public.ext_type_b
+----
+1	{'x': 1, 'w': b}	4
+
+# the first use of the tables of the other schema finds the type as it was just read
+query I
+SELECT * FROM lazy.ext_type_changes.late ORDER BY ALL
+----
+{'x': 2, 'w': c}
+{'x': 3, 'w': d}
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+1
+
+query III
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'w': b}	4
+
+# a type that is renamed keeps its fields: the table is not read again
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_late RENAME TO ext_type_later')
+
+query III
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'w': b}	4
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%attnotnull%' OR query LIKE '%enumlabel%'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_later RENAME TO ext_type_late')
+
+# two types swap their names: a table that is read again for another change finds its type under the new name
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_left AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_right AS (b INTEGER, a INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_swap (c ext_type_left)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_type_swap VALUES (ROW(10, 20))')
+
+query I
+SELECT c FROM s.public.ext_type_swap
+----
+{'a': 10, 'b': 20}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_left RENAME TO ext_type_spare')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_right RENAME TO ext_type_left')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_spare RENAME TO ext_type_right')
+
+query I
+SELECT c FROM s.public.ext_type_swap
+----
+{'a': 10, 'b': 20}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_type_swap ADD COLUMN plain INTEGER')
+
+query II
+SELECT typeof(c), c FROM s.public.ext_type_swap
+----
+STRUCT(a INTEGER, b INTEGER)	{'a': 10, 'b': 20}
+
+# a type that another connection of the attachment has created and not committed stays known when the tables of a
+# schema are used for the first time
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TYPE s.public.ext_type_pending AS ENUM ('p')
+
+query I
+SELECT * FROM s.ext_type_first.t
+----
+one
+
+# also when the types of a schema are read again without a change, behind a statement that changes nothing
+statement ok
+ALTER TABLE s.ext_type_first.t ADD COLUMN IF NOT EXISTS e INTEGER
+
+query I
+SELECT typeof(NULL::s.ext_type_first.t)
+----
+t
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_first.t IS ''loaded again''')
+
+query I
+SELECT * FROM s.ext_type_first.t
+----
+one
+
+query I con1
+SELECT enum_range(NULL::s.public.ext_type_pending)
+----
+[p]
+
+statement ok con1
+ROLLBACK
+
+# A transaction that wrote before a type was changed reads with its older snapshot. What it loads does not replace
+# the types that newer statements have read
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'INSERT INTO ext_type_a (id) VALUES (2)')
+
+statement ok
+CREATE TYPE s.public.ext_type_created AS ENUM ('c')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_late RENAME ATTRIBUTE w TO v')
+
+query II
+SELECT * FROM s.public.ext_type_new
+----
+1	{'x': 1, 'v': one}
+
+query I con1
+SELECT * FROM s.ext_type_second.t
+----
+two
+
+# also not when it loads a table with the changed type that was cached before the change: it gets the types that
+# the newer statement has read, and the type that was created meanwhile stays known
+query III con1
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'v': b}	4
+
+query I
+SELECT enum_range(NULL::s.public.ext_type_created)
+----
+[c]
+
+statement ok con1
+ROLLBACK
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_type_b ADD COLUMN later INTEGER')
+
+query IIII
+SELECT * FROM s.public.ext_type_b
+----
+1	{'x': 1, 'v': b}	4	NULL
+
+# two schemas swap their names: a table that is read again finds the type of its column under the new name
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_ns_a')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_ns_b')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_ns_a.pair AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_ns_b.pair AS (b INTEGER, a INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_ns AS SELECT ROW(10, 20)::ext_type_ns_a.pair AS c')
+
+# the two schemas are new for the attachment
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT c FROM s.public.ext_type_ns
+----
+{'a': 10, 'b': 20}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER SCHEMA ext_type_ns_a RENAME TO ext_type_ns_tmp')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER SCHEMA ext_type_ns_b RENAME TO ext_type_ns_a')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER SCHEMA ext_type_ns_tmp RENAME TO ext_type_ns_b')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ext_type_ns ADD COLUMN plain INTEGER')
+
+query II
+SELECT typeof(c), c FROM s.public.ext_type_ns
+----
+STRUCT(a INTEGER, b INTEGER)	{'a': 10, 'b': 20}
+
+# The types of two schemas change before a table of either is read: the types are read once for both
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_ns_a.t AS SELECT ROW(1, 2)::ext_type_ns_a.pair AS c')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_ns_b.t AS SELECT ROW(3, 4)::ext_type_ns_b.pair AS c')
+
+query I
+SELECT c FROM s.ext_type_ns_a.t
+----
+{'b': 1, 'a': 2}
+
+query I
+SELECT c FROM s.ext_type_ns_b.t
+----
+{'a': 3, 'b': 4}
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_ns_a.pair RENAME ATTRIBUTE a TO aa')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_ns_b.pair RENAME ATTRIBUTE a TO aa')
+
+query I
+SELECT c FROM s.ext_type_ns_a.t
+----
+{'b': 1, 'aa': 2}
+
+query I
+SELECT c FROM s.ext_type_ns_b.t
+----
+{'aa': 3, 'b': 4}
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_ns_a.t IS ''again''')
+
+query I
+SELECT c FROM s.ext_type_ns_a.t
+----
+{'b': 1, 'aa': 2}
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+1
+
+# The types of a schema are used for the first time after all types were read again. The lookup of the domain
+# finds no type while the row type of the table is created
+query II
+SELECT * FROM s.ext_type_third.t
+----
+1	2
+
+# The types of one schema are read again alone, for the row type of a table that is created here. A type of another
+# schema that has one of them as a field follows
+query I
+SELECT c FROM s.public.ext_type_nested
+----
+{'p': {'a': 10, 'b': 20}}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_second.pair RENAME ATTRIBUTE a TO x')
+
+statement ok
+CREATE TABLE s.ext_type_second.fresh (i INTEGER)
+
+query I
+SELECT typeof(NULL::s.ext_type_second.fresh)
+----
+fresh
+
+query II
+SELECT typeof(c), c FROM s.public.ext_type_nested
+----
+STRUCT(p STRUCT(x INTEGER, b INTEGER))	{'p': {'x': 10, 'b': 20}}
+
+# an attachment of one schema reads a type of another schema as VARCHAR and does not follow it
+statement ok
+ATTACH 'dbname=postgresscanner' AS part (TYPE POSTGRES, SCHEMA 'ext_type_first')
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'part' AND type_name = 'holder'
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT typeof(e), e FROM part.ext_type_first.t
+----
+VARCHAR	one
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+0
+
+# a type that leaves the attached schema is read as VARCHAR from then on
+query II
+SELECT typeof(e), e FROM part.ext_type_first.u
+----
+ENUM('in')	in
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_first.inside SET SCHEMA ext_type_second')
+
+query II
+SELECT typeof(e), e FROM part.ext_type_first.u
+----
+VARCHAR	in
+
+# also where it is the type of a field
+query I
+SELECT typeof(c) FROM part.ext_type_first.v
+----
+STRUCT(f STRUCT(x INTEGER))
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_first.leaf2 SET SCHEMA ext_type_second')
+
+query I
+SELECT typeof(c) FROM part.ext_type_first.v
+----
+STRUCT(f VARCHAR)
+
+# a type that enters the attached schema is read with its labels and fields from then on
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_second.inside SET SCHEMA ext_type_first')
+
+query II
+SELECT typeof(e), e FROM part.ext_type_first.u
+----
+ENUM('in')	in
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_second.leaf2 SET SCHEMA ext_type_first')
+
+query I
+SELECT typeof(c) FROM part.ext_type_first.v
+----
+STRUCT(f STRUCT(x INTEGER))
+
+# An attachment has read the types and not yet the tables. A type that leaves the attached schema before the tables
+# are loaded is not the field of a cached type
+statement ok
+ATTACH 'dbname=postgresscanner' AS late (TYPE POSTGRES, SCHEMA 'ext_type_first')
+
+query I
+SELECT typeof(NULL::late.ext_type_first.parent2)
+----
+parent2
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_first.leaf2 SET SCHEMA ext_type_second')
+
+query I
+SELECT typeof(c) FROM late.ext_type_first.v
+----
+STRUCT(f VARCHAR)
+
+query I
+SELECT typeof(c) FROM part.ext_type_first.v
+----
+STRUCT(f VARCHAR)
+
+# a schema that is created through the attachment belongs to it: its types are read with the others, once
+statement ok
+CREATE SCHEMA part.ext_type_added
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_added.item AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_added.t AS SELECT ROW(7)::ext_type_added.item AS c')
+
+statement ok
+CREATE TABLE part.ext_type_added.bump (i INTEGER)
+
+query I
+SELECT typeof(NULL::part.ext_type_added.bump)
+----
+bump
+
+query II
+SELECT typeof(c), c FROM part.ext_type_added.t
+----
+STRUCT(x INTEGER)	{'x': 7}
+
+# the row type of the table that was created here is new: the next load of a table reads the types again, once
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_added.t IS ''zero''')
+
+query I
+SELECT c FROM part.ext_type_added.t
+----
+{'x': 7}
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_added.t IS ''one''')
+
+query I
+SELECT c FROM part.ext_type_added.t
+----
+{'x': 7}
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_added.t IS ''two''')
+
+query I
+SELECT c FROM part.ext_type_added.t
+----
+{'x': 7}
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+0
+
+# the name of an attached schema can look like a placeholder of the check
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "ext_type_${SCHEMA}"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "ext_type_${SCHEMA}".t AS SELECT 1 AS i')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS odd (TYPE POSTGRES, SCHEMA 'ext_type_${SCHEMA}')
+
+query I
+SELECT * FROM odd."ext_type_${SCHEMA}".t
+----
+1
+
+# a type that moves to another schema is read again once, in both directions
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_one SET SCHEMA ext_type_second')
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_first.t IS ''moved''')
+
+query II
+SELECT typeof(e), e FROM s.ext_type_first.t
+----
+ENUM('one')	one
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_first.t IS ''moved, again''')
+
+query I
+SELECT * FROM s.ext_type_first.t
+----
+one
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_second.ext_type_one SET SCHEMA public')
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_first.t IS ''moved back''')
+
+query II
+SELECT typeof(e), e FROM s.ext_type_first.t
+----
+ENUM('one')	one
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_first.t IS ''moved back, again''')
+
+query I
+SELECT * FROM s.ext_type_first.t
+----
+one
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%enumlabel%'
+----
+0
+
+# A transaction that has written reads the catalog of the snapshot that it took before. When that catalog has
+# other revisions than the cached types, it does not read the types again, and the tables that it loads are loaded
+# again by the next statement. Here the type has another name in its catalog
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'a': 10, 'b': 20}
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'INSERT INTO ext_type_a (id) VALUES (3)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_w RENAME TO ext_type_w2')
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_w_t IS ''again''')
+
+query II
+SELECT typeof(c), c FROM s.public.ext_type_w_t
+----
+STRUCT(a INTEGER, b INTEGER)	{'a': 10, 'b': 20}
+
+query I con1
+SELECT count(*) FROM s.ext_type_fourth.t
+----
+1
+
+# also while that transaction is open
+query II
+SELECT typeof(c), c FROM s.ext_type_fourth.t
+----
+STRUCT(a INTEGER, b INTEGER)	{'a': 30, 'b': 40}
+
+statement ok con1
+ROLLBACK
+
+query II
+SELECT typeof(c), c FROM s.ext_type_fourth.t
+----
+STRUCT(a INTEGER, b INTEGER)	{'a': 30, 'b': 40}
+
+# and here its snapshot is newer than the cached types
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_w2 RENAME ATTRIBUTE a TO x')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'INSERT INTO ext_type_a (id) VALUES (3)')
+
+query I con1
+SELECT count(*) FROM s.public.ext_type_w_t
+----
+1
+
+# its own check of all tables keeps the table that it has loaded, for itself
+query I con1
+SELECT count(*) FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'ext_type_w_t'
+----
+1
+
+query I
+SELECT data_type FROM duckdb_columns() WHERE database_name = 's' AND table_name = 'ext_type_w_t'
+----
+STRUCT(x INTEGER, b INTEGER)
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'x': 10, 'b': 20}
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'x': 10, 'b': 20}
+
+# A session without the check reads the types of a schema with the catalog of an older snapshot. The next load of a
+# table reads them again
+statement ok con1
+SET SESSION pg_staleness_query_enabled = false
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'INSERT INTO ext_type_a (id) VALUES (3)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_w2 RENAME ATTRIBUTE x TO y')
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'y': 10, 'b': 20}
+
+statement ok con1
+ALTER TABLE s.ext_type_fourth.t ADD COLUMN IF NOT EXISTS c INTEGER
+
+query I con1
+SELECT typeof(NULL::s.public.ext_type_w2)
+----
+ext_type_w2
+
+statement ok con1
+ROLLBACK
+
+statement ok con1
+SET SESSION pg_staleness_query_enabled = true
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'y': 10, 'b': 20}
+
+# The cache is emptied, and a session without the check fills it with the catalog of an older snapshot. The
+# revisions that were kept are not the ones of these types: the next load of a table reads the types again
+statement ok con1
+SET SESSION pg_staleness_query_enabled = false
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'INSERT INTO ext_type_a (id) VALUES (4)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_w2 RENAME ATTRIBUTE y TO z')
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'z': 10, 'b': 20}
+
+statement ok
+CALL postgres_clear_cache()
+
+query I con1
+SELECT typeof(NULL::s.public.ext_type_w2)
+----
+ext_type_w2
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'z': 10, 'b': 20}
+
+statement ok con1
+SET SESSION pg_staleness_query_enabled = true
+
+# A transaction with an older snapshot reads the types of a schema again, behind a statement that changes nothing.
+# Their revisions are kept with them: the next load of a table reads the types again
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'INSERT INTO ext_type_a (id) VALUES (5)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_w2 RENAME ATTRIBUTE z TO w')
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'w': 10, 'b': 20}
+
+statement ok con1
+ALTER TABLE s.ext_type_fourth.t ADD COLUMN IF NOT EXISTS c INTEGER
+
+query I con1
+SELECT typeof(NULL::s.public.ext_type_w2)
+----
+ext_type_w2
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT c FROM s.public.ext_type_w_t
+----
+{'w': 10, 'b': 20}
+
+# An attachment of two schemas has read their types and not yet their tables. A type leaves the attachment, and a
+# session without the check reads the types of its schema again. The type of the other schema that has it as a field
+# is read again before the tables are loaded
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_ns_a.leaf3 AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_ns_b.parent3 AS (f ext_type_ns_a.leaf3)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_ns_b.h AS SELECT ROW(ROW(7)::ext_type_ns_a.leaf3)::ext_type_ns_b.parent3 AS c')
+
+statement ok con1
+SET SESSION pg_staleness_query_enabled = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS twin (TYPE POSTGRES, SCHEMA ['ext_type_ns_a', 'ext_type_ns_b'])
+
+query I
+SELECT typeof(NULL::twin.ext_type_ns_b.parent3)
+----
+parent3
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_ns_a.leaf3 SET SCHEMA ext_type_second')
+
+statement ok con1
+CREATE TABLE twin.ext_type_ns_a.bump3 (i INTEGER)
+
+query I con1
+SELECT typeof(NULL::twin.ext_type_ns_a.bump3)
+----
+bump3
+
+query I
+SELECT typeof(c) FROM twin.ext_type_ns_b.h
+----
+STRUCT(f VARCHAR)
+
+statement ok con1
+SET SESSION pg_staleness_query_enabled = true
+
+# An attachment of three schemas has read their types. A type and a type of another schema that has it as a field
+# are created, and the types of each of the two schemas are read again alone, the schema of the field last. Types
+# that are new for a schema make the next load of a table read all types again: the field is not VARCHAR
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_p')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_q')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA ext_type_r')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS three (TYPE POSTGRES, SCHEMA ['ext_type_p', 'ext_type_q', 'ext_type_r'])
+
+statement ok
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'three'
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_q.leaf4 AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_p.parent4 AS (f ext_type_q.leaf4)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_r.t AS SELECT ROW(ROW(7)::ext_type_q.leaf4)::ext_type_p.parent4 AS c')
+
+statement ok
+CREATE TABLE three.ext_type_p.bump (i INTEGER)
+
+query I
+SELECT typeof(NULL::three.ext_type_p.parent4)
+----
+parent4
+
+statement ok
+CREATE TABLE three.ext_type_q.bump (i INTEGER)
+
+query I
+SELECT typeof(NULL::three.ext_type_q.leaf4)
+----
+leaf4
+
+query I
+SELECT typeof(c) FROM three.ext_type_r.t
+----
+STRUCT(f STRUCT(x INTEGER))
+
+# A type leaves the attachment, and the types of its schema are read again behind a table that is dropped here: no
+# type is new for the schema. The type that is gone makes the next load of a table read all types again
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_p.leaf5 AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_q.parent5 AS (f ext_type_p.leaf5)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_q.t5 AS SELECT ROW(ROW(7)::ext_type_p.leaf5)::ext_type_q.parent5 AS c')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_p.gone5 (i INTEGER)')
+
+query I
+SELECT typeof(c) FROM three.ext_type_q.t5
+----
+STRUCT(f STRUCT(x INTEGER))
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_p.leaf5 SET SCHEMA ext_type_second')
+
+statement ok
+DROP TABLE three.ext_type_p.gone5
+
+statement error
+SELECT typeof(NULL::three.ext_type_p.gone5)
+----
+does not exist
+
+query I
+SELECT typeof(c) FROM three.ext_type_q.t5
+----
+STRUCT(f VARCHAR)
+
+# A new type has a field with a new type of another schema. The types of its schema are read again alone, before
+# the types of the other schema: the field does not stay VARCHAR
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_second.leaf AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_type_first.branch AS (f ext_type_second.leaf)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_type_tree AS SELECT ROW(ROW(7)::ext_type_second.leaf)::ext_type_first.branch AS c')
+
+statement ok
+CREATE TABLE s.ext_type_first.bump (i INTEGER)
+
+query I
+SELECT typeof(NULL::s.ext_type_first.branch)
+----
+branch
+
+statement ok
+CREATE TABLE s.ext_type_second.bump (i INTEGER)
+
+query I
+SELECT typeof(NULL::s.ext_type_second.leaf)
+----
+leaf
+
+query II
+SELECT typeof(c), c FROM s.public.ext_type_tree
+----
+STRUCT(f STRUCT(x INTEGER))	{'f': {'x': 7}}
+
+# the information schema reads such columns as VARCHAR: a change of a type does not read the table again
+statement ok
+SET pg_use_information_schema_introspection = true
+
+# this session reads no types: a session without the setting reads them again for the table that it loads
+query I
+SELECT typeof(e) FROM s.public.ext_type_a
+----
+VARCHAR
+
+# the setting has emptied the cache: until a session that reads types uses the attachment again, this session does
+# not compare the types of the columns, and a change of a type does not read a table again
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_late RENAME ATTRIBUTE v TO u')
+
+query I
+SELECT typeof(l) FROM s.public.ext_type_new
+----
+VARCHAR
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%FROM information_schema.columns%'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_a IS ''zero''')
+
+query I con1
+SELECT typeof(e) FROM s.public.ext_type_a
+----
+ENUM('x', 'y', 'zz')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS info (TYPE POSTGRES)
+
+query II
+SELECT typeof(e), e FROM info.public.ext_type_a
+----
+VARCHAR	zz
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_enum ADD VALUE ''q''')
+
+query II
+SELECT typeof(e), e FROM info.public.ext_type_a
+----
+VARCHAR	zz
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%FROM information_schema.columns%'
+----
+0
+
+# A session without the setting uses the attachment for the first time. The table that this session has loaded was
+# not searched for types: it searches, and loads the table again with them
+query I con1
+SELECT typeof(e) FROM info.public.ext_type_a
+----
+ENUM('x', 'y', 'zz', 'q')
+
+# a session without that setting loads the table with its types, then this session loads it: no types are read
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_a IS ''one''')
+
+query I con1
+SELECT typeof(e) FROM info.public.ext_type_a
+----
+ENUM('x', 'y', 'zz', 'q')
+
+statement ok
+CALL postgres_execute('ext', 'COMMENT ON TABLE ext_type_a IS ''two''')
+
+query II
+SELECT typeof(e), e FROM info.public.ext_type_a
+----
+VARCHAR	zz
+
+# a table without such types that this session has loaded before the other session used the attachment is searched
+# for them once
+statement ok
+CALL truncate_duckdb_logs()
+
+query I con1
+SELECT i FROM info.public.ext_type_plain
+----
+1
+
+query I con1
+SELECT i FROM info.public.ext_type_plain
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%WITH RECURSIVE used%'
+----
+1
+
+# the enum gets a label after this session has loaded the table again: the session without the setting follows it
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_enum ADD VALUE ''r''')
+
+query I con1
+SELECT typeof(e) FROM info.public.ext_type_a
+----
+ENUM('x', 'y', 'zz', 'q', 'r')
+
+# this session compares the same marker now: it does not load the table of the other session again
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT typeof(e), e FROM info.public.ext_type_a
+----
+ENUM('x', 'y', 'zz', 'q', 'r')	zz
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%FROM information_schema.columns%'
+----
+0
+
+query I con1
+SELECT typeof(e) FROM info.public.ext_type_a
+----
+ENUM('x', 'y', 'zz', 'q', 'r')
+
+query I con1
+SELECT typeof(c) FROM info.public.ext_type_w_t
+----
+STRUCT(w INTEGER, b INTEGER)
+
+# The enum gets one more label and this session is the first to load the table again. It verifies no types and
+# keeps the table: its next read does not load it again
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_type_enum ADD VALUE ''s''')
+
+query II
+SELECT typeof(e), e FROM info.public.ext_type_a
+----
+VARCHAR	zz
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query II
+SELECT typeof(e), e FROM info.public.ext_type_a
+----
+VARCHAR	zz
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%FROM information_schema.columns%'
+----
+0
+
+# This session reads no types, also not when it looks one up after a statement that makes them be read again. A
+# session without the setting reads them for the table that it loads
+statement ok
+ALTER TABLE info.ext_type_fourth.t ADD COLUMN IF NOT EXISTS c INTEGER
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 'info' AND type_name = 'ext_type_w2'
+----
+0
+
+query I con1
+SELECT typeof(c) FROM info.public.ext_type_w_t
+----
+STRUCT(w INTEGER, b INTEGER)
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_type_a, ext_type_b, ext_type_plain, ext_type_new, ext_type_swap, ext_type_ns, ext_type_nested, ext_type_list, ext_type_w_t, ext_type_tree')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA ext_type_changes, ext_type_first, ext_type_second, ext_type_third, ext_type_fourth, ext_type_added, ext_type_ns_a, ext_type_ns_b, ext_type_p, ext_type_q, ext_type_r, "ext_type_${SCHEMA}" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE ext_type_outer, ext_type_inner, ext_type_enum, ext_type_late, ext_type_left, ext_type_right, ext_type_one, ext_type_two, ext_type_created, ext_type_w2')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
