@@ -846,6 +846,10 @@ bool PostgresCapabilities::SupportsResultModifiers(
 	return true;
 }
 
+bool PostgresCapabilities::HasCoalescingJoin(const SelectNode &select) {
+	return select.from_table && PostgresJoinTreeHasCoalescingJoin(*select.from_table);
+}
+
 bool PostgresCapabilities::SupportsCTEMap(const CommonTableExpressionMap &cte_map) {
 	for (auto &cte_pair : cte_map.map) {
 		auto &cte_info = *cte_pair.second;

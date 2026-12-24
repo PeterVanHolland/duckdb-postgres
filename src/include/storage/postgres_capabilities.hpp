@@ -54,6 +54,8 @@ public:
 		return info;
 	}
 
+	//! Whether a SELECT reads a NATURAL or USING join, which merges columns
+	static bool HasCoalescingJoin(const SelectNode &select);
 	//! Resolve a cast target / column type expression against the built-in DuckDB types,
 	//! returns LogicalTypeId::INVALID for types that are not built-in
 	static LogicalType ResolveType(const TypeExpression &type_expr);
