@@ -2898,13 +2898,23 @@ PostgresSQLWriter::FindResultColumns(const SelectNode &select, const ColumnRefEx
 	for (auto &entry : select.select_list) {
 		if (entry->GetExpressionClass() == ExpressionClass::STAR) {
 			auto &relation = entry->Cast<StarExpression>().RelationName();
+			if (relation.empty() && !name.IsQualified()) {
+				// the columns of a star without a table are the ones of the FROM clause
+				continue;
+			}
 			vector<Identifier> names;
-			// the columns of a star without a table are the ones of the FROM clause
-			if (!relation.empty() && GetStarNames(select, relation, names) &&
-			    PostgresCountName(names, name.GetColumnName()) > 0) {
-				star_columns.push_back(
-				    make_uniq<ColumnRefExpression>(vector<Identifier> {relation, name.GetColumnName()}));
-				result.push_back(*star_columns.back());
+			if (!GetStarNames(select, relation, names)) {
+				if (name.IsQualified()) {
+					throw PostgresPushdownNotSupported("ORDER BY name that cannot be resolved");
+				}
+				continue;
+			}
+			for (auto &column : names) {
+				if (column == name.GetColumnName()) {
+					auto path = relation.empty() ? vector<Identifier> {column} : vector<Identifier> {relation, column};
+					star_columns.push_back(make_uniq<ColumnRefExpression>(path));
+					result.push_back(*star_columns.back());
+				}
 			}
 		} else if (entry->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 		           entry->GetName() == name.GetColumnName()) {
