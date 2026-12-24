@@ -27,6 +27,7 @@
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -233,6 +234,33 @@ static bool PostgresIsTrivialQuery(const QueryNode &node) {
 	return !select.where_clause || PostgresIsSimpleFilter(*select.where_clause);
 }
 
+//! Whether Postgres would compute results of a table scan for the rows that its OFFSET skips
+static bool PostgresComputesSkippedRows(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		return PostgresComputesSkippedRows(*op.children[0]);
+	}
+	if (op.type != LogicalOperatorType::LOGICAL_LIMIT) {
+		return false;
+	}
+	// the table scan takes a LIMIT above its projections, DuckDB computes them behind the scan
+	bool computed = false;
+	reference<LogicalOperator> child = *op.children[0];
+	while (child.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		for (auto &expr : child.get().expressions) {
+			auto expr_class = expr->GetExpressionClass();
+			if (expr_class != ExpressionClass::BOUND_COLUMN_REF && expr_class != ExpressionClass::BOUND_CONSTANT) {
+				computed = true;
+			}
+		}
+		child = *child.get().children[0];
+	}
+	if (child.get().type != LogicalOperatorType::LOGICAL_GET) {
+		return PostgresComputesSkippedRows(*op.children[0]);
+	}
+	auto &offset = op.Cast<LogicalLimit>().offset_val;
+	return computed && offset.Type() == LimitNodeType::CONSTANT_VALUE && offset.GetConstantValue() > 0;
+}
+
 static bool PostgresIsDML(const QueryNode &node) {
 	switch (node.type) {
 	case QueryNodeType::UPDATE_QUERY_NODE:
@@ -290,6 +318,9 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		if (PostgresConnection::DebugPrintQueries()) {
 			Printer::Print("Remote pushdown: executing locally, the query cannot be bound: " + string(ex.what()));
 		}
+		return PostgresExecuteLocally(std::move(local_node));
+	}
+	if (PostgresComputesSkippedRows(*bound.plan)) {
 		return PostgresExecuteLocally(std::move(local_node));
 	}
 
