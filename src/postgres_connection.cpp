@@ -1054,6 +1054,8 @@ void PostgresConnection::Reset(const std::string &health_check_query) {
 		PGresult *res = PQexec(conn, "DISCARD ALL");
 		PostgresResult res_holder(res);
 		if (PQresultStatus(res) == PGRES_COMMAND_OK) {
+			// DISCARD ALL puts the session settings back to what the connection started with
+			PostgresUtils::RequireUTF8(conn);
 			return;
 		}
 	}
@@ -1061,6 +1063,7 @@ void PostgresConnection::Reset(const std::string &health_check_query) {
 	if (!PingServerInternal(health_check_query)) {
 		throw InternalException("Connection reset failure");
 	}
+	PostgresUtils::RequireUTF8(conn);
 }
 
 vector<IndexInfo> PostgresConnection::GetIndexInfo(const string &table_name) {

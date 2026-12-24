@@ -1,0 +1,89 @@
+# name: test/sql/storage/attach_client_encoding.test
+# description: A connection reads and writes text as UTF8, whatever client encoding the connection string asks for
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS plain (TYPE POSTGRES)
+
+# the checks count the characters on the server, which needs a database with the encoding UTF8
+query I
+SELECT * FROM postgres_query('plain', 'SELECT current_setting(''server_encoding'')')
+----
+UTF8
+
+statement ok
+ATTACH 'dbname=postgresscanner client_encoding=LATIN1' AS latin (TYPE POSTGRES)
+
+statement ok
+ATTACH 'dbname=postgresscanner options=-cclient_encoding=WIN1252' AS latin_options (TYPE POSTGRES)
+
+statement ok
+CREATE OR REPLACE TABLE latin.public.client_encoding_text (id INTEGER, s VARCHAR)
+
+statement ok
+INSERT INTO latin.public.client_encoding_text VALUES (1, 'Zürich'), (2, 'Ærø')
+
+statement ok
+CALL postgres_execute('latin_options', 'INSERT INTO public.client_encoding_text VALUES (3, ''São Paulo'')')
+
+# the server has the characters, not the bytes of UTF8 read in another encoding
+query III
+SELECT * FROM postgres_query('plain', 'SELECT id, char_length(s), s FROM public.client_encoding_text ORDER BY id')
+----
+1	6	Zürich
+2	3	Ærø
+3	9	São Paulo
+
+# a filter that is pushed down compares the same text
+query I
+SELECT id FROM latin.public.client_encoding_text WHERE s = 'Ærø'
+----
+2
+
+# text that another session wrote is read
+statement ok
+CALL postgres_execute('plain', 'INSERT INTO public.client_encoding_text VALUES (4, ''München'')')
+
+query I
+SELECT s FROM latin.public.client_encoding_text WHERE id >= 3 ORDER BY id
+----
+São Paulo
+München
+
+# connections that the pool resets keep the encoding
+loop i 0 4
+
+query II
+SELECT (SELECT * FROM postgres_query('latin', 'SELECT current_setting(''client_encoding'')')),
+       (SELECT * FROM postgres_query('latin_options', 'SELECT current_setting(''client_encoding'')'))
+----
+UTF8	UTF8
+
+endloop
+
+# without the pool every statement gets a new connection
+statement ok
+SET pg_pool_max_connections = 0
+
+statement ok
+ATTACH 'dbname=postgresscanner client_encoding=LATIN1' AS latin_unpooled (TYPE POSTGRES)
+
+statement ok
+INSERT INTO latin_unpooled.public.client_encoding_text VALUES (5, 'Größe')
+
+query II
+SELECT * FROM postgres_query('plain', 'SELECT char_length(s), s FROM public.client_encoding_text WHERE id = 5')
+----
+5	Größe
+
+query I
+SELECT * FROM postgres_query('latin_unpooled', 'SELECT current_setting(''client_encoding'')')
+----
+UTF8
+
+statement ok
+DROP TABLE latin.public.client_encoding_text
