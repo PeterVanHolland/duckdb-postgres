@@ -38,8 +38,20 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/optimizer/aggregate_function_rewriter.hpp"
+#include "duckdb/optimizer/constant_or_null_simplification.hpp"
+#include "duckdb/optimizer/cte_inlining.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/self_join_aggregate.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "duckdb/planner/subquery/flatten_dependent_join.hpp"
+#include "duckdb/planner/subquery/recursive_dependent_join_planner.hpp"
 #include "storage/postgres_table_set.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -605,6 +617,10 @@ bool PostgresSQLWriter::IsCTEReference(const BaseTableRef &ref) {
 
 void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 	AddQueryName(expr.GetAlias());
+	// the location of an average is its number, a bound statement keeps it
+	bool is_average = expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	                  expr.Cast<FunctionExpression>().FunctionName() == "avg";
+	expr.SetQueryLocation(is_average ? optional_idx(average_count++) : optional_idx());
 	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
 		auto &subquery = expr.Cast<SubqueryExpression>();
 		CollectNames(*subquery.SubqueryMutable()->node);
@@ -720,6 +736,9 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 		for (auto &alias : cte.second->aliases) {
 			AddQueryName(alias);
 		}
+	}
+	if (!written_statement) {
+		written_statement = node;
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node, [&](unique_ptr<ParsedExpression> &child) { CollectNames(*child); },
@@ -929,6 +948,11 @@ static bool PostgresIsIntegerType(const LogicalType &type) {
 static bool PostgresIsNumericType(const LogicalType &type) {
 	return PostgresIsIntegerType(type) || type.id() == LogicalTypeId::DECIMAL || type.id() == LogicalTypeId::FLOAT ||
 	       type.id() == LogicalTypeId::DOUBLE;
+}
+
+//! Integers and decimals, whose averages and variances Postgres computes as NUMERIC
+static bool PostgresIsExactNumericType(const LogicalType &type) {
+	return PostgresIsIntegerType(type) || type.id() == LogicalTypeId::DECIMAL;
 }
 
 static bool PostgresIsDateTimeType(const LogicalType &type) {
@@ -2039,6 +2063,286 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 	return result;
 }
 
+//! Enumerates the averages that a plan computes, with the column binding of each
+static void PostgresEnumerateAverages(LogicalOperator &op,
+                                      const std::function<void(ColumnBinding binding, Expression &average)> &callback) {
+	if (op.type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
+			auto &expr = aggregate.expressions[i]->Cast<BoundAggregateExpression>();
+			if (expr.Function().GetName() == "avg") {
+				callback(ColumnBinding(aggregate.aggregate_index, ProjectionIndex(i)), expr);
+			}
+		}
+	}
+	for (auto &child : op.children) {
+		PostgresEnumerateAverages(*child, callback);
+	}
+}
+
+static void PostgresEnumerateColumns(LogicalOperator &op,
+                                     const std::function<void(const BoundColumnRefExpression &column)> &callback) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(**expr, callback);
+	});
+	for (auto &child : op.children) {
+		PostgresEnumerateColumns(*child, callback);
+	}
+}
+
+//! Run the optimizers of DuckDB up to the one that computes averages as sum(x) / count(x)
+static void PostgresRewriteAverages(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
+	if (Settings::Get<DebugDisableOptimizerSetting>(context)) {
+		return;
+	}
+	Optimizer optimizer(binder, context);
+	if (!optimizer.OptimizerDisabled(OptimizerType::EXPRESSION_REWRITER)) {
+		optimizer.rewriter.VisitOperator(*plan);
+		plan = ConstantOrNullSimplification(context).Optimize(std::move(plan));
+	}
+	if (!optimizer.OptimizerDisabled(OptimizerType::CTE_INLINING)) {
+		plan = CTEInlining(optimizer).Optimize(std::move(plan));
+	}
+	if (!optimizer.OptimizerDisabled(OptimizerType::SELF_JOIN_AGGREGATE)) {
+		plan = SelfJoinAggregate(optimizer).Optimize(std::move(plan));
+	}
+	if (!optimizer.OptimizerDisabled(OptimizerType::AGGREGATE_FUNCTION_REWRITER)) {
+		AggregateFunctionRewriter(optimizer).Optimize(plan);
+	}
+}
+
+const unordered_map<idx_t, bool> &PostgresSQLWriter::GetPlannedAverages() {
+	if (planned_averages) {
+		return *planned_averages;
+	}
+	planned_averages = make_uniq<unordered_map<idx_t, bool>>();
+	auto node = written_statement->Copy();
+	QualifyTables(*node, catalog.GetName());
+	auto binder = Binder::CreateBinder(context);
+	auto plan = binder->Bind(*node).plan;
+	RecursiveDependentJoinPlanner::Plan(*binder, plan);
+	// equal averages of a query are one aggregate
+	column_binding_map_t<idx_t> aggregates;
+	PostgresEnumerateAverages(*plan, [&](ColumnBinding binding, Expression &average) {
+		auto index = aggregates.size();
+		average.SetQueryLocation(optional_idx(index));
+		aggregates[binding] = index;
+	});
+	unordered_map<idx_t, idx_t> averages;
+	PostgresEnumerateColumns(*plan, [&](const BoundColumnRefExpression &column) {
+		auto aggregate = aggregates.find(column.Binding());
+		if (aggregate != aggregates.end() && column.GetQueryLocation().IsValid()) {
+			averages[column.GetQueryLocation().offset] = aggregate->second;
+		}
+	});
+	plan = FlattenDependentJoins::DecorrelateIndependent(*binder, std::move(plan));
+	PostgresRewriteAverages(context, *binder, plan);
+	vector<bool> is_rewritten(aggregates.size(), true);
+	PostgresEnumerateAverages(*plan, [&](ColumnBinding, Expression &average) {
+		auto index = average.GetQueryLocation().offset;
+		is_rewritten[index] = false;
+	});
+	for (auto &average : averages) {
+		(*planned_averages)[average.first] = is_rewritten[average.second];
+	}
+	return *planned_averages;
+}
+
+//! A copy of an expression whose columns have no table, a column that a FULL JOIN merges is the COALESCE of its columns
+static unique_ptr<ParsedExpression> PostgresWithoutTables(const ParsedExpression &expr) {
+	auto result = expr.Copy();
+	std::function<void(unique_ptr<ParsedExpression> &)> visit = [&](unique_ptr<ParsedExpression> &child) {
+		ParsedExpressionIterator::EnumerateChildren(*child, visit);
+		if (child->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &names = child->Cast<ColumnRefExpression>().ColumnNamesMutable();
+			names.erase(names.begin(), names.end() - 1);
+		} else if (child->GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+			auto &columns = child->Cast<OperatorExpression>().GetChildrenMutable();
+			bool is_merged = columns[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF;
+			for (auto &column : columns) {
+				is_merged = is_merged && column->Equals(*columns[0]);
+			}
+			if (is_merged) {
+				child = columns[0]->Copy();
+			}
+		}
+	};
+	visit(result);
+	return result;
+}
+
+//! The averages in an expression and its subqueries
+static vector<reference<ParsedExpression>> PostgresGetAverages(ParsedExpression &expr) {
+	vector<reference<ParsedExpression>> result;
+	std::function<void(ParsedExpression &)> visit = [&](ParsedExpression &child) {
+		if (child.GetQueryLocation().IsValid()) {
+			result.push_back(child);
+		}
+		if (child.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(
+			    *child.Cast<SubqueryExpression>().SubqueryMutable()->node,
+			    [&](unique_ptr<ParsedExpression> &subquery_expr) { visit(*subquery_expr); });
+		}
+		ParsedExpressionIterator::EnumerateChildren(child, visit);
+	};
+	visit(expr);
+	return result;
+}
+
+void PostgresSQLWriter::PlanRepeatedAverages(const SelectNode &node) {
+	if (average_count == 0 || GetPlannedAverages().size() == average_count) {
+		return;
+	}
+	// a GROUP BY can name a result by its alias or its position
+	vector<unique_ptr<ParsedExpression>> repeated;
+	vector<unique_ptr<ParsedExpression>> repeated_without_tables;
+	auto add_repeated = [&](const ParsedExpression &expr) {
+		repeated.push_back(expr.Copy());
+		repeated_without_tables.push_back(PostgresWithoutTables(expr));
+	};
+	for (auto expressions : {&node.groups.group_expressions, &node.select_list}) {
+		for (auto &expr : *expressions) {
+			add_repeated(*expr);
+		}
+	}
+	auto count_planned = [&](ParsedExpression &expr) {
+		idx_t result = 0;
+		for (auto &average : PostgresGetAverages(expr)) {
+			result += planned_averages->count(average.get().GetQueryLocation().offset);
+		}
+		return result;
+	};
+	auto plan_as = [&](ParsedExpression &expr, ParsedExpression &other) {
+		if (!expr.Equals(other)) {
+			return;
+		}
+		auto averages = PostgresGetAverages(expr);
+		auto other_averages = PostgresGetAverages(other);
+		// the expressions stay equal when the averages at one place get another name
+		auto have_same_place = [&](ParsedExpression &average, ParsedExpression &other_average) {
+			average.Cast<FunctionExpression>().SetFunctionName("average");
+			other_average.Cast<FunctionExpression>().SetFunctionName("average");
+			bool result = expr.Equals(other);
+			average.Cast<FunctionExpression>().SetFunctionName("avg");
+			other_average.Cast<FunctionExpression>().SetFunctionName("avg");
+			return result;
+		};
+		for (idx_t i = 0; i < averages.size(); i++) {
+			for (idx_t offset = 0; offset < other_averages.size(); offset++) {
+				// equal queries can have their CTEs in another order
+				auto &other_average = other_averages[(i + offset) % other_averages.size()].get();
+				if (!have_same_place(averages[i], other_average)) {
+					continue;
+				}
+				auto average = planned_averages->find(other_average.GetQueryLocation().offset);
+				if (average == planned_averages->end()) {
+					break;
+				}
+				bool is_rewritten = average->second;
+				auto entry = planned_averages->emplace(averages[i].get().GetQueryLocation().offset, is_rewritten);
+				if (entry.first->second != is_rewritten) {
+					// e.g. a column of a USING join without its table
+					throw PostgresPushdownNotSupported("an average that repeats one of two results");
+				}
+				break;
+			}
+		}
+	};
+	std::function<void(const ParsedExpression &)> visit = [&](const ParsedExpression &expr) {
+		auto copy = expr.Copy();
+		auto count = PostgresGetAverages(*copy).size();
+		if (count > 0 && count_planned(*copy) == 0) {
+			// DuckDB plans no average of an expression that repeats another one
+			for (auto &other : repeated) {
+				plan_as(*copy, *other);
+			}
+			if (count_planned(*copy) == 0) {
+				// a column can have its table in one of them only
+				copy = PostgresWithoutTables(expr);
+				for (auto &other : repeated_without_tables) {
+					plan_as(*copy, *other);
+				}
+			}
+		}
+		if (count_planned(*copy) < count) {
+			ParsedExpressionIterator::EnumerateChildren(expr, visit);
+		}
+	};
+	for (auto &result : node.select_list) {
+		visit(*result);
+	}
+	if (node.having) {
+		visit(*node.having);
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				visit(*order.expression);
+				// DuckDB plans equal sort keys once
+				add_repeated(*order.expression);
+			}
+		} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
+				visit(*target);
+				add_repeated(*target);
+			}
+		}
+	}
+}
+
+bool PostgresSQLWriter::TryWriteDoubleAggregate(const ParsedExpression &expr, string &result) {
+	static const case_insensitive_map_t<const char *> VARIANCES = {
+	    {"stddev", "var_samp"},   {"stddev_samp", "var_samp"}, {"stddev_pop", "var_pop"},
+	    {"variance", "var_samp"}, {"var_samp", "var_samp"},    {"var_pop", "var_pop"}};
+	bool is_window = expr.GetExpressionClass() == ExpressionClass::WINDOW;
+	auto &name =
+	    is_window ? expr.Cast<WindowExpression>().FunctionName() : expr.Cast<FunctionExpression>().FunctionName();
+	auto &arguments =
+	    is_window ? expr.Cast<WindowExpression>().GetArguments() : expr.Cast<FunctionExpression>().GetArguments();
+	auto variance = VARIANCES.find(name.GetIdentifierName());
+	if (variance == VARIANCES.end() && name != "avg") {
+		return false;
+	}
+	auto type = InferType(arguments[0].GetExpression());
+	// DuckDB adds UHUGEINT values, which only constants have, as DOUBLE values
+	if (!PostgresIsExactNumericType(type) || type.id() == LogicalTypeId::UHUGEINT) {
+		return false;
+	}
+	auto write_as = [&](const char *function_name) {
+		replaced_aggregates.push_back(expr.Copy());
+		auto &aggregate = *replaced_aggregates.back();
+		if (is_window) {
+			aggregate.Cast<WindowExpression>().SetFunctionName(function_name);
+			return WriteWindow(aggregate.Cast<WindowExpression>());
+		}
+		aggregate.Cast<FunctionExpression>().SetFunctionName(function_name);
+		return WriteFunction(aggregate.Cast<FunctionExpression>());
+	};
+	if (variance != VARIANCES.end()) {
+		result = "CAST(" + write_as(variance->second) + " AS DOUBLE PRECISION)";
+		if (StringUtil::StartsWith(StringUtil::Lower(name.GetIdentifierName()), "stddev")) {
+			// the root of a large NUMERIC has no decimals
+			result = "sqrt(" + result + ")";
+		}
+		return true;
+	}
+	// Postgres rounds the average to a NUMERIC with 16 or more digits, DuckDB to a DOUBLE
+	auto sum = write_as("sum");
+	auto count = write_as("count");
+	if (!is_window) {
+		auto &averages = GetPlannedAverages();
+		auto average = averages.find(expr.GetQueryLocation().offset);
+		if (average != averages.end() && average->second) {
+			result = "(CAST(" + sum + " AS DOUBLE PRECISION) / " + count + ")";
+			return true;
+		}
+	}
+	// the digits of the sum decide those of the quotient
+	auto digits = 30 + (type.id() == LogicalTypeId::DECIMAL ? DecimalType::GetScale(type) : 0);
+	result = "CAST(round(" + sum + ", " + to_string(digits) + ") / " + count + " AS DOUBLE PRECISION)";
+	return true;
+}
+
 string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 	auto &children = func.GetArguments();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
@@ -2459,13 +2763,19 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	}
 	case ExpressionClass::FUNCTION: {
 		interval_t interval;
+		string aggregate;
+		if (TryWriteDoubleAggregate(expr, aggregate)) {
+			return aggregate;
+		}
 		if (PostgresCapabilities::TryGetIntervalLiteral(expr, interval)) {
 			return WriteConstant(Value::INTERVAL(interval));
 		}
 		return WriteFunction(expr.Cast<FunctionExpression>());
 	}
-	case ExpressionClass::WINDOW:
-		return WriteWindow(expr.Cast<WindowExpression>());
+	case ExpressionClass::WINDOW: {
+		string aggregate;
+		return TryWriteDoubleAggregate(expr, aggregate) ? aggregate : WriteWindow(expr.Cast<WindowExpression>());
+	}
 	case ExpressionClass::COMPARISON: {
 		auto &comparison = expr.Cast<ComparisonExpression>();
 		vector<reference<const ParsedExpression>> operands {comparison.Left(), comparison.Right()};
@@ -4029,6 +4339,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		table_scopes.back().push_back(node.from_table);
 	}
 	result += "SELECT ";
+	PlanRepeatedAverages(node);
 	bool has_distinct = false;
 	for (auto &modifier : node.modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {

@@ -1,0 +1,568 @@
+# name: test/sql/remote_pushdown/remote_pushdown_averages.test
+# description: Averages and variances of integers and decimals have the values of DuckDB
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS plain (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_avg AS
+SELECT id::INTEGER AS id, (id % 23)::INTEGER AS g,
+	CASE WHEN id % 11 > 0 THEN (id * 6007 % 100003 / 100)::DECIMAL(10,2) END AS d,
+	CASE WHEN id % 11 > 0 THEN 1000000000000000 + id * id * 104723 % 1000003 END AS b
+FROM range(1, 261) t(id)
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach c d b
+
+# DuckDB divides the exact sum or its DOUBLE value, depending on the other aggregates of the query
+query II
+EXPLAIN SELECT 'all' AS name, 0 AS k, avg({c}) AS r FROM s.rp_avg
+UNION ALL SELECT 'all filter', 0, avg({c}) FILTER (WHERE id % 2 = 0) FROM s.rp_avg
+UNION ALL SELECT 'all distinct', 0, avg(DISTINCT {c}) FROM s.rp_avg
+UNION ALL SELECT 'quotient', 0, 1 / avg({c}) FROM s.rp_avg
+UNION ALL SELECT 'groups', g, avg({c}) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'sum', g, avg({c}) - sum({c}) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'product', g, g * avg({c}) - sum({c}) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'ordered', g, avg({c} ORDER BY id) - sum({c}) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'count', g, avg({c}) FROM s.rp_avg GROUP BY g HAVING count(*) > 1
+UNION ALL SELECT 'having', g, avg({c}) FROM s.rp_avg GROUP BY g HAVING sum({c}) > 0
+UNION ALL SELECT 'not null', id % 7 AS k, avg({c}) - count(*) FROM s.rp_avg WHERE {c} > 3 GROUP BY k
+UNION ALL SELECT 'position', id % 5, avg({c}) - count(id) FROM s.rp_avg WHERE {c} = {c} AND id > 0 GROUP BY 2
+UNION ALL SELECT 'rollup', g, avg({c}) - sum({c}) FROM s.rp_avg GROUP BY ROLLUP (g)
+UNION ALL SELECT 'grouping', g, avg({c}) - sum({c}) + GROUPING(g) FROM s.rp_avg GROUP BY ROLLUP (g)
+UNION ALL SELECT 'window', id, avg({c}) OVER (PARTITION BY g ORDER BY id) FROM s.rp_avg
+UNION ALL SELECT 'small values', id, avg({c} - {c} + id % 5) OVER (PARTITION BY g ORDER BY id) FROM s.rp_avg
+UNION ALL SELECT 'double', g, avg(id::DOUBLE) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'order', g, r FROM (SELECT g, avg({c}) AS r FROM s.rp_avg GROUP BY g ORDER BY sum({c}) LIMIT 100) q
+UNION ALL SELECT 'first of two', g, r FROM (SELECT g, avg({c}) AS r, avg({c} - 1) + sum({c} - 1) AS t FROM s.rp_avg GROUP BY g) q
+UNION ALL SELECT 'second of two', g, t FROM (SELECT g, avg({c}) AS r, avg({c} - 1) + sum({c} - 1) AS t FROM s.rp_avg GROUP BY g) q
+UNION ALL SELECT 'cte', g, r FROM (WITH q AS (FROM s.rp_avg WHERE {c} > 3) SELECT g, avg({c}) - count(*) AS r FROM q GROUP BY g) q
+UNION ALL SELECT 'inner cte', g, avg({c}) - count(*) FROM (WITH q AS (FROM s.rp_avg WHERE {c} > 3) FROM q) q GROUP BY g
+UNION ALL SELECT 'other cte', g, r FROM (WITH p AS (FROM s.rp_avg), q AS (FROM p) FROM (WITH p AS (FROM s.rp_avg WHERE {c} > 3) SELECT g, avg({c}) - count(*) AS r FROM q GROUP BY g) p) q
+UNION ALL SELECT 'outer average', g, (SELECT avg(t.{c})) - sum(t.{c}) FROM s.rp_avg t GROUP BY g
+UNION ALL SELECT 'outer sum', g, avg(t.{c}) FROM s.rp_avg t GROUP BY g HAVING (SELECT sum(t.{c})) > 0
+UNION ALL SELECT 'correlated', id, (SELECT avg(t.{c}) FROM s.rp_avg t WHERE t.g = o.g) FROM s.rp_avg o
+UNION ALL SELECT 'correlated result', id, (SELECT avg(t.{c}) + o.id FROM s.rp_avg t) FROM s.rp_avg o
+UNION ALL SELECT 'correlated sum', id, (SELECT avg(t.{c}) - sum(t.{c}) FROM s.rp_avg t WHERE t.g = o.g) FROM s.rp_avg o
+UNION ALL SELECT 'correlated count', id, (SELECT avg(t.{c}) - count(*) FROM s.rp_avg t WHERE t.g = o.g AND t.{c} > 3) FROM s.rp_avg o
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+foreach s s plain
+
+statement ok
+CREATE OR REPLACE TABLE rows_{s} AS SELECT 'all' AS name, 0 AS k, avg({c}) AS r FROM {s}.rp_avg
+UNION ALL SELECT 'all filter', 0, avg({c}) FILTER (WHERE id % 2 = 0) FROM {s}.rp_avg
+UNION ALL SELECT 'all distinct', 0, avg(DISTINCT {c}) FROM {s}.rp_avg
+UNION ALL SELECT 'quotient', 0, 1 / avg({c}) FROM {s}.rp_avg
+UNION ALL SELECT 'groups', g, avg({c}) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'sum', g, avg({c}) - sum({c}) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'product', g, g * avg({c}) - sum({c}) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'ordered', g, avg({c} ORDER BY id) - sum({c}) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'count', g, avg({c}) FROM {s}.rp_avg GROUP BY g HAVING count(*) > 1
+UNION ALL SELECT 'having', g, avg({c}) FROM {s}.rp_avg GROUP BY g HAVING sum({c}) > 0
+UNION ALL SELECT 'not null', id % 7 AS k, avg({c}) - count(*) FROM {s}.rp_avg WHERE {c} > 3 GROUP BY k
+UNION ALL SELECT 'position', id % 5, avg({c}) - count(id) FROM {s}.rp_avg WHERE {c} = {c} AND id > 0 GROUP BY 2
+UNION ALL SELECT 'rollup', g, avg({c}) - sum({c}) FROM {s}.rp_avg GROUP BY ROLLUP (g)
+UNION ALL SELECT 'grouping', g, avg({c}) - sum({c}) + GROUPING(g) FROM {s}.rp_avg GROUP BY ROLLUP (g)
+UNION ALL SELECT 'window', id, avg({c}) OVER (PARTITION BY g ORDER BY id) FROM {s}.rp_avg
+UNION ALL SELECT 'small values', id, avg({c} - {c} + id % 5) OVER (PARTITION BY g ORDER BY id) FROM {s}.rp_avg
+UNION ALL SELECT 'double', g, avg(id::DOUBLE) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'order', g, r FROM (SELECT g, avg({c}) AS r FROM {s}.rp_avg GROUP BY g ORDER BY sum({c}) LIMIT 100) q
+UNION ALL SELECT 'first of two', g, r FROM (SELECT g, avg({c}) AS r, avg({c} - 1) + sum({c} - 1) AS t FROM {s}.rp_avg GROUP BY g) q
+UNION ALL SELECT 'second of two', g, t FROM (SELECT g, avg({c}) AS r, avg({c} - 1) + sum({c} - 1) AS t FROM {s}.rp_avg GROUP BY g) q
+UNION ALL SELECT 'cte', g, r FROM (WITH q AS (FROM {s}.rp_avg WHERE {c} > 3) SELECT g, avg({c}) - count(*) AS r FROM q GROUP BY g) q
+UNION ALL SELECT 'inner cte', g, avg({c}) - count(*) FROM (WITH q AS (FROM {s}.rp_avg WHERE {c} > 3) FROM q) q GROUP BY g
+UNION ALL SELECT 'other cte', g, r FROM (WITH p AS (FROM {s}.rp_avg), q AS (FROM p) FROM (WITH p AS (FROM {s}.rp_avg WHERE {c} > 3) SELECT g, avg({c}) - count(*) AS r FROM q GROUP BY g) p) q
+UNION ALL SELECT 'outer average', g, (SELECT avg(t.{c})) - sum(t.{c}) FROM {s}.rp_avg t GROUP BY g
+UNION ALL SELECT 'outer sum', g, avg(t.{c}) FROM {s}.rp_avg t GROUP BY g HAVING (SELECT sum(t.{c})) > 0
+UNION ALL SELECT 'correlated', id, (SELECT avg(t.{c}) FROM {s}.rp_avg t WHERE t.g = o.g) FROM {s}.rp_avg o
+UNION ALL SELECT 'correlated result', id, (SELECT avg(t.{c}) + o.id FROM {s}.rp_avg t) FROM {s}.rp_avg o
+UNION ALL SELECT 'correlated sum', id, (SELECT avg(t.{c}) - sum(t.{c}) FROM {s}.rp_avg t WHERE t.g = o.g) FROM {s}.rp_avg o
+UNION ALL SELECT 'correlated count', id, (SELECT avg(t.{c}) - count(*) FROM {s}.rp_avg t WHERE t.g = o.g AND t.{c} > 3) FROM {s}.rp_avg o
+
+endloop
+
+query II
+SELECT count(*), count(r) FROM rows_plain
+----
+1969	1965
+
+query III
+FROM rows_s EXCEPT ALL FROM rows_plain
+----
+
+query III
+FROM rows_plain EXCEPT ALL FROM rows_s
+----
+
+endloop
+
+foreach optimizer expression_rewriter cte_inlining aggregate_function_rewriter
+
+statement ok
+SET disabled_optimizers = '{optimizer}'
+
+foreach s s plain
+
+statement ok
+CREATE OR REPLACE TABLE rows_{s} AS SELECT 'ordered' AS name, 0 AS k, avg(d ORDER BY id) AS r FROM {s}.rp_avg
+UNION ALL SELECT 'cte', g, avg(d) - count(*) FROM (WITH q AS (FROM {s}.rp_avg WHERE d > 3) FROM q) q GROUP BY g
+UNION ALL SELECT 'sum', g, avg(d) - sum(d) FROM {s}.rp_avg GROUP BY g
+
+endloop
+
+query III
+FROM rows_s EXCEPT ALL FROM rows_plain
+----
+
+query III
+FROM rows_plain EXCEPT ALL FROM rows_s
+----
+
+endloop
+
+statement ok
+RESET disabled_optimizers
+
+# the average of the seven values in the second group is 0.39999999999999997 in DOUBLE
+statement ok
+CREATE OR REPLACE TABLE s.rp_avg7 AS
+SELECT id::INTEGER AS id, (CASE WHEN id < 8 THEN 2 ELSE 1 END)::INTEGER AS g,
+	(CASE WHEN id < 8 THEN id / 10 ELSE 0.4 END)::DECIMAL(10,2) AS d, 0::DOUBLE AS r
+FROM range(1, 9) t(id)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET debug_disable_optimizer = true
+
+query I
+SELECT avg(d) = 0.4 FROM s.rp_avg7 WHERE g = 2
+----
+true
+
+statement ok
+RESET debug_disable_optimizer
+
+query I
+SELECT avg(d) = 0.4 FROM s.rp_avg7 WHERE g = 2
+----
+false
+
+query I
+SELECT avg(DISTINCT d) = 0.25 FROM s.rp_avg7 WHERE id IN (1, 4, 8)
+----
+true
+
+# DuckDB orders by the result that a key repeats
+foreach key avg(d) avg(t.d) avg(D) avg(d)*2 avg(t.d)*2
+
+query II
+EXPLAIN SELECT avg(d), g, sum(d), avg(d) * 2 FROM s.rp_avg7 t GROUP BY g ORDER BY {key}, g LIMIT 1
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query IIII
+SELECT avg(d), g, sum(d), avg(d) * 2 FROM s.rp_avg7 t GROUP BY g ORDER BY {key}, g LIMIT 1
+----
+0.4	2	2.80	0.8
+
+endloop
+
+query II
+SELECT sum(d), avg(d) FROM s.rp_avg7 t GROUP BY g ORDER BY avg(t.d), g LIMIT 1
+----
+2.80	0.4
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (count(*) > 10, avg(t.d)) avg(d) FROM s.rp_avg7 t GROUP BY g HAVING sum(d) > 0)
+----
+2
+
+# DuckDB computes an expression that repeats a group as the group
+query II
+EXPLAIN SELECT NOT d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2), count(*) FROM s.rp_avg7 t
+GROUP BY id > 10, t.d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+HAVING d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2) OR count(*) > 0
+ORDER BY 1 - (d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2))::INTEGER
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT NOT d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2), count(*) FROM s.rp_avg7 t
+GROUP BY id > 10, t.d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+HAVING d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2) OR count(*) > 0
+ORDER BY 1 - (d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2))::INTEGER
+----
+false	3
+true	5
+
+# a group can name a result
+foreach key k 1
+
+query II
+EXPLAIN SELECT d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2) AS k, count(*) FROM s.rp_avg7
+GROUP BY {key} HAVING d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2) AS k, count(*) FROM s.rp_avg7
+GROUP BY {key} HAVING d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+----
+true	3
+
+endloop
+
+# a key with the column of another table is not the result
+query II
+SELECT abs(b.id), avg(a.d) FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = 9 - b.id GROUP BY a.id, b.id ORDER BY abs(a.id) LIMIT 1
+----
+8	0.1
+
+query II
+SELECT avg(a.d), avg(b.d) FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = 8 - b.id GROUP BY a.id ORDER BY avg(b.d) LIMIT 1
+----
+0.7	0.1
+
+# DuckDB plans equal keys once
+query II
+EXPLAIN SELECT a.g, sum(a.d), avg(a.d) FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id
+GROUP BY a.g ORDER BY avg(b.d), avg(b.d), a.g LIMIT 1
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query III
+SELECT a.g, sum(a.d), avg(a.d) FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id
+GROUP BY a.g ORDER BY avg(b.d), avg(b.d), a.g LIMIT 1
+----
+1	0.40	0.4
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (avg(b.d), avg(b.d)) sum(a.d), avg(a.d)
+FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id GROUP BY a.g)
+----
+1
+
+# the column of a RIGHT JOIN with USING is the one of b
+query III
+SELECT avg(a.d), avg(b.d), sum(a.d) FROM s.rp_avg7 a RIGHT JOIN s.rp_avg7 b USING (id, d) GROUP BY b.g ORDER BY avg(d), b.g LIMIT 1
+----
+0.4	0.4	0.40
+
+query III
+SELECT avg(a.d), avg(b.d), sum(b.d) FROM s.rp_avg7 a RIGHT JOIN s.rp_avg7 b USING (id, d) GROUP BY b.g ORDER BY avg(d), b.g LIMIT 1
+----
+0.4	0.4	2.80
+
+# the column of a FULL JOIN with USING is the COALESCE of both
+query IIII
+SELECT a.g, avg(coalesce(a.d, b.d)), avg(b.d), sum(b.d) FROM s.rp_avg7 a FULL JOIN s.rp_avg7 b USING (id, d)
+GROUP BY a.g ORDER BY avg(d), a.g LIMIT 1
+----
+1	0.4	0.4	0.40
+
+query II
+EXPLAIN SELECT a.g, avg(coalesce(a.d, b.d)), avg(b.d) FROM s.rp_avg7 a FULL JOIN s.rp_avg7 b USING (id, d)
+GROUP BY a.g ORDER BY avg(d), a.g LIMIT 1
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+# another COALESCE is not the merged column
+query II
+EXPLAIN SELECT avg(a.d), avg(coalesce(b.d, 0)), sum(coalesce(b.d, 0)) FROM s.rp_avg7 a JOIN s.rp_avg7 b USING (id, d)
+GROUP BY a.g ORDER BY avg(d), a.g LIMIT 1
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query III
+SELECT avg(a.d), avg(coalesce(b.d, 0)), sum(coalesce(b.d, 0)) FROM s.rp_avg7 a JOIN s.rp_avg7 b USING (id, d)
+GROUP BY a.g ORDER BY avg(d), a.g LIMIT 1
+----
+0.4	0.4	0.40
+
+# DuckDB computes the average of b in DOUBLE only
+query III
+SELECT avg(a.d), avg(b.d), sum(b.d) FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id
+GROUP BY a.g ORDER BY count(*) > 10, avg(b.d), a.g LIMIT 1
+----
+0.4	0.4	2.80
+
+query II
+EXPLAIN SELECT avg(a.d), avg(b.d), sum(b.d) FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id
+GROUP BY a.g ORDER BY count(*) > 10, avg(b.d), a.g LIMIT 1
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+EXPLAIN SELECT avg(d), g AS k FROM s.rp_avg7 GROUP BY g UNION ALL SELECT avg(d), 3 FROM s.rp_avg7 ORDER BY k DESC
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT avg(d), g AS k FROM s.rp_avg7 GROUP BY g UNION ALL SELECT avg(d), 3 FROM s.rp_avg7 ORDER BY k DESC
+----
+0.4	3
+0.4	2
+0.4	1
+
+query II
+EXPLAIN SELECT count(*), (SELECT avg(d) FROM s.rp_avg7 GROUP BY g HAVING sum(d) > 0 ORDER BY avg(d), g LIMIT 1) < 0.4
+FROM s.rp_avg7 GROUP BY (SELECT avg(d) FROM s.rp_avg7 GROUP BY g HAVING sum(d) > 0 ORDER BY avg(d), g LIMIT 1) < 0.4
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT count(*), (SELECT avg(d) FROM s.rp_avg7 GROUP BY g HAVING sum(d) > 0 ORDER BY avg(d), g LIMIT 1) < 0.4
+FROM s.rp_avg7 GROUP BY (SELECT avg(d) FROM s.rp_avg7 GROUP BY g HAVING sum(d) > 0 ORDER BY avg(d), g LIMIT 1) < 0.4
+----
+8	true
+
+query II
+EXPLAIN SELECT (WITH a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2),
+	b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g) SELECT y FROM a, b) = 0.4, count(*)
+FROM s.rp_avg7 GROUP BY (WITH a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2),
+	b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g) SELECT y FROM a, b)
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT (WITH a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2),
+	b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g) SELECT y FROM a, b) = 0.4, count(*)
+FROM s.rp_avg7 GROUP BY (WITH a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2),
+	b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g) SELECT y FROM a, b)
+----
+true	8
+
+# equal queries can have their CTEs in another order
+query II
+EXPLAIN SELECT (WITH a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2),
+	b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g) SELECT x < y FROM a, b), count(*)
+FROM s.rp_avg7 GROUP BY (WITH b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g),
+	a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2) SELECT x < y FROM a, b)
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT (WITH a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2),
+	b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g) SELECT x < y FROM a, b), count(*)
+FROM s.rp_avg7 GROUP BY (WITH b AS (SELECT avg(d) AS y FROM s.rp_avg7 WHERE g = 2 GROUP BY g),
+	a AS (SELECT avg(d) AS x FROM s.rp_avg7 WHERE g = 2) SELECT x < y FROM a, b)
+----
+true	8
+
+# an average takes the place of the same average in the group
+foreach c d D
+
+query II
+EXPLAIN SELECT (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+	< (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2 GROUP BY g), count(*)
+FROM s.rp_avg7 GROUP BY (SELECT avg({c}) FROM s.rp_avg7 WHERE g = 2)
+	< (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2 GROUP BY g)
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+	< (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2 GROUP BY g), count(*)
+FROM s.rp_avg7 GROUP BY (SELECT avg({c}) FROM s.rp_avg7 WHERE g = 2)
+	< (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2 GROUP BY g)
+----
+true	8
+
+query II
+EXPLAIN SELECT (SELECT g FROM (SELECT avg(t.d), g FROM s.rp_avg7 t GROUP BY g ORDER BY avg(d), g LIMIT 1))
+	+ (SELECT avg({c}) FROM s.rp_avg7 WHERE g = 2), count(*)
+FROM s.rp_avg7 GROUP BY (SELECT g FROM (SELECT avg(t.d), g FROM s.rp_avg7 t GROUP BY g ORDER BY avg(d), g LIMIT 1))
+	+ (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query II
+SELECT (SELECT g FROM (SELECT avg(t.d), g FROM s.rp_avg7 t GROUP BY g ORDER BY avg(d), g LIMIT 1))
+	+ (SELECT avg({c}) FROM s.rp_avg7 WHERE g = 2), count(*)
+FROM s.rp_avg7 GROUP BY (SELECT g FROM (SELECT avg(t.d), g FROM s.rp_avg7 t GROUP BY g ORDER BY avg(d), g LIMIT 1))
+	+ (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+----
+1.4	8
+
+endloop
+
+# a key repeats a result in the subquery only
+query II
+EXPLAIN SELECT avg(a.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)),
+	avg(b.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)), sum(b.d)
+FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id GROUP BY a.g ORDER BY a.g
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query III
+SELECT avg(a.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)),
+	avg(b.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)), sum(b.d)
+FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id GROUP BY a.g ORDER BY a.g
+----
+1.4	1.4	0.40
+1.4	1.4	2.80
+
+query II
+EXPLAIN SELECT avg(a.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)),
+	avg(b.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)), sum(b.d)
+FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id GROUP BY a.g
+ORDER BY avg(b.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)), sum(b.d) DESC LIMIT 1
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+query III
+SELECT avg(a.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)),
+	avg(b.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)), sum(b.d)
+FROM s.rp_avg7 a JOIN s.rp_avg7 b ON a.id = b.id GROUP BY a.g
+ORDER BY avg(b.d) + (SELECT g FROM (SELECT avg(d), g FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), g LIMIT 1)), sum(b.d) DESC LIMIT 1
+----
+1.4	1.4	2.80
+
+query I
+SELECT count(b.id) FROM s.rp_avg7 a LEFT JOIN s.rp_avg7 b ON a.id = b.id AND b.d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+----
+3
+
+query II
+SELECT DISTINCT avg(d), sum(d) FROM s.rp_avg7 GROUP BY g ORDER BY avg(d), sum(d)
+----
+0.4	2.80
+0.4	0.40
+
+query II
+SELECT DISTINCT (SELECT avg(d) FROM s.rp_avg7), id FROM s.rp_avg7 ORDER BY (SELECT avg(d) FROM s.rp_avg7), id LIMIT 1
+----
+0.4	1
+
+statement ok
+UPDATE s.rp_avg7 SET r = (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+
+query I
+SELECT DISTINCT r::VARCHAR FROM s.rp_avg7
+----
+0.39999999999999997
+
+statement ok
+DELETE FROM s.rp_avg7 WHERE d <= (SELECT avg(d) FROM s.rp_avg7 WHERE g = 2)
+
+query I
+SELECT id FROM s.rp_avg7 ORDER BY id
+----
+4
+5
+6
+7
+8
+
+# the average of two BIGINT values that lies between two DOUBLE values
+statement ok
+CREATE OR REPLACE TABLE s.rp_avg2 (id INTEGER, b BIGINT, i INTEGER, d DECIMAL(10,2))
+
+statement ok
+INSERT INTO s.rp_avg2 VALUES (1, 9007199254740992, 0, 1), (2, 9007199254740994, 1, 2), (3, NULL, -1, 3),
+	(4, NULL, 2147483647, NULL), (5, NULL, -2147483648, NULL), (6, NULL, 16777217, NULL), (7, NULL, 1147893306, NULL)
+
+query II
+SELECT avg(b) - 9007199254740992, CAST(avg(b) AS DECIMAL(18,0)) FROM s.rp_avg2
+----
+0.0	9007199254740992
+
+# as NUMERIC these have no decimals
+query I
+SELECT abs(stddev(i) - 1313236010.6122806) < 0.001 FROM s.rp_avg2
+----
+true
+
+query I
+SELECT DISTINCT abs(stddev_pop(i) OVER () - 1215820294.3699691) < 0.001 FROM s.rp_avg2
+----
+true
+
+# DuckDB adds UHUGEINT values as DOUBLE values
+query I
+SELECT avg(CASE WHEN id = 1 THEN 9007199254740992::UHUGEINT WHEN id = 2 THEN 9007199254740993::UHUGEINT
+	ELSE 9007199254740994::UHUGEINT END) - 9007199254740992::DOUBLE FROM s.rp_avg2 WHERE id < 4
+----
+0.0
+
+query I
+SELECT avg(CASE WHEN id = 1 THEN 9007199254740992::HUGEINT WHEN id = 2 THEN 9007199254740993::HUGEINT
+	ELSE 9007199254740994::HUGEINT END) - 9007199254740992::DOUBLE FROM s.rp_avg2 WHERE id < 4
+----
+2.0
+
+foreach c id d id::SMALLINT d::DECIMAL(4,1) d::DECIMAL(9,2)
+
+# the average of 1 and 2 is rounded to an even number beside 2^53
+query I
+SELECT avg({c}) + 9007199254740992 - 9007199254740992 FROM s.rp_avg2 WHERE id < 3
+----
+2.0
+
+query IIIIII
+SELECT stddev({c}), stddev_samp({c}), stddev_pop({c}), variance({c}), var_samp({c}), var_pop({c})
+FROM s.rp_avg2 WHERE id < 4
+----
+1.0	1.0	0.816496580927726	1.0	1.0	0.6666666666666666
+
+query IIII
+SELECT stddev({c}), stddev_samp({c}), variance({c}), var_samp({c}) FROM s.rp_avg2 WHERE id < 3
+----
+0.7071067811865476	0.7071067811865476	0.5	0.5
+
+# the variance of 1 is a DOUBLE and gets lost beside 2^53
+query IIII
+SELECT var_samp({c}) + 9007199254740992 - 9007199254740992, variance({c}) + 9007199254740992 - 9007199254740992,
+	var_pop({c}) + 9007199254740992 - 9007199254740992, stddev_samp({c}) + 9007199254740992 - 9007199254740992
+FROM s.rp_avg2 WHERE id < 4
+----
+0.0	0.0	0.0	0.0
+
+query I
+SELECT DISTINCT var_samp({c}) OVER () + 9007199254740992 - 9007199254740992 FROM s.rp_avg2 WHERE id < 4
+----
+0.0
+
+endloop
+
+# a DOUBLE column stays as it is
+query I
+SELECT stddev_pop(id::DOUBLE) FROM s.rp_avg2 WHERE id < 3
+----
+0.5
+
+# the average of a group keeps the digits of small values
+statement ok
+CREATE OR REPLACE TABLE s.rp_avg3 AS SELECT x::DECIMAL(38,34) AS x FROM (VALUES ('1e-33'), ('1e-33'), ('2e-33')) t(x)
+
+statement ok
+CREATE OR REPLACE TABLE small AS SELECT avg(x) AS x FROM s.rp_avg3 GROUP BY x > 1
+
+query I
+SELECT x::VARCHAR FROM small
+----
+1.3333333333333334e-33
+
+foreach table rp_avg rp_avg7 rp_avg2 rp_avg3
+
+statement ok
+DROP TABLE s.{table}
+
+endloop
