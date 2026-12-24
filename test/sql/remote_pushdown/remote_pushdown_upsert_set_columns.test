@@ -1,0 +1,69 @@
+# name: test/sql/remote_pushdown/remote_pushdown_upsert_set_columns.test
+# description: Pushdown of an upsert whose SET reads the existing row in an expression or by the alias of the INSERT
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_upsert_set (id INTEGER PRIMARY KEY, b BIGINT, d DOUBLE)
+
+statement ok
+INSERT INTO s.rp_upsert_set VALUES (1, 5, 0)
+
+# a column of the existing row without the table name inside an expression
+query II
+EXPLAIN INSERT INTO s.rp_upsert_set VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET b = b + 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DO UPDATE SET "b" = \("rp_upsert_set"."b" \+ 1\).*
+
+statement ok
+INSERT INTO s.rp_upsert_set VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET b = b + 1
+
+# beside a column of the excluded row
+query II
+EXPLAIN INSERT INTO s.rp_upsert_set VALUES (1, 5, 1.5) ON CONFLICT (id) DO UPDATE SET d = d + excluded.d
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DO UPDATE SET "d" = \("rp_upsert_set"."d" \+ "excluded"."d"\).*
+
+statement ok
+INSERT INTO s.rp_upsert_set VALUES (1, 5, 1.5) ON CONFLICT (id) DO UPDATE SET d = d + excluded.d
+
+# by the alias of the INSERT
+query II
+EXPLAIN INSERT INTO s.rp_upsert_set AS x VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET d = x.b / 2 + d
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*AS "x" .*= \(\(CAST\("x"."b" AS DOUBLE PRECISION\) / 2\) \+ "x"."d"\).*
+
+statement ok
+INSERT INTO s.rp_upsert_set AS x VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET d = x.b / 2 + d
+
+query III
+SELECT * FROM s.rp_upsert_set
+----
+1	6	4.5
+
+# in the condition of DO UPDATE
+query II
+EXPLAIN INSERT INTO s.rp_upsert_set AS x VALUES (1, 9, 0)
+ON CONFLICT (id) DO UPDATE SET b = excluded.b WHERE b + 1 < x.b + excluded.b
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \(\("x"."b" \+ 1\) < \("x"."b" \+ "excluded"."b"\)\).*
+
+# with RETURNING the statement has no other way than the pushdown
+query I
+INSERT INTO s.rp_upsert_set VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET b = b + 1 RETURNING b
+----
+7
+
+query II
+INSERT INTO s.rp_upsert_set AS x VALUES (1, 5, 0) ON CONFLICT (id) DO UPDATE SET b = x.b + excluded.b RETURNING x.b, x.d
+----
+12	4.5
+
+statement ok
+DROP TABLE s.rp_upsert_set

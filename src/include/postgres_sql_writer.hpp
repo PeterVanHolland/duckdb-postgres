@@ -138,6 +138,8 @@ private:
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);
+	//! Gives the columns of the existing row in an expression of ON CONFLICT DO UPDATE the name of the target table
+	void QualifyOnConflictColumns(unique_ptr<ParsedExpression> &expr);
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
@@ -253,6 +255,8 @@ private:
 	optional_ptr<TableCatalogEntry> on_conflict_target;
 	idx_t on_conflict_depth = 0;
 	string on_conflict_binding;
+	//! The name of the target table in that clause, its alias if it has one
+	Identifier on_conflict_name;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
 };
