@@ -64,6 +64,8 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	unique_ptr<ColumnDataCollection> collection;
 	ColumnDataScanState scan_state;
 	bool used_main_thread = false;
+	//! Whether all readers use the connection of the global state, set when the scan starts
+	bool single_connection = false;
 	string snapshot;
 
 	//! Returns the pinned connection if there is one, otherwise the connection of the current transaction
@@ -408,7 +410,14 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	} else {
 		// the scans of a statement share the connection of the transaction, and DuckDB can initialize them in
 		// parallel (e.g. the scans in different recursive CTEs) - a materializing scan reads its whole COPY here
-		transaction_connection_lock = PostgresTransaction::Get(context, *pg_catalog).LockConnection();
+		auto &transaction = PostgresTransaction::Get(context, *pg_catalog);
+		transaction_connection_lock = transaction.LockConnection();
+		if (result->max_threads > 1 && transaction.HasUncommittedWrites(context)) {
+			// the other connections of a parallel scan do not see what the transaction has written, and DuckDB
+			// does not know of every write (postgres_execute)
+			result->max_threads = 1;
+			result->single_connection = true;
+		}
 	}
 	result->SetConnectionSource(std::move(attached_catalog), bind_data.use_transaction, std::move(pinned_connection));
 	PostgresConnection &con = result->GetConnection(context);
@@ -448,8 +457,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		return std::move(result);
 	}
 
-	if (bind_data.requires_materialization) {
-		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
+	if (bind_data.requires_materialization || (result->single_connection && !bind_data.can_use_main_thread)) {
+		// the scan shares the connection of the transaction, the table is materialized in its entirety up-front
 		vector<LogicalType> types;
 		for (auto column_id : input.column_ids) {
 			types.push_back(IsVirtualColumn(column_id) ? LogicalType::BIGINT : bind_data.types[column_id]);
@@ -515,7 +524,7 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
 	{
 		lock_guard<mutex> parallel_lock(lock);
 		if (!used_main_thread) {
-			if (bind_data.can_use_main_thread) {
+			if (bind_data.can_use_main_thread || single_connection) {
 				lstate.global_connection = &GetConnection(context);
 				lstate.global_connection_id = GetConnectionId(context);
 			} else {
@@ -562,7 +571,7 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
 		local_state->no_connection = true;
 		return std::move(local_state);
 	}
-	if (bind_data.pages_approx == 0 || bind_data.requires_materialization) {
+	if (bind_data.pages_approx == 0 || bind_data.requires_materialization || gstate.single_connection) {
 		PostgresInitInternal(context, &bind_data, *local_state, 0, POSTGRES_TID_MAX);
 		lock_guard<mutex> parallel_lock(gstate.lock);
 		gstate.page_idx = POSTGRES_TID_MAX;
