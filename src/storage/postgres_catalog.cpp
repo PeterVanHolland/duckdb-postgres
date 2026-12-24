@@ -30,6 +30,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
@@ -133,6 +134,20 @@ static bool PostgresIsCreateTableAs(const SQLStatement &statement) {
 	return info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query;
 }
 
+static bool PostgresRemoveUnboundCTEs(QueryNode &node);
+
+//! The query of a CREATE TABLE AS or of a CREATE VIEW
+static optional_ptr<SelectStatement> PostgresGetCreateQuery(const SQLStatement &statement) {
+	if (PostgresIsCreateTableAs(statement)) {
+		return statement.Cast<CreateStatement>().info->Cast<CreateTableInfo>().query.get();
+	}
+	if (statement.type == StatementType::CREATE_STATEMENT &&
+	    statement.Cast<CreateStatement>().info->type == CatalogType::VIEW_ENTRY) {
+		return statement.Cast<CreateStatement>().info->Cast<CreateViewInfo>().query.get();
+	}
+	return nullptr;
+}
+
 bool PostgresCatalog::SupportsPushdown(const SQLStatement &statement) {
 	if (remote_pushdown_enabled && PostgresIsCreateTableAs(statement) &&
 	    !Settings::Get<DefaultCollationSetting>(GetDatabase()).empty()) {
@@ -143,6 +158,20 @@ bool PostgresCatalog::SupportsPushdown(const SQLStatement &statement) {
 			               statement.ToString());
 		}
 		return false;
+	}
+	if (remote_pushdown_enabled && PostgresGetCreateQuery(statement)) {
+		// the statement is checked as it is sent, without the CTEs that DuckDB does not bind
+		auto sent_statement = statement.Copy();
+		if (!PostgresRemoveUnboundCTEs(*PostgresGetCreateQuery(*sent_statement)->node) &&
+		    PostgresIsCreateTableAs(statement)) {
+			// one of them has to stay, DuckDB runs the statement and does not bind it
+			if (PostgresConnection::DebugPrintQueries()) {
+				Printer::Print("Remote pushdown: statement not supported, a CTE that may not be bound has to stay: " +
+				               statement.ToString());
+			}
+			return false;
+		}
+		return PostgresCheckPushdown(remote_pushdown_enabled, capabilities, *sent_statement, "statement");
 	}
 	return PostgresCheckPushdown(remote_pushdown_enabled, capabilities, statement, "statement");
 }
@@ -245,6 +274,119 @@ static bool PostgresIsDML(const QueryNode &node) {
 	}
 }
 
+//! Whether a query has a subquery without an alias, at any depth
+static bool PostgresHasUnnamedSubquery(QueryNode &node) {
+	bool result = false;
+	ParsedExpressionIterator::EnumerateQueryNodes(node, [&](QueryNode &query_node) {
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    query_node, [&](unique_ptr<ParsedExpression> &) {},
+		    [&](TableRef &ref) { result = result || (ref.type == TableReferenceType::SUBQUERY && ref.alias.empty()); });
+	});
+	return result;
+}
+
+//! Removes the CTEs of a query node that DuckDB does not bind, the ones that nothing reads and that change no data.
+//! Returns false and removes none of them when one has to stay in the statement
+static bool PostgresRemoveUnboundCTEsOfNode(QueryNode &node, bool in_expression) {
+	if (node.cte_map.map.empty()) {
+		return true;
+	}
+	D_ASSERT(node.cte_map.macros.empty());
+	auto cte_map = std::move(node.cte_map);
+	node.cte_map = CommonTableExpressionMap();
+	vector<bool> bound(cte_map.map.size(), false);
+	// the nodes that are read, each with the number of CTEs that it sees
+	vector<pair<reference<QueryNode>, idx_t>> pending;
+	pending.emplace_back(node, cte_map.map.size());
+	for (idx_t i = 0; i < cte_map.map.size(); i++) {
+		auto &query_node = (cte_map.map.begin() + NumericCast<int64_t>(i))->second->query_node;
+		if (query_node && PostgresIsDML(*query_node)) {
+			bound[i] = true;
+			pending.emplace_back(*query_node, i);
+		}
+	}
+	identifier_set_t inner_recursive_ctes;
+	while (!pending.empty()) {
+		auto read = pending.back();
+		pending.pop_back();
+		// a qualified name counts too, DuckDB drops the catalog name of a table in the query of a view
+		PostgresSQLWriter::EnumerateTables(read.first, [&](BaseTableRef &ref) {
+			auto cte = cte_map.map.find(ref.GetQualifiedName().Name());
+			if (cte == cte_map.map.end()) {
+				return;
+			}
+			auto position = NumericCast<idx_t>(cte - cte_map.map.begin());
+			// a CTE sees the ones in front of it
+			if (position < read.second && !bound[position] && cte->second->query_node) {
+				bound[position] = true;
+				pending.emplace_back(*cte->second->query_node, position);
+			}
+		});
+		ParsedExpressionIterator::EnumerateQueryNodes(read.first, [&](QueryNode &inner_node) {
+			for (auto &cte : inner_node.cte_map.map) {
+				if (cte.second->query_node && cte.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+					inner_recursive_ctes.insert(cte.first);
+				}
+			}
+		});
+	}
+	bool all_bound = true;
+	bool removable = !in_expression;
+	idx_t position = 0;
+	for (auto &cte : cte_map.map) {
+		if (bound[position++] || !cte.second->query_node) {
+			continue;
+		}
+		all_bound = false;
+		// the enumeration hides the name of a recursive CTE in the whole CTE, DuckDB only in its recursive term
+		if (inner_recursive_ctes.count(cte.first) > 0) {
+			removable = false;
+		}
+		// the writer numbers the subqueries without an alias over the whole statement
+		if (PostgresHasUnnamedSubquery(*cte.second->query_node)) {
+			removable = false;
+		}
+	}
+	position = 0;
+	for (auto &cte : cte_map.map) {
+		if (bound[position++] || !removable || !cte.second->query_node) {
+			node.cte_map.map.insert(cte.first, std::move(cte.second));
+		}
+	}
+	return all_bound || removable;
+}
+
+//! Removes the CTEs that DuckDB does not bind from a query and from the queries inside of it. Returns false when
+//! one of them has to stay
+static bool PostgresRemoveUnboundCTEs(QueryNode &node) {
+	// DuckDB runs a COPY in a CTE that nothing reads too, and a macro of a WITH clause can read a CTE
+	bool has_copy = false;
+	bool has_macro = false;
+	ParsedExpressionIterator::EnumerateQueryNodes(node, [&](QueryNode &query_node) {
+		has_copy = has_copy || query_node.type == QueryNodeType::COPY_QUERY_NODE;
+		has_macro = has_macro || !query_node.cte_map.macros.empty();
+	});
+	if (has_copy || has_macro) {
+		return true;
+	}
+	// the text of an expression can be the name of a column, so the queries inside of expressions stay as they are
+	reference_set_t<QueryNode> expression_nodes;
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node,
+	    [&](unique_ptr<ParsedExpression> &expr) {
+		    ParsedExpressionIterator::EnumerateQueryNodes(
+		        *expr, [&](QueryNode &expression_node) { expression_nodes.insert(expression_node); });
+	    },
+	    [&](TableRef &) {});
+	// inner queries come first, a CTE that is removed there reads nothing
+	bool removed_all = true;
+	ParsedExpressionIterator::EnumerateQueryNodes(node, [&](QueryNode &query_node) {
+		auto in_expression = expression_nodes.find(query_node) != expression_nodes.end();
+		removed_all = PostgresRemoveUnboundCTEsOfNode(query_node, in_expression) && removed_all;
+	});
+	return removed_all;
+}
+
 static bool PostgresIsDMLWithoutReturning(const QueryNode &node) {
 	switch (node.type) {
 	case QueryNodeType::UPDATE_QUERY_NODE:
@@ -293,6 +435,13 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		return PostgresExecuteLocally(std::move(local_node));
 	}
 
+	// DuckDB has not checked a CTE that it does not bind, Postgres would check it
+	if (!PostgresRemoveUnboundCTEs(*node)) {
+		if (PostgresConnection::DebugPrintQueries()) {
+			Printer::Print("Remote pushdown: executing locally, a CTE that may not be bound has to stay in the query");
+		}
+		return PostgresExecuteLocally(std::move(local_node));
+	}
 	PostgresWriterResult query;
 	try {
 		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types);
@@ -354,6 +503,10 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 }
 
 unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, unique_ptr<SQLStatement> statement) {
+	auto create_query = PostgresGetCreateQuery(*statement);
+	if (create_query) {
+		PostgresRemoveUnboundCTEs(*create_query->node);
+	}
 	PostgresWriterResult query;
 	try {
 		query = PostgresSQLWriter::WriteStatement(context, *this, *statement);
