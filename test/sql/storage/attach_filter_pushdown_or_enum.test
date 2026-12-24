@@ -1,5 +1,5 @@
 # name: test/sql/storage/attach_filter_pushdown_or_enum.test
-# description: Test filter pushdown of an OR filter with a child that cannot be pushed down
+# description: Test filter pushdown of an OR filter over an enum column
 # group: [storage]
 
 require postgres_scanner
@@ -24,7 +24,7 @@ CREATE TABLE s.filter_pushdown_or_enum(id INTEGER, m s.filter_pushdown_mood)
 statement ok
 INSERT INTO s.filter_pushdown_or_enum VALUES (1, 'sad'), (2, 'happy'), (3, NULL)
 
-# ENUM comparisons are not pushed down, so neither is the OR
+# ENUM comparisons are pushed down, and the OR with them
 query I
 SELECT id FROM s.filter_pushdown_or_enum WHERE m = 'happy' OR m IS NULL ORDER BY id
 ----

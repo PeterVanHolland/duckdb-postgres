@@ -1,0 +1,195 @@
+# name: test/sql/storage/attach_filter_pushdown_enum.test
+# description: Test filter pushdown of comparisons of an enum column with a constant
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS filter_pushdown_enum')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS filter_pushdown_enum_pair, filter_pushdown_enum_mood')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE filter_pushdown_enum_mood AS ENUM (''sad'', ''happy'')')
+
+# a label that is added later sorts by its place in the enum
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE filter_pushdown_enum_mood ADD VALUE ''it''''s ok'' BEFORE ''happy''')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE filter_pushdown_enum_pair AS (a INTEGER, m filter_pushdown_enum_mood)')
+
+statement ok
+DETACH ext
+
+statement ok
+CREATE TABLE ids AS SELECT i AS id FROM range(1, 5) t(i)
+
+# a constant of an enum with the same labels is compared in the order of the labels
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'it''s ok', 'happy')
+
+# the settings are read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_enum (id INTEGER, m filter_pushdown_enum_mood,
+p filter_pushdown_enum_pair, j INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO filter_pushdown_enum VALUES (1, ''happy'', ROW(1, ''happy''), 0),
+(2, ''sad'', ROW(2, ''sad''), 0), (3, ''it''''s ok'', ROW(3, NULL), 0), (4, NULL, NULL, 0)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a scan of the table sends the comparison to Postgres
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE m = 'happy'
+----
+1
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE 'sad' = m
+----
+2
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE m = 'it''s ok'
+----
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m <> 'happy'
+----
+2
+3
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE m IN ('happy')
+----
+1
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE m = 'happy' AND id < 3
+----
+1
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE m = 'sad' AND id < 2
+----
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m IN ('happy', 'it''s ok')
+----
+1
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m IN ('happy', 'sad', NULL)
+----
+1
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m = 'happy' OR m IS NULL
+----
+1
+4
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m > 'sad'::mood
+----
+1
+3
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m < 'happy'::mood
+----
+2
+3
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE m BETWEEN 'it''s ok'::mood AND 'it''s ok'::mood
+----
+3
+
+# a comparison with a text follows the order of the texts
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE m > 'it''s ok'
+----
+2
+
+query I
+SELECT id FROM s.filter_pushdown_enum WHERE p.m = 'sad'
+----
+2
+
+query I rowsort
+SELECT id FROM s.filter_pushdown_enum WHERE p.m <> 'sad'
+----
+1
+
+statement ok
+PREPARE enum_filter AS SELECT id FROM s.filter_pushdown_enum WHERE m = ?
+
+query I
+EXECUTE enum_filter('sad')
+----
+2
+
+statement ok
+DEALLOCATE enum_filter
+
+# beside a DuckDB table the statement is not sent to Postgres as a whole
+query I
+SELECT e.id FROM s.filter_pushdown_enum e JOIN ids USING (id) WHERE e.m = 'happy'
+----
+1
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_enum WHERE m = 'happy'
+----
+physical_plan	<REGEX>:.*Postgres Scan.*Filters:.*m = 'happy'.*
+
+statement ok
+UPDATE s.filter_pushdown_enum SET j = j + 1 WHERE m = 'happy'
+
+statement ok
+UPDATE s.filter_pushdown_enum e SET j = e.j + 10 FROM ids WHERE e.id = ids.id AND e.m = 'happy'
+
+statement ok
+DELETE FROM s.filter_pushdown_enum WHERE m = 'sad'
+
+query ITI
+SELECT * FROM postgres_query('s', 'SELECT id, m::TEXT, j FROM filter_pushdown_enum ORDER BY id')
+----
+1	happy	11
+3	it's ok	0
+4	NULL	0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE filter_pushdown_enum')
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE filter_pushdown_enum_pair, filter_pushdown_enum_mood')
