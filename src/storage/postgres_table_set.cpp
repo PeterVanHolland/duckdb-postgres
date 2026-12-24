@@ -485,6 +485,24 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(ClientContext &context,
 	return result;
 }
 
+bool PostgresTableSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &table_name,
+                                   string &only_name) {
+	auto schema_literal = PostgresUtils::WriteLiteral(schema.name.GetIdentifierName());
+	auto table_literal = PostgresUtils::WriteLiteral(table_name);
+	// Postgres narrows the names down by their length, they are compared as the cache compares them
+	string query;
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		query = "SELECT table_name FROM information_schema.tables WHERE table_schema = " + schema_literal +
+		        " AND length(table_name) = length(" + table_literal + ")";
+	} else {
+		query = "SELECT relname FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid WHERE relkind IN "
+		        "('r', 'v', 'm', 'f', 'p') AND pg_namespace.nspname = " +
+		        schema_literal + " AND length(relname) = length(" + table_literal + ")";
+	}
+	auto result = RunLoadQuery(context, transaction, query);
+	return GetOnlyCaseInResult(*result, 0, table_name, only_name);
+}
+
 // FIXME - this is almost entirely copied from TableCatalogEntry::ColumnsToSQL - should be unified
 string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<Constraint>> &constraints) {
 	std::stringstream ss;
@@ -579,7 +597,7 @@ string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<C
 	return ss.str();
 }
 
-string GetPostgresCreateTable(CreateTableInfo &info) {
+string GetPostgresCreateTable(CreateTableInfo &info, const string &schema_name) {
 	for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
 		auto &col = info.columns.GetColumnMutable(LogicalIndex(i));
 		col.SetType(PostgresUtils::ToPostgresType(col.GetType()));
@@ -590,10 +608,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		ss << "IF NOT EXISTS ";
 	}
-	if (!info.GetQualifiedName().Schema().empty()) {
-		ss << PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
-		ss << ".";
-	}
+	ss << PostgresUtils::WriteIdentifier(schema_name) << ".";
 	ss << PostgresUtils::WriteIdentifier(info.GetTableName().GetIdentifierName());
 	ss << PostgresColumnsToSQL(info.columns, info.constraints);
 	ss << ";";
@@ -602,7 +617,7 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 
 optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(ClientContext &context, PostgresTransaction &transaction,
                                                          BoundCreateTableInfo &info) {
-	auto create_sql = GetPostgresCreateTable(info.Base());
+	auto create_sql = GetPostgresCreateTable(info.Base(), schema.name.GetIdentifierName());
 	transaction.Query(context, create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));

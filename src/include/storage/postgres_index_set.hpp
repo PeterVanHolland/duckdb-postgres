@@ -26,6 +26,8 @@ public:
 
 	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
 	                                       CreateIndexInfo &info, TableCatalogEntry &table);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+	                 string &only_name) override;
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
