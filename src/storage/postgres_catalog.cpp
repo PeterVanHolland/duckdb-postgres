@@ -42,6 +42,7 @@
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "storage/postgres_secret_storage.hpp"
+#include "storage/postgres_time_zone.hpp"
 
 namespace duckdb {
 
@@ -151,7 +152,8 @@ vector<string> PostgresCatalog::GetRemotePushdownPreliminaryQueries(ClientContex
 	vector<string> result;
 	Value time_zone_val;
 	if (requires_time_zone && context.TryGetCurrentSetting("TimeZone", time_zone_val) && !time_zone_val.IsNull()) {
-		auto time_zone = time_zone_val.ToString();
+		// a time zone of the server with the rules of DuckDB's time zone, DuckDB's own name if none is known
+		auto time_zone = PostgresTimeZone::GetRemoteTimeZone(context, *this, time_zone_val.ToString());
 		if (!time_zone.empty()) {
 			// time zone dependent operations (e.g. extracting date parts from a TIMESTAMP WITH TIME ZONE)
 			// must use DuckDB's time zone, the setting is reverted at the end of the transaction
