@@ -1,0 +1,61 @@
+# name: test/sql/storage/postgres_execute_beside_scan.test
+# description: A scan beside a postgres_execute of the same statement reads one state of the table
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS execute_beside_scan')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE execute_beside_scan AS SELECT 1::REAL AS f FROM generate_series(1, 20000)')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE execute_beside_scan')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a scan of this table has several tasks and threads
+statement ok
+SET pg_pages_per_task = 10
+
+statement ok
+SET threads = 4
+
+# all rows must come from one state of the table
+loop i 0 5
+
+query I
+SELECT count(*) = 20000 AND sum(f % 3) IN (20000, 40000)
+FROM s.execute_beside_scan, (SELECT * FROM postgres_execute('s', 'UPDATE execute_beside_scan SET f = 3 - f')) AS w
+----
+true
+
+query I
+SELECT count(*) = 20000 AND sum(f % 3) IN (20000, 40000)
+FROM s.execute_beside_scan
+WHERE (SELECT count(*) FROM postgres_execute('s', 'UPDATE execute_beside_scan SET f = 3 - f')) = 1
+----
+true
+
+# the postgres_execute is the input of another table function
+query I
+SELECT count(*) = 20000 AND sum(f % 3) IN (20000, 40000)
+FROM s.execute_beside_scan,
+     summary((SELECT * FROM postgres_execute('s', 'UPDATE execute_beside_scan SET f = 3 - f'))) AS w
+----
+true
+
+endloop
+
+statement ok
+DROP TABLE s.execute_beside_scan
+
+statement ok
+DETACH s
