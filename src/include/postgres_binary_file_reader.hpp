@@ -23,7 +23,7 @@ public:
 
 	PostgresBinaryFileReader(ClientContext &context, const string &file_path, vector<LogicalType> types,
 	                         vector<PostgresType> postgres_types, PostgresTypeConfig type_config,
-	                         idx_t buffer_size = DEFAULT_BUFFER_SIZE);
+	                         idx_t buffer_size = DEFAULT_BUFFER_SIZE, bool unknown_types_as_declared = false);
 
 	bool ReadChunk(DataChunk &output);
 
