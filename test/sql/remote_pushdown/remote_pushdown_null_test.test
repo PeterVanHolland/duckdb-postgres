@@ -1,0 +1,286 @@
+# name: test/sql/remote_pushdown/remote_pushdown_null_test.test
+# description: IS NULL and IS NOT NULL in a pushed statement test the value itself, as DuckDB does: Postgres tests the fields of a row
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_null_comp, rp_null_row, rp_null_copy, rp_null_point')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_null_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_null_pair AS (a integer, b integer)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_null_comp (id integer, c rp_null_pair, i integer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_null_comp VALUES (1, ROW(1, 2), 1), (2, ROW(NULL, NULL), NULL), (3, NULL, 3), (4, ROW(0, NULL), NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_null_row (id integer, b text)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_null_row VALUES (1, ''x''), (2, NULL), (NULL, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_null_point (id integer, p point)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_null_point VALUES (1, point(1, 2)), (2, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a composite value is NULL when the value is missing, not when its fields are NULL
+query T
+SELECT list(id ORDER BY id) FROM s.rp_null_comp WHERE c IS NULL
+----
+[3]
+
+query T
+SELECT list(id ORDER BY id) FROM s.rp_null_comp WHERE c IS NOT NULL
+----
+[1, 2, 4]
+
+query II
+EXPLAIN SELECT list(id ORDER BY id) FROM s.rp_null_comp WHERE c IS NOT NULL
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("c" IS DISTINCT FROM NULL\).*
+
+# the same form for any other type, where it is the plain NULL test
+query T
+SELECT list(id ORDER BY id) FROM s.rp_null_comp WHERE i IS NULL
+----
+[2, 4]
+
+query II
+EXPLAIN SELECT list(id ORDER BY id) FROM s.rp_null_comp WHERE i IS NULL
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("i" IS NOT DISTINCT FROM NULL\).*
+
+query T
+SELECT list(id ORDER BY id) FROM s.rp_null_comp WHERE c.a IS NULL
+----
+[2, 3]
+
+# inside other expressions
+query TT
+SELECT list(id ORDER BY id) FILTER (WHERE NOT (c IS NULL)), list(id ORDER BY id) FILTER (WHERE coalesce(c, c) IS NULL) FROM s.rp_null_comp
+----
+[1, 2, 4]	[3]
+
+query TT
+SELECT list(id ORDER BY id) FILTER (WHERE CASE WHEN id <= 2 THEN c END IS NULL), list(id ORDER BY id) FILTER (WHERE (SELECT c) IS NULL) FROM s.rp_null_comp
+----
+[3, 4]	[3]
+
+query I
+SELECT id FROM s.rp_null_comp ORDER BY c IS NULL, id LIMIT 3
+----
+1
+2
+4
+
+query IT
+SELECT c IS NULL, list(id ORDER BY id) FROM s.rp_null_comp GROUP BY c IS NULL ORDER BY 1
+----
+false	[1, 2, 4]
+true	[3]
+
+# the column of the nullable side of an outer join
+query T
+SELECT list(l.id ORDER BY l.id) FROM s.rp_null_comp l LEFT JOIN s.rp_null_comp x ON l.id = x.id + 1 WHERE x.c IS NULL
+----
+[1, 4]
+
+# the filters that are written for arg_max and arg_min
+query IIII
+SELECT arg_max(id, c), arg_min(id, c), arg_max(i, id), arg_min(i, -id) FROM s.rp_null_comp
+----
+2	4	3	3
+
+query II
+EXPLAIN SELECT arg_max(id, c), arg_min(id, c) FROM s.rp_null_comp
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("id" IS DISTINCT FROM NULL\) AND \("c" IS DISTINCT FROM NULL\).*WHERE \("id" IS DISTINCT FROM NULL\) AND \("c" IS DISTINCT FROM NULL\).*
+
+query II
+SELECT arg_min(id, c), arg_max(id, c) FROM s.rp_null_comp WHERE id = 3
+----
+NULL	NULL
+
+# a type without an equality operator
+query II
+SELECT count(*) FILTER (WHERE p IS NULL), count(*) FILTER (WHERE p IS NOT NULL) FROM s.rp_null_point
+----
+1	1
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE p IS NULL), count(*) FILTER (WHERE p IS NOT NULL) FROM s.rp_null_point
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\("p" IS NOT DISTINCT FROM NULL\).*
+
+# the row of a table is not NULL when its fields are
+query II
+SELECT count(*) FILTER (WHERE t IS NOT NULL), count(*) FILTER (WHERE t IS NULL) FROM s.rp_null_row t
+----
+3	0
+
+query IT
+SELECT id, b FROM s.rp_null_row t WHERE t IS NOT NULL ORDER BY id
+----
+1	x
+2	NULL
+NULL	NULL
+
+query II
+EXPLAIN SELECT id, b FROM s.rp_null_row t WHERE t IS NOT NULL ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("t" IS DISTINCT FROM NULL\).*
+
+query I
+SELECT count(*) FROM (SELECT id, b FROM s.rp_null_row) t WHERE t IS NULL
+----
+0
+
+query II
+WITH w AS (SELECT * FROM s.rp_null_row) SELECT count(*) FILTER (WHERE w IS NULL), count(*) FILTER (WHERE w IS NOT NULL) FROM w
+----
+0	3
+
+query T
+SELECT list(i ORDER BY i) FROM s.rp_null_row AS x(i, v) WHERE x IS NOT NULL AND v IS NULL
+----
+[2, NULL]
+
+query I
+SELECT count(*) FROM s.rp_null_row "T" WHERE t IS NOT NULL
+----
+3
+
+# the row of an outer query
+query T
+SELECT list(id ORDER BY id) FROM s.rp_null_comp o WHERE EXISTS (SELECT 1 FROM s.rp_null_row x WHERE o IS NOT NULL AND x IS NOT NULL AND x.id = o.id)
+----
+[1, 2]
+
+# the row decides which query an aggregate belongs to
+query II
+SELECT o.id, (SELECT count(o.id) FILTER (WHERE x IS NOT NULL) FROM s.rp_null_row x) FROM s.rp_null_comp o ORDER BY o.id
+----
+1	3
+2	3
+3	3
+4	3
+
+query II
+EXPLAIN SELECT o.id, (SELECT count(o.id) FILTER (WHERE x IS NOT NULL) FROM s.rp_null_row x) FROM s.rp_null_comp o ORDER BY o.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*FILTER \(WHERE \("x" IS DISTINCT FROM NULL\)\).*
+
+# in a GROUP BY
+query TI
+SELECT t IS NULL, count(*) FROM s.rp_null_row t GROUP BY t IS NULL
+----
+false	3
+
+query II
+SELECT max(id), count(*) FROM s.rp_null_row t GROUP BY (t IS NULL) HAVING (t IS NULL) = false
+----
+2	3
+
+query II
+EXPLAIN SELECT max(id), count(*) FROM s.rp_null_row t GROUP BY (t IS NULL) HAVING (t IS NULL) = false
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY \("t" IS NOT DISTINCT FROM NULL\) HAVING \(\("t" IS NOT DISTINCT FROM NULL\) = FALSE\).*
+
+# a grouped row is NULL in the grouping set without it
+query ITI
+SELECT grouping(t), t IS NULL, count(*) FROM s.rp_null_row t GROUP BY GROUPING SETS ((t), ()) ORDER BY 1, 2
+----
+0	false	1
+0	false	1
+0	false	1
+1	true	3
+
+query II
+EXPLAIN SELECT grouping(t), t IS NULL, count(*) FROM s.rp_null_row t GROUP BY GROUPING SETS ((t), ()) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\("t" IS NOT DISTINCT FROM NULL\).*
+
+# the tests of two rows are two grouping expressions
+query II
+SELECT grouping(l IS NULL, r IS NULL), count(*) FROM s.rp_null_comp l CROSS JOIN s.rp_null_row r GROUP BY GROUPING SETS ((l IS NULL), (r IS NULL)) ORDER BY 1
+----
+1	12
+2	12
+
+query II
+EXPLAIN SELECT grouping(l IS NULL, r IS NULL), count(*) FROM s.rp_null_comp l CROSS JOIN s.rp_null_row r GROUP BY GROUPING SETS ((l IS NULL), (r IS NULL)) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUPING SETS \(\(\("l" IS NOT DISTINCT FROM NULL\)\), \(\("r" IS NOT DISTINCT FROM NULL\)\)\).*
+
+# a DELETE keeps what DuckDB keeps
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM s.rp_null_row t WHERE t IS NULL
+
+query I
+SELECT count(*) FROM s.rp_null_row
+----
+3
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM s.rp_null_comp WHERE c IS NULL
+
+query T
+SELECT list(id ORDER BY id) FROM s.rp_null_comp
+----
+[1, 2, 4]
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE s.rp_null_comp t SET i = 100 WHERE t IS NOT NULL AND c IS NOT NULL
+
+query T
+SELECT list(i ORDER BY id) FROM s.rp_null_comp
+----
+[100, 100, 3, 100]
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE s.rp_null_copy AS SELECT id, c IS NULL AS n, t IS NULL AS r FROM s.rp_null_comp t
+
+query TT
+SELECT list(n ORDER BY id), list(r ORDER BY id) FROM s.rp_null_copy
+----
+[false, false, true, false]	[false, false, false, false]
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_null_comp, rp_null_row, rp_null_copy, rp_null_point')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_null_pair')

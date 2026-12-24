@@ -207,6 +207,8 @@ private:
 	string WriteFrameOffset(const WindowExpression &window, const ParsedExpression &offset, const string &mode);
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
+	//! Write a NULL test of the value itself (since Postgres 10) - IS [NOT] NULL tests every field of a row there
+	string WriteNullTest(const string &operand, bool is_null);
 	string WriteCase(const CaseExpression &case_expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);

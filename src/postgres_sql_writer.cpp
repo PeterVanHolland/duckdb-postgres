@@ -2004,8 +2004,8 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 		auto arg_str = WriteExpression(arg);
 		auto val_str = WriteExpression(val);
 		bool is_max = name == "arg_max" || name == "max_by";
-		filters.push_back("(" + arg_str + " IS NOT NULL)");
-		filters.push_back("(" + val_str + " IS NOT NULL)");
+		filters.push_back(WriteNullTest(arg_str, false));
+		filters.push_back(WriteNullTest(val_str, false));
 		result = "array_agg(" + arg_str + " ORDER BY " + WriteOrderedOperand(val_str, InferType(val)) +
 		         (is_max ? " DESC" : " ASC") + ")";
 		result += " FILTER (WHERE " + StringUtil::Join(filters, " AND ") + ")";
@@ -2201,13 +2201,22 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	return result;
 }
 
+string PostgresSQLWriter::WriteNullTest(const string &operand, bool is_null) {
+	if (catalog.GetPostgresVersion() < PostgresVersion(10, 0)) {
+		// the DISTINCT form needs an equality operator of the type there
+		return "(" + operand + (is_null ? " IS NULL)" : " IS NOT NULL)");
+	}
+	// since version 10 a comparison with a bare NULL is the NULL test of the value itself, also for a row
+	return "(" + operand + (is_null ? " IS NOT DISTINCT FROM NULL)" : " IS DISTINCT FROM NULL)");
+}
+
 string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 	auto &children = op.GetChildren();
 	switch (op.GetExpressionType()) {
 	case ExpressionType::OPERATOR_IS_NULL:
-		return "(" + WriteExpression(*children[0]) + " IS NULL)";
+		return WriteNullTest(WriteExpression(*children[0]), true);
 	case ExpressionType::OPERATOR_IS_NOT_NULL:
-		return "(" + WriteExpression(*children[0]) + " IS NOT NULL)";
+		return WriteNullTest(WriteExpression(*children[0]), false);
 	case ExpressionType::OPERATOR_NOT:
 		return "(NOT " + WriteExpressionList(children) + ")";
 	case ExpressionType::OPERATOR_COALESCE:

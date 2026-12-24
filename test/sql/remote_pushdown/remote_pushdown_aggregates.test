@@ -245,7 +245,7 @@ v1	v1	11	2024-02-20
 query II
 EXPLAIN SELECT arg_max(v, i), arg_min(v, i), max_by(i, d), min_by(dt, v) FROM s.rp_agg
 ----
-physical_plan	<REGEX>:(?s).*\(array_agg\("v" ORDER BY "i" DESC\) FILTER \(WHERE \("v" IS NOT NULL\) AND \("i" IS NOT NULL\)\)\)\[1\].*
+physical_plan	<REGEX>:(?s).*\(array_agg\("v" ORDER BY "i" DESC\) FILTER \(WHERE \("v" IS DISTINCT FROM NULL\) AND \("i" IS DISTINCT FROM NULL\)\)\)\[1\].*
 
 query III
 SELECT g, arg_max(v, i), arg_min(i, d) FILTER (WHERE i > 2) FROM s.rp_agg GROUP BY g ORDER BY g
