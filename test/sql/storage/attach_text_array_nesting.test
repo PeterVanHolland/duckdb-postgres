@@ -1,0 +1,528 @@
+# name: test/sql/storage/attach_text_array_nesting.test
+# description: Arrays with more than one dimension and elements with parentheses are read in text form as in binary form
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_array_nesting_dims, text_array_nesting_paren, text_array_nesting_ranges, text_array_nesting_numbers, text_array_nesting_rows, text_array_nesting_holder_t, text_array_nesting_holders, text_array_nesting_delete')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS text_array_nesting_holder, text_array_nesting_pair, text_array_nesting_single')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_dims (id integer, t1 text[], t2 text[][], t3 text[][][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (1, ARRAY[''[1,3)'', ''a b''], ARRAY[[''[1,3)'', ''a b'']], ARRAY[[[''[1,3)'', ''a b'']]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (2, ARRAY[''x,y'', ''say "hi"''], ARRAY[[''x,y'', ''say "hi"'']], ARRAY[[[''x,y''], [''say "hi"'']]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (3, ARRAY[''{a}'', ''NULL'', NULL], ARRAY[[''{a}'', ''NULL'', NULL]], ARRAY[[[''{a}'', ''NULL'', NULL]]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (4, ARRAY[''a'' || chr(92) || ''b'', '''', ''}"{''], ARRAY[[''a'' || chr(92) || ''b'', ''''], [''}"{'', chr(92) || ''"'']], ARRAY[[[''a'' || chr(92) || ''b''], ['''']], [[''}"{''], [chr(92) || ''"'']]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (5, ARRAY[''a'', ''b''], ARRAY[[''a'', ''b''], [''c'', ''d'']], ARRAY[[[''a'', ''b''], [''c'', ''d'']], [[''e'', ''f''], [''g'', ''h'']]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (6, NULL, NULL, NULL), (7, ''{}'', ''{}'', ''{}'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (8, ARRAY[''x'' || chr(92), ''y'' || chr(92) || chr(92), ''"'', ''{'', ''}''], ARRAY[[''x'' || chr(92), ''y'' || chr(92) || chr(92), ''"'', ''{'', ''}'']], ARRAY[[[''x'' || chr(92), ''y'' || chr(92) || chr(92)], [''"'', ''{'']]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_dims VALUES (9, ARRAY['' lead'', ''trail '', ''  '', ''in side''], ARRAY[['' lead'', ''trail ''], [''  '', ''in side'']], ARRAY[[['' lead'', ''trail '', ''  '', ''in side'']]])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_paren (id integer, t text[], t2 text[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_paren VALUES (1, ARRAY[''('', '')''], ARRAY[[''('', '')'']]), (2, ARRAY[''(a'', ''b)'', ''c''], ARRAY[[''(a'', ''b)'', ''c'']]), (3, ARRAY[''x)'', ''y''], ARRAY[[''x)''], [''y'']]), (4, ARRAY['')('', ''((''], ARRAY[['')('', ''(('']])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_ranges (id integer, r int4range[], r2 int4range[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_ranges VALUES (1, ARRAY[''[1,3)''::int4range, ''[5,8)''::int4range], ARRAY[[''[1,3)''::int4range, ''[5,8)''::int4range]]), (2, ARRAY[NULL::int4range, ''empty''::int4range], ARRAY[[NULL::int4range], [''empty''::int4range]])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_numbers (id integer, i integer[][], n numeric(10,2)[][], b boolean[][], ts timestamp[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_numbers VALUES (1, ARRAY[[1, 2], [3, 4]], ARRAY[[1.5, 2.25]], ARRAY[[true, false]], ARRAY[[timestamp ''2020-01-01 00:00:00'', NULL]]), (2, ARRAY[[NULL, 5]], ARRAY[[NULL::numeric]], ARRAY[[NULL::boolean]], NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_array_nesting_pair AS (a text, b text)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_array_nesting_single AS (x integer)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_rows (id integer, p text_array_nesting_pair[], p2 text_array_nesting_pair[][], s text_array_nesting_single[], s2 text_array_nesting_single[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_rows VALUES (1, ARRAY[ROW(''x'', ''y'')::text_array_nesting_pair], ARRAY[[ROW(''x'', ''y'')::text_array_nesting_pair, ROW(''a,b'', NULL)::text_array_nesting_pair]], ARRAY[ROW(1)::text_array_nesting_single, ROW(2)::text_array_nesting_single], ARRAY[[ROW(1)::text_array_nesting_single], [ROW(2)::text_array_nesting_single]])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_rows VALUES (2, ARRAY[ROW(''('', '')'')::text_array_nesting_pair, NULL], ARRAY[[ROW(''q"q'', ''{'')::text_array_nesting_pair], [NULL::text_array_nesting_pair]], ARRAY[ROW(NULL)::text_array_nesting_single, NULL], ARRAY[[ROW(NULL)::text_array_nesting_single, NULL]])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_array_nesting_holder AS (arr text[], n integer)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_holder_t (id integer, c text_array_nesting_holder)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_holders (id integer, h text_array_nesting_holder[], h2 text_array_nesting_holder[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_holders VALUES (1, ARRAY[ROW(ARRAY[''say "hi"'', ''a'' || chr(92) || ''b'', ''('', NULL], 1)::text_array_nesting_holder], ARRAY[[ROW(ARRAY[''say "hi"'', ''a'' || chr(92) || ''b'', ''('', NULL], 1)::text_array_nesting_holder, ROW(ARRAY[''x,y'', ''NULL''], NULL)::text_array_nesting_holder], [ROW(NULL, 2)::text_array_nesting_holder, NULL]])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_nesting_delete (id integer, a text[][], p text[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_delete VALUES (1, ARRAY[[''keep'', ''NULL'']], ARRAY[''('', '')''])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_nesting_holder_t VALUES (1, ROW(ARRAY[''('', '')''], 1)), (2, ROW(ARRAY[''a,b'', ''c d'', ''say "hi"'', ''NULL''], 2)), (3, ROW(ARRAY[''x)'', NULL], NULL))')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+# the elements of an array with more than one dimension keep their quotes and escapes
+query IT
+SELECT id, t2 FROM s.public.text_array_nesting_dims ORDER BY id
+----
+1	[['[1,3)', a b]]
+2	[['x,y', 'say "hi"']]
+3	[['{a}', 'NULL', NULL]]
+4	[['a\\b', ''], ['}"{', '\\"']]
+5	[[a, b], [c, d]]
+6	NULL
+7	[]
+8	[['x\\', 'y\\\\', '"', '{', '}']]
+9	[[' lead', 'trail '], ['  ', in side]]
+
+query IT
+SELECT id, t3 FROM s.public.text_array_nesting_dims ORDER BY id
+----
+1	[[['[1,3)', a b]]]
+2	[[['x,y'], ['say "hi"']]]
+3	[[['{a}', 'NULL', NULL]]]
+4	[[['a\\b'], ['']], [['}"{'], ['\\"']]]
+5	[[[a, b], [c, d]], [[e, f], [g, h]]]
+6	NULL
+7	[]
+8	[[['x\\', 'y\\\\'], ['"', '{']]]
+9	[[[' lead', 'trail ', '  ', in side]]]
+
+query IT
+SELECT id, t1 FROM s.public.text_array_nesting_dims ORDER BY id
+----
+1	['[1,3)', a b]
+2	['x,y', 'say "hi"']
+3	['{a}', 'NULL', NULL]
+4	['a\\b', '', '}"{']
+5	[a, b]
+6	NULL
+7	[]
+8	['x\\', 'y\\\\', '"', '{', '}']
+9	[' lead', 'trail ', '  ', in side]
+
+query ITTI
+SELECT id, t2[1][1], t3[1][1][1], len(t2[1]) FROM s.public.text_array_nesting_dims WHERE id < 6 ORDER BY id
+----
+1	[1,3)	[1,3)	2
+2	x,y	x,y	2
+3	{a}	{a}	3
+4	a\b	a\b	2
+5	a	a	2
+
+# the bytes, the number and the NULLs of the elements
+query IIITTTT
+SELECT id, len(t2), len(t2[1]), hex(t2[1][1]), hex(t2[1][2]), t2[1][2] IS NULL, t2[1][3] IS NULL FROM s.public.text_array_nesting_dims WHERE id NOT IN (6, 7) ORDER BY id
+----
+1	1	2	5B312C3329	612062	false	true
+2	1	2	782C79	7361792022686922	false	true
+3	1	3	7B617D	4E554C4C	false	true
+4	2	2	615C62	(empty)	false	true
+5	2	2	61	62	false	true
+8	1	5	785C	795C5C	false	false
+9	2	2	206C656164	747261696C20	false	true
+
+query ITTTT
+SELECT id, hex(t1[1]), hex(t1[2]), hex(t1[3]), hex(t3[1][1][2]) FROM s.public.text_array_nesting_dims WHERE id IN (4, 8, 9) ORDER BY id
+----
+4	615C62	(empty)	7D227B	NULL
+8	785C	795C5C	22	795C5C
+9	206C656164	747261696C20	2020	747261696C20
+
+# a parenthesis in an element is a character of the element
+query ITI
+SELECT id, t, len(t) FROM s.public.text_array_nesting_paren ORDER BY id
+----
+1	['(', ')']	2
+2	['(a', 'b)', c]	3
+3	['x)', y]	2
+4	[')(', '((']	2
+
+query ITI
+SELECT id, t2, len(t2[1]) FROM s.public.text_array_nesting_paren ORDER BY id
+----
+1	[['(', ')']]	2
+2	[['(a', 'b)', c]]	3
+3	[['x)'], [y]]	1
+4	[[')(', '((']]	2
+
+# ranges are read as texts and have a bracket and a parenthesis
+query IT
+SELECT id, r FROM s.public.text_array_nesting_ranges ORDER BY id
+----
+1	['[1,3)', '[5,8)']
+2	[NULL, empty]
+
+# arrays of numbers, booleans and timestamps
+query ITTTT
+SELECT id, i, n, b, ts FROM s.public.text_array_nesting_numbers ORDER BY id
+----
+1	[[1, 2], [3, 4]]	[[1.50, 2.25]]	[[true, false]]	[['2020-01-01 00:00:00', NULL]]
+2	[[NULL, 5]]	[[NULL]]	[[NULL]]	NULL
+
+# composite values as elements, with two fields in quotes and with one field without
+query ITT
+SELECT id, p, p2 FROM s.public.text_array_nesting_rows ORDER BY id
+----
+1	[{'a': x, 'b': y}]	[[{'a': x, 'b': y}, {'a': 'a,b', 'b': NULL}]]
+2	[{'a': '(', 'b': ')'}, NULL]	[[{'a': 'q"q', 'b': '{'}], [NULL]]
+
+query ITT
+SELECT id, s, s2 FROM s.public.text_array_nesting_rows ORDER BY id
+----
+1	[{'x': 1}, {'x': 2}]	[[{'x': 1}], [{'x': 2}]]
+2	[{'x': NULL}, NULL]	[[{'x': NULL}, NULL]]
+
+# an array as the field of a composite value
+query IT
+SELECT id, c FROM s.public.text_array_nesting_holder_t ORDER BY id
+----
+1	{'arr': ['(', ')'], 'n': 1}
+2	{'arr': ['a,b', c d, 'say "hi"', 'NULL'], 'n': 2}
+3	{'arr': ['x)', NULL], 'n': NULL}
+
+query ITI
+SELECT id, c.arr, len(c.arr) FROM s.public.text_array_nesting_holder_t ORDER BY id
+----
+1	['(', ')']	2
+2	['a,b', c d, 'say "hi"', 'NULL']	4
+3	['x)', NULL]	2
+
+# arrays of composite values that have an array
+query ITT
+SELECT id, h, h2 FROM s.public.text_array_nesting_holders ORDER BY id
+----
+1	[{'arr': ['say "hi"', 'a\\b', '(', NULL], 'n': 1}]	[[{'arr': ['say "hi"', 'a\\b', '(', NULL], 'n': 1}, {'arr': ['x,y', 'NULL'], 'n': NULL}], [{'arr': NULL, 'n': 2}, NULL]]
+
+query ITTTT
+SELECT id, h2[1][1].arr[1], hex(h2[1][1].arr[2]), h2[1][2].arr[2] = 'NULL', h2[1][1].arr[4] IS NULL FROM s.public.text_array_nesting_holders ORDER BY id
+----
+1	say "hi"	615C62	true	true
+
+# the text NULL is a text, the element without a text is NULL
+query TTT
+SELECT t2[1][2] = 'NULL', t2[1][2] IS NULL, t2[1][3] IS NULL FROM s.public.text_array_nesting_dims WHERE id = 3
+----
+true	false	true
+
+# the element is one backslash and a quote, two bytes
+query TI
+SELECT hex(t2[2][2]), len(t3[2][2][1]) FROM s.public.text_array_nesting_dims WHERE id = 4
+----
+5C22	2
+
+# a DELETE that is decided on the elements removes the rows that its filter matches, and no other
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM s.public.text_array_nesting_dims WHERE len(t2[1]) > 2 OR t2[1][2] IS NULL
+
+query I
+SELECT id FROM s.public.text_array_nesting_dims ORDER BY id
+----
+1
+2
+4
+5
+9
+
+statement ok
+DELETE FROM s.public.text_array_nesting_paren WHERE len(t) = 1
+
+query I
+SELECT count(*) FROM s.public.text_array_nesting_paren
+----
+4
+
+statement ok
+DELETE FROM s.public.text_array_nesting_delete WHERE a[1][2] IS NULL
+
+query I
+SELECT count(*) FROM s.public.text_array_nesting_delete
+----
+1
+
+statement ok
+DELETE FROM s.public.text_array_nesting_delete WHERE len(p) = 1
+
+query I
+SELECT count(*) FROM s.public.text_array_nesting_delete
+----
+1
+
+statement ok
+ROLLBACK
+
+endloop
+
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+# ranges in an array with two dimensions
+query IT
+SELECT id, r2 FROM s.public.text_array_nesting_ranges ORDER BY id
+----
+1	[['[1,3)', '[5,8)']]
+2	[[NULL], [empty]]
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS t (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
+
+# the elements of an array with more than one dimension keep their quotes and escapes
+query IT
+SELECT id, t2 FROM t.public.text_array_nesting_dims ORDER BY id
+----
+1	[['[1,3)', a b]]
+2	[['x,y', 'say "hi"']]
+3	[['{a}', 'NULL', NULL]]
+4	[['a\\b', ''], ['}"{', '\\"']]
+5	[[a, b], [c, d]]
+6	NULL
+7	[]
+8	[['x\\', 'y\\\\', '"', '{', '}']]
+9	[[' lead', 'trail '], ['  ', in side]]
+
+query IT
+SELECT id, t3 FROM t.public.text_array_nesting_dims ORDER BY id
+----
+1	[[['[1,3)', a b]]]
+2	[[['x,y'], ['say "hi"']]]
+3	[[['{a}', 'NULL', NULL]]]
+4	[[['a\\b'], ['']], [['}"{'], ['\\"']]]
+5	[[[a, b], [c, d]], [[e, f], [g, h]]]
+6	NULL
+7	[]
+8	[[['x\\', 'y\\\\'], ['"', '{']]]
+9	[[[' lead', 'trail ', '  ', in side]]]
+
+query IT
+SELECT id, t1 FROM t.public.text_array_nesting_dims ORDER BY id
+----
+1	['[1,3)', a b]
+2	['x,y', 'say "hi"']
+3	['{a}', 'NULL', NULL]
+4	['a\\b', '', '}"{']
+5	[a, b]
+6	NULL
+7	[]
+8	['x\\', 'y\\\\', '"', '{', '}']
+9	[' lead', 'trail ', '  ', in side]
+
+query ITTI
+SELECT id, t2[1][1], t3[1][1][1], len(t2[1]) FROM t.public.text_array_nesting_dims WHERE id < 6 ORDER BY id
+----
+1	[1,3)	[1,3)	2
+2	x,y	x,y	2
+3	{a}	{a}	3
+4	a\b	a\b	2
+5	a	a	2
+
+# the bytes, the number and the NULLs of the elements
+query IIITTTT
+SELECT id, len(t2), len(t2[1]), hex(t2[1][1]), hex(t2[1][2]), t2[1][2] IS NULL, t2[1][3] IS NULL FROM t.public.text_array_nesting_dims WHERE id NOT IN (6, 7) ORDER BY id
+----
+1	1	2	5B312C3329	612062	false	true
+2	1	2	782C79	7361792022686922	false	true
+3	1	3	7B617D	4E554C4C	false	true
+4	2	2	615C62	(empty)	false	true
+5	2	2	61	62	false	true
+8	1	5	785C	795C5C	false	false
+9	2	2	206C656164	747261696C20	false	true
+
+query ITTTT
+SELECT id, hex(t1[1]), hex(t1[2]), hex(t1[3]), hex(t3[1][1][2]) FROM t.public.text_array_nesting_dims WHERE id IN (4, 8, 9) ORDER BY id
+----
+4	615C62	(empty)	7D227B	NULL
+8	785C	795C5C	22	795C5C
+9	206C656164	747261696C20	2020	747261696C20
+
+# a parenthesis in an element is a character of the element
+query ITI
+SELECT id, t, len(t) FROM t.public.text_array_nesting_paren ORDER BY id
+----
+1	['(', ')']	2
+2	['(a', 'b)', c]	3
+3	['x)', y]	2
+4	[')(', '((']	2
+
+query ITI
+SELECT id, t2, len(t2[1]) FROM t.public.text_array_nesting_paren ORDER BY id
+----
+1	[['(', ')']]	2
+2	[['(a', 'b)', c]]	3
+3	[['x)'], [y]]	1
+4	[[')(', '((']]	2
+
+# ranges are read as texts and have a bracket and a parenthesis
+query IT
+SELECT id, r FROM t.public.text_array_nesting_ranges ORDER BY id
+----
+1	['[1,3)', '[5,8)']
+2	[NULL, empty]
+
+# arrays of numbers, booleans and timestamps
+query ITTTT
+SELECT id, i, n, b, ts FROM t.public.text_array_nesting_numbers ORDER BY id
+----
+1	[[1, 2], [3, 4]]	[[1.50, 2.25]]	[[true, false]]	[['2020-01-01 00:00:00', NULL]]
+2	[[NULL, 5]]	[[NULL]]	[[NULL]]	NULL
+
+# composite values as elements, with two fields in quotes and with one field without
+query ITT
+SELECT id, p, p2 FROM t.public.text_array_nesting_rows ORDER BY id
+----
+1	[{'a': x, 'b': y}]	[[{'a': x, 'b': y}, {'a': 'a,b', 'b': NULL}]]
+2	[{'a': '(', 'b': ')'}, NULL]	[[{'a': 'q"q', 'b': '{'}], [NULL]]
+
+query ITT
+SELECT id, s, s2 FROM t.public.text_array_nesting_rows ORDER BY id
+----
+1	[{'x': 1}, {'x': 2}]	[[{'x': 1}], [{'x': 2}]]
+2	[{'x': NULL}, NULL]	[[{'x': NULL}, NULL]]
+
+# an array as the field of a composite value
+query IT
+SELECT id, c FROM t.public.text_array_nesting_holder_t ORDER BY id
+----
+1	{'arr': ['(', ')'], 'n': 1}
+2	{'arr': ['a,b', c d, 'say "hi"', 'NULL'], 'n': 2}
+3	{'arr': ['x)', NULL], 'n': NULL}
+
+query ITI
+SELECT id, c.arr, len(c.arr) FROM t.public.text_array_nesting_holder_t ORDER BY id
+----
+1	['(', ')']	2
+2	['a,b', c d, 'say "hi"', 'NULL']	4
+3	['x)', NULL]	2
+
+# arrays of composite values that have an array
+query ITT
+SELECT id, h, h2 FROM t.public.text_array_nesting_holders ORDER BY id
+----
+1	[{'arr': ['say "hi"', 'a\\b', '(', NULL], 'n': 1}]	[[{'arr': ['say "hi"', 'a\\b', '(', NULL], 'n': 1}, {'arr': ['x,y', 'NULL'], 'n': NULL}], [{'arr': NULL, 'n': 2}, NULL]]
+
+query ITTTT
+SELECT id, h2[1][1].arr[1], hex(h2[1][1].arr[2]), h2[1][2].arr[2] = 'NULL', h2[1][1].arr[4] IS NULL FROM t.public.text_array_nesting_holders ORDER BY id
+----
+1	say "hi"	615C62	true	true
+
+# the text NULL is a text, the element without a text is NULL
+query TTT
+SELECT t2[1][2] = 'NULL', t2[1][2] IS NULL, t2[1][3] IS NULL FROM t.public.text_array_nesting_dims WHERE id = 3
+----
+true	false	true
+
+# the element is one backslash and a quote, two bytes
+query TI
+SELECT hex(t2[2][2]), len(t3[2][2][1]) FROM t.public.text_array_nesting_dims WHERE id = 4
+----
+5C22	2
+
+# ranges in an array with two dimensions
+query IT
+SELECT id, r2 FROM t.public.text_array_nesting_ranges ORDER BY id
+----
+1	[['[1,3)', '[5,8)']]
+2	[[NULL], [empty]]
+
+# a DELETE that is decided on the elements removes the rows that its filter matches, and no other
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM t.public.text_array_nesting_dims WHERE len(t2[1]) > 2 OR t2[1][2] IS NULL
+
+query I
+SELECT id FROM t.public.text_array_nesting_dims ORDER BY id
+----
+1
+2
+4
+5
+9
+
+statement ok
+DELETE FROM t.public.text_array_nesting_paren WHERE len(t) = 1
+
+query I
+SELECT count(*) FROM t.public.text_array_nesting_paren
+----
+4
+
+statement ok
+DELETE FROM t.public.text_array_nesting_delete WHERE a[1][2] IS NULL
+
+query I
+SELECT count(*) FROM t.public.text_array_nesting_delete
+----
+1
+
+statement ok
+DELETE FROM t.public.text_array_nesting_delete WHERE len(p) = 1
+
+query I
+SELECT count(*) FROM t.public.text_array_nesting_delete
+----
+1
+
+statement ok
+ROLLBACK
+
+statement ok
+DETACH t
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_array_nesting_dims, text_array_nesting_paren, text_array_nesting_ranges, text_array_nesting_numbers, text_array_nesting_rows, text_array_nesting_holder_t, text_array_nesting_holders, text_array_nesting_delete')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS text_array_nesting_holder, text_array_nesting_pair, text_array_nesting_single')

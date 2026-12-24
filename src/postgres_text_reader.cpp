@@ -22,6 +22,9 @@ void PostgresTextReader::BeginCopy(ClientContext &context, const string &sql) {
 }
 
 struct PostgresListParser {
+	//! An element of an array always has a text: NULL is written as NULL, an empty text in quotes
+	static constexpr const bool RECORD_FORMAT = false;
+
 	PostgresListParser() : capacity(STANDARD_VECTOR_SIZE), size(0), vector(LogicalType::VARCHAR, capacity) {
 	}
 
@@ -51,6 +54,9 @@ struct PostgresListParser {
 };
 
 struct PostgresStructParser {
+	//! A composite value: a field without text is NULL, and a quote inside a quoted field is doubled
+	static constexpr const bool RECORD_FORMAT = true;
+
 	PostgresStructParser(ClientContext &context, idx_t child_count, idx_t row_count) {
 		vector<LogicalType> child_varchar_types;
 		for (idx_t c = 0; c < child_count; c++) {
@@ -65,17 +71,22 @@ struct PostgresStructParser {
 	}
 
 	void AddString(const string &str, bool &quoted) {
+		if (data.ColumnCount() == 0 && !quoted && str.empty()) {
+			// the value () of a type without fields
+			return;
+		}
 		if (column_offset >= data.ColumnCount()) {
 			throw InvalidInputException("Too many columns in data for parsing struct - string %s - expected %d", str,
 			                            data.ColumnCount());
 		}
 		auto &col = data.data[column_offset];
-		if (!quoted && str == "NULL") {
+		if (!quoted && str.empty()) {
 			FlatVector::SetNull(col, row_offset, true);
 		} else {
 			FlatVector::GetDataMutable<string_t>(col)[row_offset] = StringVector::AddStringOrBlob(col, str);
 		}
 		column_offset++;
+		quoted = false;
 	}
 
 	void Finish() {
@@ -92,6 +103,8 @@ struct PostgresStructParser {
 };
 
 struct PostgresCTIDParser {
+	static constexpr const bool RECORD_FORMAT = false;
+
 	PostgresCTIDParser() {
 	}
 
@@ -126,9 +139,24 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 	string current_string;
 	for (idx_t i = 1; i < size - 1; i++) {
 		auto c = str[i];
+		if (quoted && !delims.empty()) {
+			// an inner array keeps its text, with the quotes and the escapes of its elements
+			current_string += c;
+			if (c == '\\' && i + 1 < size) {
+				current_string += str[++i];
+			} else if (c == '"') {
+				quoted = false;
+			}
+			continue;
+		}
 		if (quoted) {
 			switch (c) {
 			case '"':
+				if (T::RECORD_FORMAT && i + 2 < size && str[i + 1] == '"') {
+					current_string += c;
+					i++;
+					break;
+				}
 				quoted = false;
 				break;
 			case '\\':
@@ -145,18 +173,18 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 			}
 			continue;
 		}
+		if (T::RECORD_FORMAT && c != '"' && c != ',') {
+			// between the fields of a composite value only a quote and a comma have a meaning
+			current_string += c;
+			continue;
+		}
 		switch (c) {
 		case '{':
 			delims.push_back('}');
 			current_string += c;
 			break;
-		case '(':
-			delims.push_back(')');
-			current_string += c;
-			break;
 		case '}':
-		case ')':
-			if (delims.empty() || delims.back() != c) {
+			if (delims.empty()) {
 				throw InvalidInputException("Failed to convert list %s - mismatch in brackets", list.GetString());
 			}
 			delims.pop_back();
@@ -164,6 +192,10 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 			break;
 		case '"':
 			quoted = true;
+			if (!delims.empty()) {
+				current_string += c;
+				break;
+			}
 			was_quoted = true;
 			break;
 		case ',':
@@ -173,7 +205,7 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 				break;
 			}
 			// next element
-			if (!current_string.empty() || was_quoted) {
+			if (!current_string.empty() || was_quoted || T::RECORD_FORMAT) {
 				parser.AddString(current_string, was_quoted);
 			}
 			current_string = string();
@@ -182,7 +214,7 @@ void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 			current_string += c;
 		}
 	}
-	if (!current_string.empty() || was_quoted) {
+	if (!current_string.empty() || was_quoted || T::RECORD_FORMAT) {
 		parser.AddString(current_string, was_quoted);
 	}
 	parser.Finish();
@@ -243,6 +275,7 @@ void PostgresTextReader::ConvertStruct(Vector &source, Vector &target, const Pos
 			for (idx_t c = 0; c < children.size(); c++) {
 				FlatVector::SetNull(struct_parser.data.data[c], i, true);
 			}
+			struct_parser.row_offset++;
 			continue;
 		}
 		ParsePostgresStruct(struct_parser, strings[i]);
