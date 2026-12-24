@@ -94,6 +94,13 @@ static bool PostgresIsIntegerLiteral(const ParsedExpression &expr) {
 	return expr.GetExpressionClass() == ExpressionClass::CONSTANT && PostgresTryGetIntegerLiteral(expr, value);
 }
 
+//! Whether an expression is an integer literal that Postgres takes as the INTEGER row count of a window function
+static bool PostgresIsRowCountLiteralAtLeast(const ParsedExpression &expr, int64_t minimum_value) {
+	int64_t value;
+	return PostgresTryGetIntegerLiteral(expr, value) && value >= minimum_value &&
+	       value <= NumericLimits<int32_t>::Maximum();
+}
+
 static bool PostgresIsIntegerLiteralAtLeast(const ParsedExpression &expr, int64_t minimum_value) {
 	int64_t value;
 	return PostgresTryGetIntegerLiteral(expr, value) && value >= minimum_value;
@@ -930,18 +937,18 @@ bool PostgresCapabilities::SupportsWindow(const WindowExpression &window) {
 	}
 	if (function_name == "lead" || function_name == "lag") {
 		// only push down literal non-negative offsets
-		if (children.size() >= 2 && !PostgresIsIntegerLiteralAtLeast(children[1].GetExpression(), 0)) {
+		if (children.size() >= 2 && !PostgresIsRowCountLiteralAtLeast(children[1].GetExpression(), 0)) {
 			return false;
 		}
 		if (children.empty() || children.size() > 3) {
 			return false;
 		}
 	} else if (function_name == "ntile") {
-		if (children.size() != 1 || !PostgresIsIntegerLiteralAtLeast(children[0].GetExpression(), 1)) {
+		if (children.size() != 1 || !PostgresIsRowCountLiteralAtLeast(children[0].GetExpression(), 1)) {
 			return false;
 		}
 	} else if (function_name == "nth_value") {
-		if (children.size() != 2 || !PostgresIsIntegerLiteralAtLeast(children[1].GetExpression(), 1)) {
+		if (children.size() != 2 || !PostgresIsRowCountLiteralAtLeast(children[1].GetExpression(), 1)) {
 			return false;
 		}
 	}
