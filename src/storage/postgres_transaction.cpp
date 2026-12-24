@@ -97,12 +97,32 @@ PostgresConnection &PostgresTransaction::GetConnection(ClientContext &context) {
 	auto &con = GetConnectionRaw();
 	lock_guard<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+		BeforeStart(context);
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		started_query = GetActiveQuery(context);
 		string query = GetBeginTransactionQuery();
 		con.Execute(context, query);
 	}
 	return con;
+}
+
+void PostgresTransaction::BeforeStart(ClientContext &context) {
+	postgres_catalog.ProbeNameQuerySupport(context, GetConnectionRaw());
+}
+
+PostgresNameQuerySupport PostgresTransaction::ProbeNameQuerySupport(ClientContext &context) {
+	auto support = postgres_catalog.ProbeNameQuerySupport(context, GetConnectionRaw());
+	if (support != PostgresNameQuerySupport::UNKNOWN) {
+		return support;
+	}
+	// The connection is in a transaction (the cache was cleared in it): a query that fails would end it. The
+	// transaction can hold the last connection of the pool, the other connection does not wait for a free slot
+	PostgresPoolConnection other;
+	{
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
+		other = postgres_catalog.GetConnectionPool().ForceAcquire();
+	}
+	return postgres_catalog.ProbeNameQuerySupport(context, other.GetConnection());
 }
 
 uint64_t PostgresTransaction::GetPoolConnectionId() {
@@ -121,6 +141,7 @@ unique_ptr<PostgresResult> PostgresTransaction::Query(ClientContext &context, co
 	auto &con = GetConnectionRaw();
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+		BeforeStart(context);
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		started_query = GetActiveQuery(context);
 		string transaction_start = GetBeginTransactionQuery();
@@ -146,6 +167,7 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(ClientCon
 	auto &con = GetConnectionRaw();
 	unique_lock<mutex> guard(transaction_state_lock);
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+		BeforeStart(context);
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		started_query = GetActiveQuery(context);
 		string transaction_start = GetBeginTransactionQuery();
@@ -177,22 +199,33 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 	if (access_mode == AccessMode::READ_ONLY) {
 		return false;
 	}
-	// a transaction gets its id when it writes something for the first time (also to the catalog)
-	auto version = postgres_catalog.GetPostgresVersion();
-	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
-		return true;
+	{
+		lock_guard<mutex> guard(transaction_state_lock);
+		if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+			return false;
+		}
 	}
-	string query;
-	if (version >= PostgresVersion(13, 0)) {
-		query = "SELECT pg_current_xact_id_if_assigned() IS NOT NULL";
-	} else if (version >= PostgresVersion(10, 0)) {
-		query = "SELECT txid_current_if_assigned() IS NOT NULL";
-	} else {
+	auto query = GetHasWrittenQuery(postgres_catalog.GetPostgresVersion());
+	if (query.empty()) {
 		return true;
 	}
 	auto result = GetConnectionRaw().Query(context, query);
 	has_written = result->GetBool(0, 0);
 	return has_written;
+}
+
+string PostgresTransaction::GetHasWrittenQuery(PostgresVersion version) {
+	// a transaction gets its id when it writes something for the first time (also to the catalog)
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		return string();
+	}
+	if (version >= PostgresVersion(13, 0)) {
+		return "SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL";
+	}
+	if (version >= PostgresVersion(10, 0)) {
+		return "SELECT pg_catalog.txid_current_if_assigned() IS NOT NULL";
+	}
+	return string();
 }
 
 vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(ClientContext &context,

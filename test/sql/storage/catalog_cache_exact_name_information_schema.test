@@ -1,0 +1,240 @@
+# name: test/sql/storage/catalog_cache_exact_name_information_schema.test
+# description: With pg_use_information_schema_introspection Postgres is asked for an exact name once it has answered that it can be asked
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW IF EXISTS "Exact_Info_Tm"')
+
+foreach table_name "EXACT_INFO_TI" "Exact_Info_Ti" "EXACT_INFO_TL" "Exact_Info_Tl" "EXACT_INFO_TW" "EXACT_INFO_TM" "EXACT_INFO_TS" exact_info_ts exact_info_helper
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS {table_name}')
+
+endloop
+
+foreach table_name "EXACT_INFO_TI" "EXACT_INFO_TL" "EXACT_INFO_TW" "EXACT_INFO_TM" "EXACT_INFO_TS"
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE {table_name} AS SELECT 2 AS x')
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE exact_info_helper (x INTEGER)')
+
+statement ok
+SET pg_use_information_schema_introspection = TRUE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# Postgres has no table with the name in lower case: the cached table answers
+query I
+SELECT x FROM s.public.exact_info_ti
+----
+2
+
+# Postgres was asked whether it can be asked, with everything that a lookup sends, before the transaction of the
+# statement has started, and then for the name
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%"pg_catalog"."pg_class"%if_assigned%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%exact_info_ti%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+1	1
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Info_Ti" AS SELECT 1 AS x')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# the name of the new table was not looked up before: it finds the new table, not the cached one
+query I
+SELECT x FROM s.public."Exact_Info_Ti"
+----
+1
+
+statement ok
+DELETE FROM s.public."Exact_Info_Ti"
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT (SELECT count(*) FROM "Exact_Info_Ti"), (SELECT count(*) FROM "EXACT_INFO_TI")')
+----
+0	1
+
+# Postgres is not asked a second time whether it can be asked, and once for the name
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%Exact_Info_Ti%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+0	1
+
+# A transaction that has read before another client creates the table: the name exists and the transaction cannot
+# load the table, no other table answers for it
+statement ok
+BEGIN
+
+query I
+SELECT x FROM s.public."EXACT_INFO_TL"
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Exact_Info_Tl" AS SELECT 1 AS x', use_transaction = false)
+
+statement error
+SELECT x FROM s.public."Exact_Info_Tl"
+----
+does not exist
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.public."Exact_Info_Tl"
+----
+1
+
+# a transaction that has written is asked whether it has, and then for the name by every statement
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO s.public.exact_info_helper VALUES (1)
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public.exact_info_tw
+----
+2
+
+query I
+SELECT x FROM s.public.exact_info_tw
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_identify_object%exact_info_tw%'
+----
+2
+
+statement ok
+ROLLBACK
+
+# the setting does not load a materialized view: the name exists, no other table answers for it
+statement ok
+CALL postgres_execute('ext', 'CREATE MATERIALIZED VIEW "Exact_Info_Tm" AS SELECT 1 AS x')
+
+statement error
+SELECT x FROM s.public."Exact_Info_Tm"
+----
+does not exist
+
+# The cache is cleared inside a transaction that has started: Postgres is asked again on another connection, where
+# a refusal would not end the transaction. The pool has one connection, which the transaction holds: the other
+# connection does not wait for the pool
+statement ok
+SET pg_pool_max_connections = 1
+
+statement ok
+SET pg_pool_acquire_mode = 'try'
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS one (TYPE POSTGRES)
+
+statement ok
+RESET GLOBAL pg_pool_max_connections
+
+statement ok
+RESET GLOBAL pg_pool_acquire_mode
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+BEGIN
+
+query I
+SELECT x FROM one.public."EXACT_INFO_TW"
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%EXISTS%pg_identify_object%'
+----
+1
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT x FROM one.public.exact_info_tw
+----
+2
+
+statement ok
+COMMIT
+
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%EXISTS%pg_identify_object%'), count(*) FILTER (WHERE query NOT LIKE '%EXISTS%' AND query LIKE '%pg_identify_object%exact_info_tw%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+2	1
+
+statement ok
+DETACH one
+
+# the cache is cleared with a setting, and Postgres is then asked again whether it can be asked
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT x FROM s.public.exact_info_ts
+----
+2
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%EXISTS%pg_identify_object%'
+----
+1
+
+# with the staleness check the next statement finds a table that another client creates with the name
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE exact_info_ts AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.public.exact_info_ts
+----
+1
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW "Exact_Info_Tm"')
+
+foreach table_name "EXACT_INFO_TI" "Exact_Info_Ti" "EXACT_INFO_TL" "Exact_Info_Tl" "EXACT_INFO_TW" "EXACT_INFO_TM" "EXACT_INFO_TS" exact_info_ts exact_info_helper
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE {table_name}')
+
+endloop

@@ -735,6 +735,76 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 
 void PostgresCatalog::ClearCache() {
 	schemas.ClearEntries();
+	lock_guard<mutex> l(name_query_lock);
+	name_query_support = PostgresNameQuerySupport::UNKNOWN;
+	name_query_generation++;
+}
+
+PostgresNameQuerySupport PostgresCatalog::GetNameQuerySupport(ClientContext &context, idx_t &generation) {
+	// Asked of PostgreSQL only: other servers are not known to have the functions of the query
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	if (!is_postgres || version < PostgresVersion(9, 4)) {
+		return PostgresNameQuerySupport::UNSUPPORTED;
+	}
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return PostgresNameQuerySupport::SUPPORTED;
+	}
+	// the setting is for servers that only speak the protocol of PostgreSQL and can report to be one
+	lock_guard<mutex> l(name_query_lock);
+	generation = name_query_generation;
+	return name_query_support;
+}
+
+PostgresNameQuerySupport PostgresCatalog::GetNameQuerySupport(ClientContext &context) {
+	idx_t generation;
+	return GetNameQuerySupport(context, generation);
+}
+
+//! Whether the server has answered a query with an error that says that it does not support or allow the query. An
+//! error of the connection, of the resources or of the state of the server says nothing about that
+static bool IsQueryRefusal(const unordered_map<string, string> &error_info) {
+	auto entry = error_info.find("sqlstate");
+	if (entry == error_info.end()) {
+		return false;
+	}
+	// connection exception, transaction rollback, insufficient resources, program limit exceeded, object not in
+	// prerequisite state (a lock that is not available), operator intervention (a cancelled query, a shutdown),
+	// system error, and corrupted data or a corrupted index
+	for (auto &prefix : {"08", "40", "53", "54", "55", "57", "58", "XX001", "XX002"}) {
+		if (StringUtil::StartsWith(entry->second, prefix)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+PostgresNameQuerySupport PostgresCatalog::ProbeNameQuerySupport(ClientContext &context,
+                                                                PostgresConnection &connection) {
+	idx_t generation = 0;
+	auto support = GetNameQuerySupport(context, generation);
+	if (support != PostgresNameQuerySupport::UNKNOWN) {
+		return support;
+	}
+	unique_ptr<PostgresResult> result;
+	string error_message;
+	unordered_map<string, string> error_info;
+	if (!connection.TryQueryOutsideTransaction(&context, PostgresTableSet::GetExistsProbeQuery(version), result,
+	                                           error_message, error_info)) {
+		return support;
+	}
+	if (!result && !IsQueryRefusal(error_info)) {
+		// nothing is known about the server: the statement fails, and the server is asked again
+		throw Exception(error_info, ExceptionType::INVALID, error_message);
+	}
+	// what was seen here counts for the caller, also when the cache is cleared in the meantime
+	support =
+	    result && result->Count() == 1 ? PostgresNameQuerySupport::SUPPORTED : PostgresNameQuerySupport::UNSUPPORTED;
+	lock_guard<mutex> l(name_query_lock);
+	if (generation == name_query_generation) {
+		name_query_support = support;
+	}
+	return support;
 }
 
 void PostgresCatalog::SetStalenessSnapshot(idx_t checked_at, const string &snapshot) {

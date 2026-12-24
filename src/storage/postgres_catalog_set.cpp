@@ -41,50 +41,164 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
                                                         const string &name) {
 	// remove the entry from the cache if it was changed in Postgres
 	VerifyEntry(context, transaction, name);
+	VerifyAbsentName(context, transaction, name);
 	string entry_name;
-	{
-		auto l = LoadEntriesForRead(context, transaction);
-		auto entry = FindEntryLocked(name, entry_name);
-		if (entry) {
-			auto result = transaction.ReferenceEntry(*entry);
-			if (SupportReload()) {
-				transaction.RecordLookup(context, *this, entry_name);
-			}
-			return result;
+	idx_t query_number = PostgresTransaction::GetActiveQuery(context);
+	bool per_entry = StalenessMode(context) == PostgresStalenessMode::PER_ENTRY;
+	// Whether Postgres was asked for the name and had no entry with it. With the staleness check an answer counts
+	// only if it was checked for this statement. Must be called with entry_lock held
+	auto is_absent = [&]() {
+		auto remembered = absent_names.find(name);
+		if (remembered != absent_names.end() && (!per_entry || remembered->second.checked_at > query_number)) {
+			return true;
 		}
-	}
-	// entry not found
-	if (!SupportReload()) {
-		return nullptr;
-	}
-	{
-		lock_guard<mutex> lock(load_lock);
-		// try loading the entry again - maybe there has been a change remotely
-		auto entry = ReloadEntry(context, transaction, entry_name);
+		auto asked = statement_absent_names.find(name);
+		return asked != statement_absent_names.end() && asked->second == query_number;
+	};
+	// A cached entry answers for its own name. It answers for a name that only differs in case once Postgres was
+	// asked for that name and had no entry with it, or when Postgres cannot be asked
+	auto find_cached = [&]() -> optional_ptr<CatalogEntry> {
+		auto entry = FindEntryLocked(name, entry_name);
+		if (!entry) {
+			return nullptr;
+		}
+		if (SupportReload()) {
+			if (entry_name != name && !is_absent() && !GetExistsQuery(context, name).empty()) {
+				return nullptr;
+			}
+			transaction.RecordLookup(context, *this, entry_name);
+		}
+		return transaction.ReferenceEntry(*entry);
+	};
+	auto load_entry = [&](const string &load_name) {
+		auto entry = ReloadEntry(context, transaction, load_name);
 		{
 			lock_guard<mutex> l(entry_lock);
-			invalidated_entries.erase(entry_name);
+			invalidated_entries.erase(load_name);
 		}
 		if (entry) {
-			transaction.RecordLookup(context, *this, entry_name);
-			return entry;
+			transaction.RecordLookup(context, *this, load_name);
 		}
+		return entry;
+	};
+	// Looks up a name that is mapped to an entry in another case. Returns false if Postgres has neither an entry
+	// with the name nor the mapped entry. Must be called with load_lock held
+	auto find_in_other_case = [&](const string &exists_query, bool absent, optional_ptr<CatalogEntry> &result) {
+		EntryStaleness asked;
+		bool asked_now = false;
+		bool has_written = false;
+		// Postgres is asked for the name itself, unless a cached answer says that it has no such entry
+		auto ask_postgres = [&]() {
+			asked_now = true;
+			asked.checked_at = DatabaseManager::Get(context).ActiveQueryNumber();
+			has_written = transaction.HasWritten(context);
+			return transaction.Query(context, exists_query)->Count() > 0;
+		};
+		if (!absent && ask_postgres()) {
+			// also when the entry cannot be loaded: no other entry answers for it
+			result = load_entry(name);
+			return true;
+		}
+		// Postgres has no entry with this name: the entry that the name is mapped to answers
+		{
+			lock_guard<mutex> l(entry_lock);
+			auto cached = entries.find(entry_name);
+			if (cached != entries.end()) {
+				result = transaction.ReferenceEntry(cached->second);
+				transaction.RecordLookup(context, *this, entry_name);
+			}
+		}
+		if (!result) {
+			result = load_entry(entry_name);
+		}
+		if (result) {
+			if (asked_now) {
+				lock_guard<mutex> l(entry_lock);
+				if (asked_name != name) {
+					// an entry with the name was created in the meantime
+				} else if (!has_written) {
+					absent_names[name] = asked;
+				} else if (query_number != MAXIMUM_QUERY_ID) {
+					// the transaction can have changed the catalog itself, and that can still be rolled back
+					statement_absent_names[name] = query_number;
+				}
+			}
+			return true;
+		}
+		if (!absent) {
+			return false;
+		}
+		// the entry that answered for the name is gone: Postgres is asked for the name itself again
+		{
+			lock_guard<mutex> l(entry_lock);
+			absent_names.erase(name);
+			statement_absent_names.erase(name);
+		}
+		if (!ask_postgres()) {
+			return false;
+		}
+		result = load_entry(name);
+		return true;
+	};
+	// the entries are looked up twice: the second time after the entries that were created in Postgres are loaded
+	for (idx_t attempt = 0; attempt < 2; attempt++) {
+		{
+			auto l = LoadEntriesForRead(context, transaction);
+			auto entry = find_cached();
+			if (entry) {
+				return entry;
+			}
+		}
+		// entry not found
+		if (!SupportReload()) {
+			return nullptr;
+		}
+		{
+			lock_guard<mutex> lock(load_lock);
+			bool absent;
+			{
+				// another lookup can have loaded the entry, or asked for the name, in the meantime
+				lock_guard<mutex> l(entry_lock);
+				auto entry = find_cached();
+				if (entry) {
+					return entry;
+				}
+				absent = entry_name != name && is_absent();
+				// an answer of Postgres is kept only if no entry with the name is created from here on
+				asked_name = name;
+			}
+			auto exists_query = entry_name != name ? GetExistsQuery(context, name) : string();
+			if (!exists_query.empty() && !SupportsExistsQuery(context, transaction)) {
+				// the cached entry answers for the name as it is
+				exists_query.clear();
+				lock_guard<mutex> l(entry_lock);
+				auto cached = find_cached();
+				if (cached) {
+					return cached;
+				}
+			}
+			optional_ptr<CatalogEntry> entry;
+			if (!exists_query.empty()) {
+				if (find_in_other_case(exists_query, absent, entry)) {
+					return entry;
+				}
+			} else if (attempt == 0) {
+				// try loading the entry again - maybe there has been a change remotely
+				entry = load_entry(entry_name);
+				if (entry) {
+					return entry;
+				}
+			}
+		}
+		if (attempt > 0 || StalenessMode(context) != PostgresStalenessMode::PER_ENTRY) {
+			return nullptr;
+		}
+		// Postgres does not have an entry with this name. An entry that was created there since the entries were
+		// loaded can have a name that only differs in case: load the new entries, they are compared case insensitively
+		VerifyEntries(context, transaction);
+		ReloadInvalidatedEntries(context, transaction);
 	}
-	if (StalenessMode(context) != PostgresStalenessMode::PER_ENTRY) {
-		return nullptr;
-	}
-	// Postgres does not have an entry with this name. An entry that was created there since the entries were loaded
-	// can have a name that only differs in case: load the new entries, they are compared case insensitively
-	VerifyEntries(context, transaction);
-	ReloadInvalidatedEntries(context, transaction);
-	auto l = LoadEntriesForRead(context, transaction);
-	auto entry = FindEntryLocked(name, entry_name);
-	if (!entry) {
-		return nullptr;
-	}
-	auto result = transaction.ReferenceEntry(*entry);
-	transaction.RecordLookup(context, *this, entry_name);
-	return result;
+	return nullptr;
 }
 
 string PostgresCatalogSet::GetStalenessQuery(ClientContext &context, const string &entry_name) const {
@@ -275,6 +389,7 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	idx_t query_number = PostgresTransaction::GetActiveQuery(context);
 	string entry_name;
 	string entry_snapshot;
+	string absent_query;
 	{
 		auto l = LoadEntriesForRead(context, transaction);
 		if (set_checked_at > query_number) {
@@ -283,6 +398,10 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 		if (!FindEntryLocked(name, entry_name)) {
 			// not cached: the entry is looked up in Postgres
 			return;
+		}
+		if (entry_name != name && absent_names.find(name) != absent_names.end()) {
+			// the entry answers for a name in another case: that name is checked in the same round trip
+			absent_query = GetNameCheckQuery(context, name);
 		}
 		auto staleness = entry_staleness.find(entry_name);
 		if (staleness != entry_staleness.end()) {
@@ -308,9 +427,14 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 			return;
 		}
 	}
-	auto check = RunStalenessCheck(context, transaction, entry_name, /*use_transaction_connection=*/false);
+	unique_ptr<PostgresResult> absent_result;
+	auto check = RunStalenessCheck(context, transaction, entry_name, /*use_transaction_connection=*/false, absent_query,
+	                               absent_query.empty() ? nullptr : &absent_result);
 
 	lock_guard<mutex> l(entry_lock);
+	if (absent_result) {
+		UpdateAbsentNameLocked(name, absent_result->Count() > 0, check);
+	}
 	if (!is_loaded) {
 		return;
 	}
@@ -334,6 +458,51 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	// changed or dropped in Postgres (or loaded without a marker): the entry is loaded again when it is used
 	InvalidateEntryLocked(entry_name);
 	transaction.SetReconciled(*this, entry_name, current_signature, check.checked_at);
+}
+
+void PostgresCatalogSet::VerifyAbsentName(ClientContext &context, PostgresTransaction &transaction,
+                                          const string &name) {
+	// WHOLE_SET loads all the entries again when something has changed
+	if (StalenessMode(context) != PostgresStalenessMode::PER_ENTRY) {
+		return;
+	}
+	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
+	idx_t query_number = PostgresTransaction::GetActiveQuery(context);
+	string absent_snapshot;
+	{
+		lock_guard<mutex> l(entry_lock);
+		auto absent = absent_names.find(name);
+		if (absent == absent_names.end() || absent->second.checked_at > query_number) {
+			// not remembered, or checked for this statement
+			return;
+		}
+		absent_snapshot = absent->second.snapshot;
+	}
+	PostgresStalenessCheck check;
+	bool exists = false;
+	if (!absent_snapshot.empty() && pg_catalog.GetStalenessSnapshot(query_number, check.snapshot, check.checked_at) &&
+	    check.snapshot == absent_snapshot) {
+		// no transaction that has written something has completed since the name was checked the last time
+	} else {
+		check = RunStalenessCheck(context, transaction, name, /*use_transaction_connection=*/false);
+		exists = check.signatures.find(name) != check.signatures.end();
+	}
+	lock_guard<mutex> l(entry_lock);
+	UpdateAbsentNameLocked(name, exists, check);
+}
+
+void PostgresCatalogSet::UpdateAbsentNameLocked(const string &name, bool exists, const PostgresStalenessCheck &check) {
+	auto absent = absent_names.find(name);
+	if (absent == absent_names.end() || absent->second.checked_at >= check.checked_at) {
+		return;
+	}
+	if (exists) {
+		// created in Postgres since: the lookup asks for the name again
+		absent_names.erase(absent);
+		return;
+	}
+	absent->second.snapshot = check.snapshot;
+	absent->second.checked_at = check.checked_at;
 }
 
 void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransaction &transaction) {
@@ -565,6 +734,11 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::CreateEntry(PostgresTransaction &
 		throw InternalException("PostgresCatalogSet::CreateEntry called with empty name");
 	}
 	entry_map.insert(make_pair(result->name, result->name));
+	absent_names.erase(result->name.GetIdentifierName());
+	statement_absent_names.erase(result->name.GetIdentifierName());
+	if (asked_name == result->name.GetIdentifierName()) {
+		asked_name.clear();
+	}
 	entries.insert(make_pair(result->name, std::move(entry)));
 	return result;
 }
@@ -603,6 +777,8 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 	entries.clear();
 	invalidated_entries.clear();
 	entry_staleness.clear();
+	absent_names.clear();
+	statement_absent_names.clear();
 	set_signature.clear();
 	set_snapshot.clear();
 	set_checked_at = 0;

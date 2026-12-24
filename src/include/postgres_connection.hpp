@@ -64,6 +64,11 @@ public:
 	                                    optional_ptr<string> error_message = nullptr,
 	                                    const PostgresParameters &params = PostgresParameters(), int format = 0,
 	                                    optional_ptr<unordered_map<string, string>> error_info = nullptr);
+	//! TryQuery, if the connection is not in a transaction of the server (as libpq has it from the last result).
+	//! Returns false, having sent nothing, if it is: a query that fails would end that transaction
+	bool TryQueryOutsideTransaction(optional_ptr<ClientContext> context, const string &query,
+	                                unique_ptr<PostgresResult> &result, string &error_message,
+	                                unordered_map<string, string> &error_info);
 	unique_ptr<PostgresResult> Query(optional_ptr<ClientContext> context, const string &query,
 	                                 const PostgresParameters &params = PostgresParameters(), int format = 0);
 	//! Runs a command that is not cancelled when the query of the client context is interrupted, for the commands
@@ -216,6 +221,9 @@ private:
 	//! Registers the result stream of the command that was just sent, sent is the return code of the libpq send
 	//! function
 	unique_ptr<PostgresResultStream> BeginStream(optional_ptr<ClientContext> context, int sent, string error_prefix);
+	unique_ptr<PostgresResult> TryQueryLocked(optional_ptr<ClientContext> context, const string &query,
+	                                          optional_ptr<string> error_message, const PostgresParameters &params,
+	                                          int format, optional_ptr<unordered_map<string, string>> error_info);
 	PGresult *PQExecute(optional_ptr<ClientContext> context, const string &query,
 	                    const PostgresParameters &params = PostgresParameters(), int format = 0,
 	                    bool interruptible = true);
