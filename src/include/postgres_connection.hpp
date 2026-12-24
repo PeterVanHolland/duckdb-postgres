@@ -99,6 +99,10 @@ public:
 	//! Whether AbortStream has cancelled a command since the last call of this function. AbortStream does not
 	//! throw, so nothing else reports that the transaction of the cancelled command has failed on the server
 	bool ResetStreamCancelled();
+	//! The number of SAVEPOINT commands that have completed on this connection
+	idx_t SavepointCount() const {
+		return savepoint_count;
+	}
 
 	//! Submits a set of queries to be executed in the connection.
 	vector<unique_ptr<PostgresResult>> ExecuteQueries(ClientContext &context, const string &queries);
@@ -225,6 +229,7 @@ private:
 	idx_t last_stream = 0;
 	//! Whether AbortStream has cancelled a command, see ResetStreamCancelled
 	bool stream_cancelled = false;
+	idx_t savepoint_count = 0;
 };
 
 //! Result of a query that is read from the server in chunks of rows, see PostgresConnection::QueryStream.

@@ -412,9 +412,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		// parallel (e.g. the scans in different recursive CTEs) - a materializing scan reads its whole COPY here
 		auto &transaction = PostgresTransaction::Get(context, *pg_catalog);
 		transaction_connection_lock = transaction.LockConnection();
-		if (result->max_threads > 1 && transaction.HasUncommittedWrites(context)) {
+		if (result->max_threads > 1 && (transaction.HasSavepoint() || transaction.HasUncommittedWrites(context))) {
 			// the other connections of a parallel scan do not see what the transaction has written, and DuckDB
-			// does not know of every write (postgres_execute)
+			// does not know of every write (postgres_execute). Inside a savepoint they cannot share its snapshot
 			result->max_threads = 1;
 			result->single_connection = true;
 		}
