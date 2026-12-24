@@ -1,0 +1,1962 @@
+# name: test/sql/remote_pushdown/remote_pushdown_window_default.test
+# description: lead and lag with a default are pushed down when Postgres gives the call the type of the value
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+DROP VIEW IF EXISTS s.rp_window_default_view
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default (id INTEGER, sm SMALLINT, i INTEGER, b BIGINT, r REAL, d DOUBLE,
+    dec DECIMAL(10,2), dec3 DECIMAL(10,3), s VARCHAR, dt DATE, ts TIMESTAMP, bo BOOLEAN)
+
+statement ok
+INSERT INTO s.rp_window_default VALUES
+    (1, 1, 10, 100, 0.5, 2.5, 1.25, 1.005, 'a', DATE '2021-01-01', TIMESTAMP '2021-01-01 12:00:00', true),
+    (2, 2, 20, 200, 1.5, -2.5, 2.25, -1.005, 'b', DATE '2021-01-02', TIMESTAMP '2021-01-02 12:00:00', false),
+    (3, 3, 30, 300, 1e-30, 3.5, 3.25, 2.345, 'c', DATE '2021-01-03', TIMESTAMP '2021-01-03 12:00:00', NULL)
+
+# DuckDB casts the default to the type of the value. Postgres would give the call the common type of the two: with a
+# default of another kind of number the call is not pushed down
+query IIIII
+SELECT id, lag(i, 1, 2.5) OVER (ORDER BY id), lag(i, 1, -2.5) OVER (ORDER BY id), lead(b, 1, 2.5) OVER (ORDER BY id),
+    lead(sm, 1, -2.5) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	3	-3	200	2
+2	10	10	300	3
+3	20	20	3	-3
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 1, 2.5) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lead(sm, 1, -2.5) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a constant that is rounded beyond the width of its own type
+query II
+SELECT id, lag(i, 1, 99.5) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+1	100
+2	10
+3	20
+
+# an integer constant fits the value and is sent as it is, the call is an INTEGER in Postgres then
+query III
+SELECT id, lag(sm, 1, 7) OVER (ORDER BY id), lag(sm, 1, 7) OVER (ORDER BY id) + sm FROM s.rp_window_default ORDER BY id
+----
+1	7	8
+2	1	3
+3	2	5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(sm, 1, 7) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"sm\\", 1, 7\) OVER.*
+
+# the default is cast before the result is used in the statement
+query IIIII
+SELECT id, lag(i, 1, 2.5) OVER (ORDER BY id) * 2, lead(i, 1, d) OVER (ORDER BY id) + 1,
+    lag(i, 1, 2.5) OVER (ORDER BY id) = 3, lag(i, 3, 2.5e0) OVER (ORDER BY id) * 2
+FROM s.rp_window_default ORDER BY id
+----
+1	6	21	true	4
+2	20	31	false	4
+3	40	5	false	4
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 3, 2.5e0) OVER (ORDER BY id) * 2 FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a column of another kind of number, and of a wider integer type that DuckDB narrows with a check of the range:
+# every row takes its own default with an offset of 3
+query IIIIIII
+SELECT id, lag(i, 3, d) OVER (ORDER BY id), lag(i, 3, d) OVER (ORDER BY id) * 2, lag(sm, 3, r) OVER (ORDER BY id),
+    lag(b, 3, dec) OVER (ORDER BY id) + 0, lag(i, 3, dec3) OVER (ORDER BY id) + 0, lag(sm, 3, i) OVER (ORDER BY id) + 0
+FROM s.rp_window_default ORDER BY id
+----
+1	2	4	0	1	1	10
+2	-2	-4	2	2	-1	20
+3	4	8	0	3	2	30
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 3, d) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(sm, 3, r) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 3, dec) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(sm, 3, i) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a column of another table of the join, and a DECIMAL that is rounded beyond its own width
+query II
+SELECT a.id, lag(a.i, 3, b.d) OVER (ORDER BY a.id) * 2
+FROM s.rp_window_default a JOIN s.rp_window_default b ON a.id = b.id ORDER BY a.id
+----
+1	4
+2	-4
+3	8
+
+query II
+EXPLAIN (FORMAT JSON) SELECT a.id, lag(a.i, 3, b.d) OVER (ORDER BY a.id) * 2
+FROM s.rp_window_default a JOIN s.rp_window_default b ON a.id = b.id ORDER BY a.id
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_wide (id INTEGER, i INTEGER, big DECIMAL(4,2), wide DECIMAL(10,2))
+
+statement ok
+INSERT INTO s.rp_window_default_wide VALUES (1, 5, 99.99, 12.34)
+
+query I
+SELECT lag(i, 1, big) OVER () FROM s.rp_window_default_wide
+----
+100
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(i, 1, big) OVER () FROM s.rp_window_default_wide
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a DECIMAL column of the same scale is sent when it is not wider, DuckDB checks the range of a wider one
+query II
+SELECT lag(wide, 1, big) OVER (), lag(big, 1, wide) OVER () FROM s.rp_window_default_wide
+----
+99.99	12.34
+
+query I
+SELECT lag(wide, 1, big) OVER () FROM s.rp_window_default_wide
+----
+99.99
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(wide, 1, big) OVER () FROM s.rp_window_default_wide
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"wide\\", 1, \\"big\\"\) OVER.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(big, 1, wide) OVER () FROM s.rp_window_default_wide
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DROP TABLE s.rp_window_default_wide
+
+# Postgres keeps the scale of every NUMERIC value: beside a DECIMAL column a default is sent when it has the scale
+# of the column, DuckDB gives another default that scale and runs the call
+query IIIIII
+SELECT id, lag(dec, 3, dec3) OVER (ORDER BY id) * 100, lag(dec, 1, 1.005) OVER (ORDER BY id) * 100,
+    lag(dec, 1, -1.005) OVER (ORDER BY id), lag(dec, 3, 7) OVER (ORDER BY id) = 7,
+    CAST(lag(dec, 3, i) OVER (ORDER BY id) AS VARCHAR)
+FROM s.rp_window_default ORDER BY id
+----
+1	101.00	101.00	-1.01	true	10.00
+2	-101.00	125.00	1.25	true	20.00
+3	235.00	225.00	2.25	true	30.00
+
+query IIII
+SELECT id, CAST(lag(dec, 1, 0) OVER (ORDER BY id) AS VARCHAR), CAST(lag(dec, 1, 2.5) OVER (ORDER BY id) AS VARCHAR),
+    CAST(lag(dec, 1, CAST(7 AS TINYINT)) OVER (ORDER BY id) AS VARCHAR)
+FROM s.rp_window_default ORDER BY id
+----
+1	0.00	2.50	7.00
+2	1.25	1.25	1.25
+3	2.25	2.25	2.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, dec3) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 1, 1.005) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, 7) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, i) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 1, 0) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 1, 2.5) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query IIIII
+SELECT id, CAST(lag(dec, 1, 0.00) OVER (ORDER BY id) AS VARCHAR), lag(dec, 3, dec) OVER (ORDER BY id),
+    lag(dec, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY id), CAST(lag(dec, 1, '7.00') OVER (ORDER BY id) AS VARCHAR)
+FROM s.rp_window_default ORDER BY id
+----
+1	0.00	1.25	NULL	7.00
+2	1.25	2.25	1.25	1.25
+3	2.25	3.25	2.25	2.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, CAST(lag(dec, 1, 0.00) OVER (ORDER BY id) AS VARCHAR),
+    lag(dec, 3, dec) OVER (ORDER BY id), lag(dec, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY id),
+    CAST(lag(dec, 1, '7.00') OVER (ORDER BY id) AS VARCHAR)
+FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"dec\\", 1, CAST\('0\.00' AS NUMERIC\(3,2\)\)\) OVER.*lag\(\\"dec\\", 3, \\"dec\\"\) OVER.*lag\(\\"dec\\", 1, CAST\(NULL AS INTEGER\)\) OVER.*lag\(\\"dec\\", 1, '7\.00'\) OVER.*
+
+# a string for a DECIMAL column is sent when it is the text that DuckDB writes for the value
+query III
+SELECT id, lag(dec, 1, '1.005') OVER (ORDER BY id) * 100, CAST(lag(dec, 1, '7') OVER (ORDER BY id) AS VARCHAR)
+FROM s.rp_window_default ORDER BY id
+----
+1	101.00	7.00
+2	125.00	1.25
+3	225.00	2.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 1, '1.005') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 1, '7') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# an average over the call: the scale of a NUMERIC default would change the digits of a NUMERIC average
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_scale (i INTEGER, d DECIMAL(20,17))
+
+statement ok
+INSERT INTO s.rp_window_default_scale VALUES (1, 0), (2, 0), (4, 0)
+
+query I
+SELECT avg(v) - 2.3333333333333333 = 0e0
+FROM (SELECT DISTINCT lag(d, 3, i) OVER (ORDER BY i) AS v FROM s.rp_window_default_scale
+    ORDER BY lag(d, 3, i) OVER (ORDER BY i)) q
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT avg(v) - 2.3333333333333333 = 0e0
+FROM (SELECT DISTINCT lag(d, 3, i) OVER (ORDER BY i) AS v FROM s.rp_window_default_scale
+    ORDER BY lag(d, 3, i) OVER (ORDER BY i)) q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DROP TABLE s.rp_window_default_scale
+
+# the type that an expression has in Postgres is not known to the writer: a default that is neither a constant
+# nor a column of a base table is not pushed down. round keeps the scale of a DECIMAL in DuckDB only
+query II
+SELECT id, CAST(lag(dec, 3, round(dec, 5)) OVER (ORDER BY id) AS VARCHAR) FROM s.rp_window_default ORDER BY id
+----
+1	1.25
+2	2.25
+3	3.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, round(dec, 5)) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, dec) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"dec\\", 3, \\"dec\\"\) OVER.*
+
+# sign is a TINYINT in DuckDB and a DOUBLE PRECISION in Postgres, which makes the COALESCE a DOUBLE PRECISION there
+query III
+SELECT CAST(lag(round(dec, 5), 0, coalesce(dec, sign(d))) OVER () AS VARCHAR),
+    lag(r, 1, coalesce(dec3, sign(d))) OVER () = 1.0049999952316284e0, lag(i, 1, coalesce(sm, sm)) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+1.25	true	1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(round(dec, 5), 0, coalesce(dec, sign(d))) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(r, 1, coalesce(dec3, sign(d))) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(i, 1, coalesce(sm, sm)) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(avg(i) + 16777197, 0, coalesce(avg(i), min(r))) OVER () = 16777217 FROM s.rp_window_default
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(avg(i) + 16777197, 0, coalesce(avg(i), min(r))) OVER () = 16777217
+FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a default that Postgres widens like DuckDB is sent as it is
+query IIIIII
+SELECT id, lag(d, 3, dec) OVER (ORDER BY id) = CAST(dec AS DOUBLE), lag(d, 3, r) OVER (ORDER BY id) = CAST(r AS DOUBLE),
+    lag(b, 3, sm) OVER (ORDER BY id), lag(r, 3, 0.1) OVER (ORDER BY id) = CAST(0.1 AS REAL),
+    lag(d, 3, CAST(0.1 AS REAL)) OVER (ORDER BY id) = 0.10000000149011612e0
+FROM s.rp_window_default ORDER BY id
+----
+1	true	true	1	true	true
+2	true	true	2	true	true
+3	true	true	3	true	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d, 3, dec) OVER (ORDER BY id), lag(d, 3, r) OVER (ORDER BY id),
+    lag(b, 3, sm) OVER (ORDER BY id), lag(i, 1, 0) OVER (ORDER BY id), lag(i, 1, NULL) OVER (ORDER BY id),
+    lag(r, 3, 0.1) OVER (ORDER BY id), lag(b, 1, 0) OVER (ORDER BY id), lag(d, 3, CAST(0.1 AS REAL)) OVER (ORDER BY id),
+    lag(r, 3, CAST(0.5 AS REAL)) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"d\\", 3, \\"dec\\"\) OVER.*lag\(\\"d\\", 3, \\"r\\"\) OVER.*lag\(\\"b\\", 3, \\"sm\\"\) OVER.*lag\(\\"i\\", 1, 0\) OVER.*lag\(\\"i\\", 1, NULL\) OVER.*lag\(\\"r\\", 3, CAST\('0\.1' AS NUMERIC\(2,1\)\)\) OVER.*lag\(\\"b\\", 1, 0\) OVER.*lag\(\\"d\\", 3, CAST\(.*AS REAL\)\) OVER.*lag\(\\"r\\", 3, CAST\(.*AS REAL\)\) OVER.*
+
+# a string for a number is read by Postgres by its own rules: it is sent when it is the text that DuckDB writes
+# for the cast value
+query IIII
+SELECT id, lag(i, 1, '7') OVER (ORDER BY id), lag(r, 1, '7.0') OVER (ORDER BY id), lag(i, 1, NULL) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	7	7.0	NULL
+2	10	0.5	10
+3	20	1.5	20
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 1, '7') OVER (ORDER BY id), lag(r, 1, '7.0') OVER (ORDER BY id),
+    lag(i, 1, NULL) OVER (ORDER BY id)
+FROM s.rp_window_default
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"i\\", 1, '7'\) OVER.*lag\(\\"r\\", 1, '7\.0'\) OVER.*lag\(\\"i\\", 1, NULL\) OVER.*
+
+query IIII
+SELECT id, lag(i, 1, '2.5') OVER (ORDER BY id), lag(r, 1, '7') OVER (ORDER BY id), lag(d, 1, '7') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	3	7.0	7.0
+2	10	0.5	2.5
+3	20	1.5	-2.5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 1, '2.5') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(r, 1, '7') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a string for a value that is not a number is read by Postgres by its own rules: it is sent when it is the text
+# that DuckDB writes for the value and Postgres has that value
+query III
+SELECT id, lag(dt, 1, '2020-01-02') OVER (ORDER BY id), lag(bo, 1, 'true') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	2020-01-02	true
+2	2021-01-01	true
+3	2021-01-02	false
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 1, '2020-01-02') OVER (ORDER BY id), lag(bo, 1, 'true') OVER (ORDER BY id)
+FROM s.rp_window_default
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"dt\\", 1, '2020-01-02'\) OVER.*lag\(\\"bo\\", 1, 'true'\) OVER.*
+
+query IIII
+SELECT id, lag(dt, 1, '-5000-01-01') OVER (ORDER BY id), lag(dt, 1, '5001-01-01 (BC)') OVER (ORDER BY id),
+    lag(ts, 1, '2020-01-02') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	5001-01-01 (BC)	5001-01-01 (BC)	2020-01-02 00:00:00
+2	2021-01-01	2021-01-01	2021-01-01 12:00:00
+3	2021-01-02	2021-01-02	2021-01-02 12:00:00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 1, '-5000-01-01') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 1, '5001-01-01 (BC)') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts, 1, '2020-01-02') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement error
+SELECT id, lag(bo, 1, 'tru') OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+<REGEX>:.*Could not convert string 'tru' to BOOL.*
+
+# a TIME and an INTERVAL value
+query III
+SELECT id, lag(CAST(ts AS TIME), 1, '01:02:03') OVER (ORDER BY id),
+    lag(ts - TIMESTAMP '2021-01-01 00:00:00', 1, '1 day') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	01:02:03	1 day
+2	12:00:00	12:00:00
+3	12:00:00	1 day 12:00:00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(CAST(ts AS TIME), 1, '01:02:03') OVER (ORDER BY id),
+    lag(ts - TIMESTAMP '2021-01-01 00:00:00', 1, '1 day') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, '01:02:03'\) OVER.*, 1, '1 day'\) OVER.*
+
+query III
+SELECT id, lag(CAST(ts AS TIME), 1, '2020-01-02') OVER (ORDER BY id),
+    lag(ts - TIMESTAMP '2021-01-01 00:00:00', 1, '1.9 microseconds') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	00:00:00	00:00:00.000001
+2	12:00:00	12:00:00
+3	12:00:00	1 day 12:00:00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(CAST(ts AS TIME), 1, '2020-01-02') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts - TIMESTAMP '2021-01-01 00:00:00', 1, '1.9 microseconds') OVER (ORDER BY id)
+FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a string for a string: a CHAR of Postgres ignores the spaces at the end of a string, so only a literal without
+# one is sent, and no column
+query III
+SELECT id, lag(s, 1, 'none') OVER (ORDER BY id), lag(s || 'a', 1, 'x') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	none	x
+2	a	aa
+3	b	ba
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(s, 1, 'none') OVER (ORDER BY id), lag(s || 'a', 1, 'x') OVER (ORDER BY id)
+FROM s.rp_window_default
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"s\\", 1, 'none'\) OVER.*lag\(\(\\"s\\" \|\| 'a'\), 1, 'x'\) OVER.*
+
+query III
+SELECT id, lag(s, 1, s) OVER (ORDER BY id), lag(s, 1, CAST(NULL AS VARCHAR)) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	a	NULL
+2	a	a
+3	b	b
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(s, 1, s) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(s, 1, CAST(NULL AS VARCHAR)) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT length(lag(c.c, 1, v.c) OVER ())
+FROM s.chars c CROSS JOIN s.varchars_fixed_len v WHERE c.c = 'maxlength1' AND v.c = 'hello     '
+----
+10
+
+query II
+EXPLAIN (FORMAT JSON) SELECT length(lag(c.c, 1, v.c) OVER ())
+FROM s.chars c CROSS JOIN s.varchars_fixed_len v WHERE c.c = 'maxlength1' AND v.c = 'hello     '
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a NAME of Postgres holds 63 bytes
+query I
+SELECT length(lag(s, 1, repeat('x', 64)) OVER ()) FROM s.rp_window_default WHERE id = 1
+----
+64
+
+query I
+SELECT length(lag(s, 1, repeat('x', 63)) OVER ()) FROM s.rp_window_default WHERE id = 1
+----
+63
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(s, 1, repeat('x', 64)) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(s, 1, repeat('x', 63)) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"s\\", 1, 'x{63}'\) OVER.*
+
+query I
+SELECT length(lag(c, 1, 'x ') OVER ()) FROM s.chars WHERE c = 'maxlength1'
+----
+2
+
+query I
+SELECT length(lag(c, 1, 'x') OVER ()) FROM s.chars WHERE c = 'maxlength1'
+----
+1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT length(lag(c, 1, 'x ') OVER ()) FROM s.chars WHERE c = 'maxlength1'
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT length(lag(c, 1, 'x') OVER ()) FROM s.chars WHERE c = 'maxlength1'
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"c\\", 1, 'x'\) OVER.*
+
+query III
+SELECT id, lag(ts, 1, '2020-01-02 00:00:00') OVER (ORDER BY id),
+    lag(dec, 1, CAST(NULL AS DECIMAL(10,3))) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	2020-01-02 00:00:00	NULL
+2	2021-01-01 12:00:00	1.25
+3	2021-01-02 12:00:00	2.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts, 1, '2020-01-02 00:00:00') OVER (ORDER BY id),
+    lag(dec, 1, CAST(NULL AS DECIMAL(10,3))) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"ts\\", 1, '2020-01-02 00:00:00'\) OVER.*lag\(\\"dec\\", 1, CAST\(NULL AS NUMERIC\(10,3\)\)\) OVER.*
+
+# an INTERVAL literal is a default that is sent as well
+query II
+SELECT id, lag(ts - TIMESTAMP '2021-01-01 00:00:00', 1, INTERVAL 1 DAY) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	1 day
+2	12:00:00
+3	1 day 12:00:00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts - TIMESTAMP '2021-01-01 00:00:00', 1, INTERVAL 1 DAY) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(.*, 1, INTERVAL '1 day'\) OVER.*
+
+# a TIMESTAMP for a DATE value is cut to its day by DuckDB, a DATE for a TIMESTAMP value is widened by Postgres
+query III
+SELECT id, lag(dt, 3, ts) OVER (ORDER BY id) = dt,
+    lag(dt, 1, TIMESTAMP '2020-01-02 12:00:00') OVER (ORDER BY id) = DATE '2020-01-02'
+FROM s.rp_window_default ORDER BY id
+----
+1	true	true
+2	true	false
+3	true	false
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 3, ts) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 1, TIMESTAMP '2020-01-02 12:00:00') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts, 3, dt) OVER (ORDER BY id), lag(ts, 3, ts) OVER (ORDER BY id)
+FROM s.rp_window_default
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"ts\\", 3, \\"dt\\"\) OVER.*lag\(\\"ts\\", 3, \\"ts\\"\) OVER.*
+
+# a string with a NUL byte has no place in a text of Postgres
+query I
+SELECT lag(s, 1, 'a' || chr(0) || 'b') OVER () = 'a' || chr(0) || 'b' FROM s.rp_window_default WHERE id = 1
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(s, 1, 'a' || chr(0) || 'b') OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a row that does not take the default keeps its value as well: Postgres would turn an INTEGER beside a REAL into a
+# REAL, a BIGINT beside a DOUBLE into a DOUBLE, and a BIGINT beside a DECIMAL is read as a DOUBLE
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_big (id INTEGER, i INTEGER, b BIGINT, r REAL, d DOUBLE, dec DECIMAL(18,0),
+    wide DECIMAL(18,2), far DATE)
+
+statement ok
+INSERT INTO s.rp_window_default_big VALUES
+    (1, 16777217, 9007199254740993, 0.5, 2.5, 1, 90071992547409.93, DATE '300000-01-01'),
+    (2, 16777219, 9007199254740995, 1.5, 3.5, 2, 90071992547409.95, DATE '2021-01-01')
+
+query IIIIII
+SELECT id, lag(i, 0, r) OVER (ORDER BY id), lag(b, 0, d) OVER (ORDER BY id), lag(b, 0, r) OVER (ORDER BY id),
+    lag(b, 0, dec) OVER (ORDER BY id), lag(b, 1, d) OVER (ORDER BY id)
+FROM s.rp_window_default_big ORDER BY id
+----
+1	16777217	9007199254740993	9007199254740993	9007199254740993	2
+2	16777219	9007199254740995	9007199254740995	9007199254740995	9007199254740993
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 0, r) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 0, d) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 0, dec) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query IIIII
+SELECT id, lag(i, 0, CAST(2.5 AS REAL)) OVER (ORDER BY id), lag(b, 0, 2.5e0) OVER (ORDER BY id),
+    lag(b, 0, 2.5) OVER (ORDER BY id), lag(b, 1, 2.5) OVER (ORDER BY id)
+FROM s.rp_window_default_big ORDER BY id
+----
+1	16777217	9007199254740993	9007199254740993	3
+2	16777219	9007199254740995	9007199254740995	9007199254740993
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 0, CAST(2.5 AS REAL)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 0, 2.5e0) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 0, 2.5) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a NULL with a type counts like a default of that type, a NULL of a wider integer type is sent as it is
+query IIIIIII
+SELECT id, lag(b, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id), lag(i, 0, CAST(NULL AS REAL)) OVER (ORDER BY id),
+    lag(wide, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id), lag(far, 0, CAST(NULL AS TIMESTAMP)) OVER (ORDER BY id),
+    lag(b, 0, CAST(NULL AS INTEGER)) OVER (ORDER BY id), lag(i, 0, CAST(NULL AS BIGINT)) OVER (ORDER BY id)
+FROM s.rp_window_default_big ORDER BY id
+----
+1	9007199254740993	16777217	90071992547409.93	300000-01-01	9007199254740993	16777217
+2	9007199254740995	16777219	90071992547409.95	2021-01-01	9007199254740995	16777219
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 0, CAST(NULL AS REAL)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(wide, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(far, 0, CAST(NULL AS TIMESTAMP)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query III
+SELECT id, lag(b, 0, CAST(NULL AS INTEGER)) OVER (ORDER BY id), lag(i, 0, CAST(NULL AS BIGINT)) OVER (ORDER BY id)
+FROM s.rp_window_default_big ORDER BY id
+----
+1	9007199254740993	16777217
+2	9007199254740995	16777219
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b, 0, CAST(NULL AS INTEGER)) OVER (ORDER BY id),
+    lag(i, 0, CAST(NULL AS BIGINT)) OVER (ORDER BY id)
+FROM s.rp_window_default_big
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"b\\", 0, CAST\(NULL AS INTEGER\)\) OVER.*lag\(\\"i\\", 0, CAST\(NULL AS BIGINT\)\) OVER.*
+
+# what the statement does with the call, it does in the type of the value
+query IIIII
+SELECT id, CAST(lag(far, 0, CAST(NULL AS TIMESTAMP)) OVER (ORDER BY id) AS VARCHAR),
+    lag(r, 1, 0.1e0) OVER (ORDER BY id) + r = CAST(0.6 AS REAL),
+    lag(r, 0, 0e0) OVER (ORDER BY id) + CAST(1e-8 AS REAL) = r, lag(i, 1, 2.5) OVER (ORDER BY id) & 1
+FROM s.rp_window_default_big ORDER BY id
+----
+1	300000-01-01	true	true	1
+2	2021-01-01	false	true	1
+
+query I
+SELECT lag(r, 0, 0e0) OVER () * r FROM s.rp_window_default WHERE id = 3
+----
+0.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(r, 1, 0.1e0) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(r, 0, 0e0) OVER () * r FROM s.rp_window_default WHERE id = 3
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# the value is another expression: the type that it has in Postgres is not known to the writer (an average is a
+# NUMERIC there, a division of REAL values a DOUBLE, sign a DOUBLE PRECISION). Only a default that is the same in
+# every type of number is sent beside it: a NULL of an integer type and an integer that a REAL holds
+query IIIIII
+SELECT id, lag(i + 0, 1, 0) OVER (ORDER BY id) * 2, lag(sm + sm, 1, 0) OVER (ORDER BY id),
+    lag(d + 0, 1, 7) OVER (ORDER BY id), lag(d + 0, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY id),
+    lag(dec + 0, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	0	0	7.0	NULL	NULL
+2	20	2	2.5	2.5	1.25
+3	40	4	-2.5	-2.5	2.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 1, 0) OVER (ORDER BY id) * 2, lag(sm + sm, 1, 0) OVER (ORDER BY id),
+    lag(d + 0, 1, 7) OVER (ORDER BY id), lag(d + 0, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY id),
+    lag(dec + 0, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\(\\"i\\" \+ 0\), 1, 0\) OVER.*lag\(\(\\"sm\\" \+ \\"sm\\"\), 1, 0\) OVER.*lag\(\(\\"d\\" \+ 0\), 1, 7\) OVER.*lag\(\(\\"d\\" \+ 0\), 1, CAST\(NULL AS INTEGER\)\) OVER.*lag\(\(\\"dec\\" \+ 0\), 1, CAST\(NULL AS INTEGER\)\) OVER.*
+
+# an integer beside a DECIMAL expression would have no scale
+query II
+SELECT id, CAST(lag(dec + 0, 1, 0) OVER (ORDER BY id) AS VARCHAR) FROM s.rp_window_default ORDER BY id
+----
+1	0.00
+2	1.25
+3	2.25
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec + 0, 1, 0) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# every other default beside an expression is not pushed down
+query IIIIIII
+SELECT id, lag(b + 0, 0, d) OVER (ORDER BY id), lag(b + 0, 0, 2.5) OVER (ORDER BY id),
+    lag(i + 0, 0, r) OVER (ORDER BY id), lag(b + 0, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id),
+    lag(far + 0, 0, TIMESTAMP '2000-01-01 12:00:00') OVER (ORDER BY id),
+    lag(wide + 0, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id)
+FROM s.rp_window_default_big ORDER BY id
+----
+1	9007199254740993	9007199254740993	16777217	9007199254740993	300000-01-01	90071992547409.93
+2	9007199254740995	9007199254740995	16777219	9007199254740995	2021-01-01	90071992547409.95
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b + 0, 0, d) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b + 0, 0, 2.5) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 0, r) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(b + 0, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(far + 0, 0, TIMESTAMP '2000-01-01 12:00:00') OVER (ORDER BY id)
+FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(wide + 0, 0, CAST(NULL AS DOUBLE)) OVER (ORDER BY id) FROM s.rp_window_default_big
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DROP TABLE s.rp_window_default_big
+
+query IIIIIIIIII
+SELECT id, lag(i + 0, 1, 2.5) OVER (ORDER BY id) * 2, lag(i + 0, 3, d) OVER (ORDER BY id) * 2,
+    lag(i + 0, 3, 2.5e0) OVER (ORDER BY id) * 2, lag(i + 0, 1, 2.5) OVER (ORDER BY id) & 1,
+    lag(i + 0, 3, b) OVER (ORDER BY id), lag(i + 0, 3, sm) OVER (ORDER BY id), lag(i + 0, 3, i) OVER (ORDER BY id),
+    lag(i + 0, 1, '2.5') OVER (ORDER BY id), lag(i + 0, 1, 16777217) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	6	4	4	1	100	1	10	3	16777217
+2	20	-4	4	0	200	2	20	10	10
+3	40	8	4	0	300	3	30	20	20
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 1, 2.5) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 3, d) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 3, 2.5e0) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 3, b) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 3, sm) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 3, i) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 1, '2.5') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i + 0, 1, 16777217) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query IIIIIIII
+SELECT id, lag(d + 0, 3, r) OVER (ORDER BY id) = CAST(r AS DOUBLE), lag(d + 0, 3, i) OVER (ORDER BY id),
+    lag(d + 0, 1, 0.5) OVER (ORDER BY id), lag(d + 0, 1, '2.5') OVER (ORDER BY id),
+    lag(d + 0, 1, 9007199254740993) OVER (ORDER BY id), lag(d + 0, 1, CAST(NULL AS REAL)) OVER (ORDER BY id),
+    lag(d + 0, 1, 0.5e0) OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	true	10.0	0.5	2.5	9007199254740992.0	NULL	0.5
+2	true	20.0	2.5	2.5	2.5	2.5	2.5
+3	true	30.0	-2.5	-2.5	-2.5	-2.5	-2.5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 3, r) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 3, i) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 1, 0.5) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 1, '2.5') OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 1, 9007199254740993) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 1, CAST(NULL AS REAL)) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d + 0, 1, 0.5e0) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# an average of integers is a DOUBLE in DuckDB and a NUMERIC in Postgres
+query III
+SELECT lag(avg(i), 0, CAST(NULL AS DOUBLE)) OVER (), lag(avg(i), 1, 0.5e0) OVER (),
+    lag(avg(i), 1, max(b) + 9007199254740693) OVER () - 9007199254740992
+FROM s.rp_window_default
+----
+20.0	0.5	0.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(avg(i), 0, CAST(NULL AS DOUBLE)) OVER () FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(avg(i), 1, 0.5e0) OVER () FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(avg(i), 1, max(b) + 9007199254740693) OVER () - 9007199254740992
+FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a COALESCE with sign is a DECIMAL in DuckDB and a DOUBLE PRECISION in Postgres, which would round the default
+query II
+SELECT lag(coalesce(CAST(i AS DECIMAL(18,0)), sign(d)), 1, 9007199254740993.4) OVER () - 1 = 9007199254740992e0,
+    lag(coalesce(CAST(i AS DECIMAL(18,0)), sign(d)), 1, CAST(9007199254740993 AS DECIMAL(18,0))) OVER ()
+        - 9007199254740992 = 1e0
+FROM s.rp_window_default WHERE id = 1
+----
+true	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(coalesce(CAST(i AS DECIMAL(18,0)), sign(d)), 1, 9007199254740993.4) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT lag(coalesce(CAST(i AS DECIMAL(18,0)), sign(d)), 1, CAST(9007199254740993 AS DECIMAL(18,0))) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# 16777217 is the first integer that a REAL does not hold; this COALESCE is a REAL in Postgres
+query III
+SELECT lag(sum(r), 1, 16777217) OVER () = 16777217e0, lag(sum(r), 1, 16777216) OVER () = 16777216e0,
+    lag(coalesce(avg(i), min(r)), 1, 16777217) OVER () = 16777217e0
+FROM s.rp_window_default WHERE id = 1
+----
+true	true	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(r), 1, 16777217) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(coalesce(avg(i), min(r)), 1, 16777217) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(r), 1, 16777216) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, 16777216\) OVER.*
+
+# aggregates with a default that is sent
+query IIII
+SELECT lag(sum(r), 1, 16777216) OVER () = 16777216e0, lag(sum(i), 0, 0) OVER () & 1, lag(count(*), 1, -1) OVER (),
+    lag(avg(i), 1, 3) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+true	0	-1	3.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(r), 1, 16777216) OVER () = 16777216e0, lag(sum(i), 0, 0) OVER () & 1,
+    lag(count(*), 1, -1) OVER (), lag(avg(i), 1, 3) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, 16777216\) OVER.*lag\(sum\(\\"i\\"\), 0, 0\) OVER.*lag\(count\(\*\), 1, \(-1\)\) OVER.*lag\(avg\(\\"i\\"\), 1, 3\) OVER.*
+
+# an integer beside a sum of DECIMAL values would have no scale
+query I
+SELECT CAST(lag(sum(dec), 1, 0) OVER () AS VARCHAR) FROM s.rp_window_default
+----
+0.00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(dec), 1, 0) OVER () FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# the value is an aggregate: a sum of integers is a BIGINT in Postgres and a HUGEINT in DuckDB
+query IIII
+SELECT lag(sum(i), 0, 0.0) OVER () * 1000000000000000000,
+    lag(sum(i), 0, CAST(NULL AS DECIMAL(10,2))) OVER () * 1000000000000000000, lag(sum(i), 1, count(*)) OVER (),
+    lag(sum(i), 0, 0) OVER () & 1
+FROM s.rp_window_default
+----
+60000000000000000000	60000000000000000000	3	0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(i), 0, 0) OVER () & 1 FROM s.rp_window_default
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(sum\(\\"i\\"\), 0, 0\) OVER.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(i), 1, count(*)) OVER () FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(i), 0, 0.0) OVER () FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(i), 0, CAST(NULL AS DECIMAL(10,2))) OVER () FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query IIII
+SELECT sm, lag(sum(i), 1, 2.5) OVER (ORDER BY sm), lag(avg(i), 1, 3) OVER (ORDER BY sm),
+    lag(count(*), 1, 2.5) OVER (ORDER BY sm)
+FROM s.rp_window_default GROUP BY sm ORDER BY sm
+----
+1	3	3.0	3
+2	10	10.0	1
+3	20	20.0	1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sm, lag(avg(i), 1, 3) OVER (ORDER BY sm), lag(sum(i), 1, 0) OVER (ORDER BY sm)
+FROM s.rp_window_default GROUP BY sm ORDER BY sm
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(avg\(\\"i\\"\), 1, 3\) OVER.*lag\(sum\(\\"i\\"\), 1, 0\) OVER.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sm, lag(sum(i), 1, 2.5) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sm, lag(count(*), 1, 2.5) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(sum(i), 1, 1.5e38) OVER () > 0 FROM s.rp_window_default
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(sum(i), 1, 1.5e38) OVER () > 0 FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# the writer cannot tell the type of an expression that mixes an aggregate and a grouping column: the call is not
+# pushed down, except with a NULL without a type
+query II
+SELECT sm, lag(sum(i) + sm, 1, 0) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm ORDER BY sm
+----
+1	0
+2	11
+3	22
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sm, lag(sum(i) + sm, 1, 0) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sm, lag(sum(i) + sm, 1, NULL) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, NULL\) OVER.*
+
+query II
+SELECT sm, lag(sum(i) + sm, 1, 2.5) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm ORDER BY sm
+----
+1	3
+2	11
+3	22
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sm, lag(sum(i) + sm, 1, 2.5) OVER (ORDER BY sm) FROM s.rp_window_default GROUP BY sm
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a default that Postgres cannot round like DuckDB keeps the statement local: a DOUBLE for a REAL or a DECIMAL value
+query IIIIIII
+SELECT id, lag(r, 3, d) OVER (ORDER BY id) = CAST(d AS REAL), lag(r, 3, d * 1e-50) OVER (ORDER BY id) = 0,
+    lag(dec, 3, d + 0.005) OVER (ORDER BY id), lag(dec, 3, CAST('1.005' AS DOUBLE) + d * 0) OVER (ORDER BY id),
+    lag(dec, 3, 2.505e0) OVER (ORDER BY id) * 100, CAST(lag(round(dec, 5), 0, 0e0) OVER (ORDER BY id) AS VARCHAR)
+FROM s.rp_window_default ORDER BY id
+----
+1	true	true	2.51	1.00	251.00	1.25
+2	true	true	-2.50	1.00	251.00	2.25
+3	true	true	3.51	1.00	251.00	3.25
+
+query I
+SELECT CAST(lag(CAST(dec AS DECIMAL(18,9)), 1, CAST(0.1 AS REAL)) OVER () AS VARCHAR)
+FROM s.rp_window_default WHERE id = 1
+----
+0.100000001
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, 2.505e0) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# an expression that DuckDB rounds: Postgres computes a division of REAL values as a DOUBLE
+query II
+SELECT id, lag(i, 3, r / CAST(1e20 AS REAL)) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+1	0
+2	0
+3	0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 3, r / CAST(1e20 AS REAL)) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(d, 1, r / CAST(3 AS REAL)) OVER () = 0.1666666716337204e0 FROM s.rp_window_default WHERE id = 1
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(d, 1, r / CAST(3 AS REAL)) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(r, 1, r / CAST(3 AS REAL)) OVER () = 0.1666666716337204e0 FROM s.rp_window_default WHERE id = 1
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(r, 1, r / CAST(3 AS REAL)) OVER () FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT id, lag(i, 3, d + 0) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+1	2
+2	-2
+3	4
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(r, 3, d) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dec, 3, d) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 3, d + 0) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a column of a subquery can be an expression: avg is a NUMERIC in Postgres and rounds another way
+query III
+SELECT
+    (SELECT lag(q.v, 1, q.d) OVER () FROM (SELECT min(i) AS v, avg(sm) AS d FROM s.rp_window_default WHERE sm > 1) q),
+    (SELECT lag(v, 1, d) OVER () FROM (SELECT min(i) AS v, avg(sm) AS d FROM s.rp_window_default WHERE sm > 1) q),
+    (SELECT lag(min(i), 1, avg(sm)) OVER () FROM s.rp_window_default WHERE sm > 1)
+----
+2	2	2
+
+query I
+SELECT lag(t.i, 1, x.d) OVER ()
+FROM s.rp_window_default AS t CROSS JOIN (SELECT avg(x.i) - 17.5 AS d FROM s.rp_window_default AS x) AS x
+WHERE t.id = 1
+----
+2
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(v, 1, d) OVER ()
+FROM (SELECT min(i) AS v, avg(sm) AS d FROM s.rp_window_default WHERE sm > 1) q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a list of column aliases can give the name of a column to another one: a column under one is not taken for a
+# column of the table, the call is not pushed down
+query III
+SELECT lag(t.b + 9007199254740893, 0, t.d) OVER () - 9007199254740992, lag(t.i, 1, 2.5) OVER (),
+    lag(t.i, 1, 0) OVER ()
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+1	3	0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.b + 9007199254740893, 0, t.d) OVER () - 9007199254740992
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.i, 1, 2.5) OVER ()
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT CAST(lag(t.i, 1, t.sm) OVER () AS VARCHAR)
+FROM s.rp_window_default AS t (id, sm, dec, b, r, d, i, dec3, s, dt, ts, bo) WHERE t.id = 1
+----
+1.00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT CAST(lag(t.i, 1, t.sm) OVER () AS VARCHAR)
+FROM s.rp_window_default AS t (id, sm, dec, b, r, d, i, dec3, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT CAST(lag(t.d, 1, 0.5) OVER () AS VARCHAR)
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+0.500
+
+query II
+EXPLAIN (FORMAT JSON) SELECT CAST(lag(t.d, 1, 0.5) OVER () AS VARCHAR)
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.i, 1, 0) OVER ()
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# the name dec belongs to the INTEGER column here, and the name ts to the DATE column
+query II
+SELECT lag(t.dec, 0, 0) OVER () & 1, lag(t.ts, 1, TIMESTAMP '2020-01-02 12:00:00') OVER () = DATE '2020-01-02'
+FROM s.rp_window_default AS t (id, sm, dec, b, r, d, i, dec3, s, ts, dt, bo) WHERE t.id = 1
+----
+0	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.dec, 0, 0) OVER () & 1
+FROM s.rp_window_default AS t (id, sm, dec, b, r, d, i, dec3, s, ts, dt, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.ts, 1, TIMESTAMP '2020-01-02 12:00:00') OVER () = DATE '2020-01-02'
+FROM s.rp_window_default AS t (id, sm, dec, b, r, d, i, dec3, s, ts, dt, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a cast around such a column is not written when the column of that name in the table has the type already
+query I
+SELECT lag(CAST(t.s AS VARCHAR), 1, 'x') OVER ()
+FROM s.rp_window_default AS t (id, sm, i, b, r, d, dec, dec3, dt, s, ts, bo) WHERE t.id = 1
+----
+x
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(CAST(t.s AS VARCHAR), 1, 'x') OVER ()
+FROM s.rp_window_default AS t (id, sm, i, b, r, d, dec, dec3, dt, s, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# the list can be in a query inside the value, in the FROM clause or in a CTE
+query I
+SELECT lag((SELECT CAST(t.s AS VARCHAR)
+    FROM s.rp_window_default AS t (id, sm, i, b, r, d, dec, dec3, dt, s, ts, bo) WHERE t.id = 1), 1, 'x') OVER ()
+FROM s.rp_window_default AS o WHERE o.id = 1
+----
+x
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT CAST(t.s AS VARCHAR)
+    FROM s.rp_window_default AS t (id, sm, i, b, r, d, dec, dec3, dt, s, ts, bo) WHERE t.id = 1), 1, 'x') OVER ()
+FROM s.rp_window_default AS o WHERE o.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag((SELECT CAST(t.i AS INTEGER)
+    FROM s.rp_window_default AS t (id, sm, bo, b, r, d, dec, dec3, s, dt, ts, i) WHERE t.id = 1), 1, 0) OVER ()
+FROM s.rp_window_default AS o WHERE o.id = 1
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT CAST(t.i AS INTEGER)
+    FROM s.rp_window_default AS t (id, sm, bo, b, r, d, dec, dec3, s, dt, ts, i) WHERE t.id = 1), 1, 0) OVER ()
+FROM s.rp_window_default AS o WHERE o.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(q.x + 0, 1, 0) OVER ()
+FROM (SELECT CAST(t.i AS INTEGER) AS x FROM s.rp_window_default AS t (id, sm, bo, b, r, d, dec, dec3, s, dt, ts, i)
+    WHERE t.id = 1) q
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(q.x + 0, 1, 0) OVER ()
+FROM (SELECT CAST(t.i AS INTEGER) AS x FROM s.rp_window_default AS t (id, sm, bo, b, r, d, dec, dec3, s, dt, ts, i)
+    WHERE t.id = 1) q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+WITH q AS (SELECT CAST(t.i AS INTEGER) AS x FROM s.rp_window_default AS t (id, sm, bo, b, r, d, dec, dec3, s, dt, ts, i)
+    WHERE t.id = 1)
+SELECT lag(q.x + 0, 1, 0) OVER () FROM q
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON)
+WITH q AS (SELECT CAST(t.i AS INTEGER) AS x FROM s.rp_window_default AS t (id, sm, bo, b, r, d, dec, dec3, s, dt, ts, i)
+    WHERE t.id = 1)
+SELECT lag(q.x + 0, 1, 0) OVER () FROM q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# with a NULL without a type the call is sent under such a list as well
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.i, 1, NULL) OVER ()
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, NULL\) OVER.*
+
+# an INSERT with the list runs in DuckDB, a view is refused
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_target (id INTEGER, z INTEGER, y BOOLEAN)
+
+statement ok
+INSERT INTO s.rp_window_default_target
+SELECT 1, lag(t.i, 1, 2.5) OVER (), NULL
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+
+query II
+SELECT id, z FROM s.rp_window_default_target
+----
+1	3
+
+query II
+EXPLAIN (FORMAT JSON) INSERT INTO s.rp_window_default_target
+SELECT 1, lag(t.i, 1, 0) OVER (), NULL
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo) WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement error
+CREATE VIEW s.rp_window_default_view AS SELECT lag(t.i, 1, 0) OVER () AS z
+FROM s.rp_window_default AS t (id, sm, i, b, r, dec3, dec, d, s, dt, ts, bo)
+----
+unsupported default of lag
+
+# a query inside the value: the writer finds the type of a column of an outer query by its name, which a subquery
+# of that name can hide, so a value with a query in it is sent with a NULL without a type only
+query I
+SELECT lag((SELECT CAST(x.s AS VARCHAR)), 1, 'x') OVER ()
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.dt AS s FROM s.rp_window_default AS x WHERE x.id = 1) AS x
+WHERE t.id = 1
+----
+x
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT CAST(x.s AS VARCHAR)), 1, 'x') OVER ()
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.dt AS s FROM s.rp_window_default AS x WHERE x.id = 1) AS x
+WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag((SELECT CAST(x.i AS INTEGER)), 1, 0) OVER ()
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.bo AS i FROM s.rp_window_default AS x WHERE x.id = 1) AS x
+WHERE t.id = 1
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT CAST(x.i AS INTEGER)), 1, 0) OVER ()
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.bo AS i FROM s.rp_window_default AS x WHERE x.id = 1) AS x
+WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag((SELECT CAST(x.i AS INTEGER)), 1, CAST(NULL AS INTEGER)) OVER ()
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.bo AS i FROM s.rp_window_default AS x WHERE x.id = 1) AS x
+WHERE t.id = 1
+----
+NULL
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT CAST(x.i AS INTEGER)), 1, CAST(NULL AS INTEGER)) OVER ()
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.bo AS i FROM s.rp_window_default AS x WHERE x.id = 1) AS x
+WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT lag((SELECT max(i) FROM s.rp_window_default), 1, 0) OVER (),
+    lag((SELECT max(i) FROM s.rp_window_default), 1, NULL) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+0	NULL
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT max(i) FROM s.rp_window_default), 1, 0) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag((SELECT max(i) FROM s.rp_window_default), 0, NULL) OVER () FROM s.rp_window_default WHERE id = 1
+----
+30
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag((SELECT max(i) FROM s.rp_window_default), 1, NULL) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, NULL\) OVER.*
+
+# a column of a subquery of the FROM clause is not a column of a base table, also inside an expression: the writer
+# can write it as the column of a table of that name inside the subquery
+query I
+SELECT lag(q.x + 0, 1, 0) OVER () FROM (SELECT i AS x FROM s.rp_window_default WHERE id = 1) q
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(q.x + 0, 1, 0) OVER () FROM (SELECT i AS x FROM s.rp_window_default WHERE id = 1) q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(CAST(x.regular_json AS INTEGER), 1, 0) OVER ()
+FROM s.rp_window_default AS t CROSS JOIN (SELECT 1 AS regular_json FROM s.pg_json AS x LIMIT 1) AS x
+WHERE t.id = 1
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(CAST(x.regular_json AS INTEGER), 1, 0) OVER ()
+FROM s.rp_window_default AS t CROSS JOIN (SELECT 1 AS regular_json FROM s.pg_json AS x LIMIT 1) AS x
+WHERE t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT lag(CAST(q.z AS VARCHAR), 1, 'x') OVER ()
+FROM (SELECT (SELECT CAST(x.s AS VARCHAR)) AS z FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.dt AS s FROM s.rp_window_default AS x WHERE x.id = 1) AS x WHERE t.id = 1) AS q
+----
+x
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(CAST(q.z AS VARCHAR), 1, 'x') OVER ()
+FROM (SELECT (SELECT CAST(x.s AS VARCHAR)) AS z FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT x.dt AS s FROM s.rp_window_default AS x WHERE x.id = 1) AS x WHERE t.id = 1) AS q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# beside a subquery a column of a table is not sent either: the column of this join with USING is the REAL of the
+# right side in DuckDB and a DOUBLE PRECISION, the common type of both sides, in Postgres
+query I
+SELECT CAST(lag(d, 0, 0) OVER () + 16777216 AS DOUBLE) = 16777218
+FROM s.rp_window_default RIGHT JOIN (SELECT CAST(2.5 AS REAL) AS d) q USING (d)
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT CAST(lag(d, 0, 0) OVER () + 16777216 AS DOUBLE) = 16777218
+FROM s.rp_window_default RIGHT JOIN (SELECT CAST(2.5 AS REAL) AS d) q USING (d)
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT t.id, lag(t.i, 1, 0) OVER (ORDER BY t.id)
+FROM s.rp_window_default AS t CROSS JOIN (SELECT 1 AS one) AS q ORDER BY t.id
+----
+1	0
+2	10
+3	20
+
+query II
+EXPLAIN (FORMAT JSON) SELECT t.id, lag(t.i, 1, 0) OVER (ORDER BY t.id)
+FROM s.rp_window_default AS t CROSS JOIN (SELECT 1 AS one) AS q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# the alias of a table function is the name of its column, which the writer applies to a table of that alias
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_tf (generate_series REAL, x INTEGER)
+
+statement ok
+INSERT INTO s.rp_window_default_tf VALUES (0.5, 10)
+
+query II
+SELECT lag(x.generate_series, 1, 7) OVER (), (SELECT count(*) FROM generate_series(1, 1) AS x)
+FROM s.rp_window_default_tf AS x
+----
+7.0	1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(x.generate_series, 1, 7) OVER (), (SELECT count(*) FROM generate_series(1, 1) AS x)
+FROM s.rp_window_default_tf AS x
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DROP TABLE s.rp_window_default_tf
+
+# with a list of column aliases the table function has no column of the name of its alias, the call is sent
+query II
+SELECT lag(t.i, 1, 0) OVER (), (SELECT count(*) FROM generate_series(1, 1) AS x(y))
+FROM s.rp_window_default AS t WHERE t.id = 1
+----
+0	1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.i, 1, 0) OVER (), (SELECT count(*) FROM generate_series(1, 1) AS x(y))
+FROM s.rp_window_default AS t WHERE t.id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"t\\"\.\\"i\\", 1, 0\) OVER.*
+
+# a name that DuckDB changed: the columns x and "X" of a table are x and X_1 in DuckDB, and the writer writes the
+# column x_1 of another table of the statement as "X"
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_window_default_no')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_window_default_ni')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_window_default_nb')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_window_default_nd')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_window_default_no (x INTEGER, "X" INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_window_default_no VALUES (1, 2)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_window_default_ni (r REAL, x_1 REAL, "X" INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_window_default_ni VALUES (0.5, 2.5, 10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_window_default_nb (x_1 INTEGER, "X" BOOLEAN)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_window_default_nb VALUES (10, true)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_window_default_nd (id INTEGER, d DOUBLE PRECISION, n NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_window_default_nd VALUES (1, 0, 1e-1000), (2, 0, 1e1000), (3, 0, 2.5)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT (SELECT lag(r, 1, x_1) OVER () FROM s.rp_window_default_ni) FROM s.rp_window_default_no
+----
+2.5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT (SELECT lag(r, 1, x_1) OVER () FROM s.rp_window_default_ni) FROM s.rp_window_default_no
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT (SELECT lag(x_1, 1, '7.0') OVER () FROM s.rp_window_default_ni) FROM s.rp_window_default_no
+----
+7.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT (SELECT lag(x_1, 1, '7.0') OVER () FROM s.rp_window_default_ni) FROM s.rp_window_default_no
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT (SELECT lag(CAST(x_1 AS INTEGER), 1, 0) OVER () FROM s.rp_window_default_nb) FROM s.rp_window_default_no
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON)
+SELECT (SELECT lag(CAST(x_1 AS INTEGER), 1, 0) OVER () FROM s.rp_window_default_nb) FROM s.rp_window_default_no
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a NUMERIC column without a width is read as a DOUBLE, which Postgres cannot hold beyond its range: such a column
+# is not sent as a default
+query II
+SELECT id, lag(d, 3, n) OVER (ORDER BY id) = CAST(n AS DOUBLE) FROM s.rp_window_default_nd ORDER BY id
+----
+1	true
+2	true
+3	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(d, 3, n) OVER (ORDER BY id) FROM s.rp_window_default_nd
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT id, lag(n, 1, 0) OVER (ORDER BY id) FROM s.rp_window_default_nd WHERE id = 3
+----
+3	0.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(n, 1, 0) OVER (ORDER BY id) FROM s.rp_window_default_nd WHERE id = 3
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*, 1, 0\) OVER.*
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_window_default_no')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_window_default_ni')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_window_default_nb')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_window_default_nd')
+
+statement ok
+CALL postgres_clear_cache()
+
+# an expression whose cast raises an error in DuckDB runs in DuckDB as well
+statement error
+SELECT id, lag(sm, 1, i * 2000) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+<REGEX>:.*Type INT32 with value 40000 can't be cast because the value is out of range for the destination type INT16.*
+
+statement error
+SELECT id, lag(sm, 1, 70000) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+<REGEX>:.*Type INT32 with value 70000 can't be cast because the value is out of range for the destination type INT16\s+LINE.*
+
+# and a default of a type that Postgres does not accept beside the value
+query IIIIIII
+SELECT id, lag(s, 1, 7) OVER (ORDER BY id), lag(s, 3, d) OVER (ORDER BY id), lag(bo, 1, 7) OVER (ORDER BY id),
+    lag(bo, 3, i) OVER (ORDER BY id), lag(i, 1, TRUE) OVER (ORDER BY id), lag(i, 3, s = 'a') OVER (ORDER BY id)
+FROM s.rp_window_default ORDER BY id
+----
+1	7	2.5	true	true	1	1
+2	a	-2.5	true	true	10	0
+3	b	3.5	false	true	20	0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(s, 1, 7) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT id, lag(i, 1, CAST(NULL AS VARCHAR)) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id
+----
+1	NULL
+2	10
+3	20
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(i, 1, CAST(NULL AS VARCHAR)) OVER (ORDER BY id) FROM s.rp_window_default
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# an OID column is an unsigned integer: an integer constant, a NULL of an integer type, a string and the column
+# itself are sent beside it. The column is not sent as the default of a REAL, DOUBLE or DECIMAL value, to which
+# Postgres does not convert it
+query III
+SELECT i, lag(i, 1, 7) OVER (ORDER BY i), lag(i, 1, '7') OVER (ORDER BY i) FROM s.oids ORDER BY i
+----
+42	7	7
+43	42	42
+
+query II
+EXPLAIN (FORMAT JSON) SELECT i, lag(i, 1, 7) OVER (ORDER BY i), lag(i, 1, '7') OVER (ORDER BY i) FROM s.oids ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"i\\", 1, 7\) OVER.*lag\(\\"i\\", 1, '7'\) OVER.*
+
+query III
+SELECT i, lag(i, 1, i) OVER (ORDER BY i), lag(i, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY i) FROM s.oids ORDER BY i
+----
+42	42	NULL
+43	42	42
+
+query II
+EXPLAIN (FORMAT JSON) SELECT i, lag(i, 1, i) OVER (ORDER BY i), lag(i, 1, CAST(NULL AS INTEGER)) OVER (ORDER BY i)
+FROM s.oids ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"i\\", 1, \\"i\\"\) OVER.*lag\(\\"i\\", 1, CAST\(NULL AS INTEGER\)\) OVER.*
+
+query II
+SELECT o.i, lag(o.i, 1, t.id) OVER (ORDER BY o.i) FROM s.oids o JOIN s.rp_window_default t ON t.id = 1 ORDER BY o.i
+----
+42	1
+43	42
+
+query II
+EXPLAIN (FORMAT JSON) SELECT o.i, lag(o.i, 1, t.id) OVER (ORDER BY o.i)
+FROM s.oids o JOIN s.rp_window_default t ON t.id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT i, lag(i, 1, 2.5) OVER (ORDER BY i) FROM s.oids
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query III
+SELECT lag(t.d, 1, o.i) OVER (), lag(t.r, 1, o.i) OVER (), lag(t.dec, 1, o.i) OVER ()
+FROM s.rp_window_default t CROSS JOIN s.oids o WHERE t.id = 1 AND o.i = 42
+----
+42.0	42.0	42.00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.d, 1, o.i) OVER ()
+FROM s.rp_window_default t CROSS JOIN s.oids o WHERE t.id = 1 AND o.i = 42
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.dec, 1, o.i) OVER ()
+FROM s.rp_window_default t CROSS JOIN s.oids o WHERE t.id = 1 AND o.i = 42
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(t.r, 1, o.i) OVER ()
+FROM s.rp_window_default t CROSS JOIN s.oids o WHERE t.id = 1 AND o.i = 42
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# DuckDB rounds an integer beyond the range of REAL to infinity
+query I
+SELECT lag(r, 1, CAST('340282366920938463463374607431768211455' AS UHUGEINT)) OVER () = CAST('inf' AS REAL)
+FROM s.rp_window_default WHERE id = 1
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT lag(r, 1, CAST('340282366920938463463374607431768211455' AS UHUGEINT)) OVER ()
+FROM s.rp_window_default WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a column of an outer query is not a column of a base table of the query with the call: not pushed down
+query I
+SELECT list(z ORDER BY id) FROM (SELECT id, (SELECT lag(o.i, 1, 2.5) OVER ()) AS z FROM s.rp_window_default o)
+----
+[3, 3, 3]
+
+query II
+SELECT id, (SELECT lag(o.i, 1, o.d) OVER () * 2) FROM s.rp_window_default o ORDER BY id
+----
+1	4
+2	-4
+3	8
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT lag(o.i, 1, o.d) OVER () * 2) FROM s.rp_window_default o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT id, (SELECT lag(o.i + 0, 1, o.d + 0) OVER () * 2) FROM s.rp_window_default o ORDER BY id
+----
+1	4
+2	-4
+3	8
+
+# also when a table of the query with the call has a column of that name
+query II
+SELECT o.id, (SELECT lag(o.i, 0, 0) OVER () FROM s.rp_window_default AS y LIMIT 1)
+FROM s.rp_window_default o ORDER BY o.id
+----
+1	10
+2	20
+3	30
+
+query II
+EXPLAIN (FORMAT JSON) SELECT o.id, (SELECT lag(o.i, 0, 0) OVER () FROM s.rp_window_default AS y LIMIT 1)
+FROM s.rp_window_default o
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a subquery whose alias is the name of a table inside it
+query I
+SELECT (SELECT lag(x.i, 1, 2.5) OVER ())
+FROM s.rp_window_default AS t CROSS JOIN (SELECT CAST(x.i AS DOUBLE) AS i FROM s.rp_window_default AS x) AS x
+WHERE t.id = 1 AND x.i = 10
+----
+2.5
+
+query I
+SELECT (SELECT CAST(lag(x.i, 1, t.id) OVER () AS VARCHAR))
+FROM s.rp_window_default AS t
+    CROSS JOIN (SELECT CAST(x.i AS DECIMAL(10,2)) AS i FROM s.rp_window_default AS x) AS x
+WHERE t.id = 1 AND x.i = 10
+----
+1.00
+
+# an UPDATE and a DELETE with such a call run in DuckDB and act on the rows that DuckDB selects
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_target (id INTEGER, z INTEGER, y BOOLEAN)
+
+statement ok
+INSERT INTO s.rp_window_default_target VALUES (1, 5, NULL), (2, 6, NULL), (3, 0, NULL)
+
+query II
+EXPLAIN (FORMAT JSON) UPDATE s.rp_window_default_target
+SET z = (SELECT lag(i, 1, 2.5) OVER (ORDER BY id) * 2 FROM s.rp_window_default ORDER BY id LIMIT 1) WHERE id = 3
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+UPDATE s.rp_window_default_target
+SET z = (SELECT lag(i, 1, 2.5) OVER (ORDER BY id) * 2 FROM s.rp_window_default ORDER BY id LIMIT 1) WHERE id = 3
+
+query II
+EXPLAIN (FORMAT JSON) DELETE FROM s.rp_window_default_target
+WHERE id < 3 AND z = (SELECT lag(i, 1, 2.5) OVER (ORDER BY id) * 2 FROM s.rp_window_default ORDER BY id LIMIT 1)
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DELETE FROM s.rp_window_default_target
+WHERE id < 3 AND z = (SELECT lag(i, 1, 2.5) OVER (ORDER BY id) * 2 FROM s.rp_window_default ORDER BY id LIMIT 1)
+
+statement ok
+UPDATE s.rp_window_default_target
+SET y = (SELECT lag(bo, 1, d) OVER (ORDER BY id) FROM s.rp_window_default ORDER BY id LIMIT 1)
+
+query III
+SELECT id, z, y FROM s.rp_window_default_target ORDER BY id
+----
+1	5	true
+3	6	true
+
+# an UPDATE with a default that Postgres casts to the type of the value is pushed down
+query II
+EXPLAIN (FORMAT JSON) UPDATE s.rp_window_default_target
+SET z = (SELECT lag(i, 1, 7) OVER (ORDER BY id) * 2 FROM s.rp_window_default ORDER BY id LIMIT 1) WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*UPDATE.*lag\(\\"i\\", 1, 7\) OVER.*
+
+statement ok
+UPDATE s.rp_window_default_target
+SET z = (SELECT lag(i, 1, 7) OVER (ORDER BY id) * 2 FROM s.rp_window_default ORDER BY id LIMIT 1) WHERE id = 1
+
+query II
+SELECT id, z FROM s.rp_window_default_target ORDER BY id
+----
+1	14
+3	6
+
+# a view that is sent as a whole statement fails for a call that is not pushed down
+statement error
+CREATE VIEW s.rp_window_default_view AS
+SELECT id, lead(sm, 1, 2.5) OVER () AS z FROM s.rp_window_default
+----
+unsupported default of lead
+
+statement error
+CREATE VIEW s.rp_window_default_view AS SELECT id, lag(dec, 1, d) OVER () AS z FROM s.rp_window_default
+----
+unsupported default of lag
+
+# a CREATE TABLE AS with such a call fails as well
+statement ok
+BEGIN
+
+statement error
+CREATE TABLE s.rp_window_default_copy AS
+SELECT id, lag(dec, 1, 0) OVER () AS z FROM s.rp_window_default
+----
+unsupported default of lag
+
+statement ok
+ROLLBACK
+
+# an INSERT that is not pushed down cannot have a RETURNING clause
+statement ok
+BEGIN
+
+statement error
+INSERT INTO s.rp_window_default_target
+SELECT id + 10, lag(i, 1, 2.5) OVER (ORDER BY id), true FROM s.rp_window_default RETURNING id
+----
+RETURNING clause not yet supported
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE VIEW s.rp_window_default_view AS
+SELECT id, lead(sm, 1, CAST(2.5 AS SMALLINT)) OVER (ORDER BY id) AS z FROM s.rp_window_default
+
+query II
+SELECT id, z FROM s.rp_window_default_view ORDER BY id
+----
+1	2
+2	3
+3	3
+
+statement ok
+DROP VIEW s.rp_window_default_view
+
+statement ok
+DROP TABLE s.rp_window_default_target
+
+statement ok
+DROP TABLE s.rp_window_default
