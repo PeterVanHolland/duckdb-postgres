@@ -1,0 +1,173 @@
+# name: test/sql/scanner/pinned_connection_detach.test
+# description: The pinned connections of a database are closed when the database is detached or replaced
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# behind a pooler a session does not end with its connection
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+# the sessions of the tests have their own application names, this attachment counts them
+statement ok
+ATTACH 'dbname=postgresscanner application_name=pinned_detach_watch' AS watch (TYPE POSTGRES)
+
+statement ok
+SET VARIABLE sessions = 'SELECT count(*) FROM pg_stat_activity WHERE application_name = ';
+
+# a session ends shortly after its connection is closed, this waits for up to five seconds until no session
+# meets the condition WHICH
+statement ok
+SET VARIABLE wait_for = 'DO $$ BEGIN FOR i IN 1..50 LOOP PERFORM pg_stat_clear_snapshot(); ' ||
+	'EXIT WHEN (SELECT count(*) FROM pg_stat_activity WHERE WHICH) = 0; ' ||
+	'PERFORM pg_sleep(0.1); END LOOP; END $$';
+
+statement ok
+ATTACH 'dbname=postgresscanner application_name=pinned_detach_first' AS s (TYPE POSTGRES)
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+SET VARIABLE conn_b = postgres_pin_connection('s')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', connection=getvariable('conn'))
+----
+42
+
+# the session of the pinned connection takes a lock that it holds until it ends
+query I
+SELECT * FROM postgres_query('s', 'SELECT true FROM (SELECT pg_advisory_lock(968)) l', connection=getvariable('conn'))
+----
+true
+
+query I
+SELECT * FROM postgres_query('watch', 'SELECT pg_try_advisory_lock(968)')
+----
+false
+
+query I
+SELECT count > 0 FROM postgres_query('watch', getvariable('sessions') || '''pinned_detach_first''')
+----
+true
+
+# another database under the name, the pinned connection goes with the database it belongs to
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner application_name=pinned_detach_second' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('watch', replace(getvariable('wait_for'), 'WHICH', 'application_name = ''pinned_detach_first'''))
+
+query I
+SELECT * FROM postgres_query('watch', getvariable('sessions') || '''pinned_detach_first''')
+----
+0
+
+query I
+SELECT * FROM postgres_query('watch', 'SELECT pg_try_advisory_lock(968) AND pg_advisory_unlock(968)')
+----
+true
+
+statement error
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+----
+not found in the specified attached database
+
+# a transaction of another connection keeps the replaced database, the pinned connection stays until it ends
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+SET VARIABLE pinned = (
+	SELECT * FROM postgres_query('s', 'SELECT pg_backend_pid()', connection=getvariable('conn'))
+)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT * FROM postgres_query('s', 'SELECT 1')
+----
+1
+
+statement ok
+ATTACH OR REPLACE 'dbname=postgresscanner application_name=pinned_detach_third' AS s (TYPE POSTGRES)
+
+query I
+SELECT * FROM postgres_query('watch', 'SELECT count(*) FROM pg_stat_activity WHERE pid = ' || getvariable('pinned'))
+----
+1
+
+statement ok con1
+COMMIT
+
+statement ok
+CALL postgres_execute('watch', replace(getvariable('wait_for'), 'WHICH', 'application_name = ''pinned_detach_second'''))
+
+query I
+SELECT * FROM postgres_query('watch', getvariable('sessions') || '''pinned_detach_second''')
+----
+0
+
+# a pinned connection that is closed by hand cannot be used any more
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+SET VARIABLE conn2 = postgres_pin_connection('s')
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 42', connection=getvariable('conn'))
+----
+not found in the specified attached database
+
+# DETACH closes the one that is left
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('watch', replace(getvariable('wait_for'), 'WHICH', 'application_name = ''pinned_detach_third'''))
+
+query I
+SELECT * FROM postgres_query('watch', getvariable('sessions') || '''pinned_detach_third''')
+----
+0
+
+# with the cache of connections for each thread the pinned connection is closed as well, the cache keeps its own
+statement ok
+SET pg_pool_enable_thread_local_cache = true
+
+statement ok
+ATTACH 'dbname=postgresscanner application_name=pinned_detach_fourth' AS s (TYPE POSTGRES)
+
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', connection=getvariable('conn'))
+----
+42
+
+statement ok
+SET VARIABLE pinned = (
+	SELECT * FROM postgres_query('s', 'SELECT pg_backend_pid()', connection=getvariable('conn'))
+)
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('watch', replace(getvariable('wait_for'), 'WHICH', 'pid = ' || getvariable('pinned')))
+
+query I
+SELECT * FROM postgres_query('watch', 'SELECT count(*) FROM pg_stat_activity WHERE pid = ' || getvariable('pinned'))
+----
+0
+
+statement ok
+RESET pg_pool_enable_thread_local_cache
