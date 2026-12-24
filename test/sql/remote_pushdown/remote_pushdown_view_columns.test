@@ -1,0 +1,858 @@
+# name: test/sql/remote_pushdown/remote_pushdown_view_columns.test
+# description: A column that Postgres can know while it plans a statement stands behind a CASE in an operation
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_view_const')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_view_late')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_view_plain')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_view_named')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_view_rows')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_view_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP MATERIALIZED VIEW IF EXISTS rp_view_mat')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_view_ctas')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_view_target')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_view_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_view_w')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_view_part')
+
+statement ok
+CREATE TABLE s.rp_view_t (k INTEGER, sm SMALLINT, i INTEGER)
+
+statement ok
+CREATE TABLE s.rp_view_w (k INTEGER, i INTEGER)
+
+statement ok
+INSERT INTO s.rp_view_t VALUES (1, 32767, 5), (2, 5, 5)
+
+statement ok
+CREATE TABLE s.rp_view_target (z INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW rp_view_const AS
+SELECT 32767::SMALLINT AS sm, 1 AS k, 2147483647 AS i, -10 AS j')
+
+statement ok
+CALL postgres_execute('s', 'CREATE MATERIALIZED VIEW rp_view_mat AS SELECT 32767::SMALLINT AS sm, 1 AS k')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW rp_view_plain AS
+SELECT k, sm, i, 32767::SMALLINT AS c, 1.5::NUMERIC AS n FROM rp_view_t')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_view_pair AS (x SMALLINT, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW rp_view_named AS SELECT 32767::SMALLINT AS c, ROW(32767, 1)::rp_view_pair AS r')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_view_rows (k INTEGER, r rp_view_pair)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_view_part (k INTEGER, sm SMALLINT) PARTITION BY RANGE (k)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_view_part_1 PARTITION OF rp_view_part FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# Postgres computes with the constant of a view while it plans a statement, also one that returns no row
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE false
+----
+
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+
+# Postgres decides a CASE on the result of a subquery when it runs the statement
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\(CASE WHEN \(SELECT TRUE\) THEN "v"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+statement error
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v
+----
+smallint out of range
+
+# also in an aggregate, a function, an ORDER BY key, a window and the operand of an IS NULL
+query I
+SELECT max(abs((v.sm + 1) - 1)) AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+NULL
+
+query I
+SELECT v.k FROM s.rp_view_const v WHERE v.k = 99 ORDER BY (v.sm + 1) - 1
+----
+
+query I
+SELECT sum(v.k) OVER (ORDER BY (v.sm + 1) - 1) AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+
+query I
+SELECT ((v.sm + 1) - 1) IS NULL AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+
+# and in a sum, which keeps the order of DuckDB
+query I
+SELECT v.i + v.j + 1 + 2 + 3 AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+
+query II
+EXPLAIN SELECT v.i + v.j + 1 + 2 + 3 AS z FROM s.rp_view_const v
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(6 \+ \(CASE.*THEN "v"\."i" END\)\) \+ \(CASE.*THEN "v"\."j" END\)\) AS.*
+
+statement error
+SELECT v.i + v.j + 1 + 2 + 3 AS z FROM s.rp_view_const v
+----
+integer out of range
+
+query I
+SELECT v.i + 1 AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+
+# Postgres computes an aggregate when it runs the statement, the column in it stays as it is
+query II
+EXPLAIN SELECT (max(v.sm) + 1) - 1 AS z FROM s.rp_view_const v
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(max\("v"\."sm"\) \+ CAST\(1 AS SMALLINT\)\).*
+
+query I
+SELECT (max(v.sm) + 1) - 1 AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+NULL
+
+# Postgres computes a max without a column of a row before it reads a row, not with a FILTER
+query II
+SELECT max((p.c + 1) - 1) AS z, min((p.c + 1) - 1) FROM s.rp_view_plain p WHERE p.k = 99
+----
+NULL	NULL
+
+query I
+SELECT min((p.c + 1) - 1) AS z FROM s.rp_view_plain p WHERE p.k = 99
+----
+NULL
+
+query II
+EXPLAIN SELECT max((p.c + 1) - 1) AS z, max(p.sm) FROM s.rp_view_plain p WHERE p.k = 99
+----
+physical_plan	<REGEX>:(?s).*\(CASE.*THEN "p"\."c" END\).*FILTER \(WHERE TRUE\) AS "z", max\("p"\."sm"\) AS.*
+
+# so does a column in a window and in a subquery inside an operation
+query II
+EXPLAIN SELECT sum(v.k) OVER () + 1 + 2, (SELECT max(t.k) FROM s.rp_view_t t WHERE t.k = v.k) + 1 + 2
+FROM s.rp_view_const v
+----
+physical_plan	<REGEX>:(?s).*sum\("v"\."k"\) OVER.*WHERE \("t"\."k" = "v"\."k"\)\).*
+
+# a CASE and a cast inside an operation do not
+query II
+EXPLAIN SELECT (CASE WHEN v.k = 1 THEN CAST(v.i AS SMALLINT) ELSE 0 END + 1) - 1 AS z FROM s.rp_view_const v
+----
+physical_plan	<REGEX>:(?s).*THEN "v"\."k" END\) = 1\) THEN CAST\(\(CASE.*THEN "v"\."i" END\) AS SMALLINT\).*
+
+query I
+SELECT (CASE WHEN v.k = 1 THEN v.sm ELSE 0 END + 1) - 1 AS z FROM s.rp_view_const v WHERE v.k = 99
+----
+
+# so does a column that is a result of its own and a column in a comparison
+query II
+EXPLAIN SELECT v.sm FROM s.rp_view_const v WHERE v.k + 1 > 0
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT "v"\."sm" FROM.*WHERE \(\("v"\."k" \+ 1\) > 0\).*
+
+# Postgres wants the repeat of a key of a GROUP BY written like the key, the repeat stands behind the CASE as a whole
+query II
+EXPLAIN SELECT (abs(p.sm) + 1) - 1 AS z FROM s.rp_view_plain p GROUP BY abs(p.sm) HAVING abs(p.sm) < 6
+----
+physical_plan	<REGEX>:(?s).*THEN abs\("p"\."sm"\) END\) \+ CAST\(1 AS SMALLINT\)\).*GROUP BY abs\("p"\."sm"\) HAVING.*
+
+query I
+SELECT (abs(v.sm) + 1) - 1 AS z FROM s.rp_view_const v WHERE false GROUP BY abs(v.sm)
+----
+
+# the repeat of a key over the column of a table is written as before
+query II
+EXPLAIN SELECT (abs(t.sm) + 1) - 1 AS z FROM s.rp_view_t t, (SELECT 1 AS one) q GROUP BY abs(t.sm)
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(abs\("t"\."sm"\) \+ CAST\(1 AS SMALLINT\)\).*
+
+query I
+SELECT (abs(p.sm) + 1) - 1 AS z FROM s.rp_view_plain p GROUP BY abs(p.sm) HAVING abs(p.sm) < 6
+----
+5
+
+query I
+SELECT sm FROM s.rp_view_t t FULL JOIN s.rp_view_const v USING (sm) GROUP BY COALESCE(t.sm, v.sm) ORDER BY 1
+----
+5
+32767
+
+# a column in an aggregate repeats no key
+query II
+SELECT v.k, max((v.sm + 1) - 1) FROM s.rp_view_const v WHERE false GROUP BY v.k
+----
+
+query II
+EXPLAIN SELECT abs(v.sm), max(abs(v.sm) + 1) FROM s.rp_view_const v GROUP BY abs(v.sm)
+----
+physical_plan	<REGEX>:(?s).*abs\("v"\."sm"\) AS.*abs\(\(CASE.*THEN "v"\."sm" END\)\) \+.*GROUP BY abs\("v"\."sm"\).*
+
+query II
+SELECT abs(v.sm), max(abs(v.sm) + 1) FROM s.rp_view_const v WHERE false GROUP BY abs(v.sm)
+----
+
+query II
+SELECT p.k, max((p.sm + 1) - 1) FROM s.rp_view_plain p WHERE p.k = 2 GROUP BY p.k
+----
+2	5
+
+# the repeat of a key behind an aggregate
+query II
+SELECT max((p.sm + 1) - 1), (abs(p.sm) + 1) - 1 AS z FROM s.rp_view_plain p WHERE p.k = 2 GROUP BY abs(p.sm)
+----
+5	5
+
+# a column that is a key itself stands behind the CASE in the results, in the ORDER BY and in the DISTINCT ON
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE false GROUP BY v.sm
+----
+
+query I
+SELECT sm FROM s.rp_view_const WHERE false GROUP BY sm ORDER BY (sm + 1) - 1
+----
+
+query I
+SELECT DISTINCT ON ((v.sm + 1) - 1) v.sm FROM s.rp_view_const v WHERE false GROUP BY v.sm
+----
+
+query II
+SELECT (p.sm - 1) + 1 AS z, max(p.k) FROM s.rp_view_plain p GROUP BY p.sm ORDER BY 1
+----
+5	2
+32767	1
+
+# when every key is a column, a column is a key however it is written
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE false GROUP BY sm
+----
+
+# beside a longer key a column is a key only as it is written
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v GROUP BY sm, abs(v.k)
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("v"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# Postgres drops the second value of a COALESCE by what it knows of the first, such a result gets every guard or none
+query I
+SELECT COALESCE(v.k, (v.sm + 1) - 1) - 1 AS z FROM s.rp_view_const v GROUP BY v.k, sm, abs(v.i)
+----
+0
+
+query I
+SELECT COALESCE(v.k, (v.sm + 1) - 1) - 1 AS z FROM s.rp_view_const v GROUP BY v.k, v.sm, abs(v.i)
+----
+0
+
+# the columns in an aggregate are no keys
+query I
+SELECT (abs(v.sm) + 1) - max(v.k) AS z FROM s.rp_view_const v WHERE false GROUP BY abs(v.sm)
+----
+
+# also a key that is the position or the name of a result
+query II
+SELECT sm, (sm + 1) - 1 AS z FROM s.rp_view_const WHERE false GROUP BY 1
+----
+
+query II
+SELECT v.sm AS a, (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE false GROUP BY a
+----
+
+query II
+SELECT abs(p.sm) AS a, (abs(p.sm) - 1) + 1 AS z FROM s.rp_view_plain p GROUP BY a HAVING abs(p.sm) < 6
+----
+5	5
+
+# not inside the repeat of a longer key and not as the argument of a GROUPING
+query II
+EXPLAIN SELECT (abs(p.sm) + 1) - 1 AS z FROM s.rp_view_plain p GROUP BY p.sm, abs(p.sm)
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\(CASE WHEN \(SELECT TRUE\) THEN abs\("p"\."sm"\) END\) \+ CAST.*
+
+query III
+SELECT GROUPING(abs(p.sm)) + 1 AS g, GROUPING(p.sm) + 1 AS h, (p.sm - 1) + 1 AS z
+FROM s.rp_view_plain p WHERE p.k = 2 GROUP BY p.sm, abs(p.sm)
+----
+1	1	5
+
+# not with more than one grouping set, where a key is NULL in the rows of another set
+query II
+EXPLAIN SELECT (p.sm + 1) - 1 AS z, abs(p.sm) FROM s.rp_view_plain p GROUP BY GROUPING SETS ((p.sm), (abs(p.sm)))
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("p"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# not in the HAVING, which Postgres applies before it groups the rows only without a subquery
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v GROUP BY v.sm, abs(v.k) HAVING (v.sm + 1) - 1 > 0
+----
+physical_plan	<REGEX>:(?s).*THEN "v"\."sm" END\) \+.*abs\("v"\."k"\) HAVING \(CAST\(\(\("v"\."sm" \+ 1\).*
+
+# a query without a GROUP BY behind a subquery and a CTE with one
+query II
+SELECT (SELECT max(q.k) FROM s.rp_view_t q GROUP BY q.sm HAVING q.sm = 5) AS m, (v.sm + 1) - 1 AS z
+FROM s.rp_view_const v WHERE false
+----
+
+query I
+WITH c AS (SELECT q.k FROM s.rp_view_t q GROUP BY q.k)
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v, c WHERE false
+----
+
+# the field of a composite column stands behind the CASE beside a number
+query I
+SELECT (v.r.x + 1) - 1 AS z FROM s.rp_view_named v WHERE false
+----
+
+# the field of a column of a subquery is not the result that has the name of the field
+query I
+SELECT (q.r.x + 1) - 1 AS z FROM (SELECT v.r, t.sm AS x FROM s.rp_view_named v, s.rp_view_t t) q WHERE false
+----
+
+# a view whose column is the column of a table
+statement error
+SELECT (p.sm + 1) - 1 AS z FROM s.rp_view_plain p
+----
+smallint out of range
+
+query I
+SELECT (p.sm + 1) - 1 AS z FROM s.rp_view_plain p WHERE p.k = 2
+----
+5
+
+# behind a LIMIT and in a CREATE TABLE AS, an INSERT, a RETURNING list and an UPDATE
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE v.k = 99 LIMIT 1
+----
+
+statement ok
+CREATE TABLE s.rp_view_ctas AS SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v WHERE v.k = 99
+
+statement ok
+INSERT INTO s.rp_view_target SELECT (v.sm + 1) - 1 FROM s.rp_view_const v WHERE v.k = 99
+
+statement error
+INSERT INTO s.rp_view_target SELECT (v.sm + 1) - 1 FROM s.rp_view_const v RETURNING z
+----
+smallint out of range
+
+query I
+INSERT INTO s.rp_view_plain (k, sm, i) SELECT k, sm, i FROM s.rp_view_t WHERE false RETURNING (c + 1) - 1
+----
+
+query II
+EXPLAIN UPDATE s.rp_view_t SET sm = (v.sm + 1) - 1 FROM s.rp_view_const AS v WHERE rp_view_t.k = 99
+----
+physical_plan	<REGEX>:(?s).*SET "sm" = \(\(\(CASE.*THEN "v"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS S.*
+
+statement ok
+UPDATE s.rp_view_t SET sm = (v.sm + 1) - 1 FROM s.rp_view_const AS v WHERE rp_view_t.k = 99
+
+statement error
+UPDATE s.rp_view_t SET sm = (v.sm + 1) - 1 FROM s.rp_view_const AS v WHERE rp_view_t.k = v.k
+----
+smallint out of range
+
+# in a statement with a CTE that changes a table and in one that changes a view
+query I
+WITH u AS (UPDATE s.rp_view_t SET i = i WHERE k = 99 RETURNING k)
+SELECT (p.sm + 1) - 1 AS z FROM s.rp_view_plain p WHERE p.k = 2
+----
+5
+
+statement ok
+UPDATE s.rp_view_plain SET sm = (sm + 1) - 1 WHERE k = 2
+
+statement ok
+INSERT INTO s.rp_view_plain (k, sm, i) SELECT k + 10, (sm + 1) - 1, i FROM s.rp_view_plain WHERE k = 2
+
+query II
+SELECT k, sm FROM s.rp_view_t WHERE k IN (2, 12) ORDER BY k
+----
+2	5
+12	5
+
+statement ok
+DELETE FROM s.rp_view_t WHERE k = 12
+
+# beside the view, the column of a table is read as before
+query II
+EXPLAIN SELECT (t.sm + 1) - 1 + v.k FROM s.rp_view_t t JOIN s.rp_view_const v ON t.k = v.k
+----
+physical_plan	<REGEX>:(?s).*\("t"\."sm" \+ CAST\(1 AS SMALLINT\)\) - .*\) \+ \(CASE.*THEN "v"\."k" END\)\).*
+
+# the column of a view through a subquery with a star and through a CTE
+query I
+SELECT (q.sm + 1) - 1 AS z FROM (SELECT * FROM s.rp_view_const) q WHERE false
+----
+
+query I
+WITH c AS (SELECT v.sm FROM s.rp_view_const v) SELECT (c.sm + 1) - 1 AS z FROM c WHERE false
+----
+
+# the constant of a subquery and of a CTE
+query I
+SELECT q.i + q.j + 1 + 2 + 3 AS z FROM (SELECT 2147483647 AS i, -10 AS j, k FROM s.rp_view_t) q WHERE q.k = 99
+----
+
+statement error
+SELECT q.i + q.j + 1 + 2 + 3 AS z FROM (SELECT 2147483647 AS i, -10 AS j, k FROM s.rp_view_t) q WHERE q.k = 1
+----
+integer out of range
+
+query I
+WITH c AS (SELECT 2147483647 AS i, -10 AS j, k FROM s.rp_view_t)
+SELECT c.i + c.j + 1 + 2 + 3 AS z FROM c WHERE c.k = 99
+----
+
+# beside the constant, a column of a table that a subquery passes on is read as before
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z, (q.m + 1) - 1, q.five
+FROM (SELECT sm, max(sm) AS m, 5 AS five FROM s.rp_view_t GROUP BY sm) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*\("q"\."m" \+ CAST\(1 AS SMALLINT\)\).*
+
+# also a cast, a function, an operation and a COALESCE of such a column
+query II
+EXPLAIN SELECT (f + 1) - 1 AS z, (c + 1) - 1, q.o + 1 + 2, (g + 1) - 1, five
+FROM (SELECT abs(sm) AS f, CAST(i AS SMALLINT) AS c, i + 1 AS o, COALESCE(sm, sm) AS g, 5 AS five FROM s.rp_view_t) q
+----
+physical_plan	<REGEX>:(?s).*"f" \+ CAST\(1 AS S.*"c" \+ CAST\(1 AS S.*\(3 \+ CAST\("q"\."o" AS.*"g" \+ CAST\(1 AS S.*
+
+# not a function of a number, a COALESCE with a number in front or an operation with a NULL
+query II
+EXPLAIN SELECT o + 1 + 2, f + 1 + 2, g + 1 + 2, c + 1 + 2, n + 1 + 2
+FROM (SELECT 1 + 2 AS o, abs(5) AS f, greatest(i, 5) AS g, COALESCE(5, i) AS c, i + NULL AS n FROM s.rp_view_t) q
+----
+physical_plan	<REGEX>:(?s).*THEN "o" END\).*THEN "f" END\).*THEN "g" END\).*THEN "c" END\).*THEN "n" END\).*
+
+query I
+SELECT q.x + q.i + 1 + 2 + 3 AS z FROM (SELECT COALESCE(i + NULL, 2147483647) AS x, i FROM s.rp_view_t) q WHERE false
+----
+
+# through a star, through CTEs, without the relation name in a join and from a subquery without a name
+query II
+EXPLAIN WITH c AS (SELECT *, 5 AS five FROM s.rp_view_t), d AS (SELECT c.sm AS x FROM c)
+SELECT (d.x + 1) - 1 AS z FROM d
+----
+physical_plan	<REGEX>:(?s).*\("d"\."x" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z FROM (SELECT t.*, 5 AS five FROM s.rp_view_t t) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z, five
+FROM s.rp_view_t t JOIN (SELECT k, 5 AS five FROM s.rp_view_t) q ON t.k = q.k
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z, five FROM (SELECT sm, 5 AS five FROM s.rp_view_t)
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# also beside a table function without a name
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z FROM s.rp_view_t, generate_series(1, 2)
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# also beside a subquery without a name
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z FROM s.rp_view_t t JOIN (SELECT k AS kk, 5 AS five FROM s.rp_view_t) ON t.k = kk
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# the catalog has the columns of a table, also its virtual columns and beside a subquery that reads an outer relation
+query II
+EXPLAIN SELECT (q.x + 1) - 1 AS z
+FROM s.rp_view_const v, LATERAL (SELECT sm AS x FROM s.rp_view_t r, (SELECT v.k AS kk) z) q
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("q"\."x" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\) AS.*
+
+query I
+SELECT (q.x + 1) - 1 AS z
+FROM s.rp_view_const v, LATERAL (SELECT sm AS x FROM s.rp_view_t r, (SELECT v.k AS kk) z WHERE r.k = 2) q
+----
+5
+
+query II
+EXPLAIN SELECT (sm + 1) - tableoid::INTEGER AS z FROM s.rp_view_part p
+WHERE p.k IN (SELECT v.k FROM s.rp_view_const v)
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\("tableoid" AS INTEGER\)\) AS.*
+
+# also behind the name of a schema, for the field of a composite column and beside a CTE with the name of a view
+query II
+EXPLAIN SELECT (public.rp_view_t.sm + 1) - 1 AS z FROM s.rp_view_t, (SELECT 1 AS one) q
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("public"\."rp_view_t"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (r.x + 1) - 1 AS z FROM s.rp_view_rows, (SELECT 1 AS one) q
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\(\("r"\)\."x" \+ 1\) - 1\) AS.*
+
+query II
+EXPLAIN WITH rp_view_const AS (SELECT 1 AS one) SELECT (sm + 1) - 1 AS z FROM rp_view_const, s.rp_view_t
+----
+physical_plan	<REGEX>:(?s).*SELECT \(\("sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# a join with USING can take the column from the subquery
+query I
+SELECT (sm + 1) - 1 AS z FROM s.rp_view_t t RIGHT JOIN (SELECT sm FROM s.rp_view_const) USING (sm) WHERE false
+----
+
+# DuckDB numbers the subqueries without a name
+query I
+SELECT (sm + 1) - 1 AS z
+FROM (SELECT 1 AS a), s.rp_view_t t RIGHT JOIN (SELECT sm FROM s.rp_view_const) USING (sm) WHERE false
+----
+
+# Postgres reads a column that an outer join can fill with NULLs when it runs the statement
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_t t LEFT JOIN s.rp_view_const v ON true WHERE false
+----
+
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_t t LEFT JOIN s.rp_view_const v ON true
+----
+physical_plan	<REGEX>:(?s).*\("v"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v RIGHT JOIN s.rp_view_t t ON true
+----
+physical_plan	<REGEX>:(?s).*\("v"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z
+FROM s.rp_view_t t LEFT JOIN (s.rp_view_const v JOIN s.rp_view_w w ON true) ON true
+----
+physical_plan	<REGEX>:(?s).*\("v"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_t t FULL JOIN s.rp_view_const v ON t.k = v.k
+----
+physical_plan	<REGEX>:(?s).*\("v"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# not the column of the relation on the other side
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_const v LEFT JOIN s.rp_view_t t ON true WHERE false
+----
+
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_t t RIGHT JOIN s.rp_view_const v ON true WHERE false
+----
+
+# also the column of a table with a list of column names
+query II
+EXPLAIN SELECT (x.a + 1) - 1 AS z, f.five FROM s.rp_view_t AS x(kk, a), (SELECT 5 AS five) f
+----
+physical_plan	<REGEX>:(?s).*\("x"\."a" \+ CAST\(1 AS SMALLINT\)\).*
+
+# such a list can give the column of a view the name of a column of a table
+query I
+SELECT (sm + 1) - 1 AS z FROM s.rp_view_t AS t(a, b), s.rp_view_named AS v(sm) WHERE false
+----
+
+# not the column of an outer query
+query I
+SELECT (q.x + 1) - 1 AS z FROM s.rp_view_named v, LATERAL (SELECT v.r.x AS x FROM s.rp_view_t r) q WHERE false
+----
+
+query II
+EXPLAIN SELECT (q.x + 1) - 1 AS z FROM s.rp_view_t t, LATERAL (SELECT t.sm AS x, 5 AS five) q
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."x" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+# every star that has a column with the name has to pass the column of a table on
+query II
+EXPLAIN WITH c AS MATERIALIZED (SELECT k AS id FROM s.rp_view_t)
+SELECT (q.sm + 1) - 1 AS z FROM (SELECT t.*, c.*, 5 AS five FROM s.rp_view_t t, c) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query I
+WITH c AS MATERIALIZED (SELECT k AS id FROM s.rp_view_t)
+SELECT (q.sm + 1) - 1 AS z FROM (SELECT c.*, v.* FROM c, s.rp_view_const v) q WHERE false
+----
+
+# a star without the column does not count, nor a view beside the relation of the star
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z FROM (SELECT t.*, n.* FROM s.rp_view_t t, s.rp_view_named n) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z FROM (SELECT t.* FROM s.rp_view_t t, s.rp_view_const v) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# a result with the name stands before the columns of a star
+query II
+EXPLAIN SELECT (q.x + 1) - 1 AS z, q.five FROM (SELECT sm AS x, 5 AS five, * FROM s.rp_view_t) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."x" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (q.five + 1) - 1 AS z FROM (SELECT *, 5::SMALLINT AS five FROM s.rp_view_t) q
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."five" END\).*
+
+# a join can make one column of two, each has to be a column of a table
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z, five
+FROM s.rp_view_t t JOIN (SELECT sm, 5 AS five FROM s.rp_view_t) q USING (sm)
+----
+physical_plan	<REGEX>:(?s).*\("sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z FROM s.rp_view_t t JOIN (SELECT 5::SMALLINT AS sm) q USING (sm)
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+# a list of column names gives the first results of a subquery or a CTE their names
+query II
+EXPLAIN SELECT (q.a + 1) - 1 AS z, q.five FROM (SELECT sm, 5 AS five FROM s.rp_view_t) q(a)
+----
+physical_plan	<REGEX>:(?s).*\("q"\."a" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH c(a, five) AS (SELECT sm, 5 FROM s.rp_view_t) SELECT (c.a + 1) - 1 AS z FROM c
+----
+physical_plan	<REGEX>:(?s).*\("c"\."a" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH c(a, five) AS (SELECT sm, 5 FROM s.rp_view_t) SELECT (x.b + 1) - 1 AS z FROM c AS x(b)
+----
+physical_plan	<REGEX>:(?s).*\("x"\."b" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH c(five, a) AS (SELECT sm, 5 FROM s.rp_view_t) SELECT c.five + c.a + 1 + 2 + 3 AS z FROM c
+----
+physical_plan	<REGEX>:(?s).*CAST\("c"\."five" AS INTEGER\)\) \+ CAST\(\(CASE.*THEN "c"\."a" END\) AS INTEGER\)\).*
+
+# such a list beside a star and a set operation are not followed
+query II
+EXPLAIN SELECT (q.k + 1) - 1 AS z FROM (SELECT * FROM s.rp_view_t) q(sm, k), (SELECT 5 AS five) f
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."k" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z
+FROM (SELECT sm FROM s.rp_view_t UNION ALL SELECT sm FROM s.rp_view_t) q, (SELECT 5 AS five) f
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+statement error
+SELECT (q.sm + 1) - 1 AS z
+FROM (SELECT sm FROM s.rp_view_t UNION ALL SELECT sm FROM s.rp_view_t) q, (SELECT 5 AS five) f
+----
+smallint out of range
+
+# Postgres plans a max over a set operation with the constant of the view
+query I
+SELECT max((q.sm + 1) - 1) AS z
+FROM (SELECT k, sm FROM s.rp_view_t UNION ALL SELECT k, sm FROM s.rp_view_const) q WHERE q.k = 99
+----
+NULL
+
+# also over a set operation with a constant
+query I
+SELECT max(q.i + 1) AS z FROM (SELECT i FROM s.rp_view_t WHERE k = 99 UNION ALL SELECT 2147483647 AS i) q WHERE false
+----
+NULL
+
+# a VALUES list counts as a result that Postgres can know
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z
+FROM (SELECT sm FROM s.rp_view_t UNION ALL SELECT sm FROM s.rp_view_t) q, (VALUES (1)) x(c)
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+# a statement without such a result and without a view is written as before
+query II
+EXPLAIN SELECT (q.sm + 1) - 1 AS z
+FROM (SELECT sm FROM s.rp_view_t UNION ALL SELECT sm FROM s.rp_view_t) q WHERE EXISTS (SELECT 1)
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN SELECT (q.k + 1) - 1 AS z FROM (SELECT * FROM s.rp_view_t) q(sm, k)
+----
+physical_plan	<REGEX>:(?s).*\("q"\."k" \+ CAST\(1 AS SMALLINT\)\).*
+
+# a CTE that reads an outer one of its name does not read itself
+query II
+EXPLAIN WITH c AS (SELECT 5::SMALLINT AS sm FROM s.rp_view_t)
+SELECT (q.sm + 1) - 1 AS z FROM (WITH c AS (SELECT sm FROM c) SELECT c.sm FROM c) q
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH c AS (SELECT sm, 5 AS five FROM s.rp_view_t)
+SELECT (q.sm + 1) - 1 AS z FROM (WITH c AS (SELECT 5::SMALLINT AS sm FROM s.rp_view_t) SELECT c.sm FROM c) q
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "q"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+# a name stands for the CTE of that name
+query II
+EXPLAIN WITH a AS (SELECT sm FROM s.rp_view_t), b AS (SELECT 5::SMALLINT AS sm FROM s.rp_view_t)
+SELECT (a.sm + 1) - 1 AS z FROM a
+----
+physical_plan	<REGEX>:(?s).*\("a"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH c AS (SELECT sm, 5 AS five FROM s.rp_view_t)
+SELECT (q.sm + 1) - 1 AS z FROM (WITH c AS (SELECT c.sm FROM c) SELECT c.sm FROM c) q
+----
+physical_plan	<REGEX>:(?s).*\("q"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# Postgres reads a CTE that is materialized, changes a table or reads itself at run time
+query II
+EXPLAIN WITH c AS MATERIALIZED (SELECT sm, 5 AS five FROM s.rp_view_t)
+SELECT (c.sm + 1) - 1 AS z, c.five + 1 AS y FROM c, s.rp_view_const v
+----
+physical_plan	<REGEX>:(?s).*\("c"\."sm" \+ CAST\(1 AS SMALLINT\)\).*\("c"\."five" \+ 1\).*
+
+query II
+EXPLAIN WITH u AS (UPDATE s.rp_view_t SET i = i WHERE k = 99 RETURNING sm)
+SELECT (u.sm + 1) - 1 AS z FROM u, s.rp_view_const v
+----
+physical_plan	<REGEX>:(?s).*\("u"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH RECURSIVE r AS (SELECT sm, 1 AS n FROM s.rp_view_t WHERE k = 1
+UNION ALL SELECT r.sm, r.n + 1 FROM r WHERE r.n < 2) SELECT (r.sm + 1) - 1 AS z FROM r
+----
+physical_plan	<REGEX>:(?s).*\("r"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+# Postgres can put the query of a CTE that does not read itself in the place of its name
+query II
+EXPLAIN WITH RECURSIVE r AS (SELECT sm FROM s.rp_view_t UNION ALL SELECT sm FROM s.rp_view_t)
+SELECT (r.sm + 1) - 1 AS z FROM r
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "r"\."sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+query II
+EXPLAIN WITH RECURSIVE r AS (SELECT sm, 1 AS n FROM s.rp_view_t WHERE k = 1 UNION ALL SELECT x.sm, x.n + 1
+FROM (WITH r AS (SELECT sm, 1 AS n FROM s.rp_view_t) SELECT sm, n FROM r) x WHERE x.n < 1)
+SELECT (r.sm + 1) - 1 AS z FROM r
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "r"\."sm" END\) \+.*
+
+# a view that the catalog loads on its own
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW rp_view_late AS SELECT 32767::SMALLINT AS sm')
+
+query I
+SELECT (v.sm + 1) - 1 AS z FROM s.rp_view_late v WHERE false
+----
+
+# with information_schema the kind of a relation is not known, it counts as a view
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS si (TYPE POSTGRES, SCHEMA 'public')
+
+query II
+EXPLAIN SELECT (sm + 1) - 1 AS z FROM si.rp_view_t
+----
+physical_plan	<REGEX>:(?s).*\(CASE WHEN \(SELECT TRUE\) THEN "sm" END\) \+ CAST\(1 AS SMALLINT\)\).*
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+DETACH si
+
+# a materialized view stores its rows, its column is read like the one of a table
+query II
+EXPLAIN SELECT (m.sm + 1) - 1 AS z FROM s.rp_view_mat m
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\("m"\."sm" \+ CAST\(1 AS SMALLINT\)\).*
+
+statement error
+SELECT (m.sm + 1) - 1 AS z FROM s.rp_view_mat m
+----
+out of range
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW rp_view_late')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW rp_view_plain')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW rp_view_named')
+
+statement ok
+DROP TABLE s.rp_view_rows
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_view_pair')
+
+statement ok
+DROP TABLE s.rp_view_w
+
+statement ok
+DROP TABLE s.rp_view_part
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW rp_view_const')
+
+statement ok
+CALL postgres_execute('s', 'DROP MATERIALIZED VIEW rp_view_mat')
+
+statement ok
+DROP TABLE s.rp_view_ctas
+
+statement ok
+DROP TABLE s.rp_view_target
+
+statement ok
+DROP TABLE s.rp_view_t

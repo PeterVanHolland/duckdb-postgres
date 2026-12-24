@@ -85,6 +85,29 @@ static bool PostgresCanBeZero(const ParsedExpression &count) {
 	return bigint_value && !bigint_value->IsNull() && bigint_value->GetValue<int64_t>() == 0;
 }
 
+//! The relations that a FROM clause joins, false when a join gives them other bindings
+static bool PostgresCollectRelations(const TableRef &ref, vector<reference<const TableRef>> &relations,
+                                     optional_ptr<unordered_set<const TableRef *>> filled_relations = nullptr,
+                                     bool is_filled = false) {
+	if (ref.type != TableReferenceType::JOIN) {
+		relations.push_back(ref);
+		if (is_filled && filled_relations) {
+			filled_relations->insert(&ref);
+		}
+		return true;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	// an outer join can fill the columns of a side with NULLs
+	bool is_full = join.type == JoinType::OUTER;
+	bool left = PostgresCollectRelations(*join.left, relations, filled_relations,
+	                                     is_filled || is_full || join.type == JoinType::RIGHT);
+	bool right = PostgresCollectRelations(*join.right, relations, filled_relations,
+	                                      is_filled || is_full || join.type == JoinType::LEFT);
+	bool renamed = join.type == JoinType::SEMI || join.type == JoinType::ANTI || !join.using_columns.empty() ||
+	               join.ref_type == JoinRefType::NATURAL;
+	return left && right && !renamed;
+}
+
 //! Whether DuckDB computes the results of a query for every row that the query returns
 static bool PostgresIsComputedQuery(const QueryNode &node) {
 	if (node.type != QueryNodeType::SELECT_NODE) {
@@ -174,7 +197,15 @@ struct PostgresTableEnumeration {
 	const std::function<void(BaseTableRef &ref)> &callback;
 	bool has_uhugeint_constant = false;
 	bool has_smallint_cast = false;
+	//! Whether a subquery or a CTE has a result that Postgres can know while it plans the statement
+	bool has_constant_result = false;
 	identifier_set_t table_names;
+	//! The CTEs that are visible at the current position, the last one of a name hides the others
+	vector<pair<Identifier, reference<const CommonTableExpressionInfo>>> visible_ctes;
+	unordered_map<const BaseTableRef *, reference<const CommonTableExpressionInfo>> cte_references;
+	//! The recursive CTEs whose query is enumerated at this position, and the CTEs that read themselves
+	unordered_set<const CommonTableExpressionInfo *> open_ctes;
+	unordered_set<const CommonTableExpressionInfo *> self_reading_ctes;
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
 	//! The recursive CTEs, each with the CTEs that its terms can read
 	vector<pair<reference<RecursiveCTENode>, vector<reference<const CommonTableExpressionMap>>>> recursive_ctes;
@@ -200,6 +231,83 @@ static void PostgresEnumerateTablesExpr(ParsedExpression &expr, const identifier
 	    expr, [&](ParsedExpression &child) { PostgresEnumerateTablesExpr(child, ctes, enumeration); });
 }
 
+//! Whether Postgres reads the rows of a CTE at run time
+static bool PostgresIsRowCTE(const CommonTableExpressionInfo &cte,
+                             const unordered_set<const CommonTableExpressionInfo *> &self_reading_ctes) {
+	auto type = cte.query_node->type;
+	bool is_query = type == QueryNodeType::SELECT_NODE || type == QueryNodeType::SET_OPERATION_NODE ||
+	                type == QueryNodeType::RECURSIVE_CTE_NODE;
+	return cte.materialized == CTEMaterialize::CTE_MATERIALIZE_ALWAYS || !is_query || self_reading_ctes.count(&cte) > 0;
+}
+
+static bool PostgresIsArithmeticOperator(const FunctionExpression &func);
+
+static bool PostgresIsRowTable(optional_ptr<TableCatalogEntry> table) {
+	return table && !table->Cast<PostgresTableEntry>().is_view;
+}
+
+static bool PostgresIsAggregate(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	       PostgresCapabilities::IsAggregateFunction(
+	           expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+}
+
+//! Whether Postgres computes a result at run time, as a column that it reads then or a function of one
+static bool PostgresIsRowResult(const ParsedExpression &expr,
+                                const std::function<bool(const ColumnRefExpression &)> &is_row_column) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return is_row_column(expr.Cast<ColumnRefExpression>());
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		return PostgresIsRowResult(expr.Cast<CastExpression>().Child(), is_row_column);
+	}
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		// Postgres takes a COALESCE for its first value only when it knows that one
+		return PostgresIsRowResult(*expr.Cast<OperatorExpression>().GetChildren()[0], is_row_column);
+	}
+	if (PostgresIsAggregate(expr)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	// the arguments have to be such results, an arithmetic operation also takes numbers that are not NULL
+	bool has_row_argument = false;
+	for (auto &argument : func.GetArguments()) {
+		Value value;
+		if (PostgresIsRowResult(argument.GetExpression(), is_row_column)) {
+			has_row_argument = true;
+		} else if (!PostgresIsArithmeticOperator(func) ||
+		           !PostgresCapabilities::TryGetConstantValue(argument.GetExpression(), value) || value.IsNull()) {
+			return false;
+		}
+	}
+	return has_row_argument;
+}
+
+//! Whether a query has a result that Postgres can know while it plans a statement
+static bool PostgresHasConstantResult(const QueryNode &node) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			if (PostgresHasConstantResult(*child)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return true;
+	}
+	for (auto &expr : node.Cast<SelectNode>().select_list) {
+		bool is_star = expr->GetExpressionClass() == ExpressionClass::STAR;
+		if (!is_star && !PostgresIsRowResult(*expr, [](const ColumnRefExpression &) { return true; })) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ctes,
                                        PostgresTableEnumeration &enumeration) {
 	auto expr_callback = [&](unique_ptr<ParsedExpression> &child) {
@@ -211,6 +319,17 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 		auto &name = base.GetQualifiedName();
 		if (name.Path().size() == 1 && ctes.count(name.Name()) > 0) {
 			// a reference to a CTE that is visible at this position
+			for (idx_t i = enumeration.visible_ctes.size(); i > 0; i--) {
+				auto &visible = enumeration.visible_ctes[i - 1];
+				if (visible.first != name.Name()) {
+					continue;
+				}
+				enumeration.cte_references.emplace(&base, visible.second);
+				if (enumeration.open_ctes.count(&visible.second.get()) > 0) {
+					enumeration.self_reading_ctes.insert(&visible.second.get());
+				}
+				break;
+			}
 			return;
 		}
 		enumeration.table_names.insert(name.Name());
@@ -226,9 +345,12 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 		}
 		return;
 	}
-	case TableReferenceType::SUBQUERY:
-		PostgresEnumerateTablesNode(*ref.Cast<SubqueryRef>().subquery->node, ctes, enumeration);
+	case TableReferenceType::SUBQUERY: {
+		auto &node = *ref.Cast<SubqueryRef>().subquery->node;
+		enumeration.has_constant_result = enumeration.has_constant_result || PostgresHasConstantResult(node);
+		PostgresEnumerateTablesNode(node, ctes, enumeration);
 		return;
+	}
 	case TableReferenceType::PIVOT: {
 		auto &pivot = ref.Cast<PivotRef>();
 		PostgresEnumerateTablesRef(*pivot.source, ctes, enumeration);
@@ -239,6 +361,7 @@ static void PostgresEnumerateTablesRef(TableRef &ref, const identifier_set_t &ct
 	}
 	default:
 		// the remaining table references do not contain other table references
+		enumeration.has_constant_result = enumeration.has_constant_result || ref.type != TableReferenceType::EMPTY_FROM;
 		ParsedExpressionIterator::EnumerateTableRefChildren(ref, expr_callback);
 		return;
 	}
@@ -250,15 +373,28 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
                                         PostgresTableEnumeration &enumeration) {
 	identifier_set_t ctes = outer_ctes;
 	enumeration.cte_scopes.push_back(node.cte_map);
+	idx_t visible_count = enumeration.visible_ctes.size();
 	for (auto &cte : node.cte_map.map) {
+		bool is_recursive = cte.second->query_node && cte.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE;
+		if (is_recursive) {
+			enumeration.visible_ctes.emplace_back(cte.first, *cte.second);
+			enumeration.open_ctes.insert(cte.second.get());
+		}
 		if (cte.second->query_node) {
 			auto cte_ctes = ctes;
-			if (cte.second->query_node->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			if (is_recursive) {
 				cte_ctes.insert(cte.first);
 			}
 			PostgresEnumerateTablesNode(*cte.second->query_node, cte_ctes, enumeration);
+			enumeration.open_ctes.erase(cte.second.get());
+			enumeration.has_constant_result =
+			    enumeration.has_constant_result || (!PostgresIsRowCTE(*cte.second, enumeration.self_reading_ctes) &&
+			                                        PostgresHasConstantResult(*cte.second->query_node));
 		}
 		ctes.insert(cte.first);
+		if (!is_recursive) {
+			enumeration.visible_ctes.emplace_back(cte.first, *cte.second);
+		}
 	}
 	auto expr_callback = [&](unique_ptr<ParsedExpression> &child) {
 		PostgresEnumerateTablesExpr(*child, ctes, enumeration);
@@ -381,6 +517,9 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeModifiers(node, expr_callback);
 	enumeration.cte_scopes.pop_back();
+	while (enumeration.visible_ctes.size() > visible_count) {
+		enumeration.visible_ctes.pop_back();
+	}
 }
 
 void PostgresSQLWriter::EnumerateTables(QueryNode &node, const std::function<void(BaseTableRef &ref)> &callback) {
@@ -417,29 +556,46 @@ void PostgresSQLWriter::QualifyTables(QueryNode &node, const Identifier &catalog
 
 void PostgresSQLWriter::CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables,
                                            bool &only_base_tables) {
-	switch (ref.type) {
-	case TableReferenceType::BASE_TABLE:
-		if (IsCTEReference(ref.Cast<BaseTableRef>())) {
+	vector<reference<const TableRef>> relations;
+	only_base_tables = PostgresCollectRelations(ref, relations) && only_base_tables;
+	for (auto &relation : relations) {
+		bool is_cte = relation.get().type == TableReferenceType::BASE_TABLE &&
+		              IsCTEReference(relation.get().Cast<BaseTableRef>());
+		if (relation.get().type != TableReferenceType::BASE_TABLE || is_cte) {
 			only_base_tables = false;
 		} else {
-			tables.push_back(ref.Cast<BaseTableRef>());
+			tables.push_back(relation.get().Cast<BaseTableRef>());
 		}
-		break;
-	case TableReferenceType::JOIN: {
-		auto &join = ref.Cast<JoinRef>();
-		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI || !join.using_columns.empty() ||
-		    join.ref_type == JoinRefType::NATURAL) {
-			// the bindings of the join differ from the bindings of the joined tables
-			only_base_tables = false;
+	}
+}
+
+//! The name that DuckDB binds a relation by
+static Identifier PostgresRelationName(const TableRef &ref) {
+	if (!ref.alias.empty()) {
+		return ref.alias;
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		return ref.Cast<BaseTableRef>().Table();
+	}
+	if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+		return ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName();
+	}
+	return ref.type == TableReferenceType::SUBQUERY ? Identifier("unnamed_subquery") : Identifier();
+}
+
+//! The names of the relations of a query, DuckDB numbers the subqueries without a name
+static vector<Identifier> PostgresRelationNames(const vector<reference<const TableRef>> &relations) {
+	vector<Identifier> names;
+	idx_t unnamed_count = 0;
+	for (auto &relation : relations) {
+		auto name = PostgresRelationName(relation);
+		bool is_unnamed = relation.get().type == TableReferenceType::SUBQUERY && relation.get().alias.empty();
+		if (is_unnamed && ++unnamed_count > 1) {
+			name = Identifier(name.GetIdentifierName() + to_string(unnamed_count));
 		}
-		CollectScopeTables(*join.left, tables, only_base_tables);
-		CollectScopeTables(*join.right, tables, only_base_tables);
-		break;
+		names.push_back(std::move(name));
 	}
-	default:
-		only_base_tables = false;
-		break;
-	}
+	return names;
 }
 
 optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identifier &binding) {
@@ -457,8 +613,7 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identi
 			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
 		}
 		for (auto &base : tables) {
-			auto base_binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (base_binding == binding) {
+			if (PostgresRelationName(base.get()) == binding) {
 				return LookupTable(base.get());
 			}
 		}
@@ -919,6 +1074,7 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 		if (table) {
 			AddTableNames(*table);
 			table_bindings.insert(table->name.GetIdentifierName());
+			has_constant_column = has_constant_column || !PostgresIsRowTable(table);
 		}
 		table_bindings.insert("excluded");
 	}
@@ -948,9 +1104,14 @@ string PostgresSQLWriter::WriteIdentifier(const Identifier &identifier) {
 
 void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 	CollectNames(node);
-	PostgresTableEnumeration enumeration {[](BaseTableRef &) {
+	bool has_view = false;
+	PostgresTableEnumeration enumeration {[&](BaseTableRef &ref) {
+		has_view = has_view || !PostgresIsRowTable(LookupTable(ref));
 	}};
 	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
+	has_constant_column = has_constant_column || has_view || enumeration.has_constant_result;
+	cte_references = std::move(enumeration.cte_references);
+	self_reading_ctes = std::move(enumeration.self_reading_ctes);
 	// DuckDB computes with an UHUGEINT as a DOUBLE beside a signed integer, a statement with one keeps no types
 	typed_statement = !enumeration.has_uhugeint_constant;
 	typed_constants = typed_statement;
@@ -1311,11 +1472,7 @@ static bool PostgresListOperands(const Expression &expr, const string &name, con
 
 //! Whether an expression has an aggregate of its query
 static bool PostgresHasAggregate(const ParsedExpression &expr) {
-	bool result = false;
-	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-		auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-		result = PostgresCapabilities::IsAggregateFunction(name);
-	}
+	bool result = PostgresIsAggregate(expr);
 	ParsedExpressionIterator::EnumerateChildren(
 	    expr, [&](const ParsedExpression &child) { result = result || PostgresHasAggregate(child); });
 	return result;
@@ -1540,6 +1697,160 @@ bool PostgresSQLWriter::IsNullWithColumn(const ParsedExpression &expr) {
 bool PostgresSQLWriter::IsComputedForNull(const ParsedExpression &expr) {
 	// its statistics find an expression that is never NULL, without a column of a table
 	return IsNullWithColumn(expr) || Optimizer::OptimizerDisabled(context, OptimizerType::STATISTICS_PROPAGATION);
+}
+
+idx_t PostgresSQLWriter::ColumnNameIndex(const vector<Identifier> &names, const vector<Identifier> &relation_names) {
+	for (idx_t i = 0; i + 1 < names.size(); i++) {
+		for (auto &relation_name : relation_names) {
+			if (names[i] != relation_name) {
+				continue;
+			}
+			// DuckDB binds the names of a schema in front of the relation name with the column
+			vector<Identifier> column(names.begin(), names.begin() + NumericCast<int64_t>(i + 2));
+			BoundStatement bound;
+			if (i == 0 || TryBindProbe(ColumnRefExpression(std::move(column)), bound)) {
+				return i + 1;
+			}
+		}
+	}
+	return 0;
+}
+
+bool PostgresSQLWriter::HasColumn(const TableRef &relation, const Identifier &name, const Identifier &column) {
+	optional_ptr<TableCatalogEntry> table;
+	if (relation.type == TableReferenceType::BASE_TABLE && relation.column_name_alias.empty()) {
+		auto &base = relation.Cast<BaseTableRef>();
+		if (cte_references.count(&base) == 0) {
+			table = LookupTable(base);
+		}
+	}
+	if (!table) {
+		BoundStatement bound;
+		return TryBindProbe(name.empty() ? ColumnRefExpression(column) : ColumnRefExpression(column, name), bound);
+	}
+	// the catalog has the columns of a table that the query does not rename
+	bool has_column = table->ColumnExists(column);
+	for (auto &entry : table->GetVirtualColumns()) {
+		has_column = has_column || entry.second.name == column;
+	}
+	return has_column;
+}
+
+bool PostgresSQLWriter::IsRowColumn(const ColumnRefExpression &colref) {
+	if (!has_constant_column) {
+		return true;
+	}
+	if (table_scopes.empty()) {
+		return false;
+	}
+	vector<reference<const TableRef>> relations;
+	unordered_set<const TableRef *> filled_relations;
+	for (auto &ref : table_scopes.back()) {
+		if (ref.get()) {
+			PostgresCollectRelations(*ref.get(), relations, &filled_relations);
+		}
+	}
+	auto relation_names = PostgresRelationNames(relations);
+	auto &names = colref.ColumnNames();
+	auto column_index = ColumnNameIndex(names, relation_names);
+	auto &column = names[column_index];
+	// without a relation name every relation with the column counts, a join with USING merges two
+	bool is_named = column_index > 0;
+	bool is_found = false;
+	for (idx_t i = 0; i < relations.size(); i++) {
+		auto &relation = relations[i].get();
+		bool has_column =
+		    is_named ? relation_names[i] == names[column_index - 1] : HasColumn(relation, relation_names[i], column);
+		if (!has_column) {
+			continue;
+		}
+		// Postgres reads a column that an outer join can fill with NULLs when it runs the statement
+		if (filled_relations.count(&relation) == 0 && !IsRowColumn(relation, column)) {
+			return false;
+		}
+		is_found = true;
+	}
+	return is_found;
+}
+
+bool PostgresSQLWriter::IsRowColumn(const TableRef &relation, const Identifier &name) {
+	optional_ptr<const QueryNode> node;
+	optional_ptr<const CommonTableExpressionInfo> cte;
+	if (relation.type == TableReferenceType::SUBQUERY) {
+		node = relation.Cast<SubqueryRef>().subquery->node.get();
+	} else if (relation.type == TableReferenceType::BASE_TABLE) {
+		auto &base = relation.Cast<BaseTableRef>();
+		auto entry = cte_references.find(&base);
+		if (entry == cte_references.end()) {
+			return PostgresIsRowTable(LookupTable(base));
+		}
+		cte = entry->second.get();
+		if (cte->query_node && PostgresIsRowCTE(*cte, self_reading_ctes)) {
+			return true;
+		}
+		node = cte->query_node.get();
+	}
+	if (!node || node->type != QueryNodeType::SELECT_NODE) {
+		return false;
+	}
+	auto &select = node->Cast<SelectNode>();
+	// a list of column names of the relation or of the CTE names the first results
+	auto &relation_names = relation.column_name_alias;
+	bool has_names = !relation_names.empty() || (cte && !cte->aliases.empty());
+	optional_ptr<const ParsedExpression> source;
+	vector<reference<const StarExpression>> stars;
+	for (idx_t i = 0; i < select.select_list.size(); i++) {
+		auto &result = *select.select_list[i];
+		if (result.GetExpressionClass() == ExpressionClass::STAR) {
+			if (has_names) {
+				// the list counts the columns of the star
+				return false;
+			}
+			stars.push_back(result.Cast<StarExpression>());
+			continue;
+		}
+		bool is_named = i < relation_names.size() || (cte && i < cte->aliases.size());
+		auto result_name = i < relation_names.size() ? relation_names[i]
+		                   : is_named                ? cte->aliases[i]
+		                                             : result.GetName();
+		if (result_name == name) {
+			source = &result;
+		}
+	}
+	auto cached = source ? row_result_cache.find(source.get()) : row_result_cache.end();
+	if (cached != row_result_cache.end()) {
+		return cached->second;
+	}
+	table_scopes.emplace_back();
+	if (select.from_table) {
+		table_scopes.back().push_back(select.from_table);
+	}
+	if (!node->cte_map.map.empty()) {
+		cte_scopes.push_back(node->cte_map);
+	}
+	bool result =
+	    source && PostgresIsRowResult(*source, [&](const ColumnRefExpression &colref) { return IsRowColumn(colref); });
+	// a star passes the columns of its relations on, every star that has a column with the name counts
+	idx_t star_count = 0;
+	idx_t row_count = 0;
+	for (idx_t i = 0; !source && i < stars.size(); i++) {
+		auto &star_name = stars[i].get().RelationName();
+		auto column = star_name.empty() ? ColumnRefExpression(name) : ColumnRefExpression(name, star_name);
+		BoundStatement bound;
+		if (TryBindProbe(column, bound)) {
+			star_count++;
+			row_count += IsRowColumn(column) ? 1 : 0;
+		}
+	}
+	result = source ? result : star_count > 0 && star_count == row_count;
+	if (!node->cte_map.map.empty()) {
+		cte_scopes.pop_back();
+	}
+	table_scopes.pop_back();
+	if (source) {
+		row_result_cache[source.get()] = result;
+	}
+	return result;
 }
 
 bool PostgresSQLWriter::IsSmallintInternal(const ParsedExpression &expr) {
@@ -2830,6 +3141,7 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 	// DuckDB counts the rows for an argument that is never NULL
 	bool counted = name == "avg" ? rewritten : name == "count" && !func.Distinct();
 	vector<string> filters;
+	idx_t guarded_start = guarded_count;
 	if (func.Filter()) {
 		// DuckDB computes the filter for every row
 		PostgresFlagScope filter_scope(smallint_numbers, aggregate_numbers);
@@ -2909,6 +3221,10 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 		return "(" + result + ")[1]";
 	} else {
 		result = WriteFunctionCall(name, children, func.Distinct(), order_by, &func);
+	}
+	if (guarded_count > guarded_start && (name == "min" || name == "max")) {
+		// Postgres computes a min or a max of guarded columns before it reads a row, not with a FILTER
+		filters.push_back("TRUE");
 	}
 	if (!filters.empty()) {
 		result += " FILTER (WHERE " + StringUtil::Join(filters, " AND ") + ")";
@@ -3364,7 +3680,25 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 	}
 }
 
+bool PostgresSQLWriter::IsGuarded(const ParsedExpression &expr) {
+	// in a query with a GROUP BY only the repeat of a key as a whole
+	if (!guarded_columns || (key_columns && key_repeats.count(&expr) == 0)) {
+		return false;
+	}
+	auto is_row_column = [&](const ColumnRefExpression &colref) {
+		return IsRowColumn(colref);
+	};
+	bool is_column = expr.GetExpressionClass() == ExpressionClass::COLUMN_REF;
+	return (is_column || key_columns) && !PostgresIsRowResult(expr, is_row_column);
+}
+
 string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
+	if (IsGuarded(expr)) {
+		// Postgres decides a CASE on the result of a subquery when it runs the statement
+		PostgresFlagScope guard_scope(guarded_columns, false);
+		guarded_count++;
+		return "(CASE WHEN (SELECT TRUE) THEN " + WriteExpression(expr) + " END)";
+	}
 	// DuckDB can move a number to the other side of a comparison, it does not compute the operation then
 	bool compared = expr.GetExpressionClass() == ExpressionClass::COMPARISON;
 	bool null_test = expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
@@ -3378,6 +3712,14 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	bool has_text = wide_text || ((smallint_numbers || aggregate_numbers) && PostgresHasWideText(expr));
 	PostgresFlagScope text_scope(wide_text, has_text);
 	PostgresFlagScope number_scope(smallint_numbers, computed && !has_text);
+	bool is_aggregate = PostgresIsAggregate(expr);
+	// the columns in an aggregate repeat no key
+	PostgresFlagScope column_scope(key_columns, key_columns && !is_aggregate);
+	bool is_operation = expr.GetExpressionClass() == ExpressionClass::FUNCTION && smallint_numbers;
+	// Postgres computes an aggregate, a window and a subquery at run time
+	bool is_row_value = is_aggregate || expr.GetExpressionClass() == ExpressionClass::WINDOW ||
+	                    expr.GetExpressionClass() == ExpressionClass::SUBQUERY;
+	PostgresFlagScope guard_scope(guarded_columns, !is_row_value && (guarded_columns || is_operation));
 	if (smallint_numbers) {
 		CollectReorderedOperations(expr);
 	}
@@ -4581,8 +4923,7 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 		result += WriteExpression(*node.join_condition);
 	} else if (!node.using_columns.empty()) {
 		// Postgres has no USING clause for MERGE
-		auto target_binding =
-		    node.target->alias.empty() ? node.target->Cast<BaseTableRef>().Table() : node.target->alias;
+		auto target_binding = PostgresRelationName(*node.target);
 		if (node.source->alias.empty()) {
 			throw PostgresPushdownNotSupported("MERGE USING with an unnamed source");
 		}
@@ -5120,6 +5461,30 @@ static GroupByNode PostgresResolveGroups(const SelectNode &node,
 	return result;
 }
 
+//! Collects the keys of a GROUP BY that an expression repeats, false when a column of it repeats none
+static bool PostgresCollectKeyRepeats(const ParsedExpression &expr, const GroupByNode &groups, bool plain_keys,
+                                      unordered_set<const ParsedExpression *> &key_repeats) {
+	// the arguments of a GROUPING name keys, the columns in an aggregate are no keys
+	if (expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION || PostgresIsAggregate(expr)) {
+		return true;
+	}
+	bool is_column = expr.GetExpressionClass() == ExpressionClass::COLUMN_REF;
+	// when every key is a column, a column is a key however it is written
+	bool is_repeat = plain_keys && is_column;
+	for (auto &key : groups.group_expressions) {
+		is_repeat = is_repeat || key->Equals(expr);
+	}
+	if (is_repeat) {
+		key_repeats.insert(&expr);
+		return true;
+	}
+	bool is_complete = !is_column;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		is_complete = PostgresCollectKeyRepeats(child, groups, plain_keys, key_repeats) && is_complete;
+	});
+	return is_complete;
+}
+
 string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	bool computed_values = HasComputedValues();
 	PostgresFlagScope aggregate_scope(aggregate_numbers, computed_values && aggregate_node.get() == &node);
@@ -5136,6 +5501,40 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	bool only_tables = true;
 	if (node.from_table) {
 		CollectScopeTables(*node.from_table, tables, only_tables);
+	}
+	// Postgres wants the repeat of a key of a GROUP BY written like the key
+	PostgresFlagScope group_scope(key_columns, !node.groups.grouping_sets.empty());
+	if (has_constant_column && node.groups.grouping_sets.size() == 1) {
+		// with more than one grouping set a repeat that is written in another way than its key would lose the key
+		auto groups = PostgresResolveGroups(node, [&](const ParsedExpression &key) {
+			BoundStatement bound_key;
+			return TryBindProbe(key, bound_key);
+		});
+		bool plain_keys = true;
+		for (auto &key : groups.group_expressions) {
+			plain_keys = plain_keys && key->GetExpressionClass() == ExpressionClass::COLUMN_REF;
+		}
+		// Postgres drops the parts of a CASE or a COALESCE by what it knows, an expression gets every guard or none
+		auto collect = [&](const ParsedExpression &expr) {
+			unordered_set<const ParsedExpression *> repeats;
+			if (PostgresCollectKeyRepeats(expr, groups, plain_keys, repeats)) {
+				key_repeats.insert(repeats.begin(), repeats.end());
+			}
+		};
+		for (auto &expr : node.select_list) {
+			collect(*expr);
+		}
+		for (auto &modifier : node.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					collect(*order.expression);
+				}
+			} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+				for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
+					collect(*target);
+				}
+			}
+		}
 	}
 	// DuckDB drops a key of the ORDER BY behind the keys of a GROUP BY or a DISTINCT, also those of a subquery
 	PostgresFlagScope rows_scope(unique_rows, !node.groups.grouping_sets.empty() || !only_tables);

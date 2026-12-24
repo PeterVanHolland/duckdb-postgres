@@ -44,6 +44,7 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 	}
 	approx_num_pages.store(info.approx_num_pages, std::memory_order_release);
 	has_children = info.has_children;
+	is_view = info.is_view;
 }
 
 const ColumnList &PostgresTableEntry::GetColumns() const {

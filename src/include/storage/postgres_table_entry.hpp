@@ -56,6 +56,7 @@ struct PostgresTableInfo {
 	int64_t approx_num_pages = 0;
 	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
 	bool has_children = false;
+	bool is_view = false;
 	unordered_map<int64_t, idx_t> attnum_to_logical;
 };
 
@@ -114,6 +115,8 @@ public:
 	//! Whether the rows of the table can be stored in other tables: a partitioned table, or a table that has (or
 	//! had) inheritance children. A ctid does not identify a row of such a table
 	bool has_children = false;
+	//! Whether the relation is a view, whose columns Postgres can replace by constants while it plans a statement
+	bool is_view = false;
 };
 
 } // namespace duckdb

@@ -181,6 +181,13 @@ private:
 	bool IsNullWithColumn(const ParsedExpression &expr);
 	//! Whether DuckDB has to compute an expression to find out whether it is NULL
 	bool IsComputedForNull(const ParsedExpression &expr);
+	//! Whether an expression is written behind a CASE that Postgres decides when it runs the statement
+	bool IsGuarded(const ParsedExpression &expr);
+	//! Whether Postgres reads a column when it runs the statement
+	bool IsRowColumn(const ColumnRefExpression &colref);
+	bool IsRowColumn(const TableRef &relation, const Identifier &name);
+	idx_t ColumnNameIndex(const vector<Identifier> &names, const vector<Identifier> &relation_names);
+	bool HasColumn(const TableRef &relation, const Identifier &name, const Identifier &column);
 	//! Whether a number takes the SMALLINT type of another expression
 	bool IsSmallintNumber(const ParsedExpression &expr, const ParsedExpression &typed_expr);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
@@ -336,6 +343,16 @@ private:
 	bool smallint_values = false;
 	//! Whether the statement has a sum or a product that DuckDB computes in another order
 	bool has_reordered_operation = false;
+	//! Whether Postgres can replace a column of the statement by a constant
+	bool has_constant_column = false;
+	bool guarded_columns = false;
+	idx_t guarded_count = 0;
+	//! Whether the columns that are written can repeat a key of a GROUP BY, and the expressions that repeat one
+	bool key_columns = false;
+	unordered_set<const ParsedExpression *> key_repeats;
+	//! The CTE of each reference to one in the statement, and the CTEs that read themselves
+	unordered_map<const BaseTableRef *, reference<const CommonTableExpressionInfo>> cte_references;
+	unordered_set<const CommonTableExpressionInfo *> self_reading_ctes;
 	unordered_set<const ParsedExpression *> collected_operations;
 	//! Whether the probe of a sum or a product is grouped like the query
 	bool key_operands = true;
@@ -360,6 +377,7 @@ private:
 	//! The keys of the windows that DuckDB does not compute
 	unordered_set<const ParsedExpression *> dependent_keys;
 	unordered_map<const ParsedExpression *, bool> smallint_cache;
+	unordered_map<const ParsedExpression *, bool> row_result_cache;
 	//! The operations of sums and products, each with the outermost one when DuckDB computes them in another order
 	unordered_map<const ParsedExpression *, const ParsedExpression *> reordered_operations;
 	unordered_map<const ParsedExpression *, PostgresOperationOrder> reordered_operands;
