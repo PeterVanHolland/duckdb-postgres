@@ -75,6 +75,7 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 	writer.result_types = result_types;
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
+	result.sql = writer.ReadWideResultsAsText(result.sql, node);
 	result.requires_time_zone = writer.requires_time_zone;
 	if (writer.requires_iso_date_style) {
 		// reverted at the end of the transaction
@@ -2954,6 +2955,21 @@ string PostgresSQLWriter::WriteResultModifiers(const QueryNode &node,
 //===--------------------------------------------------------------------===//
 // DML
 //===--------------------------------------------------------------------===//
+static string PostgresQueryColumn(idx_t index) {
+	return PostgresUtils::WriteIdentifier("c" + to_string(index));
+}
+
+//! Reads the results of a query under the names of PostgresQueryColumn
+static string PostgresSelectFromQuery(const string &select_list, const string &query_str, const string &alias,
+                                      idx_t column_count) {
+	string columns;
+	for (idx_t i = 0; i < column_count; i++) {
+		columns += (i > 0 ? ", " : "") + PostgresQueryColumn(i);
+	}
+	return "SELECT " + select_list + " FROM (" + query_str + ") AS " + PostgresUtils::WriteIdentifier(alias) + "(" +
+	       columns + ")";
+}
+
 //! Postgres truncates identifiers to 63 bytes - longer names are made unique instead
 static string PostgresColumnAlias(const string &name, idx_t index) {
 	static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
@@ -3335,14 +3351,11 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 		} else {
 			// DuckDB casts the inserted values to the column types - Postgres would apply assignment casts
 			string select_list;
-			string aliases;
 			for (idx_t i = 0; i < columns.size(); i++) {
-				auto name = PostgresUtils::WriteIdentifier("c" + to_string(i));
+				auto name = PostgresQueryColumn(i);
 				select_list += (i > 0 ? ", " : "") + WriteAssignmentCast(name, source_types[i], table, columns[i]);
-				aliases += (i > 0 ? ", " : "") + name;
 			}
-			result += " SELECT " + select_list + " FROM (" + select_str + ") AS " +
-			          PostgresUtils::WriteIdentifier("insert_values") + "(" + aliases + ")";
+			result += " " + PostgresSelectFromQuery(select_list, select_str, "insert_values", columns.size());
 		}
 	}
 	if (node.on_conflict_info) {
@@ -3724,7 +3737,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	idx_t index = 0;
 	for (auto &column : bound_info.columns.Logical()) {
 		auto name = PostgresUtils::WriteIdentifier(column.Name().GetIdentifierName());
-		auto alias = PostgresUtils::WriteIdentifier("c" + to_string(index));
+		auto alias = PostgresQueryColumn(index);
 		columns += (index > 0 ? ", " : "") + name;
 		// the column types are converted to types that are supported by Postgres (e.g. HUGEINT -> DOUBLE)
 		auto &source_type = source_types[index];
@@ -3741,12 +3754,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	if (!requires_casts) {
 		result.sql += query_str;
 	} else {
-		string aliases;
-		for (idx_t i = 0; i < index; i++) {
-			aliases += (i > 0 ? ", " : "") + PostgresUtils::WriteIdentifier("c" + to_string(i));
-		}
-		result.sql += "SELECT " + select_list + " FROM (" + query_str + ") AS " +
-		              PostgresUtils::WriteIdentifier("insert_values") + "(" + aliases + ")";
+		result.sql += PostgresSelectFromQuery(select_list, query_str, "insert_values", index);
 	}
 	result.changed_rows = true;
 }
@@ -3999,6 +4007,9 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 		first_cte = false;
 	}
 	result += " ";
+	if (query_depth == 1) {
+		with_clause_length = result.size();
+	}
 	return result;
 }
 
@@ -4165,6 +4176,46 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 	result += "(" + WriteQueryNode(*node.right) + ")";
 	result += WriteResultModifiers(node);
 	return result;
+}
+
+//! Whether the scanner reads the type through DOUBLE, an exact numeric wider than 38 digits or a list of them
+static bool PostgresIsWideNumeric(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::UHUGEINT:
+		return true;
+	case LogicalTypeId::DECIMAL:
+		return Decimal::IsWide(DecimalType::GetWidth(type));
+	case LogicalTypeId::LIST:
+		return PostgresIsWideNumeric(ListType::GetChildType(type));
+	default:
+		return false;
+	}
+}
+
+string PostgresSQLWriter::ReadWideResultsAsText(const string &sql, const QueryNode &node) {
+	// Postgres cannot read a statement with RETURNING in FROM
+	if (!result_types || (node.type != QueryNodeType::SELECT_NODE && node.type != QueryNodeType::SET_OPERATION_NODE)) {
+		return sql;
+	}
+	auto &types = *result_types;
+	bool has_wide_result = false;
+	for (auto &type : types) {
+		has_wide_result = has_wide_result || PostgresIsWideNumeric(type);
+	}
+	if (!has_wide_result) {
+		return sql;
+	}
+	string select_list;
+	for (idx_t i = 0; i < types.size(); i++) {
+		auto column = PostgresQueryColumn(i);
+		if (PostgresIsWideNumeric(types[i])) {
+			column = "CAST(" + column + (types[i].id() == LogicalTypeId::LIST ? " AS TEXT[])" : " AS TEXT)");
+		}
+		select_list += (i > 0 ? ", " : "") + column;
+	}
+	// Postgres takes a WITH clause that changes rows at the top level only
+	return sql.substr(0, with_clause_length) +
+	       PostgresSelectFromQuery(select_list, sql.substr(with_clause_length), "result_values", types.size());
 }
 
 string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
