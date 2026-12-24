@@ -141,7 +141,15 @@ private:
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
 	string WriteOrderingKey(const ParsedExpression &expr);
-	string WriteGroupingKey(const ParsedExpression &expr, const SelectNode &node);
+	//! "as_expression" writes a key that is a result as the expression of the result
+	string WriteGroupingKey(const ParsedExpression &expr, const SelectNode &node, bool as_expression);
+	//! Whether a name in the HAVING clause is a grouping column, which comes before an alias, "columns" has the names
+	//! of the columns of the FROM clause
+	bool IsGroupingColumn(const SelectNode &node, const ColumnRefExpression &name, const vector<Identifier> &columns);
+	//! Replaces the aliases in a HAVING clause with their expressions, returns whether there are any
+	bool ReplaceHavingAliases(const SelectNode &node, unique_ptr<ParsedExpression> &expr, vector<Identifier> &columns);
+	//! The HAVING clause, "has_alias" gets whether it has aliases
+	string WriteHaving(const SelectNode &node, bool &has_alias);
 	//! The keys of an ORDER BY or of a DISTINCT ON, ORDER BY ALL has several keys
 	vector<vector<string>> WriteOrderKeys(const vector<reference<const ParsedExpression>> &exprs,
 	                                      optional_ptr<const QueryNode> node);
@@ -238,6 +246,8 @@ private:
 	case_insensitive_map_t<reference<TableCatalogEntry>> binding_tables;
 	//! The columns of stars that names in an ORDER BY refer to
 	vector<unique_ptr<ParsedExpression>> star_columns;
+	//! The HAVING clauses whose aliases were replaced
+	vector<unique_ptr<ParsedExpression>> having_clauses;
 	//! The names tables are bound to in the query (table names, aliases, CTE names)
 	case_insensitive_set_t table_bindings;
 	//! Identifiers which have multiple spellings in the Postgres catalog - written as specified in the query

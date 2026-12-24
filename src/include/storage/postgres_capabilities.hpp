@@ -62,6 +62,8 @@ public:
 	//! Constant INTERVAL values are represented as add(add(to_months(m), to_days(d)), to_microseconds(us)) -
 	//! recognize this representation
 	static bool TryGetIntervalLiteral(const ParsedExpression &expr, interval_t &result);
+	//! Whether a function is an aggregate that can be pushed down
+	static bool IsAggregateFunction(const string &name);
 	//! Whether a constant value can be serialized as a Postgres literal
 	static bool SupportsValue(const Value &value);
 	//! Get the value of a constant expression (or of a cast of a constant)

@@ -2844,7 +2844,16 @@ bool PostgresSQLWriter::GetStarNames(const SelectNode &select, const Identifier 
 	return is_known;
 }
 
-string PostgresSQLWriter::WriteGroupingKey(const ParsedExpression &expr, const SelectNode &node) {
+string PostgresSQLWriter::WriteGroupingKey(const ParsedExpression &expr, const SelectNode &node, bool as_expression) {
+	// a result can have a cast, without the cast the expression also groups the aliases of the HAVING clause
+	auto is_expression = [&](const ParsedExpression &entry) {
+		Value constant;
+		return as_expression && !PostgresCapabilities::TryGetConstantValue(entry, constant);
+	};
+	PostgresOrderedColumn column;
+	if (PostgresTryGetOrderedPosition(expr, node.select_list, column) && column.entry && is_expression(*column.entry)) {
+		return WriteExpression(*column.entry);
+	}
 	if (!PostgresIsResultName(expr)) {
 		return WriteOrderingKey(expr);
 	}
@@ -2861,16 +2870,101 @@ string PostgresSQLWriter::WriteGroupingKey(const ParsedExpression &expr, const S
 	if (is_column && !column_ref.IsQualified()) {
 		return WriteOrderingKey(expr);
 	}
+	auto &entry = *node.select_list[index.GetIndex()];
+	if (is_expression(entry)) {
+		return WriteExpression(entry);
+	}
 	auto read_type = column_read_types.find(name.GetIdentifierName());
 	bool has_read_cast = read_type != column_read_types.end() && !read_type->second.empty();
 	bool is_plain = is_known ? !is_column : !has_read_cast && !column_ref.IsQualified();
 	if (is_plain && PostgresCountName(PostgresEntryNames(node.select_list), name) == 1) {
-		return WriteIdentifier(node.select_list[index.GetIndex()]->GetAlias());
+		return WriteIdentifier(entry.GetAlias());
 	}
 	if (!is_known || index.GetIndex() > PostgresFirstStar(node.select_list)) {
 		throw PostgresPushdownNotSupported("GROUP BY of a name that several results have");
 	}
 	return to_string(index.GetIndex() + 1);
+}
+
+bool PostgresSQLWriter::IsGroupingColumn(const SelectNode &node, const ColumnRefExpression &name,
+                                         const vector<Identifier> &columns) {
+	if (name.IsQualified() || PostgresCountName(columns, name.GetColumnName()) == 0) {
+		return false;
+	}
+	for (auto &group : node.groups.group_expressions) {
+		reference<const ParsedExpression> key(*group);
+		PostgresOrderedColumn column;
+		if (PostgresTryGetOrderedPosition(*group, node.select_list, column)) {
+			if (!column.entry) {
+				throw PostgresPushdownNotSupported("HAVING of a name behind a *");
+			}
+			key = *column.entry;
+		} else if (PostgresIsResultName(*group)) {
+			auto &group_name = group->Cast<ColumnRefExpression>();
+			auto index = PostgresFindAlias(node.select_list, group_name.GetColumnName());
+			if (index.IsValid() &&
+			    (group_name.IsQualified() || PostgresCountName(columns, group_name.GetColumnName()) == 0)) {
+				key = *node.select_list[index.GetIndex()];
+			}
+		}
+		if (key.get().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			continue;
+		}
+		auto &path = key.get().Cast<ColumnRefExpression>().ColumnNames();
+		bool is_field = path.size() > 1 && table_bindings.count(path[path.size() - 2].GetIdentifierName()) == 0;
+		if (path.back() != name.GetColumnName() || is_field) {
+			continue;
+		}
+		if (path.size() > 1 && PostgresCapabilities::HasCoalescingJoin(node)) {
+			// the join decides which table a merged column belongs to
+			throw PostgresPushdownNotSupported("HAVING of a merged column");
+		}
+		return true;
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::ReplaceHavingAliases(const SelectNode &node, unique_ptr<ParsedExpression> &expr,
+                                             vector<Identifier> &columns) {
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    PostgresCapabilities::IsAggregateFunction(
+	        expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		// an aggregate reads columns
+		return false;
+	}
+	if (PostgresIsResultName(*expr)) {
+		auto &name = expr->Cast<ColumnRefExpression>();
+		auto index = PostgresFindAlias(node.select_list, name.GetColumnName());
+		if (!index.IsValid()) {
+			return false;
+		}
+		bool is_known = !columns.empty() || GetStarNames(node, Identifier(), columns);
+		if (!is_known || (name.IsQualified() && table_bindings.count(name.ColumnNames()[0].GetIdentifierName()) > 0)) {
+			throw PostgresPushdownNotSupported("HAVING of a name that cannot be resolved");
+		}
+		if (IsGroupingColumn(node, name, columns)) {
+			return false;
+		}
+		expr = node.select_list[index.GetIndex()]->Copy();
+		expr->ClearAlias();
+		return true;
+	}
+	bool result = false;
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+		result = ReplaceHavingAliases(node, child, columns) || result;
+	});
+	return result;
+}
+
+string PostgresSQLWriter::WriteHaving(const SelectNode &node, bool &has_alias) {
+	auto having = node.having->Copy();
+	vector<Identifier> columns;
+	has_alias = ReplaceHavingAliases(node, having, columns);
+	if (!has_alias) {
+		return WriteExpression(*node.having);
+	}
+	having_clauses.push_back(std::move(having));
+	return WriteExpression(*having_clauses.back());
 }
 
 //! The leftmost SELECT of a set operation, which determines the names and types of its result columns, "scopes" gets
@@ -4334,6 +4428,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.where_clause) {
 		result += " WHERE " + WriteExpression(*node.where_clause);
 	}
+	bool has_alias = false;
+	auto having = node.having ? WriteHaving(node, has_alias) : string();
 	if (!node.groups.grouping_sets.empty()) {
 		result += " GROUP BY ";
 		if (node.groups.grouping_sets.size() == 1) {
@@ -4342,7 +4438,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 				if (!first) {
 					result += ", ";
 				}
-				result += WriteGroupingKey(*node.groups.group_expressions[group_index], node);
+				result += WriteGroupingKey(*node.groups.group_expressions[group_index], node, has_alias);
 				first = false;
 			}
 			if (node.groups.grouping_sets[0].empty()) {
@@ -4361,7 +4457,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 					if (!first) {
 						result += ", ";
 					}
-					result += WriteGroupingKey(*node.groups.group_expressions[group_index], node);
+					result += WriteGroupingKey(*node.groups.group_expressions[group_index], node, has_alias);
 					first = false;
 				}
 				result += ")";
@@ -4371,7 +4467,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		}
 	}
 	if (node.having) {
-		result += " HAVING " + WriteExpression(*node.having);
+		result += " HAVING " + having;
 	}
 	if (node.qualify || node.sample) {
 		throw InternalException("PostgresSQLWriter: QUALIFY / SAMPLE should have been blocked by SupportsPushdown");
