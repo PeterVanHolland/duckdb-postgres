@@ -1,0 +1,53 @@
+# name: test/sql/storage/attach_oauth_token_pin_connection.test
+# description: A connection that postgres_pin_connection opens gets the OAuth token of the session
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env PGOAUTHTOKEN
+
+require-env PG_OAUTH_DSN
+
+# a connection that cannot be opened fails the test instead of skipping it
+set ignore_error_messages
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+# the first pin takes the connection that the ATTACH has left in the pool
+statement ok
+SET VARIABLE first_pin = postgres_pin_connection('s')
+
+# the token of the session takes priority over PGOAUTHTOKEN, a wrong one shows that the next pin connects with it
+statement ok
+SET pg_oauth_token = 'not the token'
+
+statement error
+SELECT postgres_pin_connection('s')
+----
+OAuth bearer authentication failed
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+SET VARIABLE second_pin = postgres_pin_connection('s')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42', connection=getvariable('second_pin'))
+----
+42
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('first_pin'))
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('second_pin'))
+
+statement ok
+DETACH s

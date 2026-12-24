@@ -1,0 +1,44 @@
+# name: test/sql/storage/attach_oauth_token_session_only.test
+# description: An ATTACH with the pool switched off works with an OAuth token that only the session has
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env PG_OAUTH_DSN
+
+# the token for the setting, PGOAUTHTOKEN would answer for a connection that does not get it
+require-env PG_OAUTH_SESSION_TOKEN
+
+require-env-not PGOAUTHTOKEN
+
+# a connection that cannot be opened fails the test instead of skipping it
+set ignore_error_messages
+
+statement ok
+SET pg_oauth_token = '{PG_OAUTH_SESSION_TOKEN}'
+
+# every call of the pool opens a connection, also the lookup of the table for stored secrets
+statement ok
+SET GLOBAL pg_pool_max_connections = 0
+
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT 42')
+----
+42
+
+statement ok
+SET VARIABLE pin = postgres_pin_connection('s')
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('pin'))
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_pool_max_connections

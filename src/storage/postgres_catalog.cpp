@@ -623,6 +623,12 @@ void PostgresCatalog::Initialize(bool load_builtin) {
 	RegisterSecretStorage();
 }
 
+void PostgresCatalog::Initialize(optional_ptr<ClientContext> context, bool load_builtin) {
+	// the lookup of the secret storage table opens a connection when the pool has none
+	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(Context::GetOrDatabase(context, GetDatabase()));
+	Initialize(load_builtin);
+}
+
 optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
 	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction,

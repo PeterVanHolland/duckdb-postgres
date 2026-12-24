@@ -1,5 +1,6 @@
 #include "postgres_scanner.hpp"
 
+#include "postgres_oauth.hpp"
 #include "storage/postgres_catalog.hpp"
 
 namespace duckdb {
@@ -14,6 +15,7 @@ static void PostgresPinConnection(DataChunk &args, ExpressionState &state, Vecto
 	auto catalog_name_strt = UnifiedVectorFormat::GetData<string_t>(catalog_name_data)[0];
 	string catalog_name(catalog_name_strt.GetData(), catalog_name_strt.GetSize());
 
+	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(state.GetClientContext().GetContext());
 	auto &catalog = PostgresUtils::GetCatalogByName(state.GetClientContext(), catalog_name);
 	auto &pool = catalog.GetConnectionPool();
 
