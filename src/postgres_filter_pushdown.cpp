@@ -170,6 +170,26 @@ static string GetStringCast(const PostgresBindData &bind_data, column_t column_i
 	}
 }
 
+//! Whether a NaN of the column is read as NULL (pg_numeric_nan_as_null)
+static bool ReadsNaNAsNull(const PostgresBindData &bind_data, column_t column_id) {
+	if (!bind_data.type_config.numeric_nan_as_null || bind_data.instance_type == PostgresInstanceType::REDSHIFT) {
+		return false;
+	}
+	return column_id < bind_data.types.size() && bind_data.types[column_id].id() == LogicalTypeId::DECIMAL;
+}
+
+//! The filter of a column whose NaN is read as NULL: evaluated on that NULL, the stored value keeps an index usable
+static string TransformNaNAsNullFilter(const dbconnector::table_scan::FilterPushdown::Config &config,
+                                       const string &column_name, const string &stored_filter, const Expression &expr) {
+	using namespace dbconnector;
+
+	auto column = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
+	auto read_column = "NULLIF(" + column + ", 'NaN')";
+	auto read_filter = table_scan::FilterPushdown::TransformFilterExpression(config, read_column, expr);
+	D_ASSERT(!read_filter.empty());
+	return "(" + read_filter + ") AND ((" + stored_filter + ") OR " + column + " = 'NaN')";
+}
+
 //! A FLOAT constant that is written with the digits DuckDB prints it with ("0.1") is read by Postgres as a NUMERIC
 //! value, and a REAL column is compared with it as DOUBLE PRECISION values - where the stored 0.1
 //! (0.100000001490116...) is not equal to it. DuckDB compares both as FLOAT values, so the constants are written
@@ -228,6 +248,9 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		} else {
 			auto string_cast = GetStringCast(bind_data, column_id, expr);
 			filter_text = TransformColumnFilter(config, column_name, string_cast, expr);
+		}
+		if (!filter_text.empty() && ReadsNaNAsNull(bind_data, column_id)) {
+			filter_text = TransformNaNAsNullFilter(config, column_name, filter_text, expr);
 		}
 
 		if (filter_text.empty()) {
