@@ -31,7 +31,7 @@ struct SecretStorageTable {
 
 class PostgresSecretStorage : public SecretStorage {
 public:
-	PostgresSecretStorage(const string &storage_name, string attached_database_name_p, string secrets_table_name_p);
+	PostgresSecretStorage(const string &storage_name, string attached_database_name_p);
 	~PostgresSecretStorage() override;
 
 	bool IncludeInLookups() override {
@@ -57,10 +57,10 @@ private:
 	string SerializeSecret(const BaseSecret &secret);
 	unique_ptr<const BaseSecret> DeserializeSecret(PostgresCatalog &postgres_catalog, const string &hex_string,
 	                                               const string &secret_name);
+	//! The database that has the name now, if it is a Postgres database with a secret storage table
 	optional_ptr<PostgresCatalog> GetPostgresCatalog(ClientContext &context);
 
 	string attached_database_name;
-	string secrets_table_name;
 
 	static std::atomic<int64_t> next_tie_break_offset;
 };

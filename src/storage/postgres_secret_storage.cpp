@@ -109,10 +109,9 @@ int64_t PostgresSecretStorage::GetNextTieBreakOffset() {
 	return next_tie_break_offset.fetch_add(1, std::memory_order_acq_rel);
 }
 
-PostgresSecretStorage::PostgresSecretStorage(const string &storage_name, string attached_database_name_p,
-                                             string secrets_table_name_p)
-    : SecretStorage(storage_name, GetNextTieBreakOffset()), attached_database_name(std::move(attached_database_name_p)),
-      secrets_table_name(std::move(secrets_table_name_p)) {
+PostgresSecretStorage::PostgresSecretStorage(const string &storage_name, string attached_database_name_p)
+    : SecretStorage(storage_name, GetNextTieBreakOffset()),
+      attached_database_name(std::move(attached_database_name_p)) {
 	persistent = true;
 }
 
@@ -129,7 +128,11 @@ optional_ptr<PostgresCatalog> PostgresSecretStorage::GetPostgresCatalog(ClientCo
 	if (catalog.GetCatalogType() != "postgres") {
 		return nullptr;
 	}
-	return &catalog.Cast<PostgresCatalog>();
+	auto &postgres_catalog = catalog.Cast<PostgresCatalog>();
+	if (postgres_catalog.GetSecretStorageTable().empty()) {
+		return nullptr;
+	}
+	return &postgres_catalog;
 }
 
 unique_ptr<const BaseSecret> PostgresSecretStorage::DeserializeSecret(PostgresCatalog &postgres_catalog,
@@ -200,7 +203,8 @@ unique_ptr<SecretEntry> PostgresSecretStorage::StoreSecret(unique_ptr<const Base
 	auto &context = transaction->GetContext();
 	auto postgres_catalog_ptr = GetPostgresCatalog(context);
 	if (!postgres_catalog_ptr) {
-		throw InvalidInputException("Cannot store secret: database '%s' is not attached", attached_database_name);
+		throw InvalidInputException("Cannot store secret: database '%s' is not attached or has no secret storage table",
+		                            attached_database_name);
 	}
 	auto &postgres_catalog = *postgres_catalog_ptr;
 	auto &postgres_transaction = PostgresTransaction::Get(context, postgres_catalog);
@@ -213,14 +217,14 @@ unique_ptr<SecretEntry> PostgresSecretStorage::StoreSecret(unique_ptr<const Base
 	if (on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
 		query = StringUtil::Format(
 		    "INSERT INTO %s (secret_name, secret_type, serialized_secret) VALUES ('%s', '%s', E'%s')",
-		    secrets_table_name, escaped_name, escaped_type, serialized);
+		    postgres_catalog.GetSecretStorageTable(), escaped_name, escaped_type, serialized);
 	} else {
 		// REPLACE_ON_CONFLICT or IGNORE (though IGNORE is handled above)
 		query = StringUtil::Format(
 		    "INSERT INTO %s (secret_name, secret_type, serialized_secret) VALUES ('%s', '%s', E'%s') "
 		    "ON CONFLICT (secret_name) DO UPDATE SET secret_type = EXCLUDED.secret_type, "
 		    "serialized_secret = EXCLUDED.serialized_secret",
-		    secrets_table_name, escaped_name, escaped_type, serialized);
+		    postgres_catalog.GetSecretStorageTable(), escaped_name, escaped_type, serialized);
 	}
 
 	PostgresConnection &conn = postgres_transaction.GetConnection(context);
@@ -255,7 +259,8 @@ vector<SecretEntry> PostgresSecretStorage::AllSecrets(optional_ptr<CatalogTransa
 	auto &postgres_catalog = *postgres_catalog_ptr;
 	auto &postgres_transaction = PostgresTransaction::Get(context, postgres_catalog);
 
-	string query = StringUtil::Format("SELECT secret_name, serialized_secret FROM %s", secrets_table_name);
+	string query =
+	    StringUtil::Format("SELECT secret_name, serialized_secret FROM %s", postgres_catalog.GetSecretStorageTable());
 	auto query_result = postgres_transaction.Query(context, query);
 
 	for (idx_t i = 0; i < query_result->Count(); i++) {
@@ -280,7 +285,9 @@ void PostgresSecretStorage::DropSecretByName(const Identifier &name, OnEntryNotF
 	auto postgres_catalog_ptr = GetPostgresCatalog(context);
 	if (!postgres_catalog_ptr) {
 		if (on_entry_not_found == OnEntryNotFound::THROW_EXCEPTION) {
-			throw InvalidInputException("Cannot drop secret: database '%s' is not attached", attached_database_name);
+			throw InvalidInputException(
+			    "Cannot drop secret: database '%s' is not attached or has no secret storage table",
+			    attached_database_name);
 		}
 		return;
 	}
@@ -297,7 +304,8 @@ void PostgresSecretStorage::DropSecretByName(const Identifier &name, OnEntryNotF
 
 	// Delete the secret
 	string escaped_name = EscapeSQLString(name.GetIdentifierName());
-	string query = StringUtil::Format("DELETE FROM %s WHERE secret_name = '%s'", secrets_table_name, escaped_name);
+	string query = StringUtil::Format("DELETE FROM %s WHERE secret_name = '%s'",
+	                                  postgres_catalog.GetSecretStorageTable(), escaped_name);
 	postgres_transaction.Query(context, query);
 }
 
@@ -317,7 +325,7 @@ SecretMatch PostgresSecretStorage::LookupSecret(const string &path, const string
 
 	string escaped_type = EscapeSQLString(StringUtil::Lower(type));
 	string query = StringUtil::Format("SELECT secret_name, serialized_secret FROM %s WHERE LOWER(secret_type) = '%s'",
-	                                  secrets_table_name, escaped_type);
+	                                  postgres_catalog.GetSecretStorageTable(), escaped_type);
 	auto query_result = postgres_transaction.Query(context, query);
 
 	for (idx_t i = 0; i < query_result->Count(); i++) {
@@ -348,8 +356,8 @@ unique_ptr<SecretEntry> PostgresSecretStorage::GetSecretByName(const string &nam
 	auto &postgres_transaction = PostgresTransaction::Get(context, postgres_catalog);
 
 	string escaped_name = EscapeSQLString(name);
-	string query = StringUtil::Format("SELECT serialized_secret FROM %s WHERE secret_name = '%s'", secrets_table_name,
-	                                  escaped_name);
+	string query = StringUtil::Format("SELECT serialized_secret FROM %s WHERE secret_name = '%s'",
+	                                  postgres_catalog.GetSecretStorageTable(), escaped_name);
 	auto result = postgres_transaction.Query(context, query);
 
 	if (result->Count() == 0) {
