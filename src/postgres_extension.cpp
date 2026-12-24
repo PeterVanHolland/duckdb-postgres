@@ -54,7 +54,14 @@ public:
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
 	}
 	void StatementEnd(ClientContext &context, optional_ptr<ErrorData> error) override {
-		if (!error || !IsStaleCatalogError(*error)) {
+		if (!error) {
+			return;
+		}
+		// A composite value did not have the fields of its cached type: the type was changed in Postgres since it
+		// was cached. A type is not loaded on its own, so the whole cache of the databases of the transaction is
+		// cleared
+		bool stale_type = PostgresUtils::IsCompositeMismatch(*error);
+		if (!stale_type && !IsStaleCatalogError(*error)) {
 			return;
 		}
 		// Postgres does not know a table or a column that the statement has used, or the type of a column is not the
@@ -70,7 +77,12 @@ public:
 					continue;
 				}
 				auto transaction = Transaction::TryGet(context, *db);
-				if (transaction) {
+				if (!transaction) {
+					continue;
+				}
+				if (stale_type) {
+					db->GetCatalog().Cast<PostgresCatalog>().ClearCache();
+				} else {
 					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
 				}
 			}

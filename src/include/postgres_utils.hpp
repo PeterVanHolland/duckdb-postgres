@@ -120,6 +120,10 @@ public:
 	static string GetErrorMessage(PGresult *result, PGconn *conn);
 	//! The extra_info of the exception for a failed result - its SQLSTATE, if the server sent one
 	static unordered_map<string, string> GetErrorInfo(PGresult *result);
+	//! The error of a composite value that does not have the fields of the type it is read as. For a table of an
+	//! attached database the cached type is out of date, the cache is cleared at the end of the statement
+	[[noreturn]] static void ThrowCompositeMismatch(const string &message);
+	static bool IsCompositeMismatch(ErrorData &error);
 
 	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);
 	static bool StalenessQueryEnabled(ClientContext &context);
