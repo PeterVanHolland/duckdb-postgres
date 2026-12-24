@@ -465,6 +465,11 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 }
 
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
+	vector<Identifier> names;
+	return InferQueryTypes(node, names);
+}
+
+vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node, vector<Identifier> &names) {
 	auto probe = node.Copy();
 	probe->modifiers.clear();
 	for (idx_t i = cte_scopes.size(); i > 0; i--) {
@@ -477,7 +482,9 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 	QualifyTables(*probe, catalog.GetName());
 	try {
 		auto binder = Binder::CreateBinder(context);
-		return binder->Bind(*probe).types;
+		auto bound = binder->Bind(*probe);
+		names = std::move(bound.names);
+		return std::move(bound.types);
 	} catch (std::exception &) {
 		// e.g. a correlated column reference
 		return vector<LogicalType>();
@@ -1648,6 +1655,11 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		auto read_type = PostgresColumnReadType(*on_conflict_target, column);
 		return read_type.empty() ? result : "CAST(" + result + " AS " + read_type + ")";
 	}
+	if (column_ref.IsQualified() && ExpressionBinder::IsPotentialAlias(column_ref) &&
+	    table_bindings.count(names[0].GetIdentifierName()) == 0) {
+		// Postgres has no prefix for the names of results
+		throw PostgresPushdownNotSupported("the prefix alias in an expression");
+	}
 	// figure out how many leading names qualify the column (schema.table.column / table.column) - any
 	// remaining names are struct (composite type) field accesses
 	idx_t column_index = 0;
@@ -2432,6 +2444,9 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	case ExpressionClass::STAR: {
 		auto &star = expr.Cast<StarExpression>();
 		if (!star.RelationName().empty()) {
+			if (table_bindings.count(star.RelationName().GetIdentifierName()) == 0) {
+				throw PostgresPushdownNotSupported("the fields of a struct as columns");
+			}
 			// qualified star (e.g. t.*)
 			return WriteIdentifier(star.RelationName()) + ".*";
 		}
@@ -2748,101 +2763,387 @@ static idx_t PostgresFirstStar(const vector<unique_ptr<ParsedExpression>> &selec
 	return select_list.size();
 }
 
-//! The result column an ORDER BY key refers to - false if the key is not a position or an alias but an expression
-static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
-                                        const vector<unique_ptr<ParsedExpression>> &select_list,
-                                        PostgresOrderedColumn &column) {
+//! The result column that a position in an ORDER BY refers to, returns false if the key is not a position
+static bool PostgresTryGetOrderedPosition(const ParsedExpression &key,
+                                          const vector<unique_ptr<ParsedExpression>> &select_list,
+                                          PostgresOrderedColumn &column) {
+	if (key.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	auto value = key.Cast<ConstantExpression>().GetLiteral().ToValue();
+	if (!value.type().IsIntegral()) {
+		return false;
+	}
 	auto first_star = PostgresFirstStar(select_list);
-	if (key.GetExpressionClass() == ExpressionClass::CONSTANT) {
-		auto value = key.Cast<ConstantExpression>().GetLiteral().ToValue();
-		if (!value.type().IsIntegral()) {
-			return false;
-		}
-		auto position = value.GetValue<int64_t>();
-		if (position < 1 || (first_star == select_list.size() && position > static_cast<int64_t>(select_list.size()))) {
-			// DuckDB raises the error
-			throw PostgresPushdownNotSupported("ORDER BY position out of range");
-		}
-		column.position = static_cast<idx_t>(position);
-		if (column.position.GetIndex() <= first_star) {
-			column.entry = select_list[column.position.GetIndex() - 1].get();
-		}
-		return true;
+	auto position = value.GetValue<int64_t>();
+	if (position < 1 || (first_star == select_list.size() && position > static_cast<int64_t>(select_list.size()))) {
+		// DuckDB raises the error
+		throw PostgresPushdownNotSupported("ORDER BY position out of range");
 	}
-	if (key.GetExpressionClass() != ExpressionClass::COLUMN_REF || key.Cast<ColumnRefExpression>().IsQualified()) {
-		return false;
-	}
-	auto &name = key.Cast<ColumnRefExpression>().GetColumnName();
-	optional_idx index;
-	for (idx_t i = 0; i < select_list.size() && !index.IsValid(); i++) {
-		if (!select_list[i]->GetAlias().empty() && select_list[i]->GetAlias() == name) {
-			index = i;
-		}
-	}
-	for (idx_t i = 0; i < select_list.size() && !index.IsValid(); i++) {
-		// a result column named after the column it selects
-		auto &entry = *select_list[i];
-		if (entry.GetAlias().empty() && entry.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
-		    entry.Cast<ColumnRefExpression>().GetColumnName() == name) {
-			index = i;
-		}
-	}
-	if (!index.IsValid()) {
-		return false;
-	}
-	column.entry = select_list[index.GetIndex()].get();
-	if (index.GetIndex() < first_star) {
-		column.position = index.GetIndex() + 1;
+	column.position = static_cast<idx_t>(position);
+	if (column.position.GetIndex() <= first_star) {
+		column.entry = select_list[column.position.GetIndex() - 1].get();
 	}
 	return true;
 }
 
-//! The leftmost SELECT of a set operation, which determines the names and types of its result columns
-static optional_ptr<const SelectNode> PostgresLeftmostSelect(const QueryNode &node) {
+//! Whether an expression is a name that can be the one of a result
+static bool PostgresIsResultName(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+	       ExpressionBinder::IsPotentialAlias(expr.Cast<ColumnRefExpression>());
+}
+
+//! Whether a written expression is a single quoted name
+static bool PostgresIsNameAlone(const string &str) {
+	auto name = StringUtil::Replace(str, "\"\"", "");
+	return name[0] == '"' && name.find('"', 1) == name.size() - 1;
+}
+
+//! The select-list entry with an alias, the last one if several have it
+static optional_idx PostgresFindAlias(const vector<unique_ptr<ParsedExpression>> &select_list, const Identifier &name) {
+	optional_idx result;
+	for (idx_t i = 0; i < select_list.size(); i++) {
+		if (select_list[i]->GetAlias() == name) {
+			result = i;
+		}
+	}
+	return result;
+}
+
+//! The names of the entries of a select list, not of the columns that a star stands for
+static vector<Identifier> PostgresEntryNames(const vector<unique_ptr<ParsedExpression>> &select_list) {
+	vector<Identifier> result;
+	for (auto &entry : select_list) {
+		result.push_back(entry->GetName());
+	}
+	return result;
+}
+
+static idx_t PostgresCountName(const vector<Identifier> &names, const Identifier &name) {
+	return NumericCast<idx_t>(std::count(names.begin(), names.end(), name));
+}
+
+bool PostgresSQLWriter::GetStarNames(const SelectNode &select, const Identifier &relation, vector<Identifier> &names) {
+	vector<reference<const BaseTableRef>> tables;
+	bool is_known = true;
+	CollectScopeTables(*select.from_table, tables, is_known);
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table || !base.get().column_name_alias.empty()) {
+			is_known = false;
+			break;
+		}
+		auto &binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (relation.empty() || relation == binding) {
+			for (auto &column : table->GetColumns().Logical()) {
+				names.push_back(column.Name());
+			}
+		}
+	}
+	if (!is_known) {
+		SelectNode probe;
+		probe.select_list.push_back(make_uniq<StarExpression>(relation));
+		probe.from_table = select.from_table->Copy();
+		is_known = !InferQueryTypes(probe, names).empty();
+	}
+	return is_known;
+}
+
+string PostgresSQLWriter::WriteGroupingKey(const ParsedExpression &expr, const SelectNode &node, bool as_expression) {
+	// a result can have a cast, without the cast the expression also groups the aliases of the HAVING clause
+	auto is_expression = [&](const ParsedExpression &entry) {
+		Value constant;
+		return as_expression && !PostgresCapabilities::TryGetConstantValue(entry, constant);
+	};
+	PostgresOrderedColumn column;
+	if (PostgresTryGetOrderedPosition(expr, node.select_list, column) && column.entry && is_expression(*column.entry)) {
+		return WriteExpression(*column.entry);
+	}
+	if (!PostgresIsResultName(expr)) {
+		return WriteOrderingKey(expr);
+	}
+	auto &column_ref = expr.Cast<ColumnRefExpression>();
+	auto &name = column_ref.GetColumnName();
+	auto index = PostgresFindAlias(node.select_list, name);
+	if (!index.IsValid()) {
+		return WriteOrderingKey(expr);
+	}
+	// a name is a column of the FROM clause before it is an alias
+	vector<Identifier> columns;
+	bool is_known = GetStarNames(node, Identifier(), columns);
+	bool is_column = PostgresCountName(columns, name) > 0;
+	if (is_column && !column_ref.IsQualified()) {
+		return WriteOrderingKey(expr);
+	}
+	auto &entry = *node.select_list[index.GetIndex()];
+	if (is_expression(entry)) {
+		return WriteExpression(entry);
+	}
+	auto read_type = column_read_types.find(name.GetIdentifierName());
+	bool has_read_cast = read_type != column_read_types.end() && !read_type->second.empty();
+	bool is_plain = is_known ? !is_column : !has_read_cast && !column_ref.IsQualified();
+	if (is_plain && PostgresCountName(PostgresEntryNames(node.select_list), name) == 1) {
+		return WriteIdentifier(entry.GetAlias());
+	}
+	if (!is_known || index.GetIndex() > PostgresFirstStar(node.select_list)) {
+		throw PostgresPushdownNotSupported("GROUP BY of a name that several results have");
+	}
+	return to_string(index.GetIndex() + 1);
+}
+
+bool PostgresSQLWriter::IsGroupingColumn(const SelectNode &node, const ColumnRefExpression &name,
+                                         const vector<Identifier> &columns) {
+	if (name.IsQualified() || PostgresCountName(columns, name.GetColumnName()) == 0) {
+		return false;
+	}
+	for (auto &group : node.groups.group_expressions) {
+		reference<const ParsedExpression> key(*group);
+		PostgresOrderedColumn column;
+		if (PostgresTryGetOrderedPosition(*group, node.select_list, column)) {
+			if (!column.entry) {
+				throw PostgresPushdownNotSupported("HAVING of a name behind a *");
+			}
+			key = *column.entry;
+		} else if (PostgresIsResultName(*group)) {
+			auto &group_name = group->Cast<ColumnRefExpression>();
+			auto index = PostgresFindAlias(node.select_list, group_name.GetColumnName());
+			if (index.IsValid() &&
+			    (group_name.IsQualified() || PostgresCountName(columns, group_name.GetColumnName()) == 0)) {
+				key = *node.select_list[index.GetIndex()];
+			}
+		}
+		if (key.get().GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			continue;
+		}
+		auto &path = key.get().Cast<ColumnRefExpression>().ColumnNames();
+		bool is_field = path.size() > 1 && table_bindings.count(path[path.size() - 2].GetIdentifierName()) == 0;
+		if (path.back() != name.GetColumnName() || is_field) {
+			continue;
+		}
+		if (path.size() > 1 && PostgresCapabilities::HasCoalescingJoin(node)) {
+			// the join decides which table a merged column belongs to
+			throw PostgresPushdownNotSupported("HAVING of a merged column");
+		}
+		return true;
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::ReplaceHavingAliases(const SelectNode &node, unique_ptr<ParsedExpression> &expr,
+                                             vector<Identifier> &columns) {
+	if (expr->GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    PostgresCapabilities::IsAggregateFunction(
+	        expr->Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		// an aggregate reads columns
+		return false;
+	}
+	if (PostgresIsResultName(*expr)) {
+		auto &name = expr->Cast<ColumnRefExpression>();
+		auto index = PostgresFindAlias(node.select_list, name.GetColumnName());
+		if (!index.IsValid()) {
+			return false;
+		}
+		bool is_known = !columns.empty() || GetStarNames(node, Identifier(), columns);
+		if (!is_known || (name.IsQualified() && table_bindings.count(name.ColumnNames()[0].GetIdentifierName()) > 0)) {
+			throw PostgresPushdownNotSupported("HAVING of a name that cannot be resolved");
+		}
+		if (IsGroupingColumn(node, name, columns)) {
+			return false;
+		}
+		expr = node.select_list[index.GetIndex()]->Copy();
+		expr->ClearAlias();
+		return true;
+	}
+	bool result = false;
+	ParsedExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<ParsedExpression> &child) {
+		result = ReplaceHavingAliases(node, child, columns) || result;
+	});
+	return result;
+}
+
+string PostgresSQLWriter::WriteHaving(const SelectNode &node, bool &has_alias) {
+	auto having = node.having->Copy();
+	vector<Identifier> columns;
+	has_alias = ReplaceHavingAliases(node, having, columns);
+	if (!has_alias) {
+		return WriteExpression(*node.having);
+	}
+	having_clauses.push_back(std::move(having));
+	return WriteExpression(*having_clauses.back());
+}
+
+//! The leftmost SELECT of a set operation, which determines the names and types of its result columns, "scopes" gets
+//! the CTEs of the queries that it is in
+static optional_ptr<const SelectNode>
+PostgresLeftmostSelect(const QueryNode &node, vector<reference<const CommonTableExpressionMap>> &scopes) {
+	scopes.push_back(node.cte_map);
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE:
 		return &node.Cast<SelectNode>();
 	case QueryNodeType::SET_OPERATION_NODE: {
 		auto &setop = node.Cast<SetOperationNode>();
-		return setop.children.empty() ? nullptr : PostgresLeftmostSelect(*setop.children[0]);
+		return setop.children.empty() ? nullptr : PostgresLeftmostSelect(*setop.children[0], scopes);
 	}
 	case QueryNodeType::RECURSIVE_CTE_NODE:
-		return PostgresLeftmostSelect(*node.Cast<RecursiveCTENode>().left);
+		return PostgresLeftmostSelect(*node.Cast<RecursiveCTENode>().left, scopes);
 	default:
 		return nullptr;
 	}
 }
 
-string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node) {
-	auto &config = DBConfig::GetConfig(context);
+vector<reference<const ParsedExpression>>
+PostgresSQLWriter::FindResultColumns(const SelectNode &select, const ColumnRefExpression &name, bool &has_field) {
+	vector<reference<const ParsedExpression>> result;
+	for (auto &entry : select.select_list) {
+		if (entry->GetExpressionClass() == ExpressionClass::STAR) {
+			auto &relation = entry->Cast<StarExpression>().RelationName();
+			if (relation.empty() && !name.IsQualified()) {
+				// the columns of a star without a table are the ones of the FROM clause
+				continue;
+			}
+			vector<Identifier> names;
+			if (!GetStarNames(select, relation, names)) {
+				if (name.IsQualified()) {
+					throw PostgresPushdownNotSupported("ORDER BY name that cannot be resolved");
+				}
+				continue;
+			}
+			for (auto &column : names) {
+				if (column == name.GetColumnName()) {
+					auto path = relation.empty() ? vector<Identifier> {column} : vector<Identifier> {relation, column};
+					star_columns.push_back(make_uniq<ColumnRefExpression>(path));
+					result.push_back(*star_columns.back());
+				}
+			}
+		} else if (entry->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		           entry->GetName() == name.GetColumnName()) {
+			auto &names = entry->Cast<ColumnRefExpression>().ColumnNames();
+			// the names in front of a column are its table and the schema of the table
+			idx_t column_index = 0;
+			for (idx_t i = 0; i < 2 && i + 1 < names.size() && column_index == 0; i++) {
+				if (table_bindings.count(names[i].GetIdentifierName()) > 0) {
+					column_index = i + 1;
+				}
+			}
+			if (column_index + 1 < names.size()) {
+				has_field = true;
+			} else {
+				result.push_back(*entry);
+			}
+		}
+	}
+	return result;
+}
+
+vector<vector<string>> PostgresSQLWriter::WriteOrderKeys(const vector<reference<const ParsedExpression>> &exprs,
+                                                         optional_ptr<const QueryNode> node) {
+	optional_ptr<const SelectNode> leftmost;
+	vector<reference<const CommonTableExpressionMap>> leftmost_scopes;
 	optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list;
 	bool is_select = node && node->type == QueryNodeType::SELECT_NODE;
 	bool has_distinct = false;
+	bool has_order = false;
 	if (node) {
-		auto leftmost = PostgresLeftmostSelect(*node);
+		leftmost = PostgresLeftmostSelect(*node, leftmost_scopes);
 		if (leftmost) {
 			select_list = &leftmost->select_list;
 		}
 		for (auto &modifier : node->modifiers) {
-			has_distinct = has_distinct || modifier->type == ResultModifierType::DISTINCT_MODIFIER;
+			has_order = has_order || modifier->type == ResultModifierType::ORDER_MODIFIER;
+			has_distinct = has_distinct || (modifier->type == ResultModifierType::DISTINCT_MODIFIER &&
+			                                modifier->Cast<DistinctModifier>().distinct_on_targets.empty());
 		}
 	}
-	// the type of a result column - binding the whole query also expands its stars and determines the types of
-	// aggregates and GROUPING() entries
-	bool result_types_inferred = false;
-	vector<LogicalType> result_types;
+	bool has_star = select_list && PostgresFirstStar(*select_list) < select_list->size();
+	// binding the whole query also expands its stars and determines the types of aggregates and GROUPING() entries
+	bool is_bound = false;
+	vector<Identifier> bound_names;
+	vector<LogicalType> bound_types;
+	auto bind_results = [&]() {
+		if (!is_bound) {
+			is_bound = true;
+			bound_types = InferQueryTypes(*node, bound_names);
+		}
+	};
 	auto column_type = [&](const PostgresOrderedColumn &column) {
 		if (column.position.IsValid()) {
-			if (!result_types_inferred) {
-				result_types_inferred = true;
-				result_types = InferQueryTypes(*node);
-			}
-			if (column.position.GetIndex() <= result_types.size()) {
-				return result_types[column.position.GetIndex() - 1];
+			bind_results();
+			if (column.position.GetIndex() <= bound_types.size()) {
+				return bound_types[column.position.GetIndex() - 1];
 			}
 		}
 		// the query cannot be bound on its own (e.g. a correlated column reference), or a star precedes the entry
 		return column.entry && is_select ? InferType(*column.entry) : LogicalType(LogicalType::INVALID);
+	};
+	// the names of the result columns, none if the ones of a star are not known
+	vector<Identifier> result_names;
+	// the position of the first column of each entry, as far as it is known
+	vector<idx_t> entry_positions;
+	auto get_names = [&]() -> const vector<Identifier> & {
+		if (!entry_positions.empty()) {
+			return result_names;
+		}
+		cte_scopes.insert(cte_scopes.end(), leftmost_scopes.begin(), leftmost_scopes.end());
+		for (auto &entry : *select_list) {
+			entry_positions.push_back(result_names.size() + 1);
+			if (entry->GetExpressionClass() != ExpressionClass::STAR) {
+				result_names.push_back(entry->GetName());
+				continue;
+			}
+			vector<Identifier> names;
+			if (!GetStarNames(*leftmost, entry->Cast<StarExpression>().RelationName(), names)) {
+				result_names.clear();
+				break;
+			}
+			result_names.insert(result_names.end(), names.begin(), names.end());
+		}
+		cte_scopes.erase(cte_scopes.end() - NumericCast<int64_t>(leftmost_scopes.size()), cte_scopes.end());
+		return result_names;
+	};
+	// a name alone can be a result, in a cast it is a column of the FROM clause
+	auto write_cast = [&](const string &key, const LogicalType &type) -> string {
+		if (has_distinct) {
+			throw PostgresPushdownNotSupported("ORDER BY of a name that several results have");
+		}
+		return WriteOrderedOperand("CAST(" + key + " AS " + WriteType(type) + ")", type);
+	};
+	auto write_expression = [&](const ParsedExpression &expr) -> string {
+		auto key = WriteOrderingKey(expr);
+		if (node && PostgresIsNameAlone(key) && key != WriteIdentifier(expr.GetName())) {
+			// e.g. a cast to the type of its column is not written
+			return write_cast(key, InferType(expr));
+		}
+		if (catalog.HasBinaryCollation()) {
+			return key;
+		}
+		if (node && !is_select) {
+			throw PostgresPushdownNotSupported("unsupported ORDER BY of a set operation");
+		}
+		auto type = InferType(expr);
+		if (has_distinct && PostgresGetStringOrdering(type) != PostgresStringOrdering::NONE) {
+			// with DISTINCT the ORDER BY expressions must appear in the select list, a pinned collation changes them
+			throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
+		}
+		return WriteOrderedOperand(key, type);
+	};
+	// the key of a name that is no alias, the only column of the select list with the name or else one of the FROM
+	// clause
+	auto write_source = [&](const ColumnRefExpression &expr) -> string {
+		// Postgres takes a name alone for a result, also for a field of a struct or for one of the columns that a join
+		// merges
+		bool is_ambiguous = false;
+		auto columns = FindResultColumns(*leftmost, expr, is_ambiguous);
+		auto &column = columns.size() == 1 ? columns[0].get() : expr;
+		if (columns.size() > 1 && PostgresCapabilities::HasCoalescingJoin(*leftmost)) {
+			is_ambiguous = true;
+			for (auto &entry : columns) {
+				if (entry.get().Equals(expr)) {
+					// for DuckDB the merged column of a FULL JOIN is no column of the select list
+					throw PostgresPushdownNotSupported("ORDER BY of a name that several results have");
+				}
+			}
+		}
+		return is_ambiguous ? write_cast(WriteOrderingKey(column), InferType(column)) : write_expression(column);
 	};
 	// a result column is ordered by its position / alias ("key") - unless the collation has to be pinned, which
 	// requires ordering by the expression producing it
@@ -2852,7 +3153,7 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		}
 		auto type = column_type(column);
 		if (!column.entry && type.id() == LogicalTypeId::INVALID) {
-			if (catalog.HasBinaryCollation() && result_types.empty()) {
+			if (catalog.HasBinaryCollation() && bound_types.empty()) {
 				// the query cannot be bound on its own (e.g. a correlated subquery) - its type does not matter when the
 				// database orders strings like DuckDB, so the position is kept
 				return key;
@@ -2860,54 +3161,104 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 			// out of range, or the type of the column a star expands to cannot be determined - DuckDB decides
 			throw PostgresPushdownNotSupported("ORDER BY position that cannot be resolved");
 		}
+		if (!column.entry && type.id() == LogicalTypeId::VARCHAR) {
+			auto &name = bound_names[column.position.GetIndex() - 1];
+			auto read_type = column_read_types.find(name.GetIdentifierName());
+			if (read_type != column_read_types.end() && (read_type->second == "TEXT" || read_type->second == "?")) {
+				// a star does not cast its columns to the types they are read as
+				bool is_star_column = PostgresCountName(bound_names, name) == 1 &&
+				                      PostgresCountName(PostgresEntryNames(*select_list), name) == 0;
+				if (!is_select || has_distinct || !is_star_column) {
+					throw PostgresPushdownNotSupported("ORDER BY position of a column that is read as text");
+				}
+				star_columns.push_back(make_uniq<ColumnRefExpression>(name));
+				return write_source(star_columns.back()->Cast<ColumnRefExpression>());
+			}
+		}
 		if (catalog.HasBinaryCollation() || PostgresGetStringOrdering(type) == PostgresStringOrdering::NONE) {
 			return key;
 		}
 		if (!is_select || has_distinct || !column.entry) {
+			if (!has_order) {
+				// a DISTINCT ON compares its targets only for equality
+				return key;
+			}
 			// a set operation can only be ordered by its result columns, with DISTINCT the ORDER BY expressions must
 			// appear in the select list, and a column a star expands to has no expression - none can pin the collation
 			throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
 		}
 		return WriteOrderedOperand(WriteExpression(*column.entry), type);
 	};
-	string result;
-	for (auto &order : orders) {
-		auto order_type = config.ResolveOrder(context, order.type);
-		auto null_order = config.ResolveNullOrder(context, order_type, order.null_order);
-		auto &expr = *order.expression;
+	// Postgres finds a result only by a name alone, a name in an expression (e.g. a cast) is a column of the FROM
+	// clause
+	auto write_name = [&](const ColumnRefExpression &expr) -> string {
+		auto &name = expr.GetColumnName();
+		auto alias = PostgresFindAlias(*select_list, name);
+		if (is_select && !alias.IsValid()) {
+			return write_source(expr);
+		}
+		auto &names = get_names();
+		PostgresOrderedColumn column;
+		if (is_select) {
+			column.entry = (*select_list)[alias.GetIndex()].get();
+			if (alias.GetIndex() < entry_positions.size()) {
+				column.position = entry_positions[alias.GetIndex()];
+			}
+		} else {
+			// the first result with the name
+			auto entry = std::find(names.begin(), names.end(), name);
+			if (entry != names.end()) {
+				column.position = NumericCast<idx_t>(entry - names.begin()) + 1;
+				if (!has_star) {
+					column.entry = (*select_list)[column.position.GetIndex() - 1].get();
+				}
+			}
+		}
+		if (!column.position.IsValid()) {
+			// behind a star with columns that are not known, or the name is one of another branch of a set operation
+			throw PostgresPushdownNotSupported("ORDER BY name that cannot be resolved");
+		}
+		auto position = column.position.GetIndex();
+		bool is_unique = PostgresCountName(names, name) == 1;
+		return write_column(is_unique ? WriteIdentifier(names[position - 1]) : to_string(position), column);
+	};
+	vector<vector<string>> result;
+	for (auto &key_expr : exprs) {
+		auto &expr = key_expr.get();
 		vector<string> keys;
 		PostgresOrderedColumn column;
 		if (expr.GetExpressionClass() == ExpressionClass::STAR) {
 			// ORDER BY ALL - order by all select-list positions
-			if (!select_list || !is_select || PostgresFirstStar(*select_list) != select_list->size()) {
+			if (!select_list || !is_select || has_star) {
 				throw PostgresPushdownNotSupported("ORDER BY ALL without a star-free select list");
 			}
 			for (idx_t i = 0; i < select_list->size(); i++) {
 				keys.push_back(write_column(to_string(i + 1), PostgresOrderedColumn {(*select_list)[i].get(), i + 1}));
 			}
-		} else if (select_list && PostgresTryGetOrderedColumn(expr, *select_list, column)) {
+		} else if (select_list && PostgresTryGetOrderedPosition(expr, *select_list, column)) {
 			keys.push_back(write_column(WriteOrderingKey(expr), column));
-		} else if (catalog.HasBinaryCollation()) {
-			keys.push_back(WriteOrderingKey(expr));
-		} else if (!node) {
-			// window / aggregate ORDER BY
-			keys.push_back(WriteOrderedOperand(WriteOrderingKey(expr), InferType(expr)));
+		} else if (select_list && PostgresIsResultName(expr)) {
+			keys.push_back(write_name(expr.Cast<ColumnRefExpression>()));
 		} else {
-			if (!is_select) {
-				throw PostgresPushdownNotSupported("unsupported ORDER BY of a set operation");
-			}
-			auto type = InferType(expr);
-			if (PostgresGetStringOrdering(type) == PostgresStringOrdering::NONE) {
-				keys.push_back(WriteOrderingKey(expr));
-			} else if (has_distinct) {
-				// with DISTINCT the ORDER BY expressions must appear in the select list - pinning the collation would
-				// change them
-				throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
-			} else {
-				keys.push_back(WriteOrderedOperand(WriteOrderingKey(expr), type));
-			}
+			keys.push_back(write_expression(expr));
 		}
-		for (auto &key : keys) {
+		result.push_back(std::move(keys));
+	}
+	return result;
+}
+
+string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node) {
+	auto &config = DBConfig::GetConfig(context);
+	vector<reference<const ParsedExpression>> exprs;
+	for (auto &order : orders) {
+		exprs.push_back(*order.expression);
+	}
+	auto order_keys = WriteOrderKeys(exprs, node);
+	string result;
+	for (idx_t i = 0; i < orders.size(); i++) {
+		auto order_type = config.ResolveOrder(context, orders[i].type);
+		auto null_order = config.ResolveNullOrder(context, order_type, orders[i].null_order);
+		for (auto &key : order_keys[i]) {
 			if (!result.empty()) {
 				result += ", ";
 			}
@@ -4016,17 +4367,16 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			auto &distinct_modifier = modifier->Cast<DistinctModifier>();
 			result += "DISTINCT ";
 			if (!distinct_modifier.distinct_on_targets.empty()) {
-				result += "ON (";
-				for (idx_t i = 0; i < distinct_modifier.distinct_on_targets.size(); i++) {
-					// the targets must match the leading ORDER BY keys - including their collation
-					auto &target = *distinct_modifier.distinct_on_targets[i];
-					auto target_str = WriteOrderingKey(target);
-					if (!catalog.HasBinaryCollation()) {
-						target_str = WriteOrderedOperand(target_str, InferType(target));
-					}
-					result += (i > 0 ? ", " : "") + target_str;
+				vector<reference<const ParsedExpression>> targets;
+				for (auto &target : distinct_modifier.distinct_on_targets) {
+					targets.push_back(*target);
 				}
-				result += ") ";
+				// the targets must match the leading ORDER BY keys, including their collation
+				string target_list;
+				for (auto &keys : WriteOrderKeys(targets, &node)) {
+					target_list += (target_list.empty() ? "" : ", ") + StringUtil::Join(keys, ", ");
+				}
+				result += "ON (" + target_list + ") ";
 			}
 			break;
 		}
@@ -4086,6 +4436,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.where_clause) {
 		result += " WHERE " + WriteExpression(*node.where_clause);
 	}
+	bool has_alias = false;
+	auto having = node.having ? WriteHaving(node, has_alias) : string();
 	if (!node.groups.grouping_sets.empty()) {
 		result += " GROUP BY ";
 		if (node.groups.grouping_sets.size() == 1) {
@@ -4094,7 +4446,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 				if (!first) {
 					result += ", ";
 				}
-				result += WriteOrderingKey(*node.groups.group_expressions[group_index]);
+				result += WriteGroupingKey(*node.groups.group_expressions[group_index], node, has_alias);
 				first = false;
 			}
 			if (node.groups.grouping_sets[0].empty()) {
@@ -4113,7 +4465,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 					if (!first) {
 						result += ", ";
 					}
-					result += WriteOrderingKey(*node.groups.group_expressions[group_index]);
+					result += WriteGroupingKey(*node.groups.group_expressions[group_index], node, has_alias);
 					first = false;
 				}
 				result += ")";
@@ -4123,7 +4475,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		}
 	}
 	if (node.having) {
-		result += " HAVING " + WriteExpression(*node.having);
+		result += " HAVING " + having;
 	}
 	if (node.qualify || node.sample) {
 		throw InternalException("PostgresSQLWriter: QUALIFY / SAMPLE should have been blocked by SupportsPushdown");

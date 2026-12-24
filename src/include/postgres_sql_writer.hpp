@@ -139,9 +139,28 @@ private:
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
+	//! The result types and names of a query (empty if they cannot be determined)
+	vector<LogicalType> InferQueryTypes(const QueryNode &node, vector<Identifier> &names);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
 	string WriteOrderingKey(const ParsedExpression &expr);
+	//! "as_expression" writes a key that is a result as the expression of the result
+	string WriteGroupingKey(const ParsedExpression &expr, const SelectNode &node, bool as_expression);
+	//! Whether a name in the HAVING clause is a grouping column, which comes before an alias, "columns" has the names
+	//! of the columns of the FROM clause
+	bool IsGroupingColumn(const SelectNode &node, const ColumnRefExpression &name, const vector<Identifier> &columns);
+	//! Replaces the aliases in a HAVING clause with their expressions, returns whether there are any
+	bool ReplaceHavingAliases(const SelectNode &node, unique_ptr<ParsedExpression> &expr, vector<Identifier> &columns);
+	//! The HAVING clause, "has_alias" gets whether it has aliases
+	string WriteHaving(const SelectNode &node, bool &has_alias);
+	//! The keys of an ORDER BY or of a DISTINCT ON, ORDER BY ALL has several keys
+	vector<vector<string>> WriteOrderKeys(const vector<reference<const ParsedExpression>> &exprs,
+	                                      optional_ptr<const QueryNode> node);
+	//! The names of the columns of a star over the FROM clause of a query, returns false if they are not known
+	bool GetStarNames(const SelectNode &select, const Identifier &relation, vector<Identifier> &names);
+	//! The columns in a select list with a name, "has_field" is set when the field of a struct has the name too
+	vector<reference<const ParsedExpression>> FindResultColumns(const SelectNode &select,
+	                                                            const ColumnRefExpression &name, bool &has_field);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
 	                                       bool ordering = false);
@@ -228,6 +247,10 @@ private:
 	case_insensitive_map_t<string> table_function_aliases;
 	//! The tables base table references are bound to
 	case_insensitive_map_t<reference<TableCatalogEntry>> binding_tables;
+	//! The columns of stars that names in an ORDER BY refer to
+	vector<unique_ptr<ParsedExpression>> star_columns;
+	//! The HAVING clauses whose aliases were replaced
+	vector<unique_ptr<ParsedExpression>> having_clauses;
 	//! The names tables are bound to in the query (table names, aliases, CTE names)
 	case_insensitive_set_t table_bindings;
 	//! Identifiers which have multiple spellings in the Postgres catalog - written as specified in the query

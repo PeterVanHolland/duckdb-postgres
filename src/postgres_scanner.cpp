@@ -328,8 +328,11 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	if (bind_data.table_name.empty()) {
 		D_ASSERT(!bind_data.sql.empty());
 		if (col_names_required) {
-			query =
-			    StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery %s", col_names, bind_data.sql, filter);
+			// several columns of the query can have the same name
+			auto names =
+			    StringUtil::Join(bind_data.names, bind_data.names.size(), ", ", PostgresUtils::WriteIdentifier);
+			query = StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery(%s) %s", col_names, bind_data.sql,
+			                           names, filter);
 		} else if (!filter.empty()) {
 			query = StringUtil::Format("%s %s", bind_data.sql, filter);
 		} else {

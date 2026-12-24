@@ -1,0 +1,1103 @@
+# name: test/sql/remote_pushdown/remote_pushdown_order_names.test
+# description: Test remote pushdown of names and positions in ORDER BY, DISTINCT ON and GROUP BY into Postgres
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_names, rp_names_join')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_names_type')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_names_type AS (id INTEGER, name TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_names (id INTEGER, nick VARCHAR, name VARCHAR, num INTEGER, nu NUMERIC, ip INET, st rp_names_type)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_names VALUES (1, ''b'', ''a'', 3, 1.5, ''10.0.0.1'', ROW(3, ''c'')), (2, ''a'', ''c'', 9, 0.5, ''9.0.0.1'', ROW(2, ''B'')), (3, ''c'', ''B'', 5, 2.5, ''::1'', ROW(1, ''a''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_names_join (id INTEGER, name VARCHAR, nu NUMERIC, k INTEGER, ip VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_names_join VALUES (1, ''D'', 1.5, 30, ''z''), (2, ''a'', 2.5, 20, ''y''), (4, ''E'', 9.5, 10, ''x'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# an alias with the name of a column that is read with a cast (NUMERIC as DOUBLE, INET as VARCHAR)
+query I
+SELECT num AS nu FROM s.rp_names ORDER BY nu
+----
+3
+5
+9
+
+query II
+EXPLAIN SELECT num AS nu FROM s.rp_names ORDER BY nu
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" ASC.*
+
+query I
+SELECT id FROM (SELECT id, nick AS nu FROM s.rp_names ORDER BY nu LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, nick AS nu FROM s.rp_names ORDER BY nu LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT id, name AS ip FROM s.rp_names ORDER BY ip LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, name AS ip FROM s.rp_names ORDER BY ip LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, -nu AS nu FROM s.rp_names ORDER BY nu LIMIT 1
+----
+3	-2.5
+
+query II
+EXPLAIN SELECT id, -nu AS nu FROM s.rp_names ORDER BY nu LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" ASC.*
+
+query II
+SELECT id, -nu AS nu FROM s.rp_names ORDER BY alias.nu LIMIT 1
+----
+3	-2.5
+
+query II
+EXPLAIN SELECT id, -nu AS nu FROM s.rp_names ORDER BY alias.nu LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" ASC.*
+
+query I
+SELECT id - 5 AS current_date FROM s.rp_names ORDER BY current_date DESC LIMIT 1
+----
+-2
+
+query II
+EXPLAIN SELECT id - 5 AS current_date FROM s.rp_names ORDER BY current_date DESC LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "current_date" DESC.*
+
+query I
+SELECT DISTINCT num AS nu FROM s.rp_names ORDER BY nu
+----
+3
+5
+9
+
+query II
+EXPLAIN SELECT DISTINCT num AS nu FROM s.rp_names ORDER BY nu
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" ASC.*
+
+query I
+SELECT num AS nu FROM s.rp_names UNION ALL SELECT 4 ORDER BY nu
+----
+3
+4
+5
+9
+
+query II
+EXPLAIN SELECT num AS nu FROM s.rp_names UNION ALL SELECT 4 ORDER BY nu
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" ASC.*
+
+query II
+SELECT id % 2 AS o, max(num) AS nu FROM s.rp_names GROUP BY id % 2 ORDER BY nu DESC
+----
+0	9
+1	5
+
+query II
+EXPLAIN SELECT id % 2 AS o, max(num) AS nu FROM s.rp_names GROUP BY id % 2 ORDER BY nu DESC
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" DESC.*
+
+query II
+SELECT id, nu FROM s.rp_names ORDER BY nu LIMIT 1
+----
+2	0.5
+
+query II
+EXPLAIN SELECT id, nu FROM s.rp_names ORDER BY nu LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("nu" AS DOUBLE PRECISION\) ASC.*
+
+# DISTINCT ON and GROUP BY
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (nu) id % 2 AS nu FROM s.rp_names) q
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (nu) id % 2 AS nu FROM s.rp_names) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON \("nu"\).*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (g) id AS g, id % 2 AS g FROM s.rp_names) q
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (g) id AS g, id % 2 AS g FROM s.rp_names) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON \(2\).*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (2) * FROM s.rp_names) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (2) * FROM s.rp_names) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON \(2\).*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (o, nu) num % 3 AS o, id % 2 AS nu FROM s.rp_names) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (o, nu) num % 3 AS o, id % 2 AS nu FROM s.rp_names) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON \("o", "nu"\).*
+
+query I
+SELECT n FROM (SELECT id % 2 AS nu, count(*) AS n FROM (SELECT id FROM s.rp_names) p GROUP BY nu) q ORDER BY n
+----
+1
+2
+
+query II
+EXPLAIN SELECT n FROM (SELECT id % 2 AS nu, count(*) AS n FROM (SELECT id FROM s.rp_names) p GROUP BY nu) q ORDER BY n
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY "nu".*
+
+query III
+SELECT id % 2 AS g, id AS g, count(*) AS n FROM s.rp_names GROUP BY g ORDER BY 2
+----
+1	1	1
+0	2	1
+1	3	1
+
+query II
+EXPLAIN SELECT id % 2 AS g, id AS g, count(*) AS n FROM s.rp_names GROUP BY g ORDER BY 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY 2.*
+
+query IIII
+SELECT *, id AS g, id % 2 AS g, count(*) AS n FROM (SELECT id FROM s.rp_names) p GROUP BY id, g ORDER BY 1
+----
+1	1	1	1
+2	2	0	1
+3	3	1	1
+
+query II
+EXPLAIN SELECT *, id AS g, id % 2 AS g, count(*) AS n FROM (SELECT id FROM s.rp_names) p GROUP BY id, g ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT -num AS num, count(*) AS n FROM s.rp_names GROUP BY num ORDER BY 1
+----
+-9	1
+-5	1
+-3	1
+
+query II
+EXPLAIN SELECT -num AS num, count(*) AS n FROM s.rp_names GROUP BY num ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY "num".*
+
+query II
+SELECT id, (SELECT max(n) FROM (SELECT p.id AS g, p.id % 2 AS g, count(*) AS n FROM (SELECT * FROM s.rp_names_join r WHERE r.id >= t.id) p GROUP BY g, p.id) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	1
+3	1
+
+query II
+EXPLAIN SELECT id, (SELECT max(n) FROM (SELECT p.id AS g, p.id % 2 AS g, count(*) AS n FROM (SELECT * FROM s.rp_names_join r WHERE r.id >= t.id) p GROUP BY g, p.id) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT id % 2 AS num FROM s.rp_names GROUP BY alias.num) q
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id % 2 AS num FROM s.rp_names GROUP BY alias.num) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY 1.*
+
+query I
+SELECT count(*) FROM (SELECT id - 5 AS current_date FROM s.rp_names GROUP BY current_date) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id - 5 AS current_date FROM s.rp_names GROUP BY current_date) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY "current_date".*
+
+query II
+SELECT id, EXISTS (SELECT r.k AS ip FROM (SELECT id, k FROM s.rp_names_join) r WHERE r.id < t.id GROUP BY ip) FROM s.rp_names t ORDER BY id
+----
+1	false
+2	true
+3	true
+
+query II
+EXPLAIN SELECT id, EXISTS (SELECT r.k AS ip FROM (SELECT id, k FROM s.rp_names_join) r WHERE r.id < t.id GROUP BY ip) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY "ip".*
+
+query II
+SELECT id, EXISTS (SELECT 1 FROM s.rp_names_join r GROUP BY num) FROM s.rp_names t ORDER BY id
+----
+1	true
+2	true
+3	true
+
+query II
+EXPLAIN SELECT id, EXISTS (SELECT 1 FROM s.rp_names_join r GROUP BY num) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY "num".*
+
+# the columns of a correlated FROM clause are not known
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY num, p.id) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY num, p.id) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY "num", "p"."id".*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id AS nu FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY nu, p.id) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id AS nu FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY nu, p.id) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 AS num, 2 AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY num) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT 1 AS num, 2 AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY num) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY alias.num) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p GROUP BY alias.num) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT n FROM (SELECT st.name, num % 2 AS name, count(*) AS n FROM (SELECT st, num FROM s.rp_names) p GROUP BY st.name, name) q ORDER BY n
+----
+1
+1
+1
+
+query II
+EXPLAIN SELECT n FROM (SELECT st.name, num % 2 AS name, count(*) AS n FROM (SELECT st, num FROM s.rp_names) p GROUP BY st.name, name) q ORDER BY n
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY .*, 2.*
+
+# DuckDB orders by the last of several aliases with the name
+query I
+SELECT id FROM (SELECT id, nick AS p, name AS p FROM s.rp_names ORDER BY p LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, nick AS p, name AS p FROM s.rp_names ORDER BY p LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT id, name AS p, nick AS p FROM s.rp_names ORDER BY p LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, name AS p, nick AS p FROM s.rp_names ORDER BY p LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT id, num AS p, -num AS p FROM s.rp_names ORDER BY p LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, num AS p, -num AS p FROM s.rp_names ORDER BY p LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 3 ASC.*
+
+query I
+SELECT id FROM (SELECT -num AS num, * FROM s.rp_names ORDER BY num LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT -num AS num, * FROM s.rp_names ORDER BY num LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 1 ASC.*
+
+query I
+SELECT id FROM (SELECT *, -num AS num, id AS last FROM s.rp_names ORDER BY num LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT *, -num AS num, id AS last FROM s.rp_names ORDER BY num LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 8 ASC.*
+
+query I
+SELECT q.id FROM (SELECT t.*, -num AS num, r.* FROM s.rp_names t, (SELECT 1 AS one) r ORDER BY num LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT q.id FROM (SELECT t.*, -num AS num, r.* FROM s.rp_names t, (SELECT 1 AS one) r ORDER BY num LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 8 ASC.*
+
+query I
+SELECT id FROM (SELECT rp_names.*, -num AS num FROM s.rp_names ORDER BY num LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT rp_names.*, -num AS num FROM s.rp_names ORDER BY num LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 8 ASC.*
+
+query I
+SELECT id FROM (SELECT p.*, -num AS num FROM (SELECT id, num FROM s.rp_names) p ORDER BY num LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT p.*, -num AS num FROM (SELECT id, num FROM s.rp_names) p ORDER BY num LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 3 ASC.*
+
+query IIIIIIII
+SELECT *, -num AS num FROM s.rp_names ORDER BY num LIMIT 1
+----
+2	a	c	9	0.5	9.0.0.1/32	{'id': 2, 'name': B}	-9
+
+query II
+EXPLAIN SELECT *, -num AS num FROM s.rp_names ORDER BY num LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 8 ASC.*
+
+query I
+SELECT a FROM (SELECT *, -d AS b FROM s.rp_names t(a, b, c, d, e, f, g) ORDER BY b LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT a FROM (SELECT *, -d AS b FROM s.rp_names t(a, b, c, d, e, f, g) ORDER BY b LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 8 ASC.*
+
+query I
+SELECT id FROM (SELECT b.*, a.*, -num AS k FROM (SELECT id AS one FROM s.rp_names) b JOIN s.rp_names a ON a.id = b.one ORDER BY k LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT b.*, a.*, -num AS k FROM (SELECT id AS one FROM s.rp_names) b JOIN s.rp_names a ON a.id = b.one ORDER BY k LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "k" ASC.*
+
+query II
+SELECT id, (SELECT x FROM (SELECT p.*, -p.num AS num, p.id AS x FROM s.rp_names p WHERE p.id <= t.id ORDER BY num LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT p.*, -p.num AS num, p.id AS x FROM s.rp_names p WHERE p.id <= t.id ORDER BY num LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 8 ASC.*
+
+# the prefix alias finds the columns of a star, except when two of them have the name
+query I
+SELECT id FROM (SELECT *, id AS last FROM s.rp_names ORDER BY alias.num DESC LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT *, id AS last FROM s.rp_names ORDER BY alias.num DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "num" DESC.*
+
+query I
+SELECT id FROM (SELECT * FROM s.rp_names ORDER BY alias.nu LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT * FROM s.rp_names ORDER BY alias.nu LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("nu" AS DOUBLE PRECISION\) ASC.*
+
+query I
+SELECT k FROM (SELECT * FROM (SELECT num FROM s.rp_names) t, s.rp_names_join alias ORDER BY alias.num DESC, alias.k LIMIT 1) q
+----
+10
+
+query II
+EXPLAIN SELECT k FROM (SELECT * FROM (SELECT num FROM s.rp_names) t, s.rp_names_join alias ORDER BY alias.num DESC, alias.k LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "num" DESC NULLS LAST, "k" ASC.*
+
+query II
+SELECT num, k FROM (SELECT * FROM (SELECT id, num FROM s.rp_names) t, s.rp_names_join alias ORDER BY alias.id DESC, num LIMIT 1) q
+----
+3	10
+
+query II
+EXPLAIN SELECT num, k FROM (SELECT * FROM (SELECT id, num FROM s.rp_names) t, s.rp_names_join alias ORDER BY alias.id DESC, num LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "alias"\."id" DESC.*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY alias.num LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	1
+3	1
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY alias.num LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the columns of a star over a correlated FROM clause are not known
+query II
+SELECT id, (SELECT x FROM (SELECT p.*, -p.num AS total, p.id AS x FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT p.*, -p.num AS total, p.id AS x FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, (SELECT x FROM (SELECT 1 AS total, p.*, p.id AS x FROM (SELECT id, num AS total FROM s.rp_names r WHERE r.id = t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT 1 AS total, p.*, p.id AS x FROM (SELECT id, num AS total FROM s.rp_names r WHERE r.id = t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 1 ASC.*
+
+query II
+SELECT id, (SELECT x FROM (SELECT p.*, 1 AS total, p.id AS x FROM (SELECT id, num AS total FROM s.rp_names r WHERE r.id = t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT p.*, 1 AS total, p.id AS x FROM (SELECT id, num AS total FROM s.rp_names r WHERE r.id = t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, (SELECT x FROM (SELECT p.id AS x, p.*, -p.num AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY num LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT p.id AS x, p.*, -p.num AS num FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY num LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, (SELECT x FROM (SELECT p.*, p.num AS total, -p.num AS total, p.id AS x FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT p.*, p.num AS total, -p.num AS total, p.id AS x FROM (SELECT * FROM s.rp_names r WHERE r.id <= t.id) p ORDER BY total LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a set operation orders by its first result with the name
+query I
+SELECT id FROM (SELECT id, num AS p, -num AS p FROM s.rp_names UNION ALL SELECT 4, 4, 4 ORDER BY p LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, num AS p, -num AS p FROM s.rp_names UNION ALL SELECT 4, 4, 4 ORDER BY p LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 2 ASC.*
+
+query I
+SELECT id FROM (SELECT * FROM s.rp_names_join UNION ALL SELECT * FROM s.rp_names_join ORDER BY nu DESC LIMIT 1) q
+----
+4
+
+query II
+EXPLAIN SELECT id FROM (SELECT * FROM s.rp_names_join UNION ALL SELECT * FROM s.rp_names_join ORDER BY nu DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "nu" DESC.*
+
+query I
+SELECT id FROM ((WITH rp_names_join AS (SELECT id, num AS n FROM s.rp_names) SELECT *, -n AS k FROM rp_names_join) UNION ALL SELECT 4, 4, 4 ORDER BY k LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM ((WITH rp_names_join AS (SELECT id, num AS n FROM s.rp_names) SELECT *, -n AS k FROM rp_names_join) UNION ALL SELECT 4, 4, 4 ORDER BY k LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "k" ASC.*
+
+query II
+WITH c AS (SELECT num, id FROM s.rp_names) SELECT q.id, r.id AS other FROM ((WITH c AS (SELECT id, num, nick FROM s.rp_names) (SELECT *, -num AS num FROM c UNION ALL SELECT 4, 4, 'd', 4)) UNION ALL SELECT num, id, 'e', id FROM c ORDER BY num DESC LIMIT 1) q, (SELECT *, -num AS num FROM c ORDER BY num LIMIT 1) r
+----
+2	2
+
+query II
+EXPLAIN WITH c AS (SELECT num, id FROM s.rp_names) SELECT q.id, r.id AS other FROM ((WITH c AS (SELECT id, num, nick FROM s.rp_names) (SELECT *, -num AS num FROM c UNION ALL SELECT 4, 4, 'd', 4)) UNION ALL SELECT num, id, 'e', id FROM c ORDER BY num DESC LIMIT 1) q, (SELECT *, -num AS num FROM c ORDER BY num LIMIT 1) r
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 2 DESC.*ORDER BY 3 ASC.*
+
+query I
+SELECT id FROM s.rp_names UNION ALL SELECT -id AS k FROM s.rp_names ORDER BY k LIMIT 1
+----
+-3
+
+query II
+EXPLAIN SELECT id FROM s.rp_names UNION ALL SELECT -id AS k FROM s.rp_names ORDER BY k LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT id, (SELECT max(k) FROM (SELECT p.* FROM s.rp_names_join p WHERE p.id <= t.id UNION ALL SELECT p.* FROM s.rp_names_join p WHERE p.id = 4 ORDER BY id LIMIT 1) q) FROM s.rp_names t ORDER BY id
+----
+1	30
+2	30
+3	30
+
+# a name that is no alias is the only selected column with it
+query II
+SELECT b.nu, b.k FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY nu DESC LIMIT 1
+----
+2.5	20
+
+query II
+EXPLAIN SELECT b.nu, b.k FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY nu DESC LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("b"."nu" AS DOUBLE PRECISION\) DESC.*
+
+query II
+SELECT b.name, b.k FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY name LIMIT 1
+----
+D	30
+
+query II
+EXPLAIN SELECT b.name, b.k FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY name LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query IIIIII
+SELECT b.*, a.num FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY nu DESC LIMIT 1
+----
+2	a	2.5	20	y	9
+
+query II
+EXPLAIN SELECT b.*, a.num FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY nu DESC LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("b"."nu" AS DOUBLE PRECISION\) DESC.*
+
+query I
+SELECT id FROM (SELECT a.id, b.nu FROM s.rp_names a LEFT JOIN s.rp_names_join b USING (nu) ORDER BY nu LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT a.id, b.nu FROM s.rp_names a LEFT JOIN s.rp_names_join b USING (nu) ORDER BY nu LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("b"."nu" AS DOUBLE PRECISION\) ASC.*
+
+query I
+SELECT num FROM (SELECT b.*, a.num FROM s.rp_names a LEFT JOIN s.rp_names_join b USING (nu) ORDER BY nu LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT num FROM (SELECT b.*, a.num FROM s.rp_names a LEFT JOIN s.rp_names_join b USING (nu) ORDER BY nu LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("b"."nu" AS DOUBLE PRECISION\) ASC.*
+
+query I
+SELECT num FROM (SELECT public.rp_names.num, id FROM s.rp_names ORDER BY num DESC LIMIT 1) q
+----
+9
+
+query II
+EXPLAIN SELECT num FROM (SELECT public.rp_names.num, id FROM s.rp_names ORDER BY num DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "public"."rp_names"."num" DESC.*
+
+# or a column of the FROM clause
+query I
+SELECT id FROM (SELECT a.* FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY k LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT a.* FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY k LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "k" ASC.*
+
+query I
+SELECT id FROM (SELECT id, num, t.num FROM s.rp_names t ORDER BY num DESC LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, num, t.num FROM s.rp_names t ORDER BY num DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "num" DESC.*
+
+query I
+SELECT k FROM (SELECT a.id, b.id, k FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+10
+
+query II
+EXPLAIN SELECT k FROM (SELECT a.id, b.id, k FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("id" AS INTEGER\) DESC.*
+
+query I
+SELECT k FROM (SELECT a.*, b.* FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+10
+
+query II
+EXPLAIN SELECT k FROM (SELECT a.*, b.* FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("id" AS INTEGER\) DESC.*
+
+query I
+SELECT k FROM (SELECT id, a.id, k FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+NULL
+
+query II
+EXPLAIN SELECT k FROM (SELECT id, a.id, k FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT k FROM (SELECT a.id, id, k FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+NULL
+
+query II
+EXPLAIN SELECT k FROM (SELECT a.id, id, k FROM s.rp_names a FULL JOIN s.rp_names_join b USING (id) ORDER BY id DESC LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT id, st.name FROM s.rp_names ORDER BY name LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, st.name FROM s.rp_names ORDER BY name LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT k FROM (SELECT b.id, k, st.id FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY id DESC LIMIT 1) q
+----
+20
+
+query II
+EXPLAIN SELECT k FROM (SELECT b.id, k, st.id FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY id DESC LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("b"."id" AS INTEGER\) DESC.*
+
+query I
+SELECT num FROM (SELECT num, st.id FROM s.rp_names ORDER BY id LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT num FROM (SELECT num, st.id FROM s.rp_names ORDER BY id LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("id" AS INTEGER\) ASC.*
+
+query I
+SELECT num FROM (SELECT DISTINCT num, st.id, id FROM s.rp_names ORDER BY id LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT num FROM (SELECT DISTINCT num, st.id, id FROM s.rp_names ORDER BY id LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a star returns its columns without the casts they are read with
+query I
+SELECT id FROM (SELECT * FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT * FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT a.* FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY 6 LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT a.* FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id ORDER BY 6 LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT num FROM (SELECT a.*, b.* FROM s.rp_names a JOIN s.rp_names b ON a.id = 4 - b.id ORDER BY 6 LIMIT 1) q
+----
+3
+
+query II
+EXPLAIN SELECT num FROM (SELECT a.*, b.* FROM s.rp_names a JOIN s.rp_names b ON a.id = 4 - b.id ORDER BY 6 LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT b.*, a.nick AS ip FROM s.rp_names a JOIN (SELECT id, k FROM s.rp_names_join) b ON a.id = b.id ORDER BY 3 LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT b.*, a.nick AS ip FROM s.rp_names a JOIN (SELECT id, k FROM s.rp_names_join) b ON a.id = b.id ORDER BY 3 LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT DISTINCT * FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT DISTINCT * FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT * FROM (SELECT id, nick || '!' AS word FROM s.rp_names) q ORDER BY 2 LIMIT 1
+----
+2	a!
+
+# a name in an expression is a column of the FROM clause, also when the expression is written as the name alone
+query I
+SELECT id FROM (SELECT id, -num AS num FROM s.rp_names ORDER BY num::INTEGER LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, -num AS num FROM s.rp_names ORDER BY num::INTEGER LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("num" AS INTEGER\) ASC.*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (num::INTEGER::INTEGER) -num AS num, id FROM s.rp_names) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (num::INTEGER::INTEGER) -num AS num, id FROM s.rp_names) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON \(CAST\("num" AS INTEGER\)\).*
+
+query I
+SELECT id FROM (SELECT id, -"a""b" AS "a""b" FROM (SELECT id, num AS "a""b" FROM s.rp_names) p ORDER BY "a""b"::INTEGER LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, -"a""b" AS "a""b" FROM (SELECT id, num AS "a""b" FROM s.rp_names) p ORDER BY "a""b"::INTEGER LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("a""b" AS INTEGER\) ASC.*
+
+query I
+SELECT num FROM (SELECT DISTINCT num::INTEGER, -num AS num FROM s.rp_names ORDER BY num::INTEGER LIMIT 1) q
+----
+-3
+
+query II
+EXPLAIN SELECT num FROM (SELECT DISTINCT num::INTEGER, -num AS num FROM s.rp_names ORDER BY num::INTEGER LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT t.id, -generate_series AS r FROM s.rp_names t, generate_series(1, 3) r WHERE t.id = generate_series ORDER BY generate_series LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT t.id, -generate_series AS r FROM s.rp_names t, generate_series(1, 3) r WHERE t.id = generate_series ORDER BY generate_series LIMIT 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("r" AS BIGINT\) ASC.*
+
+query II
+SELECT row_number() OVER (ORDER BY num::INTEGER) AS num, id FROM s.rp_names ORDER BY id
+----
+1	1
+3	2
+2	3
+
+query II
+EXPLAIN SELECT row_number() OVER (ORDER BY num::INTEGER) AS num, id FROM s.rp_names ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*OVER \(ORDER BY "num" ASC.*
+
+# Postgres does not find an alias in an expression
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (a + 1) num AS a, id FROM s.rp_names) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (a + 1) num AS a, id FROM s.rp_names) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (id, abs(a)) num AS a, id FROM s.rp_names) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (id, abs(a)) num AS a, id FROM s.rp_names) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT num AS a FROM s.rp_names ORDER BY alias.a % 5, 1 LIMIT 1
+----
+5
+
+query II
+EXPLAIN SELECT num AS a FROM s.rp_names ORDER BY alias.a % 5, 1 LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT -num AS num, alias.num + 1 AS b FROM s.rp_names ORDER BY 1 LIMIT 1
+----
+-9	-8
+
+query II
+EXPLAIN SELECT -num AS num, alias.num + 1 AS b FROM s.rp_names ORDER BY 1 LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT -num AS num, row_number() OVER (ORDER BY alias.num) AS r FROM s.rp_names ORDER BY 1 LIMIT 1
+----
+-9	1
+
+query II
+EXPLAIN SELECT -num AS num, row_number() OVER (ORDER BY alias.num) AS r FROM s.rp_names ORDER BY 1 LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# ORDER BY ALL needs the columns of a star
+query II
+SELECT * FROM (SELECT 1 AS one, -num AS k FROM s.rp_names) q ORDER BY ALL LIMIT 1
+----
+1	-9
+
+query II
+EXPLAIN SELECT * FROM (SELECT 1 AS one, -num AS k FROM s.rp_names) q ORDER BY ALL LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT 1 AS one, id FROM s.rp_names UNION ALL SELECT 1, -4 ORDER BY ALL LIMIT 1
+----
+1	-4
+
+query II
+EXPLAIN SELECT 1 AS one, id FROM s.rp_names UNION ALL SELECT 1, -4 ORDER BY ALL LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the fields of a struct can be the columns of a star, Postgres has them only for a table
+query I
+SELECT k FROM (SELECT st.*, id AS k FROM s.rp_names ORDER BY 2 LIMIT 1) q
+----
+2
+
+query II
+EXPLAIN SELECT k FROM (SELECT st.*, id AS k FROM s.rp_names ORDER BY 2 LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (2) st.*, id AS k FROM s.rp_names) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT DISTINCT ON (2) st.*, id AS k FROM s.rp_names) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT * FROM (SELECT b.id, b.k AS ip FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id) q ORDER BY 2 LIMIT 1
+----
+2	20
+
+query II
+EXPLAIN SELECT * FROM (SELECT b.id, b.k AS ip FROM s.rp_names a JOIN s.rp_names_join b ON a.id = b.id) q ORDER BY 2 LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 2 ASC.*
+
+query I
+SELECT id FROM (SELECT *, name AS ip FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT *, name AS ip FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT * FROM s.rp_names UNION ALL SELECT * FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT * FROM s.rp_names UNION ALL SELECT * FROM s.rp_names ORDER BY 6 LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM (SELECT * FROM s.rp_names UNION ALL SELECT * FROM s.rp_names ORDER BY ip LIMIT 1) q
+----
+1
+
+query II
+EXPLAIN SELECT id FROM (SELECT * FROM s.rp_names UNION ALL SELECT * FROM s.rp_names ORDER BY ip LIMIT 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# DuckDB reports a table and a position that do not exist
+statement error
+SELECT *, 1 AS id FROM s.rp_names_missing ORDER BY id
+----
+Table with name rp_names_missing does not exist
+
+statement error
+SELECT * FROM s.rp_names ORDER BY 8
+----
+ORDER term out of range
+
+statement error
+SELECT id FROM s.rp_names ORDER BY 2
+----
+ORDER term out of range
+
+statement error
+SELECT id FROM s.rp_names ORDER BY 0
+----
+ORDER term out of range
+
+# a statement that writes takes the rows that DuckDB selects
+statement ok
+CREATE OR REPLACE TABLE s.rp_names_ids AS SELECT i::INTEGER AS i FROM range(1, 4) r(i)
+
+statement ok
+UPDATE s.rp_names_ids SET i = i + 10 WHERE i IN (SELECT id FROM (SELECT id, num AS nu FROM s.rp_names ORDER BY nu DESC LIMIT 1) q)
+
+statement ok
+DELETE FROM s.rp_names_ids WHERE i IN (SELECT id FROM (SELECT id, nick AS p, name AS p FROM s.rp_names ORDER BY p LIMIT 1) q)
+
+statement ok
+INSERT INTO s.rp_names_ids SELECT id + 100 FROM (SELECT *, -num AS num FROM s.rp_names ORDER BY num LIMIT 1) q
+
+query I
+FROM s.rp_names_ids ORDER BY i
+----
+1
+12
+102
+
+query I
+WITH c AS (SELECT id, nick AS p, name AS p FROM s.rp_names ORDER BY p LIMIT 2) SELECT sum(id) FROM c
+----
+4
