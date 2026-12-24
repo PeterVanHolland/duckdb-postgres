@@ -1,0 +1,336 @@
+# name: test/sql/storage/attach_filter_pushdown_nul_byte.test
+# description: DuckDB evaluates the filters of a scan when one of them compares with a text that has a NUL byte
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# statements are not sent to Postgres as a whole, so that the filters of the scan are tested
+statement ok
+SET pg_enable_remote_pushdown=false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_nul_byte')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS public.filter_nul_byte_comp')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_nul_byte_comp AS (a INTEGER, t TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_nul_byte(id INTEGER, txt TEXT, vc VARCHAR(10), b BYTEA,
+	dt DATE, comp public.filter_nul_byte_comp)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_nul_byte VALUES
+	(1, ''x'', ''x'', ''\x00'', ''2000-01-01'', ROW(1, ''x'')),
+	(2, ''ab'', ''ab'', ''\x0001'', ''2001-01-01'', ROW(2, ''ab'')),
+	(3, ''a'', ''a'', ''\x01'', ''2002-01-01'', ROW(3, ''a'')),
+	(4, NULL, NULL, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE nul_byte_texts AS SELECT 'a' || chr(0) || 'b' AS v UNION ALL SELECT 'x'
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown={pushdown}
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt <> ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt IN (chr(0), 'x') ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt = ('a' || chr(0) || 'b') ORDER BY id
+----
+
+# a text sorts before the same text with more bytes, the NUL byte among them
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt < ('a' || chr(0) || 'b') ORDER BY id
+----
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt <= ('a' || chr(0) || 'b') ORDER BY id
+----
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt > ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt >= ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt = chr(0) ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt > chr(0) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt IS DISTINCT FROM ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+3
+4
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt IS NOT DISTINCT FROM ('a' || chr(0) || 'b') ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt = ('a' || chr(0) || 'b') OR txt = 'x' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt BETWEEN ('a' || chr(0) || 'b') AND 'b' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt NOT IN (chr(0), 'x') ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE starts_with(txt, 'a' || chr(0)) ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt LIKE ('a' || chr(0) || '%') ORDER BY id
+----
+
+# the other filters of the scan
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE id > 1 AND txt <> ('a' || chr(0) || 'b') ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt IN ('x', NULL) AND vc <> chr(0) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE vc <> ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE comp.t <> ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE comp.t < ('a' || chr(0) || 'b') ORDER BY id
+----
+3
+
+# a scan beside a scan that has such a filter
+query II
+SELECT l.id, r.id FROM s.public.filter_nul_byte l, s.public.filter_nul_byte r
+WHERE l.txt > ('a' || chr(0) || 'b') AND r.txt = 'a' ORDER BY l.id
+----
+1	3
+2	3
+
+# a scan is set up before a join has its filters
+statement ok
+SET disabled_optimizers='join_order,build_side_probe_side'
+
+query I
+SELECT l.id FROM s.public.filter_nul_byte l JOIN nul_byte_texts r ON l.txt = r.v ORDER BY l.id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt IN (SELECT v FROM nul_byte_texts) ORDER BY id
+----
+1
+
+statement ok
+RESET disabled_optimizers
+
+# the filters that a scan already has leave the scan with such a filter
+query I
+WITH c AS MATERIALIZED (SELECT * FROM s.public.filter_nul_byte WHERE id > 1)
+SELECT id FROM c WHERE txt <> ('a' || chr(0) || 'b') ORDER BY id
+----
+2
+3
+
+statement ok
+PREPARE nul_byte_filter AS SELECT id FROM s.public.filter_nul_byte WHERE txt <> ? ORDER BY id
+
+query I
+EXECUTE nul_byte_filter('a' || chr(0) || 'b')
+----
+1
+2
+3
+
+query I
+EXECUTE nul_byte_filter('x')
+----
+2
+3
+
+statement ok
+DEALLOCATE nul_byte_filter
+
+# a BLOB is written in hex
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE b = '\x00'::BLOB ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE b > '\x00'::BLOB ORDER BY id
+----
+2
+3
+
+# a date in a year that a statement sent as a whole does not take
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE dt < DATE '10000-01-01' ORDER BY id
+----
+1
+2
+3
+
+endloop
+
+statement ok
+SET pg_enable_filter_pushdown=true
+
+# only a scan with such a text loses its filters
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE txt <> ('a' || chr(0) || 'b')
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE id > 1 AND txt <> ('a' || chr(0) || 'b')
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE txt <> 'a'
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE b = '\x00'::BLOB
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE dt < DATE '10000-01-01'
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT l.id, r.id FROM s.public.filter_nul_byte l, s.public.filter_nul_byte r
+WHERE l.txt > ('a' || chr(0) || 'b') AND r.txt = 'a'
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query II
+EXPLAIN WITH c AS MATERIALIZED (SELECT * FROM s.public.filter_nul_byte WHERE id > 1)
+SELECT id FROM c WHERE txt <> ('a' || chr(0) || 'b')
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+query I
+UPDATE s.public.filter_nul_byte SET vc = 'u' WHERE txt > ('a' || chr(0) || 'b') AND id = 2
+----
+1
+
+query I
+DELETE FROM s.public.filter_nul_byte WHERE txt = chr(0)
+----
+0
+
+query I
+DELETE FROM s.public.filter_nul_byte WHERE txt < ('a' || chr(0) || 'b')
+----
+1
+
+query II
+SELECT id, vc FROM s.public.filter_nul_byte ORDER BY id
+----
+1	x
+2	u
+4	NULL
+
+# the remote pushdown is set at attach, such a statement is left to DuckDB
+statement ok
+DETACH s
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE txt <> 'a' ORDER BY id
+----
+physical_plan	<REGEX>:.*Postgres Query.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_nul_byte WHERE txt <> ('a' || chr(0) || 'b') ORDER BY id
+----
+physical_plan	<!REGEX>:.*(Postgres Query|Filters:).*
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt <> ('a' || chr(0) || 'b') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_nul_byte WHERE txt IN (chr(0), 'x') ORDER BY id
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_nul_byte')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE public.filter_nul_byte_comp')
