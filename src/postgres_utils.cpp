@@ -835,6 +835,49 @@ uint32_t PostgresUtils::ToPostgresOid(const LogicalType &input) {
 	}
 }
 
+uint32_t PostgresUtils::ToPostgresFieldOid(const LogicalType &input) {
+	auto oid = ToPostgresOid(input);
+	if (input.id() != LogicalTypeId::LIST) {
+		return oid;
+	}
+	switch (oid) {
+	case BOOLOID:
+		return BOOLARRAYOID;
+	case INT2OID:
+		return INT2ARRAYOID;
+	case INT4OID:
+		return INT4ARRAYOID;
+	case INT8OID:
+		return INT8ARRAYOID;
+	case FLOAT4OID:
+		return FLOAT4ARRAYOID;
+	case FLOAT8OID:
+		return FLOAT8ARRAYOID;
+	case VARCHAROID:
+		return VARCHARARRAYOID;
+	case BYTEAOID:
+		return BYTEAARRAYOID;
+	case DATEOID:
+		return DATEARRAYOID;
+	case TIMEOID:
+		return TIMEARRAYOID;
+	case TIMESTAMPOID:
+		return TIMESTAMPARRAYOID;
+	case INTERVALOID:
+		return INTERVALARRAYOID;
+	case TIMETZOID:
+		return TIMETZARRAYOID;
+	case TIMESTAMPTZOID:
+		return TIMESTAMPTZARRAYOID;
+	case BITOID:
+		return BITARRAYOID;
+	case UUIDOID:
+		return UUIDARRAYOID;
+	default:
+		throw InternalException("No Postgres array type for the element OID %d", oid);
+	}
+}
+
 PostgresVersion PostgresUtils::ExtractPostgresVersion(const string &version_str) {
 	PostgresVersion result;
 	idx_t pos = 0;
