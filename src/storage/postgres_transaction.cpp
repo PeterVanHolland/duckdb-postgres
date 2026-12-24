@@ -177,6 +177,12 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 	if (access_mode == AccessMode::READ_ONLY) {
 		return false;
 	}
+	{
+		lock_guard<mutex> guard(transaction_state_lock);
+		if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+			return false;
+		}
+	}
 	// a transaction gets its id when it writes something for the first time (also to the catalog)
 	auto version = postgres_catalog.GetPostgresVersion();
 	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
@@ -184,9 +190,9 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 	}
 	string query;
 	if (version >= PostgresVersion(13, 0)) {
-		query = "SELECT pg_current_xact_id_if_assigned() IS NOT NULL";
+		query = "SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NOT NULL";
 	} else if (version >= PostgresVersion(10, 0)) {
-		query = "SELECT txid_current_if_assigned() IS NOT NULL";
+		query = "SELECT pg_catalog.txid_current_if_assigned() IS NOT NULL";
 	} else {
 		return true;
 	}

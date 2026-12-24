@@ -55,6 +55,8 @@ protected:
 	}
 	PostgresStalenessMode StalenessMode(ClientContext &context) const override;
 	string GetStalenessQuery(ClientContext &context, const string &table_name) const override;
+	string GetExistsQuery(ClientContext &context, const string &table_name) const override;
+	string GetNameCheckQuery(ClientContext &context, const string &table_name) const override;
 	string GetSnapshotQuery(ClientContext &context) const override;
 	void VerifyPreloadedEntries(const PostgresStalenessCheck &check) override;
 
