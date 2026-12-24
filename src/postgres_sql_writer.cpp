@@ -568,6 +568,113 @@ void PostgresSQLWriter::AddQueryName(const Identifier &name) {
 	}
 }
 
+//! The name DuckDB gives the column that WITH ORDINALITY adds
+static string PostgresOrdinalityName(const TableRef &ref) {
+	auto &aliases = ref.column_name_alias;
+	return !aliases.empty() && aliases[0] == "ordinality" ? "ordinality0" : "ordinality";
+}
+
+void PostgresSQLWriter::CollectDefaultNames(const TableRef &ref) {
+	auto alias_count = ref.column_name_alias.size();
+	switch (ref.type) {
+	case TableReferenceType::SUBQUERY:
+		CollectDefaultNames(*ref.Cast<SubqueryRef>().subquery->node);
+		if (ref.alias.empty()) {
+			default_names.emplace_back("unnamed_subquery");
+		}
+		break;
+	case TableReferenceType::EXPRESSION_LIST:
+		for (idx_t i = alias_count; i < ref.Cast<ExpressionListRef>().values[0].size(); i++) {
+			default_names.push_back("col" + to_string(i));
+		}
+		break;
+	case TableReferenceType::TABLE_FUNCTION: {
+		auto &table_function = ref.Cast<TableFunctionRef>();
+		if (ref.alias.empty()) {
+			auto &function = table_function.function->Cast<FunctionExpression>();
+			default_names.push_back(function.FunctionName().GetIdentifierName());
+		}
+		if (table_function.with_ordinality == OrdinalityType::WITH_ORDINALITY && alias_count < 2) {
+			default_names.push_back(PostgresOrdinalityName(ref));
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+void PostgresSQLWriter::CollectDefaultNames(const QueryNode &node) {
+	for (auto &cte : node.cte_map.map) {
+		CollectDefaultNames(*cte.second->query_node);
+	}
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE:
+		CollectExpressionNames(node.Cast<SelectNode>().select_list);
+		break;
+	case QueryNodeType::SET_OPERATION_NODE:
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			CollectDefaultNames(*child);
+		}
+		break;
+	case QueryNodeType::RECURSIVE_CTE_NODE:
+		CollectDefaultNames(*node.Cast<RecursiveCTENode>().left);
+		CollectDefaultNames(*node.Cast<RecursiveCTENode>().right);
+		break;
+	case QueryNodeType::INSERT_QUERY_NODE: {
+		auto &insert = node.Cast<InsertQueryNode>();
+		if (insert.select_statement) {
+			CollectDefaultNames(*insert.select_statement->node);
+		}
+		CollectExpressionNames(insert.returning_list);
+		break;
+	}
+	case QueryNodeType::UPDATE_QUERY_NODE:
+		CollectExpressionNames(node.Cast<UpdateQueryNode>().returning_list);
+		break;
+	case QueryNodeType::DELETE_QUERY_NODE:
+		CollectExpressionNames(node.Cast<DeleteQueryNode>().returning_list);
+		break;
+	default:
+		break;
+	}
+}
+
+void PostgresSQLWriter::CollectExpressionNames(const vector<unique_ptr<ParsedExpression>> &expressions) {
+	for (auto &expr : expressions) {
+		auto expression_class = expr->GetExpressionClass();
+		if (!expr->GetAlias().empty() || expression_class == ExpressionClass::COLUMN_REF ||
+		    expression_class == ExpressionClass::STAR) {
+			continue;
+		}
+		auto name = expr->ToString();
+		default_names.push_back(name);
+		auto entry = expression_names.emplace(name, name);
+		if (entry.first->second != name) {
+			// e.g. both "(a + 1)" and "(A + 1)"
+			entry.first->second.clear();
+		}
+	}
+}
+
+void PostgresSQLWriter::AddDefaultNames() {
+	for (auto &name : default_names) {
+		// a field with such a name keeps its spelling
+		if (composite_fields.count(name) == 0) {
+			AddQueryName(Identifier(name));
+		}
+	}
+}
+
+string PostgresSQLWriter::WriteQueryColumnName(const Identifier &name) {
+	auto result = WriteIdentifier(name);
+	auto entry = expression_names.find(name.GetIdentifierName());
+	if (entry != expression_names.end() && result != PostgresUtils::WriteIdentifier(entry->second)) {
+		throw PostgresPushdownNotSupported("column name " + name.GetIdentifierName() + " with several spellings");
+	}
+	return result;
+}
+
 optional_ptr<TableCatalogEntry> PostgresSQLWriter::LookupTable(const BaseTableRef &ref) {
 	return LookupTable(ref.GetQualifiedName());
 }
@@ -644,6 +751,7 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 			binding_tables.emplace(binding.GetIdentifierName(), *table);
 		}
 	}
+	CollectDefaultNames(ref);
 }
 
 static string PostgresNativeColumnType(TableCatalogEntry &table, const ColumnDefinition &column, bool &known);
@@ -695,6 +803,16 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 		}
 		AddCatalogColumnName(name);
 	}
+	for (auto &column : table.GetColumns().Logical()) {
+		TypeVisitor::Contains(column.Type(), [&](const LogicalType &type) {
+			if (type.id() == LogicalTypeId::STRUCT) {
+				for (auto &field : StructType::GetChildTypes(type)) {
+					composite_fields.insert(field.first.GetIdentifierName());
+				}
+			}
+			return false;
+		});
+	}
 }
 
 string PostgresSQLWriter::WriteColumnName(TableCatalogEntry &table, const ColumnDefinition &column) {
@@ -721,6 +839,7 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 			AddQueryName(alias);
 		}
 	}
+	CollectDefaultNames(node);
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node, [&](unique_ptr<ParsedExpression> &child) { CollectNames(*child); },
 	    [&](TableRef &ref) { CollectNames(ref); });
@@ -1673,6 +1792,11 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		}
 		if (i == column_index && binding_table) {
 			result += WriteColumnName(*binding_table, binding_table->GetColumn(names[i]));
+		} else if (i == column_index) {
+			result += WriteQueryColumnName(names[i]);
+		} else if (on_conflict_target && names[i] == "excluded") {
+			// the name of the inserted row has one spelling in Postgres
+			result += PostgresUtils::WriteIdentifier("excluded");
 		} else {
 			result += WriteIdentifier(names[i]);
 		}
@@ -2695,14 +2819,25 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			result += " WITH ORDINALITY";
 		}
 		// a single-column table function is named after the function by default
-		result += " AS " + WriteIdentifier(ref.alias.empty() ? Identifier(name) : ref.alias);
-		if (!ref.column_name_alias.empty()) {
+		auto table_name = ref.alias.empty() ? Identifier(name) : ref.alias;
+		result += " AS " + WriteIdentifier(table_name);
+		auto column_names = ref.column_name_alias;
+		if (table_function.with_ordinality == OrdinalityType::WITH_ORDINALITY) {
+			// name the ordinality in the spelling of the references to it
+			if (column_names.empty()) {
+				column_names.push_back(table_name);
+			}
+			if (column_names.size() == 1) {
+				column_names.emplace_back(PostgresOrdinalityName(ref));
+			}
+		}
+		if (!column_names.empty()) {
 			result += "(";
-			for (idx_t i = 0; i < ref.column_name_alias.size(); i++) {
+			for (idx_t i = 0; i < column_names.size(); i++) {
 				if (i > 0) {
 					result += ", ";
 				}
-				result += WriteIdentifier(ref.column_name_alias[i]);
+				result += WriteIdentifier(column_names[i]);
 			}
 			result += ")";
 		}
@@ -4174,6 +4309,10 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 		cte_scopes.push_back(node.cte_map);
 	}
 	string result;
+	if (query_depth == 1) {
+		// all names of the tables and of the query are known
+		AddDefaultNames();
+	}
 	switch (node.type) {
 	case QueryNodeType::SELECT_NODE:
 		result = WriteSelectNode(node.Cast<SelectNode>());
