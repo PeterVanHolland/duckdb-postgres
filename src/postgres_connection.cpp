@@ -976,6 +976,11 @@ bool PostgresConnection::IsOpen() {
 	return connection != nullptr;
 }
 
+bool PostgresConnection::InTransaction() {
+	lock_guard<mutex> guard(connection_lock);
+	return connection && PQtransactionStatus(connection) == PQTRANS_INTRANS;
+}
+
 void PostgresConnection::Close() {
 	lock_guard<mutex> guard(connection_lock);
 	CloseInternal();
