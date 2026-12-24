@@ -29,6 +29,7 @@ private:
 	void ConvertVector(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
 	void ConvertList(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
 	void ConvertStruct(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count);
+	void ConvertDecimal(Vector &source, Vector &target, idx_t count);
 	void ConvertCTID(Vector &source, Vector &target, idx_t count);
 	void ConvertBlob(Vector &source, Vector &target, idx_t count);
 

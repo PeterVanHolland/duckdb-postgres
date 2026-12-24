@@ -535,6 +535,13 @@ string PostgresBinaryParser::NonFiniteDecimalKindToString(PostgresDecimalKind ki
 	}
 }
 
+const vector<string> &PostgresBinaryParser::NonFiniteDecimalTexts() {
+	static const vector<string> TEXTS = {NonFiniteDecimalKindToString(PostgresDecimalKind::NOT_A_NUMBER),
+	                                     NonFiniteDecimalKindToString(PostgresDecimalKind::POSITIVE_INFINITY),
+	                                     NonFiniteDecimalKindToString(PostgresDecimalKind::NEGATIVE_INFINITY)};
+	return TEXTS;
+}
+
 bool PostgresBinaryParser::CheckDecimalKindSetNull(Vector &out_vec, idx_t output_offset, PostgresDecimalKind dec_kind) {
 	if (dec_kind == PostgresDecimalKind::ORDINARY) {
 		return false;
