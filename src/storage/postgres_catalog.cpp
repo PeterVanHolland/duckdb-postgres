@@ -76,11 +76,11 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 	                                               ", pg_encoding_to_char(encoding), current_setting('TimeZone') "
 	                                               "FROM pg_database WHERE datname = current_database()");
 	if (result && result->Count() > 0) {
-		auto collation = result->GetString(0, 0);
-		auto ctype = result->GetString(0, 1);
-		auto provider = result->GetString(0, 2);
-		auto locale = result->IsNull(0, 3) ? string() : result->GetString(0, 3);
-		auto encoding = result->GetString(0, 4);
+		auto collation = result->GetUncheckedString(0, 0);
+		auto ctype = result->GetUncheckedString(0, 1);
+		auto provider = result->GetUncheckedString(0, 2);
+		auto locale = result->IsNull(0, 3) ? string() : result->GetUncheckedString(0, 3);
+		auto encoding = result->GetUncheckedString(0, 4);
 		static const case_insensitive_set_t BINARY_COLLATIONS = {"C", "POSIX", "C.UTF-8", "C.UTF8"};
 		static const case_insensitive_set_t ASCII_CTYPES = {"C", "POSIX"};
 		bool utf8 = StringUtil::CIEquals(encoding, "UTF8");
@@ -95,7 +95,7 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 			// ICU
 			info.unicode_case_mapping = utf8;
 		}
-		remote_time_zone = result->GetString(0, 5);
+		remote_time_zone = result->GetUncheckedString(0, 5);
 	}
 	capabilities = PostgresCapabilities(std::move(info));
 }

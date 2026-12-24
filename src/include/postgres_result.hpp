@@ -26,6 +26,13 @@ public:
 public:
 	string GetString(idx_t row, idx_t col) {
 		D_ASSERT(res);
+		string result(GetValueInternal(row, col));
+		PostgresUtils::CheckText(result.c_str(), result.size());
+		return result;
+	}
+	//! A string as it arrives, for one that is only compared or parsed and never becomes a text or a name of DuckDB
+	string GetUncheckedString(idx_t row, idx_t col) {
+		D_ASSERT(res);
 		return string(GetValueInternal(row, col));
 	}
 	string_t GetStringRef(idx_t row, idx_t col) {

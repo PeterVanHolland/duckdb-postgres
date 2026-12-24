@@ -1,0 +1,75 @@
+# name: test/sql/misc/postgres_binary_read_text_not_utf8.test
+# description: A file in the binary format of Postgres can hold any bytes in a text - one that is not valid UTF-8 raises an error instead of becoming a VARCHAR
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+# the bytes FF 61, written as a BLOB
+statement ok
+COPY (SELECT 1 AS k, '\xFFa'::BLOB AS s, ['ok'::BLOB, '\xC3'::BLOB] AS l UNION ALL SELECT 2, '\xC3\xA9'::BLOB, ['\xC3\xA9'::BLOB]) TO '{TEST_DIR}/text_not_utf8.bin' (FORMAT postgres_binary)
+
+statement error
+SELECT k, s FROM read_postgres_binary('{TEST_DIR}/text_not_utf8.bin', columns = {k: 'INTEGER', s: 'VARCHAR', l: 'BLOB[]'})
+----
+Invalid unicode in the data of Postgres: the text "\xFFa" is not valid UTF-8
+
+# also inside a list
+statement error
+SELECT k, l FROM read_postgres_binary('{TEST_DIR}/text_not_utf8.bin', columns = {k: 'INTEGER', s: 'BLOB', l: 'VARCHAR[]'})
+----
+Invalid unicode in the data of Postgres: the text "\xC3" is not valid UTF-8
+
+# the error does not invalidate the database
+query I
+SELECT 42
+----
+42
+
+# the bytes are read as a BLOB
+query ITT
+SELECT k, hex(s), hex(l[1]) FROM read_postgres_binary('{TEST_DIR}/text_not_utf8.bin', columns = {k: 'INTEGER', s: 'BLOB', l: 'BLOB[]'}) ORDER BY k
+----
+1	FF61	6F6B
+2	C3A9	C3A9
+
+# a text that is valid UTF-8 is read as before
+statement ok
+COPY (SELECT 2 AS k, 'é' AS s, ['é', repeat('é', 100)] AS l) TO '{TEST_DIR}/text_utf8.bin' (FORMAT postgres_binary)
+
+query ITTI
+SELECT k, s, l[1], length(l[2]) FROM read_postgres_binary('{TEST_DIR}/text_utf8.bin', columns = {k: 'INTEGER', s: 'VARCHAR', l: 'VARCHAR[]'})
+----
+2	é	é	100
+
+# the message shows the start of a long text
+statement ok
+COPY (SELECT ('\xFF' || repeat('a', 100))::BLOB AS s) TO '{TEST_DIR}/text_long.bin' (FORMAT postgres_binary)
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/text_long.bin', columns = {s: 'VARCHAR'})
+----
+<REGEX>:.*the text "\\xFFa{63}" \(the first 64 of 101 bytes\) is not valid UTF-8.*
+
+# an invalid byte behind the start that the message shows
+statement ok
+COPY (SELECT (repeat('a', 64) || '\xFF')::BLOB AS s) TO '{TEST_DIR}/text_long_end.bin' (FORMAT postgres_binary)
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/text_long_end.bin', columns = {s: 'VARCHAR'})
+----
+<REGEX>:.*the text "a{64}" \(the first 64 of 65 bytes\) is not valid UTF-8.*
+
+# an empty text
+statement ok
+COPY (SELECT '' AS s) TO '{TEST_DIR}/text_empty.bin' (FORMAT postgres_binary)
+
+query I
+SELECT length(s) FROM read_postgres_binary('{TEST_DIR}/text_empty.bin', columns = {s: 'VARCHAR'})
+----
+0

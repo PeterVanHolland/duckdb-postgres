@@ -131,7 +131,7 @@ PostgresStalenessCheck PostgresCatalogSet::RunStalenessCheck(ClientContext &cont
 		if (snapshot_result.Count() != 1 || snapshot_result.ColumnCount() != 1) {
 			throw InternalException("Failed to read the snapshot of the Postgres server");
 		}
-		check.snapshot = snapshot_result.GetString(0, 0);
+		check.snapshot = snapshot_result.GetUncheckedString(0, 0);
 	}
 	auto &result = *results[result_idx++];
 	if (result.ColumnCount() < 3) {
@@ -144,17 +144,17 @@ PostgresStalenessCheck PostgresCatalogSet::RunStalenessCheck(ClientContext &cont
 	check.set_signature = "\x02";
 	for (idx_t row = 0; row < rows; row++) {
 		if (mode == PostgresStalenessMode::PER_ENTRY) {
-			string signature = result.GetString(row, 0);
+			string signature = result.GetUncheckedString(row, 0);
 			signature += '\0';
-			signature += result.GetString(row, 2);
+			signature += result.GetUncheckedString(row, 2);
 			check.signatures[result.GetString(row, 1)] = std::move(signature);
 			continue;
 		}
-		check.set_signature += result.GetString(row, 0);
+		check.set_signature += result.GetUncheckedString(row, 0);
 		check.set_signature += '\0';
-		check.set_signature += result.GetString(row, 1);
+		check.set_signature += result.GetUncheckedString(row, 1);
 		check.set_signature += '\0';
-		check.set_signature += result.GetString(row, 2);
+		check.set_signature += result.GetUncheckedString(row, 2);
 		check.set_signature += '\x01';
 	}
 	if (extra_result) {
@@ -248,7 +248,7 @@ bool PostgresCatalogSet::SnapshotUnchanged(ClientContext &context, idx_t query_n
 		if (result->Count() != 1 || result->ColumnCount() != 1) {
 			throw InternalException("Failed to read the snapshot of the Postgres server");
 		}
-		snapshot = result->GetString(0, 0);
+		snapshot = result->GetUncheckedString(0, 0);
 		pg_catalog.SetStalenessSnapshot(checked_at, snapshot);
 	}
 	lock_guard<mutex> l(entry_lock);

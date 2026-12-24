@@ -339,6 +339,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		return_types.emplace_back(converted_type);
 		char *name_ptr = PQfname(describe_prepared, c);
 		string name = name_ptr ? name_ptr : "unnamed";
+		PostgresUtils::CheckText(name.c_str(), name.size());
 		names.emplace_back(name);
 	}
 	PostgresUtils::DeduplicateColumns(names);
