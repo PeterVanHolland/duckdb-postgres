@@ -1,0 +1,353 @@
+# name: test/sql/storage/attach_filter_pushdown_backslash.test
+# description: Filters with a backslash in a constant select the rows DuckDB selects, also when Postgres reads the backslash of a plain constant as an escape (standard_conforming_strings = off)
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+DROP TABLE IF EXISTS s.backslash_filter_tbl
+
+statement ok
+DROP TABLE IF EXISTS s.backslash_filter_names
+
+statement ok
+DROP TABLE IF EXISTS s.backslash_filter_added
+
+# row 1 has the four characters a, backslash, n and b, row 2 has a line break between a and b
+# the blob of row 3 has the three characters a, 5 and C
+statement ok
+CREATE TABLE s.backslash_filter_tbl (id INTEGER, vc VARCHAR, b BLOB)
+
+statement ok
+INSERT INTO s.backslash_filter_tbl VALUES
+	(1, 'a\nb', '\x61\x5C'::BLOB),
+	(2, 'a' || chr(10) || 'b', 'a'::BLOB),
+	(3, 'c', 'a5C'::BLOB),
+	(4, 'c\', '\x5C\x5C'::BLOB),
+	(5, 'it''s \ here', '\x5C'::BLOB),
+	(6, '''', NULL),
+	(7, NULL, NULL),
+	(8, 'd\e\f', NULL)
+
+# names with a quote, a double quote and a backslash
+statement ok
+CREATE TABLE s.backslash_filter_names (id INTEGER, "na'me\" VARCHAR, "q""uote" VARCHAR)
+
+statement ok
+INSERT INTO s.backslash_filter_names VALUES (1, 'x\y', 'say "hi\"'), (2, 'xy', 'say "hi"')
+
+statement ok
+DETACH s
+
+# the setting is read on ATTACH, a plain table scan sends its filter with and without remote pushdown
+
+foreach remote_pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {remote_pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+# Postgres reads a backslash in a plain constant as an escape when the setting is off
+
+foreach conforming on off
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL standard_conforming_strings = {conforming}')
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT current_setting(''standard_conforming_strings'') = ''{conforming}''')
+----
+true
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'a\nb'
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc <> 'a\nb' ORDER BY id
+----
+2
+3
+4
+5
+6
+8
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc IN ('a\nb', 'x')
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc IS NOT DISTINCT FROM 'a\nb'
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc IS DISTINCT FROM 'a\nb' ORDER BY id
+----
+2
+3
+4
+5
+6
+7
+8
+
+# a constant that ends with a backslash
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'c\'
+----
+4
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc > 'a\' AND vc < 'a\z'
+----
+1
+
+# a quote and a backslash
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'it''s \ here'
+----
+5
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'd\e\f'
+----
+8
+
+# two backslashes in a row
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'a\\nb'
+----
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc >= 'c\\' ORDER BY id
+----
+5
+8
+
+# a backslash in front of a quote, the text behind it stays inside the constant
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = '\'' OR "id" = 3) TO STDOUT (FORMAT "binary") --'
+----
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = '\'') TO STDOUT (FORMAT "binary"); CREATE TABLE backslash_filter_added (i INTEGER); --'
+----
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_class WHERE relname = ''backslash_filter_added''')
+----
+0
+
+# the blob constant has a backslash in front of its hex digits
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE b = '\x61\x5C'::BLOB
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE b IN ('\x5C'::BLOB, '\x5C\x5C'::BLOB) ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE b <> 'a'::BLOB ORDER BY id
+----
+1
+3
+4
+5
+
+# quotes and a backslash in the name of the column
+query I
+SELECT id FROM s.backslash_filter_names WHERE "na'me\" = 'x\y'
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_names WHERE "na'me\" = 'xy' AND "q""uote" = 'say "hi"'
+----
+2
+
+query I
+SELECT id FROM s.backslash_filter_names WHERE "na'me\" IN ('x\y', 'c''\', '\''') AND "q""uote" = 'say "hi\"'
+----
+1
+
+# the parameter of a prepared statement is a constant of the filter
+statement ok
+PREPARE backslash_filter AS SELECT id FROM s.backslash_filter_tbl WHERE vc = ?
+
+query I
+EXECUTE backslash_filter('a\nb')
+----
+1
+
+query I
+EXECUTE backslash_filter('\'' OR "id" = 3) TO STDOUT (FORMAT "binary") --')
+----
+
+statement ok
+DEALLOCATE backslash_filter
+
+# a DELETE and an UPDATE read their rows with the filter
+statement ok
+DELETE FROM s.backslash_filter_tbl WHERE vc = 'a\nb'
+
+statement ok
+UPDATE s.backslash_filter_tbl SET id = id + 10 WHERE vc = 'c\'
+
+query I
+SELECT id FROM s.backslash_filter_tbl ORDER BY id
+----
+2
+3
+5
+6
+7
+8
+14
+
+statement ok
+ROLLBACK
+
+endloop
+
+statement ok
+DETACH s
+
+endloop
+
+# the text of the filters that a scan sends
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'a\nb'
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc = 'c'
+----
+3
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE vc IN ('a\nb', 'x')
+----
+1
+
+query I
+SELECT id FROM s.backslash_filter_tbl WHERE b = '\x61\x5C'::BLOB
+----
+1
+
+# a constant with a backslash is sent in the escape string syntax with doubled backslashes
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'WHERE "vc" = E''a\\nb'' COLLATE "C"')
+----
+true
+
+# a constant without a backslash is sent as a plain constant
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'WHERE "vc" = ''c'' COLLATE "C"')
+----
+true
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'WHERE "vc" IN (E''a\\nb'', ''x'')')
+----
+true
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'WHERE "b" = E''\\x615C''::BYTEA')
+----
+true
+
+query I
+SELECT id FROM s.backslash_filter_names WHERE "na'me\" = 'x\y' AND "q""uote" = 'say "hi\"'
+----
+1
+
+# the names keep their text
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE contains(query, 'WHERE "na''me\" = E''x\\y'' COLLATE "C" AND "q""uote" = E''say "hi\\"'' COLLATE "C"')
+----
+true
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+DETACH s
+
+# the setting as an option of the connection, a connection pooler can leave it on
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c standard_conforming_strings=off''' AS s (TYPE POSTGRES)
+
+query I
+SELECT list(id ORDER BY id) FROM s.backslash_filter_tbl WHERE vc = 'a\nb'
+----
+[1]
+
+query I
+SELECT list(id ORDER BY id) FROM s.backslash_filter_tbl WHERE vc <> 'a\nb'
+----
+[2, 3, 4, 5, 6, 8]
+
+query I
+SELECT list(id ORDER BY id) FROM s.backslash_filter_tbl WHERE vc IN ('a\nb', 'x')
+----
+[1]
+
+query I
+SELECT list(id ORDER BY id) FROM s.backslash_filter_tbl WHERE vc = 'c\'
+----
+[4]
+
+query I
+SELECT list(id ORDER BY id) FROM s.backslash_filter_tbl WHERE vc = '\'' OR "id" = 3) TO STDOUT (FORMAT "binary") --'
+----
+NULL
+
+statement ok
+DELETE FROM s.backslash_filter_tbl WHERE vc = 'a\nb' AND id IN (SELECT k + 0 FROM range(1, 4) t(k))
+
+query I
+SELECT list(id ORDER BY id) FROM s.backslash_filter_tbl
+----
+[2, 3, 4, 5, 6, 7, 8]
+
+statement ok
+DROP TABLE s.backslash_filter_tbl
+
+statement ok
+DROP TABLE s.backslash_filter_names
+
+statement ok
+DROP TABLE IF EXISTS s.backslash_filter_added
