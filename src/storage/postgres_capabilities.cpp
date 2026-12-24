@@ -675,6 +675,13 @@ bool PostgresCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 		}
 	}
 	for (auto &modifier : select.modifiers) {
+		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
+				if (target->GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+					PostgresCollectColumnRefs(*target, suspects);
+				}
+			}
+		}
 		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
 			continue;
 		}

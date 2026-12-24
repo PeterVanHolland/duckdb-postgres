@@ -1655,6 +1655,11 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		auto read_type = PostgresColumnReadType(*on_conflict_target, column);
 		return read_type.empty() ? result : "CAST(" + result + " AS " + read_type + ")";
 	}
+	if (column_ref.IsQualified() && ExpressionBinder::IsPotentialAlias(column_ref) &&
+	    table_bindings.count(names[0].GetIdentifierName()) == 0) {
+		// Postgres has no prefix for the names of results
+		throw PostgresPushdownNotSupported("the prefix alias in an expression");
+	}
 	// figure out how many leading names qualify the column (schema.table.column / table.column) - any
 	// remaining names are struct (composite type) field accesses
 	idx_t column_index = 0;
