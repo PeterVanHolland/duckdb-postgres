@@ -274,8 +274,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	config.AddExtensionOption(
 	    "pg_staleness_query_enabled",
 	    "Whether or not the table catalog cache checks Postgres for external DDL changes before serving a "
-	    "cache hit, once per statement. Defaults to the opposite of pg_use_information_schema_introspection when "
-	    "not explicitly set "
+	    "cache hit, once per statement. Off by default. When set to NULL it is the opposite of "
+	    "pg_use_information_schema_introspection "
 	    "(off for pg protocol compatible databases that may not support the underlying query, on for Postgres).",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false), PostgresClearCacheFunction::ClearCacheOnSetting, SetScope::GLOBAL);
 	config.AddExtensionOption(
