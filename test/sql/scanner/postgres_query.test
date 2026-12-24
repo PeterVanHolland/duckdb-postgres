@@ -321,7 +321,7 @@ ford	black
 query I
 SELECT COUNT(*)
 FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query = 'SELECT "brand", "color"::VARCHAR FROM (SELECT brand, color FROM cars) AS __unnamed_subquery '
+WHERE query = 'SELECT "brand", "color"::VARCHAR FROM (SELECT brand, color FROM cars) AS __unnamed_subquery("brand", "color") '
 ----
 1
 
@@ -335,7 +335,7 @@ select count(*) from postgres_query('s1', 'SELECT * FROM cars WHERE color=''red'
 query I
 SELECT COUNT(*)
 FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query = 'SELECT "brand" FROM (SELECT * FROM cars WHERE color=''red'') AS __unnamed_subquery '
+WHERE query = 'SELECT "brand" FROM (SELECT * FROM cars WHERE color=''red'') AS __unnamed_subquery("brand", "model", "color") '
 ----
 1
 
@@ -355,6 +355,17 @@ SELECT column_name FROM (DESCRIBE FROM postgres_query('s1', 'SELECT 41, 42, 43')
 ?column?
 ?column?_1
 ?column?_2
+
+query I
+SELECT "?column?_1" FROM postgres_query('s1', 'SELECT 41, 42, 43')
+----
+42
+
+# the addresses are read with a cast
+query II
+FROM postgres_query('s1', 'SELECT ''10.0.0.1''::INET AS ip, ''10.0.0.2''::INET AS ip')
+----
+10.0.0.1/32	10.0.0.2/32
 
 # outer query reorders all the columns of the remote query
 
