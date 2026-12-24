@@ -3830,6 +3830,7 @@ string PostgresSQLWriter::WriteDrop(const DropInfo &info, PostgresWriterResult &
 	}
 	PostgresCacheInvalidation invalidation;
 	invalidation.type = info.type;
+	invalidation.dropped = true;
 	if (info.type == CatalogType::SCHEMA_ENTRY) {
 		invalidation.name = info.GetQualifiedName().Name().GetIdentifierName();
 	} else {

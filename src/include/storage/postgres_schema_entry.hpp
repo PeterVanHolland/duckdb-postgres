@@ -50,7 +50,7 @@ public:
 	static bool SchemaIsInternal(const string &name);
 
 	//! Remove an entry from the cache - after it was modified by a statement that was executed in Postgres
-	void InvalidateEntry(CatalogType type, const string &name);
+	void InvalidateEntry(CatalogType type, const string &name, bool dropped);
 	//! Remove all tables from the cache
 	void InvalidateTables();
 	//! Remove the entries that Postgres changes together with a table or an index from the cache, when a DDL

@@ -36,6 +36,8 @@ public:
 	                                                  const string &schema_name, const string &table_name);
 	optional_ptr<CatalogEntry> ReloadEntry(ClientContext &context, PostgresTransaction &transaction,
 	                                       const string &table_name) override;
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &table_name,
+	                 string &only_name) override;
 
 	void AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &info);
 
