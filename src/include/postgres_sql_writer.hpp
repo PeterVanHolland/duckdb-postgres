@@ -141,6 +141,8 @@ private:
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
+	//! The table of the current scope that a column reference reads, if the reference names one
+	optional_ptr<TableCatalogEntry> FindColumnTable(const ColumnRefExpression &colref);
 	string WriteOrderingKey(const ParsedExpression &expr);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
@@ -165,6 +167,13 @@ private:
 	pair<string, string> ResolveEntryName(const QualifiedName &name);
 	string WriteSelectNode(const SelectNode &node);
 	string WriteSetOperationNode(const SetOperationNode &node);
+	string WriteSetOperationBranch(const QueryNode &branch, const vector<LogicalType> &types, bool first_branch);
+	string WriteResultName(const ParsedExpression &expr, idx_t index);
+	//! Empty where Postgres names the result as DuckDB does
+	string WriteResultAlias(const ParsedExpression &expr, idx_t index);
+	//! Postgres names the column of an aliased table function after the alias
+	optional_ptr<const string> FindTableFunctionAlias(const vector<Identifier> &names);
+	vector<LogicalType> InferQueryTypes(const QueryNode &node, vector<Identifier> &names);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
 	string WriteUpdateNode(const UpdateQueryNode &node);
 	string WriteDeleteNode(const DeleteQueryNode &node);
