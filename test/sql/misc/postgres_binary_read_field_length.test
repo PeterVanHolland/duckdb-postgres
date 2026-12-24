@@ -1,0 +1,150 @@
+# name: test/sql/misc/postgres_binary_read_field_length.test
+# description: A field with a length below -1 is a regular error of the reader of the postgres binary format
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+# files with one row of one field, made of the header, the number of fields, the length of the field and the file end
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || 'FFFFFFFE' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_minus_2.bin' (FORMAT BLOB);
+
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || 'FFFFFF9C' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_minus_100.bin' (FORMAT BLOB);
+
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '80000000' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_int_min.bin' (FORMAT BLOB);
+
+# a text and a blob
+foreach type VARCHAR BLOB
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_minus_2.bin', columns={s: '{type}'});
+----
+Postgres binary reader - invalid length -2 for a value of type
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_minus_100.bin', columns={s: '{type}'});
+----
+Postgres binary reader - invalid length -100 for a value of type
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_int_min.bin', columns={s: '{type}'});
+----
+Postgres binary reader - invalid length -2147483648 for a value of type
+
+# the process is still there
+query I
+SELECT 42
+----
+42
+
+endloop
+
+# the types with a fixed size and the ones that read a header get the same error
+foreach type SMALLINT INTEGER BIGINT FLOAT DOUBLE BOOLEAN DATE TIME TIMESTAMP TIMESTAMPTZ TIMETZ INTERVAL UUID DECIMAL(10,2) INTEGER[] VARCHAR[]
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_minus_2.bin', columns={s: '{type}'});
+----
+Postgres binary reader - invalid length -2 for a value of type
+
+endloop
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_minus_2.bin', columns={s: 'DECIMAL(10,2)'});
+----
+Postgres binary reader - invalid length -2 for a value of type DECIMAL(10,2)
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_int_min.bin', columns={s: 'STRUCT(a VARCHAR)'});
+----
+Postgres binary reader - invalid length -2147483648 for a value of type STRUCT(a VARCHAR)
+
+# a list with such a length is no empty list
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_minus_100.bin', columns={s: 'INTEGER[]'});
+----
+Postgres binary reader - invalid length -100 for a value of type INTEGER[]
+
+# the field of a struct and the element of a list, where the bytes of the value are written as a blob
+statement ok
+COPY (SELECT from_hex('00000001' || '00000019' || 'FFFFFFFE')::BLOB AS s) TO '{TEST_DIR}/struct_field_length.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/struct_field_length.bin', columns={s: 'STRUCT(a VARCHAR)'});
+----
+Postgres binary reader - invalid length -2 for a value of type VARCHAR
+
+statement ok
+COPY (SELECT from_hex('00000001' || '00000000' || '00000019' || '00000001' || '00000001' || 'FFFFFFFE')::BLOB AS s) TO '{TEST_DIR}/list_element_length.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/list_element_length.bin', columns={s: 'VARCHAR[]'});
+----
+Postgres binary reader - invalid length -2 for a value of type VARCHAR
+
+# the second field of a row
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0002' || '00000004' || '0000002A' || 'FFFFFFFE' || 'FFFF')::BLOB) TO '{TEST_DIR}/second_field_length.bin' (FORMAT BLOB);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/second_field_length.bin', columns={i: 'INTEGER', s: 'VARCHAR'});
+----
+Postgres binary reader - invalid length -2 for a value of type VARCHAR
+
+# valid lengths read as before (a NULL, an empty text, a text) and so does a length behind the end of the file
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || 'FFFFFFFF' || '0001' || '00000000' || '0001' || '00000002' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_valid.bin' (FORMAT BLOB);
+
+query I
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_valid.bin', columns={s: 'VARCHAR'});
+----
+NULL
+(empty)
+ab
+
+query I
+SELECT s IS NULL FROM read_postgres_binary('{TEST_DIR}/length_valid.bin', columns={s: 'BLOB'});
+----
+true
+false
+false
+
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '00000064' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_too_long.bin' (FORMAT BLOB);
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_too_long.bin', columns={s: 'VARCHAR'});
+----
+out of buffer in ReadString
+
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '7FFFFFFF' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_int_max.bin' (FORMAT BLOB);
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_int_max.bin', columns={s: 'BLOB'});
+----
+out of buffer in ReadString
+
+# the bytes that are left are the limit, a length of one byte more is refused, a length of exactly these bytes is read
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '00000005' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_one_more.bin' (FORMAT BLOB);
+
+statement error
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_one_more.bin', columns={s: 'BLOB'});
+----
+out of buffer in ReadString
+
+statement ok
+COPY (SELECT from_hex('5047434F50590AFF0D0A00' || '00000000' || '00000000' || '0001' || '00000004' || '6162' || 'FFFF')::BLOB) TO '{TEST_DIR}/length_exact.bin' (FORMAT BLOB);
+
+query I
+SELECT s FROM read_postgres_binary('{TEST_DIR}/length_exact.bin', columns={s: 'BLOB'});
+----
+ab\xFF\xFF

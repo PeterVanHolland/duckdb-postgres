@@ -228,6 +228,11 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		FlatVector::SetNull(out_vec, output_offset, true);
 		return;
 	}
+	if (value_len < 0) {
+		// only -1 stands for a NULL
+		throw InvalidInputException("Postgres binary reader - invalid length %d for a value of type %s", value_len,
+		                            type.ToString());
+	}
 	switch (type.id()) {
 	case LogicalTypeId::SMALLINT:
 		CheckValueLength(value_len, sizeof(int16_t), type);
