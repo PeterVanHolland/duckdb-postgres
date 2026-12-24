@@ -179,8 +179,17 @@ optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(ClientContext &contex
 	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		create_sql += " IF NOT EXISTS";
 	}
-	create_sql += PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
+	auto &schema_name = info.GetQualifiedName().Schema().GetIdentifierName();
+	create_sql += PostgresUtils::WriteIdentifier(schema_name);
 	transaction.Query(context, create_sql);
+	{
+		lock_guard<mutex> l(load_lock);
+		// a schema outside of the SCHEMA option is loaded again with the schemas of the option
+		if (!schemas_to_load.empty() &&
+		    std::find(schemas_to_load.begin(), schemas_to_load.end(), schema_name) == schemas_to_load.end()) {
+			schemas_to_load.push_back(schema_name);
+		}
+	}
 	auto info_copy = info.Copy();
 	info.internal = PostgresSchemaEntry::SchemaIsInternal(info_copy->GetQualifiedName().Schema().GetIdentifierName());
 	auto schema_entry = make_shared_ptr<PostgresSchemaEntry>(catalog, info_copy->Cast<CreateSchemaInfo>());
