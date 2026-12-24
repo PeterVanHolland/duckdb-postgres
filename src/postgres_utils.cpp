@@ -794,6 +794,14 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
 	}
 }
 
+idx_t PostgresUtils::ArrayDimensions(const LogicalType &type) {
+	idx_t dimensions = 0;
+	for (auto child = &type; child->id() == LogicalTypeId::LIST; child = &ListType::GetChildType(*child)) {
+		dimensions++;
+	}
+	return dimensions;
+}
+
 uint32_t PostgresUtils::ToPostgresOid(const LogicalType &input) {
 	switch (input.id()) {
 	case LogicalTypeId::BOOLEAN:
