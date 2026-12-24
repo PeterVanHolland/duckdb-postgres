@@ -1537,7 +1537,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 			// epoch_ms(BIGINT) converts milliseconds to a timestamp
 			throw PostgresPushdownNotSupported("unsupported epoch_ms argument");
 		}
-		result = "CAST(floor(EXTRACT(EPOCH FROM " + WriteExpression(arg(0)) + ") * 1000) AS BIGINT)";
+		result = "CAST(round(EXTRACT(EPOCH FROM " + WriteExpression(arg(0)) + ") * 1000) AS BIGINT)";
 		return true;
 	}
 	if (name == "date_diff" || name == "datediff") {
@@ -1590,7 +1590,9 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "to_timestamp") {
 		require_types(is_number);
-		result = "to_timestamp(" + PostgresFloat8(WriteExpression(arg(0))) + ")";
+		// Postgres' to_timestamp rounds the time since 2000 to microseconds, DuckDB the time since 1970
+		result = "(TIMESTAMPTZ '1970-01-01 00:00:00+00' + make_interval(secs => " +
+		         PostgresFloat8(WriteExpression(arg(0))) + "))";
 		return true;
 	}
 	return false;
