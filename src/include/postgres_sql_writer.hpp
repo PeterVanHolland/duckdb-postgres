@@ -67,6 +67,8 @@ struct PostgresCacheInvalidation {
 	string name;
 	//! Remove all tables of the schema from the cache
 	bool all_tables = false;
+	//! The table was altered, PostgresCatalog::InvalidateRowTypes
+	bool altered = false;
 };
 
 //! The result of serializing a query or statement for Postgres

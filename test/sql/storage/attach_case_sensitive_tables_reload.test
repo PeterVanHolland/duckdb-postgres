@@ -1,0 +1,277 @@
+# name: test/sql/storage/attach_case_sensitive_tables_reload.test
+# description: A table removed from the cache is looked up under its own name when a cached table differs only in case
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# one attachment sends the statements as a whole, the other does not
+statement ok
+ATTACH 'dbname=postgresscanner' AS pushed (TYPE POSTGRES)
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+foreach db pushed s
+
+# the names of a group differ only in case, the note of a row is the name of its table
+statement ok
+CALL postgres_execute('{db}', $$
+DROP SCHEMA IF EXISTS case_reload, case_reload_other CASCADE;
+CREATE SCHEMA case_reload;
+CREATE SCHEMA case_reload_other;
+CREATE TABLE case_reload_other.other (x INTEGER);
+CREATE TYPE case_reload.pair AS (x INTEGER, y INTEGER);
+CREATE TABLE case_reload."P" (a INTEGER, note TEXT);
+CREATE TABLE case_reload.p (a INTEGER, note TEXT, c case_reload.pair);
+CREATE TABLE case_reload."Q" (a INTEGER, note TEXT, c case_reload.pair);
+CREATE TABLE case_reload.q (a INTEGER, note TEXT);
+CREATE TABLE case_reload."TT" (a INTEGER, note TEXT);
+CREATE TABLE case_reload."Tt" (a INTEGER, note TEXT, c case_reload.pair);
+CREATE TABLE case_reload.tt (a INTEGER, note TEXT, c case_reload.pair);
+CREATE TABLE case_reload."Only" (a INTEGER, note TEXT, c case_reload.pair);
+CREATE TABLE case_reload."D" (a INTEGER, note TEXT);
+CREATE TABLE case_reload.d (a INTEGER, note TEXT);
+CREATE TABLE case_reload."E" (a INTEGER, note TEXT);
+CREATE TABLE case_reload.e (a INTEGER, note TEXT, extra1 INTEGER, extra2 INTEGER);
+CREATE TABLE case_reload."F" (a INTEGER, note TEXT, extra1 INTEGER, extra2 INTEGER);
+CREATE TABLE case_reload.f (a INTEGER, note TEXT);
+CREATE TABLE case_reload."G" (a INTEGER, note TEXT);
+CREATE TABLE case_reload.g (a INTEGER, note TEXT, c case_reload.pair);
+CREATE TABLE case_reload."H" (a INTEGER, note TEXT);
+CREATE TABLE case_reload.h (a INTEGER, note TEXT);
+INSERT INTO case_reload."P" VALUES (1, 'P');
+INSERT INTO case_reload.p VALUES (2, 'p');
+INSERT INTO case_reload."Q" VALUES (3, 'Q');
+INSERT INTO case_reload.q VALUES (4, 'q');
+INSERT INTO case_reload."TT" VALUES (5, 'TT');
+INSERT INTO case_reload."Tt" VALUES (6, 'Tt');
+INSERT INTO case_reload.tt VALUES (7, 'tt');
+INSERT INTO case_reload."Only" VALUES (8, 'Only');
+INSERT INTO case_reload."D" VALUES (9, 'D');
+INSERT INTO case_reload.d VALUES (10, 'd');
+INSERT INTO case_reload."E" VALUES (11, 'E');
+INSERT INTO case_reload.e VALUES (12, 'e');
+INSERT INTO case_reload."F" VALUES (13, 'F');
+INSERT INTO case_reload.f VALUES (14, 'f');
+$$, prepare = false)
+
+statement ok
+CALL postgres_clear_cache()
+
+# the first read caches the tables of the schema
+query IT
+SELECT a, note FROM {db}.case_reload."P" ORDER BY a
+----
+1	P
+
+query IT
+SELECT a, note FROM {db}.case_reload.p ORDER BY a
+----
+2	p
+
+# an ALTER of a table in another schema removes the tables with a struct column from the cache
+statement ok
+ALTER TABLE {db}.case_reload_other.other ADD COLUMN c1 INTEGER
+
+query IT
+SELECT a, note FROM {db}.case_reload.p ORDER BY a
+----
+2	p
+
+query IT
+SELECT a, note FROM {db}.case_reload."P" ORDER BY a
+----
+1	P
+
+# the removed table is the one in upper case
+query IT
+SELECT a, note FROM {db}.case_reload."Q" ORDER BY a
+----
+3	Q
+
+query IT
+SELECT a, note FROM {db}.case_reload.q ORDER BY a
+----
+4	q
+
+# two of three tables are removed
+query IT
+SELECT a, note FROM {db}.case_reload."Tt" ORDER BY a
+----
+6	Tt
+
+query IT
+SELECT a, note FROM {db}.case_reload.tt ORDER BY a
+----
+7	tt
+
+query IT
+SELECT a, note FROM {db}.case_reload."TT" ORDER BY a
+----
+5	TT
+
+# a name without a table of its own still reaches the one table in another case
+query IT
+SELECT a, note FROM {db}.case_reload.only ORDER BY a
+----
+8	Only
+
+# a write is the first statement after the tables were removed again
+statement ok
+ALTER TABLE {db}.case_reload_other.other ADD COLUMN c2 INTEGER
+
+statement ok
+UPDATE {db}.case_reload.p SET note = 'p changed'
+
+statement ok
+UPDATE {db}.case_reload."Q" SET note = 'Q changed'
+
+statement ok
+UPDATE {db}.case_reload."Tt" SET note = 'Tt changed'
+
+statement ok
+UPDATE {db}.case_reload.tt SET note = 'tt changed'
+
+statement ok
+UPDATE {db}.case_reload.only SET note = 'Only changed'
+
+query IT
+SELECT * FROM postgres_query('{db}', $$
+SELECT a, note FROM case_reload."P" UNION ALL SELECT a, note FROM case_reload.p
+UNION ALL SELECT a, note FROM case_reload."Q" UNION ALL SELECT a, note FROM case_reload.q
+UNION ALL SELECT a, note FROM case_reload."TT" UNION ALL SELECT a, note FROM case_reload."Tt"
+UNION ALL SELECT a, note FROM case_reload.tt UNION ALL SELECT a, note FROM case_reload."Only" ORDER BY a$$)
+----
+1	P
+2	p changed
+3	Q changed
+4	q
+5	TT
+6	Tt changed
+7	tt changed
+8	Only changed
+
+# a DROP that is sent as a whole names the removed table itself
+statement ok
+USE {db}
+
+statement ok
+DROP TABLE case_reload.g
+
+statement ok
+USE memory
+
+query T
+SELECT * FROM postgres_query('{db}', $$
+SELECT table_name::text FROM information_schema.tables
+WHERE table_schema = 'case_reload' AND lower(table_name) = 'g'$$)
+----
+G
+
+# a column is dropped in Postgres directly, the statement that names it fails and its table leaves the cache
+statement ok
+CALL postgres_execute('{db}', 'ALTER TABLE case_reload.e DROP COLUMN extra1')
+
+statement error
+SELECT a, note, extra1 FROM {db}.case_reload.e
+----
+does not exist
+
+query IT
+SELECT a, note FROM {db}.case_reload.e ORDER BY a
+----
+12	e
+
+statement ok
+CALL postgres_execute('{db}', 'ALTER TABLE case_reload.e DROP COLUMN extra2')
+
+statement error
+SELECT a, note, extra2 FROM {db}.case_reload.e
+----
+does not exist
+
+statement ok
+UPDATE {db}.case_reload.e SET note = 'e changed'
+
+# the same for the table in upper case
+statement ok
+CALL postgres_execute('{db}', 'ALTER TABLE case_reload."F" DROP COLUMN extra1')
+
+statement error
+SELECT a, note, extra1 FROM {db}.case_reload."F"
+----
+does not exist
+
+query IT
+SELECT a, note FROM {db}.case_reload."F" ORDER BY a
+----
+13	F
+
+statement ok
+CALL postgres_execute('{db}', 'ALTER TABLE case_reload."F" DROP COLUMN extra2')
+
+statement error
+SELECT a, note, extra2 FROM {db}.case_reload."F"
+----
+does not exist
+
+statement ok
+UPDATE {db}.case_reload."F" SET note = 'F changed'
+
+query IT
+SELECT * FROM postgres_query('{db}', $$
+SELECT a, note FROM case_reload."E" UNION ALL SELECT a, note FROM case_reload.e
+UNION ALL SELECT a, note FROM case_reload."F" UNION ALL SELECT a, note FROM case_reload.f ORDER BY a$$)
+----
+11	E
+12	e changed
+13	F changed
+14	f
+
+# the plan of a DROP removes its table from the cache, the DROP itself still names that table
+statement ok
+USE {db}
+
+statement ok
+EXPLAIN DROP TABLE case_reload.h
+
+statement ok
+DROP TABLE case_reload.h
+
+statement ok
+USE memory
+
+query T
+SELECT * FROM postgres_query('{db}', $$
+SELECT table_name::text FROM information_schema.tables
+WHERE table_schema = 'case_reload' AND lower(table_name) = 'h'$$)
+----
+H
+
+# the name of a table that was dropped through the attachment reaches the table in the other case again
+statement ok
+USE {db}
+
+statement ok
+DROP TABLE case_reload.d
+
+statement ok
+USE memory
+
+query IT
+SELECT a, note FROM {db}.case_reload.d ORDER BY a
+----
+9	D
+
+statement ok
+CALL postgres_execute('{db}', 'DROP SCHEMA case_reload, case_reload_other CASCADE')
+
+endloop

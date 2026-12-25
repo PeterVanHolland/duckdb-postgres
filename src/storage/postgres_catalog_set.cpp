@@ -24,6 +24,10 @@ optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const
 	if (entry != entries.end()) {
 		return &entry->second;
 	}
+	if (invalidated_entries.find(name) != invalidated_entries.end()) {
+		// an entry whose name differs only in case does not stand for a removed entry
+		return nullptr;
+	}
 	// check the case insensitive map
 	auto name_entry = entry_map.find(name);
 	if (name_entry == entry_map.end()) {
@@ -42,6 +46,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	// remove the entry from the cache if it was changed in Postgres
 	VerifyEntry(context, transaction, name);
 	string entry_name;
+	string other_case;
 	{
 		auto l = LoadEntriesForRead(context, transaction);
 		auto entry = FindEntryLocked(name, entry_name);
@@ -51,6 +56,11 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 				transaction.RecordLookup(context, *this, entry_name);
 			}
 			return result;
+		}
+		auto name_entry = entry_map.find(name);
+		if (name_entry != entry_map.end() && name_entry->second != entry_name) {
+			// the name map holds another case for the removed name
+			other_case = name_entry->second;
 		}
 	}
 	// entry not found
@@ -69,6 +79,10 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 			transaction.RecordLookup(context, *this, entry_name);
 			return entry;
 		}
+	}
+	if (!other_case.empty()) {
+		// Postgres has no entry of the removed name any more, the entry in the other case stands for it again
+		return GetEntry(context, transaction, other_case);
 	}
 	if (StalenessMode(context) != PostgresStalenessMode::PER_ENTRY) {
 		return nullptr;
@@ -590,6 +604,31 @@ shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name) 
 	string entry_name;
 	auto entry = FindEntryLocked(name, entry_name);
 	return entry ? *entry : nullptr;
+}
+
+shared_ptr<CatalogEntry> PostgresCatalogSet::GetCachedEntry(const string &name, bool &removed) {
+	// a reload that is running has taken the removed names and ends first
+	lock_guard<mutex> load_guard(load_lock);
+	lock_guard<mutex> l(entry_lock);
+	string entry_name;
+	auto entry = FindEntryLocked(name, entry_name);
+	removed = !entry && invalidated_entries.find(entry_name) != invalidated_entries.end();
+	return entry ? *entry : nullptr;
+}
+
+void PostgresCatalogSet::InvalidateEntries(const std::function<bool(CatalogEntry &)> &match) {
+	// a load that is running adds its entries first
+	lock_guard<mutex> load_guard(load_lock);
+	lock_guard<mutex> l(entry_lock);
+	vector<string> names;
+	for (auto &entry : entries) {
+		if (match(*entry.second)) {
+			names.push_back(entry.first);
+		}
+	}
+	for (auto &name : names) {
+		InvalidateEntryLocked(name);
+	}
 }
 
 void PostgresCatalogSet::ClearEntries() {
