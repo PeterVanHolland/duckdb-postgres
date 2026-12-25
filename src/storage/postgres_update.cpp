@@ -8,6 +8,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
+#include "postgres_column_check.hpp"
 #include "postgres_connection.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -36,6 +37,7 @@ public:
 	string update_table_name;
 	idx_t update_count;
 	bool copy_is_active = false;
+	PostgresWriteCheck write_check;
 
 	void FinishCopyTo(ClientContext &context, PostgresConnection &connection) {
 		if (!copy_is_active) {
@@ -103,7 +105,7 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 
 	auto &transaction = PostgresTransaction::Get(context, postgres_table.catalog);
 	auto result = make_uniq<PostgresUpdateGlobalState>(postgres_table);
-	auto &connection = transaction.GetConnection();
+	auto &connection = transaction.GetConnection(context);
 	// create a temporary table to stream the update data into
 	result->update_table_name = "update_data_" + UUID::ToString(UUID::GenerateRandomUUID());
 	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns));
@@ -120,6 +122,8 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 		insert_types.push_back(LogicalType::BIGINT);
 	}
 	result->insert_chunk.Initialize(context, insert_types);
+	// the temporary table has the types of the catalog, the values are converted to them
+	result->write_check = PostgresWriteCheck(context, postgres_table, columns, true);
 	return std::move(result);
 }
 
@@ -172,7 +176,11 @@ SinkResultType PostgresUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 	gstate.insert_chunk.SetChildCardinality(chunk.size());
 
 	auto &transaction = PostgresTransaction::Get(context.client, gstate.table.catalog);
-	auto &connection = transaction.GetConnection();
+	auto &connection = transaction.GetConnection(context.client);
+	if (gstate.write_check.HasNewColumns(gstate.insert_chunk)) {
+		gstate.FinishCopyTo(context.client, connection);
+		gstate.write_check.Run(context.client, connection);
+	}
 	if (!gstate.copy_is_active) {
 		// begin the COPY TO
 		string schema_name;
@@ -196,10 +204,16 @@ SinkFinalizeType PostgresUpdate::Finalize(Pipeline &pipeline, Event &event, Clie
                                           OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<PostgresUpdateGlobalState>();
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
-	auto &connection = transaction.GetConnection();
+	auto &connection = transaction.GetConnection(context);
 	gstate.FinishCopyTo(context, connection);
 	// merge the update_info table into the actual table (i.e. perform the actual update)
-	auto result = connection.Query(context, gstate.update_sql);
+	unique_ptr<PostgresResult> result;
+	try {
+		result = connection.Query(context, gstate.update_sql);
+	} catch (std::exception &ex) {
+		PostgresColumnCheck::ThrowTypeError(gstate.table.name.GetIdentifierName(), ex);
+		throw;
+	}
 	gstate.table.VerifyAffectedRows("UPDATE", result->AffectedRows(), gstate.update_count);
 	return SinkFinalizeType::READY;
 }

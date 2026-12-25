@@ -1,4 +1,5 @@
 #include "storage/postgres_catalog.hpp"
+#include "postgres_column_check.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -295,6 +296,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	PostgresWriterResult query;
 	try {
 		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types);
+		query.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	} catch (PostgresPushdownNotSupported &ex) {
 		// the query contains a construct that cannot be translated for the types it operates on
 		if (PostgresConnection::DebugPrintQueries()) {
@@ -302,6 +304,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
+	PostgresTransaction::Get(context, *this).SetColumnCheck(query.sql, std::move(query.column_check));
 	auto preliminary_queries = GetRemotePushdownPreliminaryQueries(context, query.requires_time_zone);
 	for (auto &preliminary_query : query.preliminary_queries) {
 		preliminary_queries.push_back(std::move(preliminary_query));
@@ -361,6 +364,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		                              "it without remote pushdown",
 		                              ex.what());
 	}
+	PostgresTransaction::Get(context, *this).SetColumnCheck(query.sql, std::move(query.column_check));
 	auto preliminary_queries = GetRemotePushdownPreliminaryQueries(context, query.requires_time_zone);
 	for (auto &preliminary_query : query.preliminary_queries) {
 		preliminary_queries.push_back(std::move(preliminary_query));
@@ -507,7 +511,7 @@ PostgresCatalog::PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, str
 
 	PostgresPoolConnection connection;
 	{
-		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx);
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(ctx.GetContext());
 		connection = connection_pool->Acquire();
 	}
 	this->version = connection.GetConnection().GetPostgresVersion(ctx);
@@ -631,7 +635,7 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			try_drop.SetName(info.GetQualifiedName().Schema());
 			try_drop.if_not_found = OnEntryNotFound::RETURN_NULL;
 			try_drop.cascade = false;
-			schemas.DropEntry(postgres_transaction, try_drop);
+			schemas.DropEntry(transaction.GetContext(), postgres_transaction, try_drop);
 			break;
 		}
 		case OnCreateConflict::IGNORE_ON_CONFLICT:
@@ -642,12 +646,12 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 			                      info.GetQualifiedName().Schema());
 		}
 	}
-	return schemas.CreateSchema(postgres_transaction, info);
+	return schemas.CreateSchema(transaction.GetContext(), postgres_transaction, info);
 }
 
 void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
-	return schemas.DropEntry(postgres_transaction, info);
+	return schemas.DropEntry(context, postgres_transaction, info);
 }
 
 void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
@@ -662,7 +666,7 @@ optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransactio
 	auto schema_name = schema_lookup.GetEntryName();
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
 	if (schema_name == "pg_temp") {
-		schema_name = postgres_transaction.GetTemporarySchema();
+		schema_name = postgres_transaction.GetTemporarySchema(transaction.GetContext());
 	}
 	auto entry = schemas.GetEntry(transaction.GetContext(), postgres_transaction, schema_name);
 	if (!entry && schema_name == DEFAULT_SCHEMA) {
@@ -686,7 +690,7 @@ string PostgresCatalog::GetDBPath() {
 
 DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
-	auto result = postgres_transaction.Query("SELECT pg_database_size(current_database());");
+	auto result = postgres_transaction.Query(context, "SELECT pg_database_size(current_database());");
 	DatabaseSize size;
 	size.free_blocks = 0;
 	size.total_blocks = 0;
@@ -695,6 +699,18 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	size.block_size = 0;
 	size.bytes = result->GetInt64(0, 0);
 	return size;
+}
+
+bool PostgresCatalog::CheckColumnTypes(ClientContext &context) const {
+	if (version.type_v == PostgresInstanceType::UNKNOWN) {
+		// other compatible databases can describe a column with another type than their catalog has
+		return false;
+	}
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the types are only known by their SQL names, without the modifiers
+		return false;
+	}
+	return PostgresColumnCheck::IsEnabled(context);
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
