@@ -1,0 +1,144 @@
+# name: test/sql/remote_pushdown/remote_pushdown_exact_numerics.test
+# description: A result that Postgres computes as a NUMERIC without a width keeps the exact value that DuckDB binds
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_exact (id INTEGER, amount BIGINT, price DECIMAL(20,4))
+
+statement ok
+INSERT INTO s.rp_exact VALUES (1, 9007199254740993, 1234567890123456.7891), (2, -3, -0.0015), (3, NULL, NULL)
+
+# values of the table on the left of a LATERAL, a DOUBLE cannot hold them
+query III
+SELECT o.id, l.half, l.total FROM s.rp_exact AS o,
+LATERAL (SELECT o.amount + 0.5 AS half, o.price * 1000 AS total) AS l ORDER BY o.id
+----
+1	9007199254740993.5	1234567890123456789.1000
+2	-2.5	-1.5000
+3	NULL	NULL
+
+query II
+EXPLAIN SELECT l.half FROM s.rp_exact AS o, LATERAL (SELECT o.amount + 0.5 AS half) AS l
+----
+physical_plan	<REGEX>:(?s).*CROSS JOIN LATERAL.*
+
+# stars, and results of one name
+query IIIIII
+SELECT o.*, l.*, l.half * 2, l.half FROM s.rp_exact AS o, LATERAL (SELECT o.amount + 0.5 AS half) AS l WHERE o.id = 1
+----
+1	9007199254740993	1234567890123456.7891	9007199254740993.5	18014398509481987.0	9007199254740993.5
+
+statement ok
+CREATE TABLE copied AS SELECT * FROM (SELECT DISTINCT price * 1000 AS x FROM s.rp_exact ORDER BY price * 1000 LIMIT 2)
+
+query I
+SELECT x FROM copied ORDER BY x
+----
+-1.5000
+1234567890123456789.1000
+
+# set operations, a group by its position and an integer
+query I
+SELECT amount FROM s.rp_exact WHERE id = 1 UNION ALL SELECT price FROM s.rp_exact WHERE id < 3 ORDER BY 1
+----
+-0.0015
+1234567890123456.7891
+9007199254740993.0000
+
+query II
+SELECT l.half AS h, count(*) FROM s.rp_exact AS o, LATERAL (SELECT o.amount + 0.5 AS half) AS l GROUP BY 1 ORDER BY 1
+----
+-2.5	1
+9007199254740993.5	1
+NULL	1
+
+query I rowsort
+SELECT * FROM (SELECT list(amount ORDER BY id) AS l FROM s.rp_exact UNION ALL
+SELECT list(price * 3 ORDER BY id) FROM s.rp_exact)
+----
+[3703703670370370.3673, -0.0045, NULL]
+[9007199254740993.0000, -3.0000, NULL]
+
+query I
+SELECT l.y FROM (SELECT sum(amount) AS x FROM s.rp_exact WHERE id = 1) AS o, LATERAL (SELECT o.x + 2 AS y) AS l
+----
+9007199254740995
+
+# wider than 38 digits
+query I
+SELECT price * price FROM s.rp_exact WHERE id = 1
+----
+1524157875323883675265965576774.88187881
+
+# no select can be put around a statement that writes
+query IIIIIII
+UPDATE s.rp_exact SET id = id WHERE id = 1 RETURNING *, amount + 0.5, *
+----
+1	9007199254740993	1234567890123456.7891	9007199254740993.5	1	9007199254740993	1234567890123456.7891
+
+query I
+WITH u AS (UPDATE s.rp_exact SET id = id WHERE id = 1 RETURNING price * price AS x) SELECT * FROM u
+----
+1524157875323883675265965576774.88187881
+
+statement ok
+SET pg_numeric_as_varchar = true
+
+query I
+WITH u AS (UPDATE s.rp_exact SET id = id WHERE id = 1 RETURNING price * price AS x) SELECT * FROM u
+----
+1524157875323883675265965576774.88187881
+
+statement ok
+RESET pg_numeric_as_varchar
+
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+SELECT l.half FROM s.rp_exact AS o, LATERAL (SELECT o.amount + 0.5 AS half) AS l WHERE o.id = 1
+----
+9007199254740993.5
+
+statement ok
+RESET pg_use_text_protocol
+
+# the text is the one of Postgres
+query II
+SELECT count(*), count(*) FILTER (WHERE x = t) FROM postgres_query('s', $$
+SELECT x, x::TEXT AS t FROM (VALUES (0::NUMERIC), (0.00), (-1), (0.10), (-0.00001234), (9999.9999), (10000.0001),
+(12000000), (1e30), (1e-30), (trim_scale(5.5000)), (-123456789012345678901234567890.12345678901234567890)) AS v(x)
+$$, result_types := {'x': NULL::DECIMAL(38,0)})
+----
+12	12
+
+statement error
+FROM postgres_query('s', 'SELECT 1', result_types := 1)
+----
+Result types must be specified in a STRUCT
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_exact VALUES (4, 1, ''NaN'')')
+
+statement error
+SELECT l.total FROM s.rp_exact AS o, LATERAL (SELECT o.price * 1000 AS total) AS l WHERE o.id = 4
+----
+Unsupported NUMERIC value: NaN
+
+statement ok
+SET pg_numeric_nan_as_null = true
+
+query I
+SELECT l.total FROM s.rp_exact AS o, LATERAL (SELECT o.price * 1000 AS total) AS l WHERE o.id = 4
+----
+NULL
+
+statement ok
+DROP TABLE s.rp_exact

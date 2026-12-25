@@ -51,6 +51,8 @@ struct PostgresTypeConfig {
 	bool array_as_varchar = false;
 	bool numeric_as_varchar = false;
 	bool numeric_nan_as_null = false;
+	//! Whether a NUMERIC that has no DECIMAL type has to keep all of its digits
+	bool exact_numeric = false;
 
 	static PostgresTypeConfig FromContext(optional_ptr<ClientContext> context);
 };
@@ -59,6 +61,7 @@ enum class PostgresTypeAnnotation {
 	STANDARD,
 	CAST_TO_VARCHAR,
 	NUMERIC_AS_DOUBLE,
+	NUMERIC_AS_TEXT,
 	CTID,
 	JSONB,
 	FIXED_LENGTH_CHAR,

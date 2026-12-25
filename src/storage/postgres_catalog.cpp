@@ -266,6 +266,11 @@ static unique_ptr<TableRef> PostgresExecuteLocally(unique_ptr<QueryNode> node) {
 	return make_uniq<SubqueryRef>(std::move(select));
 }
 
+static unique_ptr<ParsedExpression> NamedParameter(const char *name, const Value &value) {
+	return make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>(name),
+	                                       ConstantExpression::FromValue(value));
+}
+
 unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, unique_ptr<QueryNode> node) {
 	// bind the query locally to figure out the result types and names DuckDB would produce
 	auto local_node = node->Copy();
@@ -317,20 +322,23 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		for (auto &preliminary_query : preliminary_queries) {
 			preliminary_values.emplace_back(preliminary_query);
 		}
-		args.push_back(make_uniq<ComparisonExpression>(
-		    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("preliminary_queries"),
-		    ConstantExpression::FromValue(Value::LIST(LogicalType::VARCHAR, std::move(preliminary_values)))));
+		args.push_back(
+		    NamedParameter("preliminary_queries", Value::LIST(LogicalType::VARCHAR, std::move(preliminary_values))));
 	}
 	// let DuckDB check that the transaction can read from / write to the database
-	args.push_back(make_uniq<ComparisonExpression>(
-	    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("modifies_database"),
-	    ConstantExpression::FromValue(Value::BOOLEAN(PostgresIsDML(*node)))));
+	args.push_back(NamedParameter("modifies_database", Value::BOOLEAN(PostgresIsDML(*node))));
 	if (PostgresIsDMLWithoutReturning(*node)) {
 		// the statement yields the number of changed rows
-		args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
-		                                               make_uniq<ColumnRefExpression>("return_changed_rows"),
-		                                               ConstantExpression::FromValue(Value::BOOLEAN(true))));
+		args.push_back(NamedParameter("return_changed_rows", Value::BOOLEAN(true)));
 	}
+	// the type of the result decides how a NUMERIC without a width is read
+	child_list_t<Value> result_types;
+	for (idx_t i = 0; i < bound.types.size(); i++) {
+		// a type that cannot be written is not cast below either
+		auto type = TypeExpression::CanRepresent(bound.types[i]) ? bound.types[i] : LogicalType::VARCHAR;
+		result_types.emplace_back("c" + to_string(i), Value(type));
+	}
+	args.push_back(NamedParameter("result_types", Value::STRUCT(std::move(result_types))));
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
 	func_ref->alias = Identifier("postgres_query");
@@ -373,9 +381,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	args.push_back(ConstantExpression::FromValue(Value(GetName())));
 	args.push_back(ConstantExpression::FromValue(Value(query.sql)));
 	auto named_parameter = [&](const char *name, Value value) {
-		args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
-		                                               make_uniq<ColumnRefExpression>(name),
-		                                               ConstantExpression::FromValue(std::move(value))));
+		args.push_back(NamedParameter(name, value));
 	};
 	if (!preliminary_queries.empty()) {
 		vector<Value> preliminary_values;
@@ -429,12 +435,8 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, cons
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::FromValue(Value(GetName())));
 	args.push_back(ConstantExpression::FromValue(Value(sql)));
-	args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
-	                                               make_uniq<ColumnRefExpression>("suppress_dml_output"),
-	                                               ConstantExpression::FromValue(Value::BOOLEAN(true))));
-	args.push_back(make_uniq<ComparisonExpression>(ExpressionType::COMPARE_EQUAL,
-	                                               make_uniq<ColumnRefExpression>("connection"),
-	                                               ConstantExpression::FromValue(Value::UBIGINT(connection_id))));
+	args.push_back(NamedParameter("suppress_dml_output", Value::BOOLEAN(true)));
+	args.push_back(NamedParameter("connection", Value::UBIGINT(connection_id)));
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
 	return func_ref;

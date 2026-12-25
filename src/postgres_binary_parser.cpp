@@ -100,6 +100,36 @@ PostgresDecimalConfig PostgresBinaryParser::ReadDecimalConfig() {
 	return config;
 }
 
+void PostgresBinaryParser::ReadDecimalDigits(const PostgresDecimalConfig &config, string &text) {
+	for (idx_t i = 0; i < config.ndigits; i++) {
+		const auto digit = ReadInteger<uint16_t>();
+		if (digit >= NBASE) {
+			throw InvalidInputException("Invalid Postgres numeric digit: %d", digit);
+		}
+		text.push_back(char('0' + digit / 1000));
+		text.push_back(char('0' + (digit / 100) % 10));
+		text.push_back(char('0' + (digit / 10) % 10));
+		text.push_back(char('0' + digit % 10));
+	}
+}
+
+string PostgresBinaryParser::ReadDecimalAsText(const PostgresDecimalConfig &config) {
+	string text;
+	ReadDecimalDigits(config, text);
+	// the number of digits in front of the decimal point
+	auto point = (int32_t(config.weight) + 1) * DEC_DIGITS;
+	if (point <= 0) {
+		text.insert(0, DEC_DIGITS - point, '0');
+		point = DEC_DIGITS;
+	}
+	text.resize(point + config.scale, '0');
+	if (config.scale > 0) {
+		text.insert(point, 1, '.');
+	}
+	text.erase(0, MinValue<idx_t>(text.find_first_not_of('0'), point - 1));
+	return config.is_negative ? "-" + text : text;
+}
+
 PostgresDecimal<double> PostgresBinaryParser::ReadDecimalAsDouble() {
 	const auto config = ReadDecimalConfig();
 	if (config.sign == NUMERIC_NAN || config.sign == NUMERIC_PINF || config.sign == NUMERIC_NINF) {
@@ -118,16 +148,7 @@ PostgresDecimal<double> PostgresBinaryParser::ReadDecimalAsDouble() {
 	if (config.is_negative) {
 		text.push_back('-');
 	}
-	for (idx_t i = 0; i < config.ndigits; i++) {
-		const auto digit = ReadInteger<uint16_t>();
-		if (digit >= NBASE) {
-			throw InvalidInputException("Invalid Postgres numeric digit: %d", digit);
-		}
-		text.push_back(char('0' + digit / 1000));
-		text.push_back(char('0' + (digit / 100) % 10));
-		text.push_back(char('0' + (digit / 10) % 10));
-		text.push_back(char('0' + digit % 10));
-	}
+	ReadDecimalDigits(config, text);
 	text.push_back('e');
 	text += exponent_text;
 	double result = 0;
@@ -292,6 +313,16 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			if (version != 1) {
 				throw NotImplementedException("JSONB version number mismatch, expected 1, got %d", version);
 			}
+		}
+		if (postgres_type.info == PostgresTypeAnnotation::NUMERIC_AS_TEXT) {
+			const auto config = ReadDecimalConfig();
+			if (config.sign != NUMERIC_POS && config.sign != NUMERIC_NEG) {
+				CheckDecimalKindSetNull(out_vec, output_offset, NonFiniteDecimalKindFromSign(config.sign));
+				break;
+			}
+			FlatVector::GetDataMutable<string_t>(out_vec)[output_offset] =
+			    StringVector::AddString(out_vec, ReadDecimalAsText(config));
+			break;
 		}
 		auto str = ReadString(value_len);
 		if (postgres_type.info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {

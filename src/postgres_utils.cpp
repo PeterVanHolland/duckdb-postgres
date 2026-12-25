@@ -403,6 +403,10 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<ClientContext> context
 				postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
 				return LogicalType::VARCHAR;
 			}
+			if (type_config.exact_numeric) {
+				postgres_type.info = PostgresTypeAnnotation::NUMERIC_AS_TEXT;
+				return LogicalType::VARCHAR;
+			}
 			postgres_type.info = PostgresTypeAnnotation::NUMERIC_AS_DOUBLE;
 			return LogicalType::DOUBLE;
 		}
