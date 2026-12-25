@@ -52,6 +52,9 @@ public:
 	//! operator or a cast of the query: the type of a column has probably changed. Does nothing for other errors
 	static void ThrowTypeError(const string &table_name, std::exception &ex);
 
+	//! Calls the callback for the plan of every (correlated) subquery of an operator that is not planned yet
+	static void EnumerateSubqueries(LogicalOperator &op, const std::function<void(LogicalOperator &)> &callback);
+
 public:
 	//! Collects the columns of the attached tables that a bound (not optimized) plan reads and writes
 	PostgresColumnCheck(ClientContext &context, unique_ptr<LogicalOperator> plan);
