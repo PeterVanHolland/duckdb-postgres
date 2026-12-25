@@ -89,6 +89,19 @@ struct PostgresOperandType {
 	LogicalType converted_type;
 };
 
+struct PostgresColumnInfo {
+	bool is_found = false;
+	bool is_enum = false;
+	//! False for the column of a subquery, which Postgres can read with another type
+	bool is_table_column = false;
+};
+
+//! The columns of the tables in scope at a position in the query
+struct PostgresScopeColumns {
+	identifier_map_t<bool> is_enum;
+	bool only_tables = true;
+};
+
 //! Serializes a parsed query tree into Postgres SQL.
 //! This mirrors the structure of the DuckDB ToString() methods, with Postgres-specific differences
 //! applied during serialization:
@@ -221,8 +234,16 @@ private:
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
-	//! Send the operands of a function, a CASE or a COALESCE that stand beside a text as DuckDB converts them
+	//! Send a text and an enum among the operands of a function, a CASE or a COALESCE as DuckDB converts them
 	void ConvertTextOperands(const ParsedExpression &expr);
+	bool MayConvertEnum(const ParsedExpression &expr);
+	//! Whether the expression can be an enum, with in_postgres also an enum that DuckDB reads as a text
+	bool CanBeEnum(const ParsedExpression &expr, bool in_postgres);
+	bool IsScalarFunction(const FunctionExpression &func);
+	bool MayKeepEnum(const ParsedExpression &operand, const LogicalType &type);
+	//! Whether a text of the statement that is not compared is a label of an enum of its tables
+	bool HasLabel();
+	PostgresColumnInfo FindColumn(const ColumnRefExpression &column_ref);
 	string WriteTextResult(const Value &value);
 	//! The types of the operands of a function, a CASE or a COALESCE, none when they cannot be determined
 	vector<PostgresOperandType> InferOperandTypes(const ParsedExpression &expr);
@@ -284,6 +305,13 @@ private:
 	unordered_map<const ParsedExpression *, Value> text_values;
 	//! Enum operands sent as texts, with their types
 	unordered_map<const ParsedExpression *, LogicalType> text_casts;
+	vector<LogicalType> enum_types;
+	//! Whether a table of the statement has its columns named by an alias
+	bool has_column_aliases = false;
+	//! The texts of the statement that are not compared, Postgres reads one beside an enum as a label
+	unordered_set<string> label_texts;
+	//! The columns of the tables in scope by the first table of the scope, and of a subquery by its reference
+	unordered_map<const TableRef *, PostgresScopeColumns> scope_columns;
 	//! False for a statement, which DuckDB cannot execute itself
 	bool can_execute_locally = true;
 	//! Whether the query returns the rows it changes, DuckDB has no RETURNING for a Postgres table
