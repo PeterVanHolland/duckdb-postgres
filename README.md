@@ -89,6 +89,14 @@ Remote pushdown is enabled by default. It can be disabled for newly attached dat
 SET pg_enable_remote_pushdown = false;
 ```
 
+The query of a view is translated to Postgres SQL, also when remote pushdown is disabled, so that the view returns the same rows and types as the query in DuckDB. Only types that Postgres does not have are replaced (e.g. `TINYINT` by `SMALLINT` and `HUGEINT` by `DECIMAL(38, 0)`). `CREATE VIEW` fails when the query uses a construct that cannot be translated (e.g. `upper`, a macro or a `UHUGEINT`), or while `default_collation` is set. Such a view can be created with a query in the SQL dialect of Postgres instead:
+
+```sql
+CALL postgres_execute('postgres_db', 'CREATE VIEW customers AS SELECT upper(customer) AS customer FROM orders');
+```
+
+The query of a view in Redshift, and a query that DuckDB cannot bind in a view `WITH (DEFER_BINDING)`, is not translated. Postgres evaluates a view with the settings of the connection that reads it: casts between `TIMESTAMP` and `TIMESTAMPTZ` use its `TimeZone`, casts of dates to strings its `DateStyle`.
+
 Known differences to executing the query in DuckDB:
 
 * Floating point results of statistical aggregates (e.g. `corr`, `regr_*`, `quantile_cont`) can differ in the last digits.
@@ -96,7 +104,7 @@ Known differences to executing the query in DuckDB:
 * `HUGEINT` results are transferred as `NUMERIC(38, 0)` - values of 10^38 or more raise an error.
 * Duplicate result column names are made unique (e.g. `i` and `i_1`), like for the result of a subquery.
 * `CURRENT_DATE` / `CURRENT_TIMESTAMP` (without parentheses) are evaluated by Postgres, at the start of the Postgres transaction.
-* DuckDB orders strings byte-wise. When the database collation orders them differently (e.g. `en_US.UTF-8`), string ordering (`ORDER BY`, `<`, `min` / `max`, ...) is pushed down with the `C` collation (`COLLATE "C"`), which cannot use indexes built with the database collation. `SELECT DISTINCT` / set operations / `DISTINCT` aggregates ordered by strings are then executed locally, and `CREATE TABLE ... AS` / `CREATE VIEW` statements that order strings are not pushed down as a whole. Column-level collations are not taken into account.
+* DuckDB orders strings byte-wise. When the database collation orders them differently (e.g. `en_US.UTF-8`), string ordering (`ORDER BY`, `<`, `min` / `max`, ...) is pushed down with the `C` collation (`COLLATE "C"`), which cannot use indexes built with the database collation. `SELECT DISTINCT` / set operations / `DISTINCT` aggregates ordered by strings are then executed locally (such aggregates are refused in the query of a view), and `CREATE TABLE ... AS` statements that order strings are not pushed down as a whole. Column-level collations are not taken into account.
 * `lower` / `ILIKE` are only pushed down when Postgres maps Unicode characters to lower case.
 * Casts of string columns to dates, timestamps or booleans use the Postgres parsing rules, which accept some inputs that DuckDB rejects (and vice versa).
 * Unqualified tables are only pushed down when the Postgres database has no schema named `main` (or when it is attached with the `SCHEMA` option).

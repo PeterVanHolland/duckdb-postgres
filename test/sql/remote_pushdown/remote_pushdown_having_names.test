@@ -484,7 +484,7 @@ SELECT u.*, -k AS k FROM s.rp_having_join u GROUP BY 1, 2, 3 HAVING k > 2 ORDER 
 query II
 EXPLAIN SELECT u.*, -k AS k FROM s.rp_having_join u GROUP BY 1, 2, 3 HAVING k > 2 ORDER BY 1
 ----
-physical_plan	<!REGEX>:(?s).*Postgres Query.*
+physical_plan	<REGEX>:(?s).*Postgres Query.*HAVING \("k" > 2\).*
 
 query II
 SELECT count(id) AS id, max(k) AS k FROM s.rp_having a JOIN s.rp_having_join b USING (id) GROUP BY a.id HAVING id > 1 ORDER BY 2

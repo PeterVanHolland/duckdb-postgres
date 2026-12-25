@@ -3,6 +3,8 @@
 #include "duckdb.hpp"
 #include "duckdb/catalog/default/default_types.hpp"
 #include "duckdb/common/logical_type_info.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -36,6 +38,8 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+
+#include "postgres_sql_writer.hpp"
 
 namespace duckdb {
 
@@ -204,6 +208,15 @@ LogicalType PostgresCapabilities::ResolveType(const TypeExpression &type_expr) {
 			}
 		}
 		return LogicalType::VARCHAR;
+	case LogicalTypeId::ENUM:
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY:
+	case LogicalTypeId::MAP:
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::UNION:
+	case LogicalTypeId::VARIANT:
+		// the name alone does not say what the values are
+		return LogicalType::INVALID;
 	default:
 		if (!children.empty()) {
 			return LogicalType::INVALID;
@@ -235,7 +248,79 @@ static bool PostgresTryGetIntervalPart(const ParsedExpression &expr, const char 
 	return PostgresTryGetIntegerLiteral(expr.Cast<FunctionExpression>().GetArguments()[0].GetExpression(), result);
 }
 
+//! Get the value of an INTERVAL with a unit, INTERVAL 1 DAY is to_days(CAST(trunc(CAST(1 AS DOUBLE)) AS INTEGER))
+static bool PostgresTryGetIntervalUnit(const ParsedExpression &expr, interval_t &result) {
+	static const case_insensitive_map_t<interval_t> UNITS = {
+	    {"to_millennia", {Interval::MONTHS_PER_MILLENIUM, 0, 0}},
+	    {"to_centuries", {Interval::MONTHS_PER_CENTURY, 0, 0}},
+	    {"to_decades", {Interval::MONTHS_PER_DECADE, 0, 0}},
+	    {"to_years", {Interval::MONTHS_PER_YEAR, 0, 0}},
+	    {"to_quarters", {Interval::MONTHS_PER_QUARTER, 0, 0}},
+	    {"to_months", {1, 0, 0}},
+	    {"to_weeks", {0, Interval::DAYS_PER_WEEK, 0}},
+	    {"to_days", {0, 1, 0}},
+	    {"to_hours", {0, 0, Interval::MICROS_PER_HOUR}},
+	    {"to_minutes", {0, 0, Interval::MICROS_PER_MINUTE}},
+	    {"to_seconds", {0, 0, Interval::MICROS_PER_SEC}},
+	    {"to_milliseconds", {0, 0, Interval::MICROS_PER_MSEC}},
+	    {"to_microseconds", {0, 0, 1}},
+	};
+	auto is_function = [](const ParsedExpression &call) {
+		if (call.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		auto &func = call.Cast<FunctionExpression>();
+		return func.GetQualifiedName().Path().size() == 1 && func.GetArguments().size() == 1;
+	};
+	if (!is_function(expr)) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto entry = UNITS.find(func.FunctionName().GetIdentifierName());
+	if (entry == UNITS.end()) {
+		return false;
+	}
+	auto &unit = entry->second;
+	// only seconds and milliseconds have fractions, the other units have a whole INTEGER or BIGINT
+	bool has_fraction = unit.micros == Interval::MICROS_PER_SEC || unit.micros == Interval::MICROS_PER_MSEC;
+	reference<const ParsedExpression> number = func.GetArguments()[0].GetExpression();
+	if (!has_fraction) {
+		if (number.get().GetExpressionClass() != ExpressionClass::CAST) {
+			return false;
+		}
+		auto &cast = number.get().Cast<CastExpression>();
+		auto type = unit.micros == 0 ? LogicalTypeId::INTEGER : LogicalTypeId::BIGINT;
+		if (cast.IsTryCast() || PostgresCapabilities::ResolveType(cast.TargetType()).id() != type ||
+		    !is_function(cast.Child()) || cast.Child().Cast<FunctionExpression>().FunctionName() != "trunc") {
+			return false;
+		}
+		number = cast.Child().Cast<FunctionExpression>().GetArguments()[0].GetExpression();
+	}
+	Value value;
+	if (!PostgresTryGetConstantValue(number.get(), value) || value.type().id() != LogicalTypeId::DOUBLE ||
+	    value.IsNull()) {
+		return false;
+	}
+	result = interval_t();
+	if (has_fraction) {
+		auto micros = DoubleValue::Get(value) * static_cast<double>(unit.micros);
+		return TryCast::Operation<double, int64_t>(micros, result.micros);
+	}
+	int64_t count;
+	int64_t months;
+	int64_t days;
+	return TryCast::Operation<double, int64_t>(std::trunc(DoubleValue::Get(value)), count) &&
+	       TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(count, unit.months, months) &&
+	       TryCast::Operation<int64_t, int32_t>(months, result.months) &&
+	       TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(count, unit.days, days) &&
+	       TryCast::Operation<int64_t, int32_t>(days, result.days) &&
+	       TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(count, unit.micros, result.micros);
+}
+
 bool PostgresCapabilities::TryGetIntervalLiteral(const ParsedExpression &expr, interval_t &result) {
+	if (PostgresTryGetIntervalUnit(expr, result)) {
+		return true;
+	}
 	if (!PostgresIsSystemFunction(expr, "add", 2)) {
 		return false;
 	}
@@ -255,6 +340,13 @@ bool PostgresCapabilities::TryGetIntervalLiteral(const ParsedExpression &expr, i
 	result.days = NumericCast<int32_t>(days);
 	result.micros = micros;
 	return true;
+}
+
+//! Whether an expression is an interval literal, one with a unit only when "allow_unit" is set
+static bool PostgresIsIntervalLiteral(const ParsedExpression &expr, bool allow_unit) {
+	interval_t interval;
+	return (allow_unit || !PostgresTryGetIntervalUnit(expr, interval)) &&
+	       PostgresCapabilities::TryGetIntervalLiteral(expr, interval);
 }
 
 bool PostgresCapabilities::SupportsCastType(const LogicalType &type) {
@@ -367,6 +459,7 @@ bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
 	    "*",
 	    "/",
 	    "%",
+	    "mod",
 	    "||",
 	    "~~",
 	    "!~~",
@@ -499,6 +592,12 @@ bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
 		// the server only maps ASCII characters to lower case
 		return false;
 	}
+	static const case_insensitive_set_t VOLATILE_FUNCTIONS = {"now", "transaction_timestamp", "random",
+	                                                          "gen_random_uuid"};
+	if (writer_verifies_types && VOLATILE_FUNCTIONS.count(function_name) > 0) {
+		// a view evaluates these when it is read, a query is sent with their values
+		return true;
+	}
 	if (function_name == "sha256" && info.version < PostgresVersion(11, 0)) {
 		return false;
 	}
@@ -629,6 +728,10 @@ static void PostgresCollectColumnRefs(const QueryNode &node, case_insensitive_se
 //! Otherwise the query is conservatively not pushed down.
 //! In a HAVING clause DuckDB prefers the alias, which the writer replaces with its expression.
 bool PostgresCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
+	return FindSelectAliasUsage(select, true).empty();
+}
+
+case_insensitive_set_t PostgresCapabilities::FindSelectAliasUsage(const SelectNode &select, bool in_having) {
 	// find the first select-list item that defines each alias
 	case_insensitive_map_t<idx_t> alias_definitions;
 	for (idx_t i = 0; i < select.select_list.size(); i++) {
@@ -642,8 +745,9 @@ bool PostgresCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 			alias_definitions[alias] = i;
 		}
 	}
+	case_insensitive_set_t result;
 	if (alias_definitions.empty()) {
-		return true;
+		return result;
 	}
 	// collect the column references per select-list item
 	vector<case_insensitive_set_t> item_refs(select.select_list.size());
@@ -665,7 +769,7 @@ bool PostgresCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 	if (select.where_clause) {
 		PostgresCollectColumnRefs(*select.where_clause, suspects);
 	}
-	if (select.having) {
+	if (in_having && select.having) {
 		PostgresCollectColumnRefs(*select.having, suspects);
 	}
 	for (auto &group : select.groups.group_expressions) {
@@ -700,10 +804,10 @@ bool PostgresCapabilities::SupportsSelectAliasUsage(const SelectNode &select) {
 	}
 	for (auto &name : suspects) {
 		if (alias_definitions.find(name) != alias_definitions.end() && column_evidence.count(name) == 0) {
-			return false;
+			result.insert(name);
 		}
 	}
-	return true;
+	return result;
 }
 
 //! Check whether a join tree contains a NATURAL or USING join - these coalesce the join columns when
@@ -774,6 +878,13 @@ bool PostgresCapabilities::SupportsOrderEntries(const vector<OrderByNode> &order
 
 bool PostgresCapabilities::SupportsResultModifiers(
     const QueryNode &node, optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list) {
+	for (idx_t i = 1; i < node.modifiers.size(); i++) {
+		// a query in parentheses and its clauses behind the parentheses are one node
+		auto previous = node.modifiers[i - 1]->type;
+		if (previous == ResultModifierType::LIMIT_MODIFIER || previous == node.modifiers[i]->type) {
+			return false;
+		}
+	}
 	bool has_order = false;
 	bool has_distinct = false;
 	bool has_distinct_on = false;
@@ -820,6 +931,10 @@ bool PostgresCapabilities::SupportsResultModifiers(
 			return false;
 		}
 	}
+	if (writer_verifies_types) {
+		// Postgres raises an error for a view whose DISTINCT and ORDER BY do not match
+		return true;
+	}
 	if (has_order && has_distinct_on) {
 		// Postgres requires the DISTINCT ON expressions to match the leading ORDER BY expressions
 		return false;
@@ -854,7 +969,11 @@ bool PostgresCapabilities::SupportsResultModifiers(
 }
 
 bool PostgresCapabilities::HasCoalescingJoin(const SelectNode &select) {
-	return select.from_table && PostgresJoinTreeHasCoalescingJoin(*select.from_table);
+	return select.from_table && HasCoalescingJoin(*select.from_table);
+}
+
+bool PostgresCapabilities::HasCoalescingJoin(const TableRef &ref) {
+	return PostgresJoinTreeHasCoalescingJoin(ref);
 }
 
 bool PostgresCapabilities::SupportsCTEMap(const CommonTableExpressionMap &cte_map) {
@@ -916,8 +1035,8 @@ bool PostgresCapabilities::SupportsWindow(const WindowExpression &window) {
 	// frame offsets must be constants in Postgres
 	for (auto offset : {window.StartExpr().get(), window.EndExpr().get()}) {
 		Value value;
-		interval_t interval;
-		if (offset && !TryGetConstantValue(*offset, value) && !TryGetIntervalLiteral(*offset, interval)) {
+		if (offset && !TryGetConstantValue(*offset, value) &&
+		    !PostgresIsIntervalLiteral(*offset, writer_verifies_types)) {
 			return false;
 		}
 	}
@@ -986,6 +1105,14 @@ bool PostgresCapabilities::Supports(RemoteCapability capability) const {
 	}
 }
 
+bool PostgresCapabilities::IsUnsupportedValueFunction(const Identifier &name) {
+	// SQL value functions without parentheses (CURRENT_DATE, ...) are parsed as column references
+	static const case_insensitive_set_t UNSUPPORTED_VALUE_FUNCTIONS = {
+	    "current_time", "localtime",    "current_user",    "user",
+	    "session_user", "current_role", "current_catalog", "current_schema"};
+	return UNSUPPORTED_VALUE_FUNCTIONS.count(name.GetIdentifierName()) > 0;
+}
+
 bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT: {
@@ -1000,9 +1127,8 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		}
 		auto target_type = ResolveType(cast_expr.TargetType());
 		if (cast_expr.Child().GetExpressionClass() == ExpressionClass::CONSTANT) {
-			// casts of literals are evaluated locally and serialized as the resulting value - note that casting
-			// a string without an explicit UTC offset to TIMESTAMP WITH TIME ZONE fails here (it requires the
-			// session time zone), so those are not pushed down
+			// casts of literals are evaluated locally and serialized as the resulting value
+			// the writer casts them again with the settings of the session, which are not known here
 			Value cast_result;
 			return TryGetConstantValue(expr, cast_result) && PostgresSupportsValue(cast_result);
 		}
@@ -1011,9 +1137,15 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 	case ExpressionClass::FUNCTION: {
 		auto &func = expr.Cast<FunctionExpression>();
 		auto &function_name = func.FunctionName().GetIdentifierName();
-		interval_t interval;
-		if (TryGetIntervalLiteral(expr, interval)) {
+		if (PostgresIsIntervalLiteral(expr, writer_verifies_types)) {
 			return true;
+		}
+		for (auto &argument : func.GetArguments()) {
+			if (argument.GetExpression().GetExpressionClass() == ExpressionClass::STAR &&
+			    !StringUtil::CIEquals(function_name, "count")) {
+				// e.g. LIKE selects the columns of the star by their names
+				return false;
+			}
 		}
 		if (func.GetQualifiedName().Path().size() > 1) {
 			// qualified function names refer to (user-defined) functions in the remote catalog
@@ -1174,6 +1306,9 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		case ExpressionType::COMPARE_NOT_IN:
 		case ExpressionType::GROUPING_FUNCTION:
 			return true;
+		case ExpressionType::STRUCT_EXTRACT:
+			// (column).field, the writer verifies the type of the column
+			return writer_verifies_types;
 		default:
 			// TRY(...), list / struct operators, ... are DuckDB-specific
 			return false;
@@ -1218,14 +1353,9 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 	}
 	case ExpressionClass::COLUMN_REF: {
 		auto &colref = expr.Cast<ColumnRefExpression>();
-		if (!colref.IsQualified()) {
-			// SQL value functions without parentheses (CURRENT_DATE, ...) are parsed as column references
-			static const case_insensitive_set_t UNSUPPORTED_VALUE_FUNCTIONS = {
-			    "current_time", "localtime",    "current_user",    "user",
-			    "session_user", "current_role", "current_catalog", "current_schema"};
-			if (UNSUPPORTED_VALUE_FUNCTIONS.count(colref.GetColumnName().GetIdentifierName()) > 0) {
-				return false;
-			}
+		if (!colref.IsQualified() && IsUnsupportedValueFunction(colref.GetColumnName())) {
+			// the writer looks for a column with the name
+			return writer_verifies_types;
 		}
 		return colref.ColumnNames().size() <= 3;
 	}
@@ -1389,7 +1519,7 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 	if (!SupportsCTEMap(node.cte_map)) {
 		return false;
 	}
-	if (!node.cte_map.map.empty() && PostgresHasCTETableNameConflict(node)) {
+	if (!writer_verifies_types && !node.cte_map.map.empty() && PostgresHasCTETableNameConflict(node)) {
 		return false;
 	}
 	switch (node.type) {
@@ -1407,7 +1537,7 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 			// Postgres has no USING SAMPLE
 			return false;
 		}
-		if (!SupportsSelectAliasUsage(select)) {
+		if (!writer_verifies_types && !SupportsSelectAliasUsage(select)) {
 			return false;
 		}
 		vector<reference<const ParsedExpression>> expressions;
@@ -1431,7 +1561,7 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 		}
 		if (select.from_table && PostgresJoinTreeHasCoalescingJoin(*select.from_table)) {
 			for (auto &expr : select.select_list) {
-				if (expr->GetExpressionClass() == ExpressionClass::STAR &&
+				if (!writer_verifies_types && expr->GetExpressionClass() == ExpressionClass::STAR &&
 				    expr->Cast<StarExpression>().RelationName().empty()) {
 					return false;
 				}
@@ -1588,6 +1718,7 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 static bool PostgresIsTypeDependentFunction(const string &name) {
 	static const case_insensitive_set_t TYPE_DEPENDENT_FUNCTIONS = {"/",
 	                                                                "%",
+	                                                                "mod",
 	                                                                "||",
 	                                                                "length",
 	                                                                "len",
@@ -1683,29 +1814,31 @@ static bool PostgresIsTypeDependentFunction(const string &name) {
 
 bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 	if (!SupportsPushdown(expr)) {
+		unsupported_construct = expr.ToString();
 		return false;
 	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CAST: {
 		Value value;
-		if (!TryGetConstantValue(expr, value)) {
+		if (!writer_verifies_types && !TryGetConstantValue(expr, value)) {
 			// casts of non-constants depend on the source type
 			return false;
 		}
 		break;
 	}
 	case ExpressionClass::FUNCTION: {
-		interval_t interval;
-		if (TryGetIntervalLiteral(expr, interval)) {
+		if (PostgresIsIntervalLiteral(expr, writer_verifies_types)) {
 			return true;
 		}
-		if (PostgresIsTypeDependentFunction(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		if (!writer_verifies_types &&
+		    PostgresIsTypeDependentFunction(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
 			return false;
 		}
 		break;
 	}
 	case ExpressionClass::WINDOW:
-		if (PostgresIsTypeDependentFunction(expr.Cast<WindowExpression>().FunctionName().GetIdentifierName())) {
+		if (!writer_verifies_types &&
+		    PostgresIsTypeDependentFunction(expr.Cast<WindowExpression>().FunctionName().GetIdentifierName())) {
 			return false;
 		}
 		break;
@@ -1727,48 +1860,53 @@ bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 }
 
 bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node) {
-	if (!SupportsPushdown(node)) {
+	if (!SupportsQueryNodes(node)) {
 		return false;
 	}
 	bool result = true;
+	PostgresSQLWriter::EnumerateExpressions(node, [&](ParsedExpression &child) {
+		if (result && !SupportsTypeIndependent(child)) {
+			result = false;
+		}
+	});
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node,
-	    [&](unique_ptr<ParsedExpression> &child) {
-		    if (result && !SupportsTypeIndependent(*child)) {
-			    result = false;
-		    }
-	    },
+	    node, [](unique_ptr<ParsedExpression> &) {},
 	    [&](TableRef &ref) {
 		    if (!result) {
 			    return;
 		    }
-		    if (!SupportsPushdown(ref) || ref.type == TableReferenceType::TABLE_FUNCTION) {
+		    if (!SupportsPushdown(ref) || (!writer_verifies_types && ref.type == TableReferenceType::TABLE_FUNCTION)) {
 			    // table functions are serialized depending on the types of their arguments
+			    unsupported_construct = ref.ToString();
 			    result = false;
-		    } else if (ref.type == TableReferenceType::SUBQUERY &&
-		               !SupportsQueryTypeIndependent(*ref.Cast<SubqueryRef>().subquery->node)) {
-			    result = false;
+		    } else if (ref.type == TableReferenceType::SUBQUERY) {
+			    result = SupportsQueryNodes(*ref.Cast<SubqueryRef>().subquery->node);
 		    }
 	    });
-	if (!result) {
+	return result;
+}
+
+bool PostgresCapabilities::SupportsQueryNodes(const QueryNode &node) {
+	if (!SupportsPushdown(node)) {
+		unsupported_construct = node.ToString();
 		return false;
 	}
 	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node && !SupportsQueryTypeIndependent(*cte.second->query_node)) {
+		if (cte.second->query_node && !SupportsQueryNodes(*cte.second->query_node)) {
 			return false;
 		}
 	}
 	switch (node.type) {
 	case QueryNodeType::SET_OPERATION_NODE:
 		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (!SupportsQueryTypeIndependent(*child)) {
+			if (!SupportsQueryNodes(*child)) {
 				return false;
 			}
 		}
 		break;
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &cte = node.Cast<RecursiveCTENode>();
-		if (!SupportsQueryTypeIndependent(*cte.left) || !SupportsQueryTypeIndependent(*cte.right)) {
+		if (!SupportsQueryNodes(*cte.left) || !SupportsQueryNodes(*cte.right)) {
 			return false;
 		}
 		break;
@@ -1777,6 +1915,15 @@ bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node) {
 		break;
 	}
 	return true;
+}
+
+void PostgresCapabilities::VerifyQuery(const QueryNode &node) const {
+	PostgresCapabilities capabilities(*this);
+	capabilities.writer_verifies_types = true;
+	auto query = node.Copy();
+	if (!capabilities.SupportsQueryTypeIndependent(*query)) {
+		throw PostgresPushdownNotSupported(capabilities.unsupported_construct);
+	}
 }
 
 PostgresCapabilities PostgresCapabilities::StatementCapabilities() const {

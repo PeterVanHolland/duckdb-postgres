@@ -49,13 +49,20 @@ public:
 	bool SupportsPushdown(const TableRef &ref);
 	bool SupportsPushdown(const QueryNode &node);
 	bool SupportsPushdown(const SQLStatement &statement);
+	//! Raise an error for the first construct of a query that the writer cannot serialize for any types
+	void VerifyQuery(const QueryNode &node) const;
 
 	const PostgresPushdownInfo &GetInfo() const {
 		return info;
 	}
 
+	//! The aliases of a SELECT that are possibly used where Postgres cannot resolve them, with or without its HAVING
+	static case_insensitive_set_t FindSelectAliasUsage(const SelectNode &select, bool in_having);
+	//! Whether a name without a column is a value function (e.g. user) that is not the same in Postgres
+	static bool IsUnsupportedValueFunction(const Identifier &name);
 	//! Whether a SELECT reads a NATURAL or USING join, which merges columns
 	static bool HasCoalescingJoin(const SelectNode &select);
+	static bool HasCoalescingJoin(const TableRef &ref);
 	//! Resolve a cast target / column type expression against the built-in DuckDB types,
 	//! returns LogicalTypeId::INVALID for types that are not built-in
 	static LogicalType ResolveType(const TypeExpression &type_expr);
@@ -67,6 +74,7 @@ public:
 	//! Whether a constant value can be serialized as a Postgres literal
 	static bool SupportsValue(const Value &value);
 	//! Get the value of a constant expression (or of a cast of a constant)
+	//! Settings of the session are not used, a TIMESTAMP WITH TIME ZONE without an offset is read as UTC
 	static bool TryGetConstantValue(const ParsedExpression &expr, Value &result);
 
 private:
@@ -82,6 +90,8 @@ private:
 	//! Whether an expression / query can be serialized without depending on the types it operates on
 	bool SupportsTypeIndependent(ParsedExpression &expr);
 	bool SupportsQueryTypeIndependent(QueryNode &node);
+	//! Whether a query, its CTEs and the branches of its set operations are supported, apart from what is in them
+	bool SupportsQueryNodes(const QueryNode &node);
 	//! Whether string ordering (ORDER BY, <, min, ...) has to be blocked because it differs from DuckDB's
 	//! The checks for statements - these cannot fall back to local execution when the writer cannot serialize them
 	PostgresCapabilities StatementCapabilities() const;
@@ -91,6 +101,10 @@ private:
 
 private:
 	PostgresPushdownInfo info;
+	//! Whether the writer verifies the constructs that depend on types, and the caller reports what it refuses
+	bool writer_verifies_types = false;
+	//! The first construct that a check of a whole query has refused
+	string unsupported_construct;
 	//! Whether the writer pins the C collation for string ordering (and falls back to local execution where it
 	//! cannot) - not possible for statements, which cannot be executed locally instead
 	bool writer_pins_collation = true;

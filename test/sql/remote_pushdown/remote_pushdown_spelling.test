@@ -1,0 +1,1449 @@
+# name: test/sql/remote_pushdown/remote_pushdown_spelling.test
+# description: Test remote pushdown of names that are written in upper and lower case into Postgres
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_low, rp_caps, rp_orders, rp_clients, rp_keys, rp_docs, rp_notes, rp_items, rp_nests, rp_points, rp_pairs, rp_parts')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_nest, rp_pair')
+
+statement ok
+CREATE TABLE s.rp_low (id INTEGER, a INTEGER)
+
+statement ok
+CREATE TABLE s.rp_caps ("ID" INTEGER, b INTEGER)
+
+statement ok
+CREATE TABLE s.rp_orders (id INTEGER, k INTEGER)
+
+statement ok
+CREATE TABLE s.rp_clients (id INTEGER, rp_orders INTEGER)
+
+statement ok
+CREATE TABLE s.rp_keys (i INTEGER, "K" INTEGER)
+
+statement ok
+INSERT INTO s.rp_low VALUES (1, 100), (200, 7)
+
+statement ok
+INSERT INTO s.rp_caps VALUES (1, 200), (5, 6)
+
+statement ok
+INSERT INTO s.rp_orders VALUES (1, 10), (2, 1), (3, NULL)
+
+statement ok
+INSERT INTO s.rp_clients VALUES (1, 9), (2, 0)
+
+statement ok
+INSERT INTO s.rp_keys VALUES (1, 5), (2, 200), (5, 1)
+
+# DuckDB reads the innermost query with the name, whatever its letters are
+query I
+SELECT (SELECT "ID".b FROM (SELECT * FROM s.rp_caps c WHERE c."ID" = 1) id) FROM (SELECT 5 AS b FROM s.rp_low l WHERE l.id = 1) "ID"
+----
+200
+
+query I
+SELECT (SELECT "ID".a FROM s.rp_low id WHERE id.id = 1) FROM (SELECT 7 AS a FROM s.rp_caps c WHERE c."ID" = 1) "ID"
+----
+100
+
+query I
+WITH id AS (SELECT 200 AS b FROM s.rp_caps c WHERE c."ID" = 1) SELECT (WITH "ID" AS (SELECT 5 AS b FROM s.rp_low l WHERE l.id = 1) SELECT b FROM id)
+----
+5
+
+query I
+SELECT "ID".b FROM (SELECT * FROM s.rp_caps) id, s.rp_low l ORDER BY 1
+----
+6
+6
+200
+200
+
+query II
+EXPLAIN SELECT "ID".b FROM (SELECT * FROM s.rp_caps) id, s.rp_low l ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT "ID".x FROM (VALUES (1), (2)) id(x), s.rp_low l, s.rp_caps c WHERE l.id = c.id ORDER BY 1
+----
+1
+2
+
+query I
+SELECT "ID".x FROM generate_series(1, 2) id(x), s.rp_low l, s.rp_caps c WHERE l.id = c.id ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT "ID".x FROM generate_series(1, 2) id(x), s.rp_low l, s.rp_caps c WHERE l.id = c.id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT ID.b FROM s.rp_caps AS id SEMI JOIN s.rp_low l ON l.id = id.id
+----
+200
+
+query II
+EXPLAIN SELECT ID.b FROM s.rp_caps AS id SEMI JOIN s.rp_low l ON l.id = id.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT k.k FROM s.rp_orders AS K ORDER BY k
+----
+1
+10
+NULL
+
+statement ok
+INSERT INTO s.rp_clients SELECT (SELECT "ID".b FROM (SELECT * FROM s.rp_caps c WHERE c."ID" = 1) id), 3 FROM (SELECT 5 AS b FROM s.rp_low l WHERE l.id = 1) "ID"
+
+query II
+SELECT * FROM s.rp_clients ORDER BY id
+----
+1	9
+2	0
+200	3
+
+statement ok
+DELETE FROM s.rp_keys WHERE "K" IN (SELECT (SELECT "ID".b FROM (SELECT * FROM s.rp_caps c WHERE c."ID" = 1) id) FROM (SELECT 5 AS b FROM s.rp_low l WHERE l.id = 1) "ID")
+
+query II
+SELECT * FROM s.rp_keys ORDER BY i
+----
+1	5
+5	1
+
+query I
+SELECT k::VARCHAR AS q FROM (SELECT coalesce(i, 0) AS K FROM s.rp_keys) c RIGHT JOIN s.rp_orders o USING (k) WHERE k > 0 ORDER BY 1
+----
+1
+10
+
+# a CTE has the name of a table or a column in other letters
+query I
+WITH RP_Orders AS (SELECT id FROM s.rp_clients WHERE id = 1) SELECT count(*) FROM rp_orders
+----
+1
+
+query I
+WITH RP_Orders AS (SELECT id FROM s.rp_clients WHERE id = 1) SELECT count(RP_ORDERS.id) FROM rp_orders
+----
+1
+
+query II
+EXPLAIN WITH RP_Orders AS (SELECT id FROM s.rp_clients WHERE id = 1) SELECT count(RP_ORDERS.id) FROM rp_orders
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT n FROM (WITH RP_Orders AS (SELECT id FROM s.rp_clients WHERE id = 1) SELECT count(*) AS n FROM rp_orders) q
+----
+1
+
+query I
+WITH q AS (WITH RP_Orders AS (SELECT id AS i FROM s.rp_clients WHERE id = 1) SELECT i FROM rp_orders) SELECT i FROM q
+----
+1
+
+statement ok
+UPDATE s.rp_keys SET "K" = "K" + 1 WHERE i IN (SELECT id FROM (WITH RP_Orders AS (SELECT id FROM s.rp_clients WHERE id = 1) SELECT id FROM rp_orders) q)
+
+query II
+SELECT * FROM s.rp_keys ORDER BY i
+----
+1	6
+5	1
+
+# a CTE in a subquery has its name and its columns in other letters
+query I
+SELECT sum(a) FROM (WITH c(A) AS (SELECT id FROM s.rp_orders) SELECT a FROM c) q
+----
+6
+
+query II
+EXPLAIN SELECT sum(a) FROM (WITH c(A) AS (SELECT id FROM s.rp_orders) SELECT a FROM c) q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+WITH o AS (WITH c(A) AS (SELECT id FROM s.rp_orders) SELECT a FROM c) SELECT sum(a) FROM o
+----
+6
+
+query I
+SELECT sum(x) FROM (WITH c AS (SELECT id AS x FROM s.rp_orders) SELECT C.x FROM c) q
+----
+6
+
+query I
+SELECT sum(x) FROM (WITH c AS (SELECT id AS x FROM s.rp_orders) SELECT x FROM c WHERE C.x > 1) q
+----
+5
+
+query I
+SELECT sum(x) FROM (WITH c AS (SELECT id AS x FROM s.rp_orders) SELECT C.* FROM c) q
+----
+6
+
+query II
+EXPLAIN SELECT sum(x) FROM (WITH c AS (SELECT id AS x FROM s.rp_orders) SELECT C.* FROM c) q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT w FROM (WITH o(k) AS (SELECT 2), c(K) AS (SELECT min(id) FROM s.rp_orders) SELECT (SELECT k FROM c) AS w FROM o) q
+----
+1
+
+query I
+SELECT sum(n) AS n FROM (WITH k AS (SELECT o.id AS n, o.k AS m FROM s.rp_orders AS o) SELECT r.n FROM K AS r WHERE r.n < (SELECT max(x."K") FROM s.rp_keys AS x)) AS q
+----
+6
+
+query II
+EXPLAIN SELECT sum(n) AS n FROM (WITH k AS (SELECT o.id AS n, o.k AS m FROM s.rp_orders AS o) SELECT r.n FROM K AS r WHERE r.n < (SELECT max(x."K") FROM s.rp_keys AS x)) AS q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT sum(n) AS n FROM (WITH k AS (SELECT o.id AS n, o.k AS m FROM s.rp_orders AS o) SELECT K.n FROM K WHERE K.n < (SELECT max(x."K") FROM s.rp_keys AS x)) AS q
+----
+6
+
+query II
+EXPLAIN SELECT sum(n) AS n FROM (WITH k AS (SELECT o.id AS n, o.k AS m FROM s.rp_orders AS o) SELECT K.n FROM K WHERE K.n < (SELECT max(x."K") FROM s.rp_keys AS x)) AS q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+DELETE FROM s.rp_orders WHERE id IN (SELECT w FROM (WITH o(k) AS (SELECT 2), c(K) AS (SELECT min(id) FROM s.rp_orders) SELECT (SELECT k FROM c) AS w FROM o) q)
+
+query II
+SELECT * FROM s.rp_orders ORDER BY id
+----
+2	1
+3	NULL
+
+# a table, an alias and a column in other letters stay in the pushdown
+query II
+SELECT DISTINCT ID, K FROM s.RP_Orders WHERE rp_orders.ID > 1 ORDER BY 1
+----
+2	1
+3	NULL
+
+query II
+EXPLAIN SELECT DISTINCT ID, K FROM s.RP_Orders WHERE rp_orders.ID > 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT q.K FROM s.rp_orders AS q JOIN s.rp_keys AS r ON q.id = r.i WHERE q.k > 0 ORDER BY 1
+----
+
+query II
+EXPLAIN SELECT q.K FROM s.rp_orders AS q JOIN s.rp_keys AS r ON q.id = r.i WHERE q.k > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT DISTINCT r.range, o.id FROM range(2) AS r, s.rp_orders o ORDER BY 1, 2
+----
+0	2
+0	3
+1	2
+1	3
+
+query II
+EXPLAIN SELECT DISTINCT r.range, o.id FROM range(2) AS r, s.rp_orders o ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT K.k FROM s.rp_orders AS k ORDER BY k.ID
+----
+1
+NULL
+
+query II
+EXPLAIN SELECT K.k FROM s.rp_orders AS k ORDER BY k.ID
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT max(x.K) FROM (SELECT o.id, o.k FROM s.rp_orders o) x JOIN s.rp_keys y ON x.id = y.i
+----
+NULL
+
+query II
+EXPLAIN SELECT max(x.K) FROM (SELECT o.id, o.k FROM s.rp_orders o) x JOIN s.rp_keys y ON x.id = y.i
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT x.K, y.k AS z FROM (SELECT * FROM s.rp_orders) x JOIN (SELECT * FROM s.rp_keys) y ON x.id = y.i ORDER BY 1
+----
+
+query II
+EXPLAIN SELECT x.K, y.k AS z FROM (SELECT * FROM s.rp_orders) x JOIN (SELECT * FROM s.rp_keys) y ON x.id = y.i ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+WITH C(N) AS (SELECT id FROM s.rp_orders) SELECT sum(n) FROM c WHERE C.n > 1
+----
+5
+
+query II
+EXPLAIN WITH C(N) AS (SELECT id FROM s.rp_orders) SELECT sum(n) FROM c WHERE C.n > 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a subquery or a CTE has the name of a table in another query
+query I
+SELECT (SELECT q.id + 0 FROM (SELECT 5 AS id, 30 AS "ID") q CROSS JOIN s.rp_keys u WHERE u.i = 1) AS v FROM s.rp_caps AS q
+----
+5
+5
+
+query II
+EXPLAIN SELECT (SELECT q.id + 0 FROM (SELECT 5 AS id, 30 AS "ID") q CROSS JOIN s.rp_keys u WHERE u.i = 1) AS v FROM s.rp_caps AS q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+WITH w AS (SELECT max(q.id) AS id, b FROM s.rp_caps AS q GROUP BY b) SELECT Q.ID FROM w AS q ORDER BY 1
+----
+1
+5
+
+query II
+EXPLAIN WITH w AS (SELECT max(q.id) AS id, b FROM s.rp_caps AS q GROUP BY b) SELECT Q.ID FROM w AS q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+INSERT INTO s.rp_clients SELECT (SELECT q.id + 0 FROM (SELECT 5 AS id, 30 AS "ID") q CROSS JOIN s.rp_keys u WHERE u.i = 1), b FROM s.rp_caps AS q
+
+query II
+SELECT * FROM s.rp_clients ORDER BY id, rp_orders
+----
+1	9
+2	0
+5	6
+5	200
+200	3
+
+query I
+SELECT q.ID FROM (SELECT b AS "ID" FROM s.rp_caps) AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l WHERE l.id + 5 = q.id) ORDER BY 1
+----
+6
+
+query II
+EXPLAIN SELECT q.ID FROM (SELECT b AS "ID" FROM s.rp_caps) AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l WHERE l.id + 5 = q.id) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT l.id FROM s.rp_low AS l) AS q WHERE EXISTS (SELECT 1 FROM s.rp_caps AS c WHERE c."ID" = q.ID)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT l.id FROM s.rp_low AS l) AS q WHERE EXISTS (SELECT 1 FROM s.rp_caps AS c WHERE c."ID" = q.ID)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS c WHERE EXISTS (SELECT 1 FROM (SELECT l.id AS "ID", c.b AS z FROM s.rp_low AS l) AS q WHERE q.id IS NOT NULL)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_caps AS c WHERE EXISTS (SELECT 1 FROM (SELECT l.id AS "ID", c.b AS z FROM s.rp_low AS l) AS q WHERE q.id IS NOT NULL)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_low AS l, (s.rp_orders AS o CROSS JOIN LATERAL (SELECT id.i FROM s.rp_keys AS id WHERE id.i < o.id) AS q)
+----
+4
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_low AS l, (s.rp_orders AS o CROSS JOIN LATERAL (SELECT id.i FROM s.rp_keys AS id WHERE id.i < o.id) AS q)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT max(GENERATE_SERIES.generate_series) AS m FROM GENERATE_SERIES(1, 2), s.rp_low AS l
+----
+2
+
+query II
+EXPLAIN SELECT max(GENERATE_SERIES.generate_series) AS m FROM GENERATE_SERIES(1, 2), s.rp_low AS l
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# the row of a table comes before a column of an outer query, Postgres looks for a column in all queries first
+query I
+SELECT o.id FROM s.rp_orders AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS k WHERE k IS NOT NULL) ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT o.id FROM s.rp_orders AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS k WHERE k IS NOT NULL) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT o.id FROM s.rp_orders AS o WHERE (SELECT count(k) FROM s.rp_low AS k) = 2 ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT o.id FROM s.rp_orders AS o WHERE (SELECT count(k) FROM s.rp_low AS k) = 2 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT o.id FROM s.rp_orders AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS k WHERE EXISTS (SELECT 1 FROM s.rp_caps AS c WHERE k = k)) ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT o.id FROM s.rp_orders AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS k WHERE EXISTS (SELECT 1 FROM s.rp_caps AS c WHERE k = k)) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT o.k FROM s.rp_orders AS o WHERE o.id = 3) AS q, (SELECT k.id FROM s.rp_low AS k WHERE k IS NOT NULL) AS r
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT o.k FROM s.rp_orders AS o WHERE o.id = 3) AS q, (SELECT k.id FROM s.rp_low AS k WHERE k IS NOT NULL) AS r
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT o.k FROM s.rp_orders AS o WHERE o.id = 3) AS q LEFT JOIN (SELECT k.id FROM s.rp_low AS k WHERE k IS NOT NULL) AS r ON r.id > 0
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT o.k FROM s.rp_orders AS o WHERE o.id = 3) AS q LEFT JOIN (SELECT k.id FROM s.rp_low AS k WHERE k IS NOT NULL) AS r ON r.id > 0
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT o.id FROM s.rp_orders AS o WHERE (SELECT count(w) FROM s.rp_low AS w) = 2 ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT o.id FROM s.rp_orders AS o WHERE (SELECT count(w) FROM s.rp_low AS w) = 2 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT o.id FROM s.rp_orders AS o WHERE (SELECT count(k) FROM s.rp_orders AS k WHERE k = 1) = 1 ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT o.id FROM s.rp_orders AS o WHERE (SELECT count(k) FROM s.rp_orders AS k WHERE k = 1) = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT o.id FROM s.rp_orders AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS k WHERE EXISTS (SELECT 1 FROM s.rp_orders AS q WHERE k = 1)) ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT o.id FROM s.rp_orders AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS k WHERE EXISTS (SELECT 1 FROM s.rp_orders AS q WHERE k = 1)) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+DELETE FROM s.rp_orders AS o WHERE NOT EXISTS (SELECT 1 FROM s.rp_low AS k WHERE k = k)
+
+query II
+SELECT * FROM s.rp_orders ORDER BY id
+----
+2	1
+3	NULL
+
+# DuckDB reads the outer table when the inner one of the name does not have the column
+query I
+SELECT DISTINCT q.id FROM s.rp_caps AS q WHERE EXISTS (SELECT 1 FROM s.rp_keys AS q WHERE q.i = q.id) ORDER BY 1
+----
+1
+5
+
+query I
+SELECT DISTINCT q.b FROM s.rp_caps AS q WHERE EXISTS (SELECT 1 FROM s.rp_keys AS q WHERE q.i = 1 AND q.b IS NOT DISTINCT FROM 6) ORDER BY 1
+----
+6
+
+query I
+SELECT DISTINCT q.b FROM s.rp_caps AS q WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) AS q CROSS JOIN s.rp_low u WHERE q.id = 5 AND u.id = 1) ORDER BY 1
+----
+6
+
+query I
+SELECT DISTINCT q.id FROM s.rp_caps AS q WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS z) AS q CROSS JOIN s.rp_low u WHERE q.b > 0 AND u.id = 1) ORDER BY 1
+----
+1
+5
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS q WHERE EXISTS (WITH q AS (SELECT 1 AS z) SELECT 1 FROM q CROSS JOIN s.rp_low u WHERE q.b > 0 AND u.id = 1)
+----
+2
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l WHERE EXISTS (SELECT 1 FROM (SELECT o.id AS z FROM s.rp_orders AS o) AS q WHERE q.b > l.id))
+----
+2
+
+# Postgres only joins columns with the same letters
+query II
+SELECT o.id, i FROM s.rp_orders AS o JOIN s.rp_keys USING (k) ORDER BY 1, 2
+----
+2	5
+
+query I
+SELECT count(*) AS n FROM s.rp_orders NATURAL JOIN s.rp_keys
+----
+1
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o JOIN (SELECT r."K", r.i FROM s.rp_keys AS r) AS q USING (k)
+----
+1
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS c WHERE EXISTS (SELECT 1 FROM s.rp_low AS l JOIN (SELECT r.id AS "ID", c.b AS z FROM s.rp_low AS r) AS q USING (id))
+----
+2
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS c WHERE EXISTS (SELECT 1 FROM (SELECT l.id, c.b AS z FROM s.rp_low AS l) AS q JOIN s.rp_low AS o USING (ID))
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_caps AS c WHERE EXISTS (SELECT 1 FROM (SELECT l.id, c.b AS z FROM s.rp_low AS l) AS q JOIN s.rp_low AS o USING (ID))
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o JOIN (SELECT r.i + 1 AS id, r."K" FROM s.rp_keys AS r) AS q USING (id)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_orders AS o JOIN (SELECT r.i + 1 AS id, r."K" FROM s.rp_keys AS r) AS q USING (id)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o JOIN (SELECT p.id, p.id / 2 AS k FROM s.rp_orders AS p) AS q USING (ID, K) WHERE o.id < (SELECT max(r."K") FROM s.rp_keys AS r)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_orders AS o JOIN (SELECT p.id, p.id / 2 AS k FROM s.rp_orders AS p) AS q USING (ID, K) WHERE o.id < (SELECT max(r."K") FROM s.rp_keys AS r)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT l.id AS x FROM s.rp_low AS l) AS p JOIN (SELECT o.id - 1 AS "X" FROM s.rp_orders AS o) AS q USING (x)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT l.id AS x FROM s.rp_low AS l) AS p JOIN (SELECT o.id - 1 AS "X" FROM s.rp_orders AS o) AS q USING (x)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+MERGE INTO s.rp_orders AS o USING (SELECT q."K", q.i FROM s.rp_keys AS q) AS r USING (k) WHEN MATCHED THEN UPDATE SET id = r.i
+
+query II
+SELECT * FROM s.rp_orders ORDER BY id
+----
+3	NULL
+5	1
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o NATURAL JOIN s.rp_low AS l
+----
+0
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_orders AS o NATURAL JOIN s.rp_low AS l
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o JOIN s.rp_low AS l USING (id), s.rp_keys AS r
+----
+0
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_orders AS o JOIN s.rp_low AS l USING (id), s.rp_keys AS r
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o JOIN s.rp_low AS l USING (ID) WHERE o.id < (SELECT max(c."ID") FROM s.rp_caps AS c)
+----
+0
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_orders AS o JOIN s.rp_low AS l USING (ID) WHERE o.id < (SELECT max(c."ID") FROM s.rp_caps AS c)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_orders AS o NATURAL JOIN s.rp_low AS l WHERE o.id < (SELECT max(c."ID") FROM s.rp_caps AS c)
+----
+0
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_orders AS o NATURAL JOIN s.rp_low AS l WHERE o.id < (SELECT max(c."ID") FROM s.rp_caps AS c)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS c JOIN (SELECT o.a - 1 AS "B" FROM s.rp_low AS o) AS p USING (b), s.rp_low AS l
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_caps AS c JOIN (SELECT o.a - 1 AS "B" FROM s.rp_low AS o) AS p USING (b), s.rp_low AS l
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT c.b, (SELECT count(*) FROM s.rp_low AS l WHERE c.id IS NOT NULL AND l.a > 10) AS n FROM (SELECT k."ID", k.b FROM s.rp_caps AS k) AS c ORDER BY 1
+----
+6	1
+200	1
+
+query II
+EXPLAIN SELECT c.b, (SELECT count(*) FROM s.rp_low AS l WHERE c.id IS NOT NULL AND l.a > 10) AS n FROM (SELECT k."ID", k.b FROM s.rp_caps AS k) AS c ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_low AS o WHERE EXISTS (SELECT 1 FROM (SELECT a AS z) AS q CROSS JOIN s.rp_caps AS d CROSS JOIN (SELECT 1 AS a) AS e CROSS JOIN (SELECT 2 AS a) AS f JOIN s.rp_low AS l USING (id))
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_low AS o WHERE EXISTS (SELECT 1 FROM (SELECT a AS z) AS q CROSS JOIN s.rp_caps AS d CROSS JOIN (SELECT 1 AS a) AS e CROSS JOIN (SELECT 2 AS a) AS f JOIN s.rp_low AS l USING (id))
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_caps AS c JOIN (SELECT o.id AS "ID" FROM s.rp_low AS o) AS l USING (id)
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_caps AS c JOIN (SELECT o.id AS "ID" FROM s.rp_low AS o) AS l USING (id)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+EXPLAIN MERGE INTO s.rp_orders AS o USING (SELECT q."K", q.i FROM s.rp_keys AS q) AS r USING (k) WHEN MATCHED THEN UPDATE SET id = r.i
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a table keeps the letters of its alias where another table or column has its name
+query I
+SELECT count(*) AS n FROM s.rp_low AS RP_KEYS JOIN (SELECT rp_keys.i FROM s.rp_keys) AS q ON Rp_Keys.id = q.i
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_low AS RP_KEYS JOIN (SELECT rp_keys.i FROM s.rp_keys) AS q ON Rp_Keys.id = q.i
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+UPDATE s.rp_keys AS "RP_Keys" SET "K" = 0 WHERE i > (SELECT min(rp_keys.i) FROM s.rp_keys) RETURNING "RP_Keys".i
+
+query II
+SELECT * FROM s.rp_keys ORDER BY i
+----
+1	6
+5	0
+
+statement ok
+CREATE TABLE s.rp_pairs (id INTEGER PRIMARY KEY, n INTEGER)
+
+statement ok
+INSERT INTO s.rp_pairs VALUES (1, 2)
+
+statement ok
+INSERT INTO s.rp_pairs AS "N" VALUES (1, 5), (7, 7) ON CONFLICT (id) DO UPDATE SET n = n.n + EXCLUDED.n
+
+statement ok
+INSERT INTO s.rp_pairs AS "Id" VALUES (1, (SELECT max(c."ID") FROM s.rp_caps AS c)) ON CONFLICT (id) DO UPDATE SET n = id.n + EXCLUDED.n
+
+query II
+EXPLAIN INSERT INTO s.rp_pairs AS "Id" VALUES (1, (SELECT max(c."ID") FROM s.rp_caps AS c)) ON CONFLICT (id) DO UPDATE SET n = id.n + EXCLUDED.n
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT * FROM s.rp_pairs ORDER BY id
+----
+1	12
+7	7
+
+# the tables of a statement that writes
+statement ok
+UPDATE s.rp_pairs AS p SET n = q.VAL FROM (SELECT o.id, l.id * 10 AS "Val" FROM s.rp_orders AS o JOIN s.rp_low AS l ON l.id < o.id) AS q WHERE q.ID = p.id
+
+statement ok
+UPDATE s.rp_pairs AS p SET n = p.n + l.a FROM s.rp_low AS l JOIN s.rp_caps AS c ON c."ID" = l.id WHERE l.id = p.id
+
+query II
+SELECT * FROM s.rp_pairs ORDER BY id
+----
+1	112
+7	7
+
+statement ok
+DELETE FROM s.rp_pairs AS p USING s.rp_low AS l JOIN s.rp_caps AS c ON c."ID" = l.id WHERE l.id = p.id
+
+statement ok
+MERGE INTO s.rp_pairs AS p USING (WITH C(I, a) AS (SELECT l.id, l.a FROM s.rp_low AS l) SELECT i, A FROM c) AS q ON q.I + 6 = p.id WHEN MATCHED THEN UPDATE SET n = Q.a WHEN NOT MATCHED THEN INSERT VALUES (q.I, q.A)
+
+query II
+SELECT * FROM s.rp_pairs ORDER BY id
+----
+7	100
+200	7
+
+# the condition of a SEMI or ANTI join finds the columns of its right side
+query I
+SELECT c."ID" FROM s.rp_caps c SEMI JOIN (SELECT l.id AS "B" FROM s.rp_low l) q ON c."ID" = q.b ORDER BY 1
+----
+1
+
+query II
+EXPLAIN SELECT c."ID" FROM s.rp_caps c SEMI JOIN (SELECT l.id AS "B" FROM s.rp_low l) q ON c."ID" = q.b ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT c."ID" FROM s.rp_caps c ANTI JOIN (SELECT l.id AS "B" FROM s.rp_low l) q ON c."ID" = q.b ORDER BY 1
+----
+5
+
+query II
+EXPLAIN SELECT c."ID" FROM s.rp_caps c ANTI JOIN (SELECT l.id AS "B" FROM s.rp_low l) q ON c."ID" = q.b ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a join condition finds the columns of its own tables first
+query I
+SELECT count(*) AS n FROM s.rp_caps AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS o FULL JOIN (SELECT l.id, o.b AS v FROM s.rp_orders AS l) AS q ON q.id = o.id WHERE q.v IS NOT NULL)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_caps AS o WHERE EXISTS (SELECT 1 FROM s.rp_low AS o FULL JOIN (SELECT l.id, o.b AS v FROM s.rp_orders AS l) AS q ON q.id = o.id WHERE q.v IS NOT NULL)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT t.id AS v, r.i FROM s.rp_low AS t, (LATERAL (SELECT t.id + 4 AS id) AS q JOIN s.rp_keys AS r ON id = r.i) ORDER BY 1
+----
+1	5
+
+query II
+EXPLAIN SELECT t.id AS v, r.i FROM s.rp_low AS t, (LATERAL (SELECT t.id + 4 AS id) AS q JOIN s.rp_keys AS r ON id = r.i) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a column that DuckDB reads as a string is compared as a string
+# the recursive term reads the recursive CTE, Postgres reads the CTE of the inner WITH
+query I
+SELECT sum(n) AS n FROM (WITH RECURSIVE r(n) AS (WITH r AS (SELECT min(id) AS n FROM s.rp_low) SELECT n FROM r UNION SELECT least(n + 1, 3) FROM r) SELECT n FROM r) AS q
+----
+6
+
+query II
+EXPLAIN SELECT sum(n) AS n FROM (WITH RECURSIVE r(n) AS (WITH r AS (SELECT min(id) AS n FROM s.rp_low) SELECT n FROM r UNION SELECT least(n + 1, 3) FROM r) SELECT n FROM r) AS q
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT sum(n) AS n FROM (WITH RECURSIVE R(n) AS (WITH r AS (SELECT min(id) AS n FROM s.rp_low) SELECT n FROM r UNION SELECT least(n + 1, 3) FROM R) SELECT n FROM R) AS q
+----
+6
+
+query II
+EXPLAIN SELECT sum(n) AS n FROM (WITH RECURSIVE R(n) AS (WITH r AS (SELECT min(id) AS n FROM s.rp_low) SELECT n FROM r UNION SELECT least(n + 1, 3) FROM R) SELECT n FROM R) AS q
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+# the table of a row is a virtual column of a table with partitions
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_parts (id INTEGER) PARTITION BY LIST (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_parts_1 PARTITION OF rp_parts FOR VALUES IN (1)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_parts_2 PARTITION OF rp_parts FOR VALUES IN (2)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.rp_parts VALUES (1), (2), (2)
+
+query I
+SELECT count(DISTINCT p.tableoid) AS n FROM s.rp_parts AS p
+----
+2
+
+query II
+EXPLAIN SELECT count(DISTINCT p.tableoid) AS n FROM s.rp_parts AS p
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_parts AS p WHERE EXISTS (SELECT 1 FROM s.rp_low AS p WHERE p.id = 1 AND p.tableoid > 0)
+----
+3
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_parts AS p WHERE EXISTS (SELECT 1 FROM s.rp_low AS p WHERE p.id = 1 AND p.tableoid > 0)
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_docs (n INTEGER, "ID" JSONB)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.rp_docs VALUES (1, '1.0'), (2, '1.00'), (3, '2.5')
+
+query I
+SELECT count(DISTINCT d.id) AS n FROM s.rp_docs AS d CROSS JOIN s.rp_low AS l
+----
+3
+
+query II
+EXPLAIN SELECT count(DISTINCT d.id) AS n FROM s.rp_docs AS d CROSS JOIN s.rp_low AS l
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT d.n FROM s.rp_docs AS d WHERE EXISTS (WITH rp_docs AS (SELECT 3 AS n) SELECT 1 FROM rp_docs AS r WHERE d.n < r.n AND d.id = '1.0')
+----
+1
+
+query II
+EXPLAIN SELECT DISTINCT d.n FROM s.rp_docs AS d WHERE EXISTS (WITH rp_docs AS (SELECT 3 AS n) SELECT 1 FROM rp_docs AS r WHERE d.n < r.n AND d.id = '1.0')
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_docs AS a WHERE EXISTS (SELECT 1 FROM (s.rp_low AS a JOIN s.rp_caps AS b ON a.id = b."ID") AS j WHERE a."ID" = '1.0')
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_docs AS a WHERE EXISTS (SELECT 1 FROM (s.rp_low AS a JOIN s.rp_caps AS b ON a.id = b."ID") AS j WHERE a."ID" = '1.0')
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# so is one that a star of a subquery passes on
+query I
+SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS rp_docs JOIN s.rp_low AS l ON rp_docs.n < l.id WHERE rp_docs."ID" = '1.0'
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS rp_docs JOIN s.rp_low AS l ON rp_docs.n < l.id WHERE rp_docs."ID" = '1.0'
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS q WHERE q."ID" = '1.0'
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS q WHERE q."ID" = '1.0'
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+WITH q AS (SELECT * FROM s.rp_docs) SELECT count(DISTINCT q."ID") AS n FROM q JOIN s.rp_low AS l ON q.n < l.id
+----
+3
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_docs) SELECT count(DISTINCT q."ID") AS n FROM q JOIN s.rp_low AS l ON q.n < l.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS q WHERE EXISTS (SELECT 1 FROM s.rp_docs AS r WHERE r.n = q.n AND q."ID" = r."ID")
+----
+3
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS q WHERE EXISTS (SELECT 1 FROM s.rp_docs AS r WHERE r.n = q.n AND q."ID" = r."ID")
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT max(q."ID" + 1) AS m FROM (SELECT n AS "ID" FROM s.rp_docs) AS q
+----
+4
+
+query II
+EXPLAIN SELECT max(q."ID" + 1) AS m FROM (SELECT n AS "ID" FROM s.rp_docs) AS q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS rp_docs JOIN s.rp_low AS l ON rp_docs.n < l.id WHERE EXISTS (SELECT 1 FROM s.rp_low AS r WHERE r.id = rp_docs.n AND rp_docs."ID" = '1.0')
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT * FROM s.rp_docs) AS rp_docs JOIN s.rp_low AS l ON rp_docs.n < l.id WHERE EXISTS (SELECT 1 FROM s.rp_low AS r WHERE r.id = rp_docs.n AND rp_docs."ID" = '1.0')
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_notes (id INTEGER PRIMARY KEY, j JSONB, txt TEXT)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.rp_notes VALUES (1, '1.0', 'a')
+
+statement ok
+INSERT INTO s.rp_notes AS q VALUES (1, '2.5', 'b'), (2, '2.5', 'c') ON CONFLICT (id) DO UPDATE SET txt = q.j || EXCLUDED.txt
+
+statement ok
+INSERT INTO s.rp_notes AS q VALUES (2, '7', (SELECT max(q."ID") FROM s.rp_docs AS q)) ON CONFLICT (id) DO UPDATE SET txt = q.j || EXCLUDED.txt
+
+query III
+SELECT * FROM s.rp_notes ORDER BY id
+----
+1	1.0	1.0b
+2	2.5	2.52.5
+
+# a subquery in a join has the name of a table in another query, which has a column of another type
+query I
+SELECT max(q.id) AS m FROM s.rp_low AS l JOIN (SELECT n AS i, n * 5 AS id FROM s.rp_docs) AS q ON q.i < l.id WHERE EXISTS (SELECT 1 FROM s.rp_docs AS q)
+----
+15
+
+query II
+EXPLAIN SELECT max(q.id) AS m FROM s.rp_low AS l JOIN (SELECT n AS i, n * 5 AS id FROM s.rp_docs) AS q ON q.i < l.id WHERE EXISTS (SELECT 1 FROM s.rp_docs AS q)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+DELETE FROM s.rp_docs WHERE n IN (SELECT q.i FROM s.rp_low AS l JOIN (SELECT n AS i, n * 5 AS id FROM s.rp_docs) AS q ON q.i < l.id ORDER BY q.id DESC LIMIT 1) AND EXISTS (SELECT 1 FROM s.rp_docs AS q)
+
+query I
+SELECT n FROM s.rp_docs ORDER BY n
+----
+1
+2
+
+# only the condition of a SEMI or ANTI join sees its right side
+query I
+SELECT max(q.id) AS m FROM s.rp_orders AS o ANTI JOIN s.rp_docs AS q ON q.n = o.id JOIN s.rp_low AS q ON o.id > 0
+----
+200
+
+query II
+EXPLAIN SELECT max(q.id) AS m FROM s.rp_orders AS o ANTI JOIN s.rp_docs AS q ON q.n = o.id JOIN s.rp_low AS q ON o.id > 0
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_docs AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l SEMI JOIN s.rp_caps AS q ON l.id = q."ID" WHERE q."ID" = '1.0')
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_docs AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l SEMI JOIN s.rp_caps AS q ON l.id = q."ID" WHERE q."ID" = '1.0')
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.rp_docs AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l ANTI JOIN s.rp_caps AS q ON l.id = q."ID" WHERE q."ID" = '1.0')
+----
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.rp_docs AS q WHERE EXISTS (SELECT 1 FROM s.rp_low AS l ANTI JOIN s.rp_caps AS q ON l.id = q."ID" WHERE q."ID" = '1.0')
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# the field of a composite column has the letters of its type
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_items (id INTEGER, payload rp_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_items VALUES (1, (7, 8)), (2, (9, 1))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT DISTINCT x FROM (SELECT i.payload.X FROM s.rp_items i) z ORDER BY 1
+----
+7
+9
+
+query II
+EXPLAIN SELECT DISTINCT x FROM (SELECT i.payload.X FROM s.rp_items i) z ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT Z.x FROM (SELECT i.payload.X FROM s.rp_items i) z ORDER BY 1
+----
+7
+9
+
+query II
+EXPLAIN SELECT DISTINCT Z.x FROM (SELECT i.payload.X FROM s.rp_items i) z ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a list of column aliases gives a column the name of another one
+query I
+SELECT max(id.x) AS m FROM s.rp_items AS t(payload, id)
+----
+9
+
+query II
+EXPLAIN SELECT max(id.x) AS m FROM s.rp_items AS t(payload, id)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a composite column of an inner table comes before a table around it
+statement ok
+CREATE TABLE s.rp_points (x INTEGER)
+
+statement ok
+INSERT INTO s.rp_points VALUES (5), (7), (99)
+
+query I
+SELECT (SELECT max(payload.x) FROM s.rp_items i) AS m FROM (SELECT 99 AS x) payload
+----
+9
+
+query I
+WITH payload AS (SELECT 1 AS n) SELECT payload.x FROM s.rp_items ORDER BY 1
+----
+7
+9
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 5 AS x) payload, s.rp_items i JOIN s.rp_low c ON payload.x = c.id + 6) AS n FROM (SELECT id, 1 AS x FROM s.rp_low) payload ORDER BY 1
+----
+1	1
+200	1
+
+query I
+SELECT v FROM (SELECT 99 AS x) payload, (s.rp_items i CROSS JOIN (SELECT payload.x AS v) q) ORDER BY 1
+----
+7
+9
+
+query I
+SELECT count(*) AS n FROM (SELECT 99 AS x) payload, (s.rp_items i SEMI JOIN s.rp_low l ON l.id = i.id AND payload.x = 7)
+----
+1
+
+statement ok
+DELETE FROM s.rp_points AS payload WHERE EXISTS (SELECT 1 FROM s.rp_items AS i WHERE payload.x = 99)
+
+statement ok
+UPDATE s.rp_points AS payload SET x = 0 WHERE EXISTS (SELECT 1 FROM s.rp_items AS i WHERE payload.x = 5)
+
+query I
+SELECT * FROM s.rp_points ORDER BY x
+----
+5
+7
+99
+
+query I
+SELECT DISTINCT payload.x FROM s.rp_items i, (SELECT 99 AS x) payload ORDER BY 1
+----
+99
+
+query II
+EXPLAIN SELECT DISTINCT payload.x FROM s.rp_items i, (SELECT 99 AS x) payload ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT max(payload.id) AS m, max(payload.payload.x) AS n FROM s.rp_items AS payload
+----
+2	9
+
+query II
+EXPLAIN SELECT max(payload.id) AS m, max(payload.payload.x) AS n FROM s.rp_items AS payload
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT (SELECT count(payload) FROM s.rp_items) AS n FROM (SELECT 1 AS n) payload
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT count(payload) FROM s.rp_items) AS n FROM (SELECT 1 AS n) payload
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT (SELECT count(v) FROM (SELECT payload.x AS v) q, s.rp_items i) AS n FROM (SELECT 99 AS x) payload
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT count(v) FROM (SELECT payload.x AS v) q, s.rp_items i) AS n FROM (SELECT 99 AS x) payload
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT o.id, i.payload.x AS v FROM s.rp_low o LEFT JOIN (s.rp_items i JOIN s.rp_low l ON l.id = i.id AND i.payload.x > 1) ON i.id = o.id ORDER BY 1
+----
+1	7
+200	NULL
+
+query II
+EXPLAIN SELECT o.id, i.payload.x AS v FROM s.rp_low o LEFT JOIN (s.rp_items i JOIN s.rp_low l ON l.id = i.id AND i.payload.x > 1) ON i.id = o.id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_nest AS (x rp_pair, z INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_nests (payload rp_nest)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_nests VALUES (((7, 8), 5)), (((9, 1), 6))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT max(payload.x.y) AS m FROM s.rp_nests AS n
+----
+8
+
+query II
+EXPLAIN SELECT max(payload.x.y) AS m FROM s.rp_nests AS n
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT max(payload.x.y) AS m FROM s.rp_nests AS n, s.rp_low AS x
+----
+8
+
+query I
+SELECT (SELECT max(payload.x.y) FROM s.rp_nests AS n) AS m FROM s.rp_low AS x ORDER BY 1
+----
+8
+8
+
+# the RETURNING list only finds the columns of the target
+statement error
+UPDATE s.rp_items AS i SET id = 0 FROM s.rp_points AS payload WHERE payload.x > i.id RETURNING payload.x
+----
+<REGEX>:.*RETURNING clause not yet supported for updates.*
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_items, rp_nests, rp_points')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_nest, rp_pair')
+
+# tables of two schemas have the same name
+statement ok
+ATTACH 'dbname=postgresscanner' AS rp (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA IF EXISTS rp.rp_old CASCADE
+
+statement ok
+DROP SCHEMA IF EXISTS rp.rp_new CASCADE
+
+statement ok
+CREATE SCHEMA rp.rp_old
+
+statement ok
+CREATE SCHEMA rp.rp_new
+
+statement ok
+CALL postgres_execute('rp', 'CREATE TABLE rp_old.t (id INTEGER, v JSONB)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE rp.rp_new.t (id INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO rp.rp_old.t VALUES (1, '1.0'), (2, '1.00'), (3, '0.5')
+
+statement ok
+INSERT INTO rp.rp_new.t VALUES (1, 9), (2, 10), (3, 8)
+
+query II
+SELECT max(rp_old.t.v), max(rp_new.t.v) FROM rp.rp_old.t JOIN rp.rp_new.t ON rp_old.t.id = rp_new.t.id
+----
+1.00	10
+
+query II
+EXPLAIN SELECT max(rp_old.t.v), max(rp_new.t.v) FROM rp.rp_old.t JOIN rp.rp_new.t ON rp_old.t.id = rp_new.t.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT max(rp_old.t.v), max(rp_new.t.v) FROM rp.rp_new.t JOIN rp.rp_old.t ON rp_old.t.id = rp_new.t.id
+----
+1.00	10
+
+query II
+EXPLAIN SELECT max(rp_old.t.v), max(rp_new.t.v) FROM rp.rp_new.t JOIN rp.rp_old.t ON rp_old.t.id = rp_new.t.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT (SELECT count(*) FROM rp.rp_new.t, rp.public.rp_low AS l JOIN rp.public.rp_caps AS c ON l.id = c."ID" AND rp_old.t.v IS NOT NULL) AS n FROM rp.rp_old.t ORDER BY 1
+----
+3
+3
+3
+
+query II
+EXPLAIN SELECT (SELECT count(*) FROM rp.rp_new.t, rp.public.rp_low AS l JOIN rp.public.rp_caps AS c ON l.id = c."ID" AND rp_old.t.v IS NOT NULL) AS n FROM rp.rp_old.t ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE TABLE rp.rp_old."U" (id INTEGER)
+
+statement ok
+CREATE TABLE rp.rp_new.u (id INTEGER)
+
+statement ok
+INSERT INTO rp.rp_old."U" VALUES (1), (2)
+
+statement ok
+INSERT INTO rp.rp_new.u VALUES (2), (3)
+
+query I
+SELECT count(rp_new.u.id) AS n FROM rp.rp_old."U" JOIN rp.rp_new.u ON rp_old.u.id = rp_new.u.id
+----
+1
+
+query II
+EXPLAIN SELECT count(rp_new.u.id) AS n FROM rp.rp_old."U" JOIN rp.rp_new.u ON rp_old.u.id = rp_new.u.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(rp_old.u.id) AS n FROM rp.rp_new.u JOIN rp.rp_old."U" ON rp_old.u.id = rp_new.u.id
+----
+1
+
+query II
+EXPLAIN SELECT count(rp_old.u.id) AS n FROM rp.rp_new.u JOIN rp.rp_old."U" ON rp_old.u.id = rp_new.u.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CALL postgres_execute('rp', 'CREATE TYPE rp_old.pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('rp', 'CREATE TABLE rp_old.rp_old (id INTEGER, rp_old rp_old.pair)')
+
+statement ok
+CALL postgres_execute('rp', 'INSERT INTO rp_old.rp_old VALUES (1, (3, 4)), (2, (5, 6))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT max(rp_old.rp_old.y) AS m, max(rp_old.rp_old.id) AS n FROM rp.rp_old.rp_old
+----
+6	2
+
+query II
+EXPLAIN SELECT max(rp_old.rp_old.y) AS m, max(rp_old.rp_old.id) AS n FROM rp.rp_old.rp_old
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CALL postgres_execute('rp', 'CREATE TYPE rp_old.part AS (t INTEGER, id INTEGER)')
+
+statement ok
+CALL postgres_execute('rp', 'CREATE TABLE rp_new.parts (id INTEGER, rp_old rp_old.part)')
+
+statement ok
+CALL postgres_execute('rp', 'INSERT INTO rp_new.parts VALUES (1, (50, 60)), (2, (70, 80))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT max(rp_old.t.id) AS m FROM rp.rp_old.t, rp.rp_new.parts AS p
+----
+3
+
+query II
+EXPLAIN SELECT max(rp_old.t.id) AS m FROM rp.rp_old.t, rp.rp_new.parts AS p
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) FROM rp.rp_old.t WHERE EXISTS (SELECT 1 FROM rp.rp_new.t WHERE rp_new.t.id = rp_old.t.id AND rp_old.t.v > '1.0')
+----
+1
+
+statement ok
+DELETE FROM rp.rp_new.t USING rp.rp_old.t WHERE rp_old.t.id = rp_new.t.id AND rp_old.t.v > '1.0'
+
+query II
+SELECT * FROM rp.rp_new.t ORDER BY id
+----
+1	9
+3	8
+
+# only a table has the name of its schema in front
+statement ok
+CREATE TABLE rp.rp_old.generate_series (id INTEGER)
+
+statement ok
+INSERT INTO rp.rp_old.generate_series VALUES (1), (2), (3)
+
+query I
+SELECT count(*) AS n FROM rp.rp_old.t WHERE EXISTS (SELECT 1 FROM rp.rp_old."U" AS t WHERE rp_old.t.v IS NOT NULL AND t.id = 2)
+----
+3
+
+query II
+EXPLAIN SELECT count(*) AS n FROM rp.rp_old.t WHERE EXISTS (SELECT 1 FROM rp.rp_old."U" AS t WHERE rp_old.t.v IS NOT NULL AND t.id = 2)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM rp.rp_old.generate_series WHERE EXISTS (SELECT 1 FROM generate_series(1, 2) WHERE rp_old.generate_series.id IS NOT NULL)
+----
+3
+
+query II
+EXPLAIN SELECT count(*) AS n FROM rp.rp_old.generate_series WHERE EXISTS (SELECT 1 FROM generate_series(1, 2) WHERE rp_old.generate_series.id IS NOT NULL)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE TABLE rp.rp_old."RP_Low" (id INTEGER)
+
+statement ok
+INSERT INTO rp.rp_old."RP_Low" VALUES (4)
+
+query I
+SELECT count(*) AS n FROM rp.public.rp_low, rp.rp_old."RP_Low" WHERE EXISTS (WITH rp_low AS (SELECT d.n FROM rp.public.rp_docs AS d) SELECT 1 FROM RP_LOW WHERE public.rp_low.id IS NOT NULL)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM rp.public.rp_low, rp.rp_old."RP_Low" WHERE EXISTS (WITH rp_low AS (SELECT d.n FROM rp.public.rp_docs AS d) SELECT 1 FROM RP_LOW WHERE public.rp_low.id IS NOT NULL)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+USE s.public
+
+query I
+SELECT count(*) AS n FROM rp_docs WHERE EXISTS (WITH rp_docs AS (SELECT l.id FROM rp_low AS l) SELECT 1 FROM rp_docs WHERE public.rp_docs."ID" IS NOT NULL)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM rp_docs WHERE EXISTS (WITH rp_docs AS (SELECT l.id FROM rp_low AS l) SELECT 1 FROM rp_docs WHERE public.rp_docs."ID" IS NOT NULL)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+USE memory
+
+query I
+SELECT count(*) AS n FROM (SELECT DISTINCT (WITH rp_docs AS (SELECT a FROM rp.public.rp_low AS l WHERE l.id = 1) SELECT public.rp_docs."ID" FROM rp_docs) AS v FROM rp.public.rp_docs) q
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT DISTINCT (WITH rp_docs AS (SELECT a FROM rp.public.rp_low AS l WHERE l.id = 1) SELECT public.rp_docs."ID" FROM rp_docs) AS v FROM rp.public.rp_docs) q
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT DISTINCT (WITH "RP_Docs" AS (SELECT l.a FROM s.rp_low AS l WHERE l.id = 1) SELECT public.RP_DOCS."ID" FROM rp_docs) AS v FROM s.rp_docs) q
+----
+2
+
+statement ok
+DROP SCHEMA rp.rp_old CASCADE
+
+statement ok
+DROP SCHEMA rp.rp_new CASCADE
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_low, rp_caps, rp_orders, rp_clients, rp_keys, rp_docs, rp_notes, rp_pairs, rp_parts')

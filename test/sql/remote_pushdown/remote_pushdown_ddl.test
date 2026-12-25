@@ -110,7 +110,7 @@ SELECT * FROM s.rp_ddl_ctas
 query II
 EXPLAIN CREATE OR REPLACE VIEW s.rp_ddl_view AS SELECT i IN (3, 4) AS g, SUM(i) AS total, COUNT(V) AS cnt FROM s.rp_ddl_src WHERE v LIKE 'v_' GROUP BY g
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*CREATE VIEW "public"."rp_ddl_view" AS SELECT .*CAST\(sum\("i"\) AS NUMERIC\(38,0\)\) AS "total", count\("v"\) AS "cnt" FROM "public"."rp_ddl_src" WHERE \("v" LIKE 'v_' ESCAPE ''\) GROUP BY "g".*
+physical_plan	<REGEX>:(?s).*Postgres Query.*CREATE VIEW "public"."rp_ddl_view" AS SELECT .*CAST\(sum\("i"\) AS NUMERIC\(38,0\)\) AS "total", CAST\(count\("v"\) AS BIGINT\) AS "cnt" FROM "public"."rp_ddl_src" WHERE \("v" LIKE 'v_' ESCAPE ''\) GROUP BY \("i" IN \(3, 4\)\).*
 
 statement ok
 CREATE OR REPLACE VIEW s.rp_ddl_view AS SELECT i IN (3, 4) AS g, SUM(i) AS total, COUNT(V) AS cnt FROM s.rp_ddl_src WHERE v LIKE 'v_' GROUP BY g
