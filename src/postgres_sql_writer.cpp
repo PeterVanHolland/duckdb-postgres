@@ -54,6 +54,7 @@
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
 #include "postgres_utils.hpp"
@@ -366,6 +367,37 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identi
 	return nullptr;
 }
 
+optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindColumnTable(const ColumnRefExpression &colref) {
+	if (table_scopes.empty()) {
+		return nullptr;
+	}
+	auto &names = colref.ColumnNames();
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	optional_ptr<TableCatalogEntry> found;
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() == 1 && table->ColumnExists(names[0])) {
+			found = table;
+			matches++;
+		} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
+			return table;
+		}
+	}
+	return names.size() == 1 && only_base_tables && matches == 1 ? found : nullptr;
+}
+
 LogicalType PostgresSQLWriter::InferType(const ParsedExpression &expr) {
 	auto result = InferTypeInternal(expr);
 	if (result.id() == LogicalTypeId::TIMESTAMP_TZ || result.id() == LogicalTypeId::TIME_TZ) {
@@ -380,37 +412,16 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && !table_scopes.empty()) {
 		// fast path: a column of one of the base tables in scope
-		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto &names = colref.ColumnNames();
 		if (names.size() == 1 && on_conflict_target && query_depth == on_conflict_depth &&
 		    on_conflict_target->ColumnExists(names[0])) {
 			// unqualified columns in ON CONFLICT DO UPDATE refer to the existing row
 			return on_conflict_target->GetColumn(names[0]).Type();
 		}
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes.back()) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (names.size() == 1 && table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
-			} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
-				return table->GetColumn(names[1]).Type();
-			}
-		}
-		if (names.size() == 1 && only_base_tables && matches == 1) {
-			return found->GetColumn(names[0]).Type();
+		auto table = FindColumnTable(colref);
+		if (table) {
+			return table->GetColumn(names.back()).Type();
 		}
 	}
 	interval_t interval;
@@ -929,6 +940,28 @@ static bool PostgresIsIntegerType(const LogicalType &type) {
 static bool PostgresIsNativeIntegerType(const LogicalType &type) {
 	return type.id() == LogicalTypeId::SMALLINT || type.id() == LogicalTypeId::INTEGER ||
 	       type.id() == LogicalTypeId::BIGINT;
+}
+
+//! Whether Postgres compares a value of the type with one of the target type as DuckDB does after its cast
+static bool PostgresComparesUncast(const LogicalType &type, const LogicalType &target, bool table_column) {
+	if (PostgresIsNativeIntegerType(type) && PostgresIsNativeIntegerType(target)) {
+		return true;
+	}
+	if (!table_column) {
+		// the cast of a computed value fails where DuckDB fails
+		return false;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::DATE:
+		return target.id() == LogicalTypeId::TIMESTAMP;
+	case LogicalTypeId::FLOAT:
+		return target.id() == LogicalTypeId::DOUBLE;
+	case LogicalTypeId::DECIMAL:
+		// a cast that cannot hold every value of the type fails in DuckDB
+		return target.id() == LogicalTypeId::DECIMAL && BoundCastExpression::CastIsInvertible(type, target);
+	default:
+		return false;
+	}
 }
 
 static bool PostgresIsNumericType(const LogicalType &type) {
@@ -2349,9 +2382,11 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			// an uncast integer column keeps its indexes usable
-			bool same_comparison = PostgresIsNativeIntegerType(types[i]) && PostgresIsNativeIntegerType(target);
-			if (types[i] != target && !same_comparison) {
+			// an uncast column keeps its indexes usable
+			auto &operand = operands[i].get();
+			bool table_column = operand.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+			                    FindColumnTable(operand.Cast<ColumnRefExpression>());
+			if (types[i] != target && !PostgresComparesUncast(types[i], target, table_column)) {
 				expr_str = WriteCast(expr_str, types[i], target);
 			} else if (has_trailing_blanks) {
 				expr_str = "CAST(" + expr_str + " AS TEXT)";
