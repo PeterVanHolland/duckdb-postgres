@@ -89,9 +89,9 @@ private:
 	bool SupportsCastType(const LogicalType &type);
 	//! Whether an expression / query can be serialized without depending on the types it operates on
 	bool SupportsTypeIndependent(ParsedExpression &expr);
-	bool SupportsQueryTypeIndependent(QueryNode &node);
+	bool SupportsQueryTypeIndependent(QueryNode &node, bool is_subquery = false);
 	//! Whether a query, its CTEs and the branches of its set operations are supported, apart from what is in them
-	bool SupportsQueryNodes(const QueryNode &node);
+	bool SupportsQueryNodes(const QueryNode &node, bool is_subquery);
 	//! Whether string ordering (ORDER BY, <, min, ...) has to be blocked because it differs from DuckDB's
 	//! The checks for statements - these cannot fall back to local execution when the writer cannot serialize them
 	PostgresCapabilities StatementCapabilities() const;

@@ -1812,6 +1812,82 @@ static bool PostgresIsTypeDependentFunction(const string &name) {
 	return TYPE_DEPENDENT_FUNCTIONS.count(name) > 0;
 }
 
+//! Whether a frame has an offset that must have the same value in the type of the ORDER BY key
+static bool PostgresHasRangeOffset(const WindowExpression &window) {
+	for (auto boundary : {window.WindowStart(), window.WindowEnd()}) {
+		if (boundary == WindowBoundary::EXPR_PRECEDING_RANGE || boundary == WindowBoundary::EXPR_FOLLOWING_RANGE) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Whether the columns of the keys have to be found to write a query, e.g. two keys can be the same column
+static bool PostgresHasTypeDependentGroups(const SelectNode &select) {
+	if (select.groups.grouping_sets.size() > 1 || (select.having && select.having->HasSubquery())) {
+		return true;
+	}
+	if (select.groups.group_expressions.empty()) {
+		return false;
+	}
+	for (auto &entry : select.select_list) {
+		if (entry->HasSubquery() || entry->GetExpressionClass() == ExpressionClass::STAR) {
+			return true;
+		}
+	}
+	for (auto &modifier : select.modifiers) {
+		if (modifier->type != ResultModifierType::ORDER_MODIFIER) {
+			continue;
+		}
+		for (auto &order : modifier->Cast<OrderModifier>().orders) {
+			if (order.expression->HasSubquery()) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+//! Whether an expression reads a column outside of the keys and aggregates
+static bool PostgresHasUngroupedColumn(const vector<unique_ptr<ParsedExpression>> &keys, const ParsedExpression &expr) {
+	for (auto &key : keys) {
+		if (key->Equals(expr)) {
+			return false;
+		}
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    PostgresCapabilities::IsAggregateFunction(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		return false;
+	}
+	bool result = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || PostgresHasUngroupedColumn(keys, child); });
+	return result;
+}
+
+//! Whether the FROM clause has a table with one of the names as its alias
+static bool PostgresHasAlias(const TableRef &ref, const case_insensitive_set_t &names) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return PostgresHasAlias(*join.left, names) || PostgresHasAlias(*join.right, names);
+	}
+	return !ref.alias.empty() && names.count(ref.alias.GetIdentifierName()) > 0;
+}
+
+//! Whether a name in a subquery can be a column of an outer query for one of DuckDB and Postgres only
+static bool PostgresHasOuterName(const SelectNode &select) {
+	if (select.having && PostgresHasUngroupedColumn(select.groups.group_expressions, *select.having)) {
+		return true;
+	}
+	// Postgres takes a column of an outer query before the row of a table
+	case_insensitive_set_t names;
+	PostgresCollectColumnRefs(select, names);
+	return select.from_table && PostgresHasAlias(*select.from_table, names);
+}
+
 bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 	if (!SupportsPushdown(expr)) {
 		unsupported_construct = expr.ToString();
@@ -1836,14 +1912,16 @@ bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 		}
 		break;
 	}
-	case ExpressionClass::WINDOW:
-		if (!writer_verifies_types &&
-		    PostgresIsTypeDependentFunction(expr.Cast<WindowExpression>().FunctionName().GetIdentifierName())) {
+	case ExpressionClass::WINDOW: {
+		auto &window = expr.Cast<WindowExpression>();
+		if (!writer_verifies_types && (PostgresIsTypeDependentFunction(window.FunctionName().GetIdentifierName()) ||
+		                               PostgresHasRangeOffset(window))) {
 			return false;
 		}
 		break;
+	}
 	case ExpressionClass::SUBQUERY:
-		if (!SupportsQueryTypeIndependent(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node)) {
+		if (!SupportsQueryTypeIndependent(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, true)) {
 			return false;
 		}
 		break;
@@ -1859,8 +1937,8 @@ bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 	return result;
 }
 
-bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node) {
-	if (!SupportsQueryNodes(node)) {
+bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node, bool is_subquery) {
+	if (!SupportsQueryNodes(node, is_subquery)) {
 		return false;
 	}
 	bool result = true;
@@ -1880,33 +1958,38 @@ bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node) {
 			    unsupported_construct = ref.ToString();
 			    result = false;
 		    } else if (ref.type == TableReferenceType::SUBQUERY) {
-			    result = SupportsQueryNodes(*ref.Cast<SubqueryRef>().subquery->node);
+			    result = SupportsQueryNodes(*ref.Cast<SubqueryRef>().subquery->node, true);
 		    }
 	    });
 	return result;
 }
 
-bool PostgresCapabilities::SupportsQueryNodes(const QueryNode &node) {
+bool PostgresCapabilities::SupportsQueryNodes(const QueryNode &node, bool is_subquery) {
 	if (!SupportsPushdown(node)) {
 		unsupported_construct = node.ToString();
 		return false;
 	}
 	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node && !SupportsQueryNodes(*cte.second->query_node)) {
+		if (cte.second->query_node && !SupportsQueryNodes(*cte.second->query_node, is_subquery)) {
 			return false;
 		}
 	}
 	switch (node.type) {
+	case QueryNodeType::SELECT_NODE: {
+		auto &select = node.Cast<SelectNode>();
+		return writer_verifies_types ||
+		       (!PostgresHasTypeDependentGroups(select) && !(is_subquery && PostgresHasOuterName(select)));
+	}
 	case QueryNodeType::SET_OPERATION_NODE:
 		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (!SupportsQueryNodes(*child)) {
+			if (!SupportsQueryNodes(*child, is_subquery)) {
 				return false;
 			}
 		}
 		break;
 	case QueryNodeType::RECURSIVE_CTE_NODE: {
 		auto &cte = node.Cast<RecursiveCTENode>();
-		if (!SupportsQueryNodes(*cte.left) || !SupportsQueryNodes(*cte.right)) {
+		if (!SupportsQueryNodes(*cte.left, is_subquery) || !SupportsQueryNodes(*cte.right, is_subquery)) {
 			return false;
 		}
 		break;
