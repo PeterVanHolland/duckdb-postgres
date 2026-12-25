@@ -196,6 +196,73 @@ SELECT DISTINCT ON ('x', k) k FROM s.rp_constant_keys
 1
 2
 
+# a DELETE and a CREATE TABLE AS over such a target keep every row
+statement ok
+CREATE OR REPLACE TABLE s.rp_constant_keys_keep (k INTEGER, note VARCHAR)
+
+statement ok
+INSERT INTO s.rp_constant_keys_keep VALUES (10, 'a'), (20, 'b'), (30, 'c')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_constant_keys_distinct (k INTEGER)
+
+statement ok
+INSERT INTO s.rp_constant_keys_distinct VALUES (10), (20), (30)
+
+# without the pushdown
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+DELETE FROM s.rp_constant_keys_distinct WHERE k NOT IN (SELECT DISTINCT ON (1.5) k FROM s.rp_constant_keys_keep)
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_constant_keys_distinct
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE rp_constant_keys_copied AS SELECT DISTINCT ON (1.5) k, note FROM s.rp_constant_keys_keep
+
+query IT
+SELECT * FROM rp_constant_keys_copied ORDER BY k
+----
+10	a
+20	b
+30	c
+
+statement ok
+RESET disabled_optimizers
+
+# and with it
+query II
+EXPLAIN DELETE FROM s.rp_constant_keys_distinct
+WHERE k NOT IN (SELECT DISTINCT ON (1.5) k FROM s.rp_constant_keys_keep)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+DELETE FROM s.rp_constant_keys_distinct WHERE k NOT IN (SELECT DISTINCT ON (1.5) k FROM s.rp_constant_keys_keep)
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_constant_keys_distinct
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE rp_constant_keys_copied AS SELECT DISTINCT ON (1.5) k, note FROM s.rp_constant_keys_keep
+
+query IT
+SELECT * FROM rp_constant_keys_copied ORDER BY k
+----
+10	a
+20	b
+30	c
+
 # a literal ORDER BY key stays with DuckDB
 query II
 EXPLAIN SELECT i FROM s.rp_constant_keys ORDER BY 'x', i
@@ -215,6 +282,15 @@ query II
 EXPLAIN SELECT DISTINCT ON (k) k FROM s.rp_constant_keys
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON.*
+
+statement ok
+DROP TABLE rp_constant_keys_copied
+
+statement ok
+DROP TABLE s.rp_constant_keys_distinct
+
+statement ok
+DROP TABLE s.rp_constant_keys_keep
 
 statement ok
 DROP TABLE s.rp_constant_keys_target
