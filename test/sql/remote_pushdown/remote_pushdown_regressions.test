@@ -58,6 +58,37 @@ EXPLAIN SELECT i FROM s.rp_reg WHERE i = '3' OR f < 2 ORDER BY i
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*
 
+# integer comparisons omit widening casts
+query II
+EXPLAIN SELECT i FROM s.rp_reg WHERE i = CAST(3 AS BIGINT) ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("i" = 3\).*
+
+query II
+EXPLAIN SELECT i FROM s.rp_reg WHERE i IN (CAST(3 AS BIGINT), 5000000000) ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("i" IN \(3, 5000000000\)\).*
+
+query II
+EXPLAIN SELECT i FROM s.rp_reg WHERE i BETWEEN 6 AND CAST(7 AS BIGINT) ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("i" BETWEEN 6 AND 7\).*
+
+query I
+SELECT i FROM s.rp_reg
+WHERE i = CAST(3 AS BIGINT) OR i IN (CAST(5 AS BIGINT), 5000000000) OR i BETWEEN 6 AND CAST(7 AS BIGINT) ORDER BY i
+----
+3
+5
+6
+7
+
+# a column that DuckDB compares as another kind of type keeps its cast
+query II
+EXPLAIN SELECT i FROM s.rp_reg WHERE i = CAST(3 AS DOUBLE) ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \(CAST\("i" AS DOUBLE PRECISION\) = .*
+
 # aggregates of booleans and floats
 query IIII rowsort
 SELECT min(b), max(b), sum(f), avg(i) FROM s.rp_reg
