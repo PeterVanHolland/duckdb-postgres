@@ -950,6 +950,22 @@ static bool PostgresIsDateTimeType(const LogicalType &type) {
 	}
 }
 
+//! DuckDB rounds x * 10^scale half away from zero, a cast of Postgres to NUMERIC starts from 6 or 15 digits of x
+static string PostgresFloatToDecimal(const string &expr, const LogicalType &decimal_type) {
+	auto width = DecimalType::GetWidth(decimal_type);
+	auto scale = DecimalType::GetScale(decimal_type);
+	// twice the product as a DOUBLE PRECISION, a half is a whole number then
+	auto doubled = "trunc(" + expr + " * CAST('2e" + to_string(scale) + "' AS DOUBLE PRECISION))";
+	if (width <= Decimal::MAX_WIDTH_INT64) {
+		doubled = "CAST(" + doubled + " AS BIGINT)";
+	} else {
+		// to_char writes every digit of a DOUBLE PRECISION
+		doubled = "CAST(to_char(" + doubled + ", '9." + string(width, '9') + "EEEE') AS NUMERIC)";
+	}
+	// in halves of the last digit, which the cast to the DECIMAL rounds
+	return doubled + " * 0." + string(scale, '0') + "5";
+}
+
 //! Whether Postgres formats values of this type as text exactly like DuckDB casts them to VARCHAR - when used as
 //! a concat / || argument (the output function is used) or explicitly cast to TEXT (booleans are cast to
 //! 'true' / 'false', but output as 't' / 'f')
@@ -1006,6 +1022,10 @@ string PostgresSQLWriter::WriteCast(const string &child_str, const LogicalType &
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
 	case LogicalTypeId::DECIMAL:
+		if (target_type.id() == LogicalTypeId::DECIMAL &&
+		    (source_id == LogicalTypeId::FLOAT || source_id == LogicalTypeId::DOUBLE)) {
+			return cast(PostgresFloatToDecimal(child_str, target_type));
+		}
 		if (PostgresIsNumericType(source_type) || source_id == LogicalTypeId::VARCHAR) {
 			return cast(child_str);
 		}
