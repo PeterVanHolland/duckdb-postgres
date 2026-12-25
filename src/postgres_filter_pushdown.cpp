@@ -5,6 +5,9 @@
 
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/unordered_set.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -245,6 +248,62 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		result += filter_text;
 	}
 	return result;
+}
+
+//! Whether the filter keeps only rows whose column is equal to one of the constants it names
+static bool SelectsConstants(const Expression &expr) {
+	auto optional_child = ExpressionFilter::GetOptionalFilterChild(expr);
+	if (optional_child) {
+		return SelectsConstants(*optional_child);
+	}
+	if (BoundComparisonExpression::IsComparison(expr)) {
+		ExpressionType comparison_type;
+		auto &comparison = expr.Cast<BoundFunctionExpression>();
+		return ExpressionFilter::TryGetColumnConstantComparison(comparison, comparison_type) &&
+		       comparison_type == ExpressionType::COMPARE_EQUAL;
+	}
+	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		for (auto &child : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (SelectsConstants(*child)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return ExpressionFilter::IsNativeInFilter(expr);
+}
+
+bool PostgresFilterPushdown::SelectsByKey(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
+                                          const PostgresBindData &bind_data) {
+	using namespace dbconnector;
+	if (!filters) {
+		return false;
+	}
+	unordered_set<column_t> selected_columns;
+	for (auto &entry : filters->ColumnFilters()) {
+		auto column_id = column_ids[entry.GetIndex()];
+		if (IsVirtualColumn(column_id)) {
+			continue;
+		}
+		// an equality of strings is written with COLLATE "C", which the index of a key does not serve
+		if (bind_data.types[column_id].id() == LogicalTypeId::VARCHAR) {
+			continue;
+		}
+		auto &expr = table_scan::FilterUtil::GetExpression(entry.Filter(), "PostgresFilterPushdown::SelectsByKey");
+		if (SelectsConstants(expr)) {
+			selected_columns.insert(column_id);
+		}
+	}
+	for (auto &key : bind_data.unique_keys) {
+		bool selected = true;
+		for (auto column_id : key) {
+			selected = selected && selected_columns.find(column_id) != selected_columns.end();
+		}
+		if (selected) {
+			return true;
+		}
+	}
+	return false;
 }
 
 } // namespace duckdb
