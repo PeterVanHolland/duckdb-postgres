@@ -1,0 +1,79 @@
+# name: test/sql/misc/postgres_binary_read_arguments.test
+# description: A NULL argument or a columns argument that is no struct of types is a regular error
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DETACH s
+
+statement ok
+COPY (SELECT 1::INTEGER AS a, 'x' AS b) TO '{TEST_DIR}/arguments.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary(NULL, columns={a: 'INTEGER', b: 'VARCHAR'});
+----
+Binder Error: read_postgres_binary file_path cannot be NULL
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns=NULL);
+----
+Binder Error: read_postgres_binary columns cannot be NULL
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns=NULL::STRUCT(a VARCHAR, b VARCHAR));
+----
+Binder Error: read_postgres_binary columns cannot be NULL
+
+foreach columns 1 'INTEGER' ['INTEGER'] MAP{'a':'INTEGER'}
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns={columns});
+----
+Binder Error: read_postgres_binary columns requires a struct as input
+
+endloop
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns=struct_pack());
+----
+Binder Error: read_postgres_binary requires at least a single column as input
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns={a: 'INTEGER', b: NULL});
+----
+Binder Error: read_postgres_binary columns cannot have a NULL type
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns={a: 'INTEGER', b: 'VARCHAR'}, buffer_size=NULL);
+----
+Binder Error: read_postgres_binary buffer_size cannot be NULL
+
+# the arguments of a prepared statement are checked when it is executed
+statement ok
+PREPARE read_file AS
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns=$1, buffer_size=$2);
+
+statement error
+EXECUTE read_file(NULL, 1024);
+----
+Binder Error: read_postgres_binary columns cannot be NULL
+
+statement error
+EXECUTE read_file({a: 'INTEGER', b: 'VARCHAR'}, NULL);
+----
+Binder Error: read_postgres_binary buffer_size cannot be NULL
+
+query II
+EXECUTE read_file({a: 'INTEGER', b: 'VARCHAR'}, 1024);
+----
+1	x
+
+# a struct without names gives the types alone
+query II
+SELECT * FROM read_postgres_binary('{TEST_DIR}/arguments.bin', columns=ROW('INTEGER', 'VARCHAR'));
+----
+1	x
