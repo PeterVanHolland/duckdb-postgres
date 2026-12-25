@@ -161,7 +161,11 @@ private:
 	}
 
 	PostgresDecimalConfig ReadDecimalConfig();
+	//! Appends the base 10000 digits, four characters each
+	void ReadDecimalDigits(const PostgresDecimalConfig &config, string &text);
 	PostgresDecimal<double> ReadDecimalAsDouble();
+	//! The value has to be finite
+	string ReadDecimalAsText(const PostgresDecimalConfig &config);
 
 	static PostgresDecimalKind NonFiniteDecimalKindFromSign(uint16_t dec_sign);
 

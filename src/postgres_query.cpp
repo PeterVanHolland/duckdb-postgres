@@ -161,6 +161,29 @@ static vector<string> ExtractPreliminaryQueries(TableFunctionBindInput &input) {
 	return queries;
 }
 
+static vector<LogicalType> ExtractResultTypes(TableFunctionBindInput &input) {
+	vector<LogicalType> types;
+	auto it = input.named_parameters.find("result_types");
+	if (it == input.named_parameters.end() || it->second.IsNull()) {
+		return types;
+	}
+	if (it->second.type().id() != LogicalTypeId::STRUCT) {
+		throw BinderException("Result types must be specified in a STRUCT");
+	}
+	for (auto &child : StructType::GetChildTypes(it->second.type())) {
+		types.push_back(child.second);
+	}
+	return types;
+}
+
+//! Whether a NUMERIC that is read as DOUBLE can lose digits of the type
+static bool IsExactNumeric(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::LIST) {
+		return IsExactNumeric(ListType::GetChildType(type));
+	}
+	return type.IsIntegral() || type.id() == LogicalTypeId::DECIMAL;
+}
+
 static uint64_t ExtractPinnedConnId(TableFunctionBindInput &input) {
 	uint64_t pinned_connection_id = 0;
 	auto conn_it = input.named_parameters.find("connection");
@@ -318,6 +341,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	auto result = make_uniq<PostgresBindData>(context, catalog.GetName());
 	result->pinned_connection_id = pinned_connection_id;
 	auto type_config = PostgresTypeConfig::FromContext(context);
+	auto result_types = ExtractResultTypes(input);
 	for (idx_t c = 0; c < nfields; c++) {
 		PostgresType postgres_type;
 		postgres_type.oid = PQftype(describe_prepared, c);
@@ -330,7 +354,14 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 			type_data.type_name = PostgresUtils::PostgresOidToName(postgres_type.oid);
 		}
 		type_data.type_modifier = PQfmod(describe_prepared, c);
-		auto converted_type = PostgresUtils::TypeToLogicalType(nullptr, nullptr, type_config, type_data, postgres_type);
+		auto column_config = type_config;
+		if (c < result_types.size() && IsExactNumeric(result_types[c])) {
+			// the digits are read as they are sent, without a cast around the query
+			column_config.numeric_as_varchar = false;
+			column_config.exact_numeric = true;
+		}
+		auto converted_type =
+		    PostgresUtils::TypeToLogicalType(nullptr, nullptr, column_config, type_data, postgres_type);
 		result->postgres_types.push_back(postgres_type);
 		PostgresColumnType column_type;
 		column_type.oid = PQftype(describe_prepared, c);
@@ -392,6 +423,7 @@ static FunctionSignature PostgresQuerySignature(bool suppress_dml_output) {
 		    options.Add("clear_catalog_cache", LogicalType::BOOLEAN);
 		    options.Add("return_changed_rows", LogicalType::BOOLEAN);
 		    options.Add("modifies_database", LogicalType::BOOLEAN);
+		    options.Add("result_types", LogicalType::ANY);
 	    });
 	return signature;
 }
