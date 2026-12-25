@@ -263,6 +263,34 @@ static vector<string> GetWrappedNames(const PostgresBindData &bind_data) {
 	return names;
 }
 
+//! Whether Postgres finds each column that the scan reads by the name DuckDB gave it, among results of these names
+static bool IsSafeByName(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
+                         const vector<string> &described_names, bool is_bound = true) {
+	for (auto column_id : lstate.column_ids) {
+		if (column_id >= bind_data.names.size()) {
+			continue;
+		}
+		auto &name = bind_data.names[column_id];
+		if (std::count(described_names.begin(), described_names.end(), name) != 1 ||
+		    (is_bound && described_names[column_id] != name)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static vector<string> DescribeNames(ClientContext &context, PostgresConnection &con, const string &sql) {
+	vector<PostgresDescribeCommand> commands;
+	commands.emplace_back(string(), sql);
+	con.PrepareAndDescribe(context, commands);
+	auto &described = commands[0].describe_result;
+	vector<string> names;
+	for (idx_t i = 0; described && i < NumericCast<idx_t>(PQnfields(described->res)); i++) {
+		names.emplace_back(PQfname(described->res, i));
+	}
+	return names;
+}
+
 static string WriteColumnNames(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
                                const vector<string> &names, bool &col_names_required) {
 	string col_names;
@@ -321,10 +349,22 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 
 	lstate.use_text_protocol = bind_data.use_text_protocol ||
 	                           (bind_data.text_protocol_fallback && RequiresTextProtocol(bind_data, lstate.column_ids));
-	auto wrapped_names = GetWrappedNames(bind_data);
+	bool names_required = bind_data.renamed_results && !IsSafeByName(bind_data, lstate, bind_data.described_names);
+	auto wrapped_names = names_required ? GetWrappedNames(bind_data) : vector<string>();
 	auto &column_names = wrapped_names.empty() ? bind_data.names : wrapped_names;
 	bool col_names_required = false;
 	string col_names = WriteColumnNames(bind_data, lstate, column_names, col_names_required);
+	if (col_names_required && names_required) {
+		// the names stand for places, the results can have changed since the bind described them
+		auto described_names = DescribeNames(context, lstate.GetConnection(), bind_data.sql);
+		names_required = described_names == bind_data.described_names;
+		if (!names_required && !IsSafeByName(bind_data, lstate, described_names, false)) {
+			throw InvalidInputException("The results of the Postgres query changed since the query was bound");
+		}
+		if (!names_required) {
+			col_names = WriteColumnNames(bind_data, lstate, bind_data.names, col_names_required);
+		}
+	}
 	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data);
 
 	string filter;
@@ -346,7 +386,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	string query;
 	if (bind_data.table_name.empty()) {
 		D_ASSERT(!bind_data.sql.empty());
-		if (col_names_required && bind_data.renamed_results) {
+		if (col_names_required && names_required) {
 			// several columns of the query can have the same name
 			auto names = StringUtil::Join(column_names, column_names.size(), ", ", PostgresUtils::WriteIdentifier);
 			query = StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery(%s) %s", col_names, bind_data.sql,

@@ -82,6 +82,8 @@ public:
 	bool clear_catalog_cache = false;
 	//! Set by postgres_query's bind when it gave a result another name, the scan then names the results itself
 	bool renamed_results = false;
+	//! Set by postgres_query's bind, the names of the results as Postgres described them
+	vector<string> described_names;
 	idx_t max_threads = 1;
 	PostgresTypeConfig type_config;
 	//! The server the scan reads from - set in PrepareBind
