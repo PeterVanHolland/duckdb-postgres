@@ -1,0 +1,182 @@
+# name: test/sql/storage/attach_row_type_reload_dml.test
+# description: An UPDATE and a DELETE read the fields of a row type under the names a table statement gave them
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# one attachment sends an ALTER TABLE and a DROP TABLE as a whole, the other does not
+statement ok
+ATTACH 'dbname=postgresscanner' AS pushed (TYPE POSTGRES)
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# DuckDB computes a statement that has a table of its own
+statement ok
+CREATE TABLE limits AS SELECT 50 AS most
+
+statement ok
+CREATE TABLE picked AS SELECT 1 AS id
+
+foreach db pushed s
+
+statement ok
+CALL postgres_execute('{db}', 'DROP SCHEMA IF EXISTS row_dml CASCADE')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE SCHEMA row_dml')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_dml.price_range (low INTEGER, high INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_dml.offers (id INTEGER, p row_dml.price_range, best INTEGER)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_dml.offers VALUES (1, ROW(10, 90), NULL), (2, ROW(70, 20), NULL)')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_dml.offers_control AS SELECT * FROM row_dml.offers')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_dml.made_range (low INTEGER, high INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query ITI
+SELECT o.* FROM {db}.row_dml.offers o, limits ORDER BY id
+----
+1	{'low': 10, 'high': 90}	NULL
+2	{'low': 70, 'high': 20}	NULL
+
+# the names of the two fields are exchanged
+statement ok
+ALTER TABLE {db}.row_dml.price_range RENAME COLUMN low TO tmp
+
+statement ok
+ALTER TABLE {db}.row_dml.price_range RENAME COLUMN high TO low
+
+statement ok
+ALTER TABLE {db}.row_dml.price_range RENAME COLUMN tmp TO high
+
+statement ok
+UPDATE {db}.row_dml.offers SET best = p.high FROM picked WHERE picked.id = offers.id
+
+query II
+SELECT * FROM postgres_query('{db}', 'SELECT id, best FROM row_dml.offers ORDER BY id')
+----
+1	10
+2	NULL
+
+query ITI
+SELECT o.* FROM {db}.row_dml.offers o, limits ORDER BY id
+----
+1	{'high': 10, 'low': 90}	10
+2	{'high': 70, 'low': 20}	NULL
+
+statement ok
+DELETE FROM {db}.row_dml.offers USING limits WHERE offers.p.high > limits.most
+
+query I
+SELECT * FROM postgres_query('{db}', 'SELECT id FROM row_dml.offers')
+----
+1
+
+# the same behind a cleared cache
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+UPDATE {db}.row_dml.offers_control SET best = p.high FROM picked WHERE picked.id = offers_control.id
+
+query II
+SELECT * FROM postgres_query('{db}', 'SELECT id, best FROM row_dml.offers_control ORDER BY id')
+----
+1	10
+2	NULL
+
+query ITI
+SELECT o.* FROM {db}.row_dml.offers_control o, limits ORDER BY id
+----
+1	{'high': 10, 'low': 90}	10
+2	{'high': 70, 'low': 20}	NULL
+
+statement ok
+DELETE FROM {db}.row_dml.offers_control USING limits WHERE offers_control.p.high > limits.most
+
+query I
+SELECT * FROM postgres_query('{db}', 'SELECT id FROM row_dml.offers_control')
+----
+1
+
+# a table that is dropped and created with its columns in the other order
+query I
+SELECT count(*) FROM {db}.row_dml.made_range, limits
+----
+0
+
+# a DROP with two name parts is sent as a whole
+statement ok
+USE {db}
+
+statement ok
+DROP TABLE row_dml.made_range
+
+statement ok
+CREATE TABLE row_dml.made_range (high INTEGER, low INTEGER)
+
+statement ok
+USE memory
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_dml.made_offers (id INTEGER, p row_dml.made_range)')
+
+statement ok
+CALL postgres_execute('{db}', 'INSERT INTO row_dml.made_offers VALUES (1, ROW(10, 90)), (2, ROW(70, 20))')
+
+statement ok
+CALL postgres_execute('{db}', 'CREATE TABLE row_dml.made_offers_control AS SELECT * FROM row_dml.made_offers')
+
+statement ok
+DELETE FROM {db}.row_dml.made_offers USING limits WHERE made_offers.p.high > limits.most
+
+query I
+SELECT * FROM postgres_query('{db}', 'SELECT id FROM row_dml.made_offers')
+----
+1
+
+query IT
+SELECT o.* FROM {db}.row_dml.made_offers o, limits ORDER BY id
+----
+1	{'high': 10, 'low': 90}
+
+# the same behind a cleared cache
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DELETE FROM {db}.row_dml.made_offers_control USING limits WHERE made_offers_control.p.high > limits.most
+
+query I
+SELECT * FROM postgres_query('{db}', 'SELECT id FROM row_dml.made_offers_control')
+----
+1
+
+query IT
+SELECT o.* FROM {db}.row_dml.made_offers_control o, limits ORDER BY id
+----
+1	{'high': 10, 'low': 90}
+
+statement ok
+CALL postgres_execute('{db}', 'DROP SCHEMA row_dml CASCADE')
+
+endloop
