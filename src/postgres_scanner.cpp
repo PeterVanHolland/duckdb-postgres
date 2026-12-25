@@ -255,7 +255,7 @@ static vector<string> GetWrappedNames(const PostgresBindData &bind_data) {
 		is_cut = is_cut || name.size() > MAX_IDENTIFIER_LENGTH;
 	}
 	vector<string> names;
-	if (is_cut && bind_data.table_name.empty()) {
+	if (is_cut && bind_data.renamed_results) {
 		for (idx_t i = 0; i < bind_data.names.size(); i++) {
 			names.push_back("__column_" + to_string(i + 1));
 		}
@@ -346,11 +346,14 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	string query;
 	if (bind_data.table_name.empty()) {
 		D_ASSERT(!bind_data.sql.empty());
-		if (col_names_required) {
+		if (col_names_required && bind_data.renamed_results) {
 			// several columns of the query can have the same name
 			auto names = StringUtil::Join(column_names, column_names.size(), ", ", PostgresUtils::WriteIdentifier);
 			query = StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery(%s) %s", col_names, bind_data.sql,
 			                           names, filter);
+		} else if (col_names_required) {
+			query =
+			    StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery %s", col_names, bind_data.sql, filter);
 		} else if (!filter.empty()) {
 			query = StringUtil::Format("%s %s", bind_data.sql, filter);
 		} else {

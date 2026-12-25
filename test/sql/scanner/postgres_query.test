@@ -321,7 +321,7 @@ ford	black
 query I
 SELECT COUNT(*)
 FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query = 'SELECT "brand", "color"::VARCHAR FROM (SELECT brand, color FROM cars) AS __unnamed_subquery("brand", "color") '
+WHERE query = 'SELECT "brand", "color"::VARCHAR FROM (SELECT brand, color FROM cars) AS __unnamed_subquery '
 ----
 1
 
@@ -335,7 +335,7 @@ select count(*) from postgres_query('s1', 'SELECT * FROM cars WHERE color=''red'
 query I
 SELECT COUNT(*)
 FROM duckdb_logs_parsed('PostgresQueryLog')
-WHERE query = 'SELECT "brand" FROM (SELECT * FROM cars WHERE color=''red'') AS __unnamed_subquery("brand", "model", "color") '
+WHERE query = 'SELECT "brand" FROM (SELECT * FROM cars WHERE color=''red'') AS __unnamed_subquery '
 ----
 1
 
@@ -518,6 +518,308 @@ query II
 FROM postgres_query('s1', replace('SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x', 'x', repeat('x', 63)))
 ----
 10.0.0.1/32	10.0.0.2/32
+
+# a prepared read of a part goes by the names after the result lost a column and gained one
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_swap')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_swap (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_swap VALUES (3, 4, 5)')
+
+statement ok
+PREPARE swap_default AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_swap AS t')
+
+statement ok
+PREPARE swap_binary AS
+SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_swap AS t', query_mode='PLAIN_QUERY_BINARY')
+
+statement ok
+PREPARE swap_text AS
+SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_swap AS t', query_mode='PLAIN_QUERY_TEXT')
+
+query I
+EXECUTE swap_default
+----
+5
+
+query I
+EXECUTE swap_binary
+----
+5
+
+query I
+EXECUTE swap_text
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_swap DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_swap ADD COLUMN d INTEGER DEFAULT 9')
+
+query I
+EXECUTE swap_default
+----
+5
+
+query I
+EXECUTE swap_binary
+----
+5
+
+query I
+EXECUTE swap_text
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_swap')
+
+# or after the column that it reads was dropped and added again
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_again')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_again (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_again VALUES (3, 4, 5)')
+
+statement ok
+PREPARE again_first AS SELECT a FROM postgres_query('s1', 'SELECT t.* FROM prepared_again AS t')
+
+query I
+EXECUTE again_first
+----
+3
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_again DROP COLUMN a')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_again ADD COLUMN a INTEGER DEFAULT 7')
+
+query I
+EXECUTE again_first
+----
+7
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_again')
+
+# or after the result gained a column of another type
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_type')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_type (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_type VALUES (3, 4, 5)')
+
+statement ok
+PREPARE type_last AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_type AS t')
+
+query I
+EXECUTE type_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_type DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_type ADD COLUMN d TEXT DEFAULT ''x''')
+
+query I
+EXECUTE type_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_type')
+
+# or after the result only lost a column, behind or in front of the one read, or only gained one
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_lost')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_lost (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_lost VALUES (3, 4, 5)')
+
+statement ok
+PREPARE lost_first AS SELECT a FROM postgres_query('s1', 'SELECT t.* FROM prepared_lost AS t')
+
+statement ok
+PREPARE lost_last AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_lost AS t')
+
+query I
+EXECUTE lost_first
+----
+3
+
+query I
+EXECUTE lost_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_lost DROP COLUMN b')
+
+query I
+EXECUTE lost_first
+----
+3
+
+query I
+EXECUTE lost_last
+----
+5
+
+statement ok
+PREPARE gained_last AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_lost AS t')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_lost ADD COLUMN d INTEGER DEFAULT 9')
+
+query I
+EXECUTE gained_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_lost')
+
+# and a prepared INSERT stores the column that it names
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_rows')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_rows (id INTEGER, customer INTEGER, ref INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_rows VALUES (1, 10, 71), (2, 20, 72)')
+
+statement ok
+CREATE TABLE prepared_refs (ref INTEGER)
+
+statement ok
+PREPARE rows_select AS SELECT ref FROM postgres_query('s1', 'SELECT t.* FROM prepared_rows AS t') ORDER BY ALL
+
+statement ok
+PREPARE rows_insert AS INSERT INTO prepared_refs
+SELECT ref FROM postgres_query('s1', 'SELECT t.* FROM prepared_rows AS t')
+
+query I
+EXECUTE rows_select
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_rows DROP COLUMN customer')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_rows ADD COLUMN batch INTEGER DEFAULT 91')
+
+query I
+EXECUTE rows_select
+----
+71
+72
+
+statement ok
+EXECUTE rows_insert
+
+query I
+SELECT ref FROM prepared_refs ORDER BY ALL
+----
+71
+72
+
+statement ok
+DROP TABLE prepared_refs
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_rows')
+
+# with a repeated name the statement is bound again when it is executed
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS repeated_orders, repeated_customers')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE repeated_customers (id INTEGER, zone INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO repeated_customers VALUES (10, 5), (20, 6)')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE repeated_orders (id INTEGER, customer INTEGER, ref INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO repeated_orders VALUES (1, 10, 71), (2, 20, 72)')
+
+statement ok
+PREPARE repeated_name AS SELECT id_1 FROM postgres_query('s1',
+'SELECT c.*, o.* FROM repeated_customers c JOIN repeated_orders o ON c.id = o.customer') ORDER BY ALL
+
+statement ok
+PREPARE other_name AS SELECT ref FROM postgres_query('s1',
+'SELECT c.*, o.* FROM repeated_customers c JOIN repeated_orders o ON c.id = o.customer') ORDER BY ALL
+
+query I
+EXECUTE repeated_name
+----
+1
+2
+
+query I
+EXECUTE other_name
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE repeated_customers DROP COLUMN zone')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE repeated_orders ADD COLUMN flag INTEGER DEFAULT 91')
+
+query I
+EXECUTE repeated_name
+----
+1
+2
+
+query I
+EXECUTE other_name
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE repeated_orders DROP COLUMN flag')
+
+query I
+EXECUTE repeated_name
+----
+1
+2
+
+query I
+EXECUTE other_name
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE repeated_orders, repeated_customers')
 
 # outer query reorders all the columns of the remote query
 

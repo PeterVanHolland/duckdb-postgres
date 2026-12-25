@@ -341,9 +341,11 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		string name = name_ptr ? name_ptr : "unnamed";
 		names.emplace_back(name);
 	}
+	auto described_names = names;
 	PostgresUtils::DeduplicateColumns(names);
 
 	// set up the bind data
+	result->renamed_results = names != described_names;
 	result->check_column_types = PostgresColumnCheck::IsEnabled(context);
 	result->bind_transaction = MetaTransaction::Get(context).global_transaction_id;
 	result->type_config = type_config;

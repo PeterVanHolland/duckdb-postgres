@@ -80,6 +80,8 @@ public:
 	bool command_only = false;
 	//! Set by postgres_query, clears the attached catalog cache after the query is executed
 	bool clear_catalog_cache = false;
+	//! Set by postgres_query's bind when it gave a result another name, the scan then names the results itself
+	bool renamed_results = false;
 	idx_t max_threads = 1;
 	PostgresTypeConfig type_config;
 	//! The server the scan reads from - set in PrepareBind
@@ -100,6 +102,10 @@ public:
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		return false;
+	}
+	bool SupportStatementCache() const override {
+		// the scan names the results by the positions they had when the query was bound
+		return !renamed_results;
 	}
 };
 
