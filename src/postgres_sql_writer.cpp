@@ -1266,10 +1266,28 @@ string PostgresSQLWriter::WriteRound(const vector<FunctionArgument> &children, b
 	if (type.id() != LogicalTypeId::DOUBLE || precision > 22 || precision < -22) {
 		throw PostgresPushdownNotSupported("unsupported round argument");
 	}
-	// DuckDB rounds doubles as std::round(x * 10^p) / 10^p - Postgres' round(DOUBLE PRECISION) rounds half to
-	// even (like DuckDB's round_even), half away from zero is emulated on the (exact) fractional part
+	// the argument is written up to six times, this bounds the text of nested calls
+	static constexpr idx_t MAX_ARGUMENT_LENGTH = 100000;
+	if (arg_str.size() > MAX_ARGUMENT_LENGTH) {
+		throw PostgresPushdownNotSupported("the text of a round argument is too long");
+	}
 	string modifier = "CAST('1e" + to_string(precision < 0 ? -precision : precision) + "' AS DOUBLE PRECISION)";
 	string scaled = precision == 0 ? arg_str : "(" + arg_str + (precision > 0 ? " * " : " / ") + modifier + ")";
+	if (precision > 0) {
+		// the product can be rounded to a half that the value is not on, DuckDB rounds the exact value then,
+		// 41 digits are enough to tell the value from the half
+		auto digits = "CAST(to_char(abs(" + PostgresFloat8(arg_str) + "), '9." + string(40, '9') + "EEEE') AS NUMERIC)";
+		auto condition = "abs(" + scaled + " - trunc(" + scaled + ")) = 0.5";
+		if (half_even) {
+			// round(DOUBLE PRECISION) takes a value that is on the half to the even number
+			condition =
+			    "CASE WHEN " + condition + " THEN " + digits + " * 1e" + to_string(precision) + " % 1 <> 0.5 END";
+		}
+		return "(CASE WHEN " + condition + " THEN sign(" + arg_str + ") * CAST(round(" + digits + ", " +
+		       to_string(precision) + ") AS DOUBLE PRECISION) ELSE round(" + scaled + ") / " + modifier + " END)";
+	}
+	// Postgres' round(DOUBLE PRECISION) rounds half to even like DuckDB's round_even, half away from zero is written
+	// with the exact fractional part
 	string rounded;
 	if (half_even) {
 		rounded = "round(" + scaled + ")";
@@ -1277,10 +1295,7 @@ string PostgresSQLWriter::WriteRound(const vector<FunctionArgument> &children, b
 		rounded = "(CASE WHEN abs(" + scaled + " - trunc(" + scaled + ")) >= 0.5 THEN trunc(" + scaled + ") + sign(" +
 		          scaled + ") ELSE trunc(" + scaled + ") END)";
 	}
-	if (precision == 0) {
-		return rounded;
-	}
-	return "(" + rounded + (precision > 0 ? " / " : " * ") + modifier + ")";
+	return precision == 0 ? rounded : "(" + rounded + " * " + modifier + ")";
 }
 
 //! DuckDB's division of numbers is a DOUBLE division (Postgres performs integer division on integers) - and

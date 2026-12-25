@@ -358,7 +358,6 @@ bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
 	//   "//"           - DuckDB's integer division on doubles does not floor
 	//   "sqrt"/"ln"/"log"/"log2"/"log10"/"asin"/"acos"/"exp"/"pow"/"power"/"cot" - Postgres raises
 	//                    errors on domain / range errors where DuckDB yields nan / inf
-	//   "round"        - Postgres rounds doubles half-to-even, DuckDB half away from zero
 	//   "reverse"      - DuckDB reverses grapheme clusters, Postgres code points
 	//   "regexp_*"     - different regex dialects (RE2 vs Postgres ARE)
 	static const case_insensitive_set_t SCALAR_FUNCTIONS = {
