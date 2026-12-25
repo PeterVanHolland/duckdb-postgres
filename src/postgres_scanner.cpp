@@ -246,8 +246,25 @@ static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector
 	return false;
 }
 
+//! The names for the results of a wrapped query when Postgres would cut one of DuckDB's names, else empty
+static vector<string> GetWrappedNames(const PostgresBindData &bind_data) {
+	// a name of more than 63 bytes is cut and can become the name of another result
+	static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
+	bool is_cut = false;
+	for (auto &name : bind_data.names) {
+		is_cut = is_cut || name.size() > MAX_IDENTIFIER_LENGTH;
+	}
+	vector<string> names;
+	if (is_cut && bind_data.table_name.empty()) {
+		for (idx_t i = 0; i < bind_data.names.size(); i++) {
+			names.push_back("__column_" + to_string(i + 1));
+		}
+	}
+	return names;
+}
+
 static string WriteColumnNames(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
-                               bool &col_names_required) {
+                               const vector<string> &names, bool &col_names_required) {
 	string col_names;
 	col_names_required = bind_data.names.size() != lstate.column_ids.size();
 	for (idx_t i = 0; i < lstate.column_ids.size(); i++) {
@@ -271,7 +288,7 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 			col_names += bind_data.table_name.empty() ? "NULL" : "tableoid::BIGINT";
 			col_names_required = true;
 		} else {
-			col_names += PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
+			col_names += PostgresUtils::WriteIdentifier(names[column_id]);
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY &&
 			    !lstate.use_text_protocol) {
 				throw NotImplementedException("Error reading table \"%s\" - column \"%s\" can only be read using the "
@@ -304,8 +321,10 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 
 	lstate.use_text_protocol = bind_data.use_text_protocol ||
 	                           (bind_data.text_protocol_fallback && RequiresTextProtocol(bind_data, lstate.column_ids));
+	auto wrapped_names = GetWrappedNames(bind_data);
+	auto &column_names = wrapped_names.empty() ? bind_data.names : wrapped_names;
 	bool col_names_required = false;
-	string col_names = WriteColumnNames(bind_data, lstate, col_names_required);
+	string col_names = WriteColumnNames(bind_data, lstate, column_names, col_names_required);
 	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data);
 
 	string filter;
@@ -329,8 +348,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 		D_ASSERT(!bind_data.sql.empty());
 		if (col_names_required) {
 			// several columns of the query can have the same name
-			auto names =
-			    StringUtil::Join(bind_data.names, bind_data.names.size(), ", ", PostgresUtils::WriteIdentifier);
+			auto names = StringUtil::Join(column_names, column_names.size(), ", ", PostgresUtils::WriteIdentifier);
 			query = StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery(%s) %s", col_names, bind_data.sql,
 			                           names, filter);
 		} else if (!filter.empty()) {

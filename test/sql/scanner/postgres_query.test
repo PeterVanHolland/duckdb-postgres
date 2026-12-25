@@ -444,6 +444,81 @@ ORDER BY ALL
 statement ok
 CALL postgres_execute('s1', 'DROP TABLE dup_orders, dup_customers')
 
+# Postgres cuts a name at 63 bytes, the one that DuckDB gives becomes the name of the third result
+query I
+SELECT #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+1
+
+query I
+SELECT #2 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+2
+
+query I
+SELECT #3 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+3
+
+query III
+SELECT #3, #2, #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+3	2	1
+
+query III
+FROM postgres_query('s1', replace(
+'SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x, ''10.0.0.3''::INET AS x_', 'x', repeat('x', 62)))
+----
+10.0.0.1/32	10.0.0.2/32	10.0.0.3/32
+
+# or the names of the second and the third result become one
+query I
+SELECT #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+1
+
+query I
+SELECT #2 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+2
+
+query I
+SELECT #3 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+3
+
+query III
+SELECT #3, #2, #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+3	2	1
+
+query III
+FROM postgres_query('s1', replace(
+'SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x, ''10.0.0.3''::INET AS x', 'x', repeat('x', 62)))
+----
+10.0.0.1/32	10.0.0.2/32	10.0.0.3/32
+
+# or the name of the second result becomes the name of the first
+query I
+SELECT #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x', 'x', repeat('x', 63)))
+----
+1
+
+query I
+SELECT #2 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x', 'x', repeat('x', 63)))
+----
+2
+
+query II
+SELECT #2, #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x', 'x', repeat('x', 63)))
+----
+2	1
+
+query II
+FROM postgres_query('s1', replace('SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x', 'x', repeat('x', 63)))
+----
+10.0.0.1/32	10.0.0.2/32
+
 # outer query reorders all the columns of the remote query
 
 statement ok
