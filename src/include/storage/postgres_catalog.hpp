@@ -85,6 +85,9 @@ public:
 	bool HasBinaryCollation() const {
 		return capabilities.GetInfo().binary_collation;
 	}
+	const PostgresCapabilities &GetCapabilities() const {
+		return capabilities;
+	}
 	PostgresVersion GetPostgresVersion() const {
 		return version;
 	}

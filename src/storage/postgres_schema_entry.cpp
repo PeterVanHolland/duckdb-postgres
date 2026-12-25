@@ -15,6 +15,9 @@
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "postgres_sql_writer.hpp"
+#include "storage/postgres_catalog.hpp"
 
 namespace duckdb {
 
@@ -80,7 +83,20 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateIndex(CatalogTransaction t
 	return result;
 }
 
-string PGGetCreateViewSQL(PostgresSchemaEntry &schema, CreateViewInfo &info) {
+static bool PGCanBindView(ClientContext &context, PostgresSchemaEntry &schema, const CreateViewInfo &info) {
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	try {
+		Binder::BindView(context, *info.query, schema.ParentCatalog().GetName(), {schema.name}, nullptr, info.aliases,
+		                 types, names);
+	} catch (std::exception &) {
+		return false;
+	}
+	return true;
+}
+
+string PGGetCreateViewSQL(ClientContext &context, PostgresSchemaEntry &schema, CreateViewInfo &info,
+                          unique_ptr<PostgresColumnCheck> &column_check) {
 	string sql;
 	sql = "CREATE VIEW ";
 	sql += PostgresUtils::QuotePostgresIdentifier(schema.name.GetIdentifierName()) + ".";
@@ -98,7 +114,16 @@ string PGGetCreateViewSQL(PostgresSchemaEntry &schema, CreateViewInfo &info) {
 		sql += ") ";
 	}
 	sql += "AS ";
-	sql += info.query->ToString();
+	auto &catalog = schema.ParentCatalog().Cast<PostgresCatalog>();
+	// Redshift has another SQL dialect, and a query that DuckDB cannot bind only has the meaning it has in Postgres
+	if (catalog.GetPostgresVersion().type_v == PostgresInstanceType::REDSHIFT ||
+	    (info.binding_mode == CreateViewBindingMode::SKIP_BINDING && !PGCanBindView(context, schema, info))) {
+		sql += info.query->ToString();
+	} else {
+		auto query = PostgresSQLWriter::WriteViewQuery(context, catalog, schema.name, info);
+		sql += query.sql;
+		column_check = std::move(query.column_check);
+	}
 	return sql;
 }
 
@@ -106,19 +131,25 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 	if (info.sql.empty()) {
 		throw BinderException("Cannot create view in Postgres that originated from an empty SQL statement");
 	}
+	optional_ptr<CatalogEntry> current_entry;
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT ||
 	    info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
-		auto current_entry = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
-		if (current_entry) {
-			if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
-				return current_entry;
-			}
-			// CREATE OR REPLACE - drop any existing entries first (if any)
-			TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
+		current_entry = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
+		if (current_entry && info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+			return current_entry;
 		}
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	postgres_transaction.Query(PGGetCreateViewSQL(*this, info));
+	unique_ptr<PostgresColumnCheck> column_check;
+	// the existing view is kept when the query of the new view is refused
+	auto create_sql = PGGetCreateViewSQL(transaction.GetContext(), *this, info, column_check);
+	if (column_check && !column_check->Empty()) {
+		column_check->Run(transaction.GetContext(), postgres_transaction.GetConnection());
+	}
+	if (current_entry) {
+		TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
+	}
+	postgres_transaction.Query(create_sql);
 	return tables.ReloadEntry(postgres_transaction, info.GetViewName().GetIdentifierName());
 }
 
