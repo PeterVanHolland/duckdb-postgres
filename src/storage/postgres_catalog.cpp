@@ -1,5 +1,6 @@
 #include "storage/postgres_catalog.hpp"
 #include "postgres_column_check.hpp"
+#include "postgres_cte_columns.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -301,6 +302,12 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		// the query contains a construct that cannot be translated for the types it operates on
 		if (PostgresConnection::DebugPrintQueries()) {
 			Printer::Print("Remote pushdown: executing locally, " + string(ex.what()));
+		}
+		return PostgresExecuteLocally(std::move(local_node));
+	}
+	if (PostgresCTEColumns::HasUnreadComputation(context, *local_node, query.sql)) {
+		if (PostgresConnection::DebugPrintQueries()) {
+			Printer::Print("Remote pushdown: executing locally, a CTE computes a value that nothing reads");
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
