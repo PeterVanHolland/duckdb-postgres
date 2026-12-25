@@ -1,0 +1,223 @@
+# name: test/sql/remote_pushdown/remote_pushdown_constant_group_keys.test
+# description: A GROUP BY key that is a constant and no position is written with its type
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_constant_keys (i INTEGER, k INTEGER)
+
+statement ok
+INSERT INTO s.rp_constant_keys VALUES (1, 1), (2, 1), (3, 2)
+
+# Postgres rejects a literal key that is no integer, DuckDB groups all rows by it
+query I
+SELECT max(i) FROM s.rp_constant_keys GROUP BY true
+----
+3
+
+query II
+EXPLAIN SELECT max(i) FROM s.rp_constant_keys GROUP BY true
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY CAST\(TRUE AS BOOLEAN\).*
+
+query I
+SELECT max(i) FROM s.rp_constant_keys GROUP BY 'x'
+----
+3
+
+query II
+EXPLAIN SELECT max(i) FROM s.rp_constant_keys GROUP BY 'x'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY CAST\('x' AS TEXT\).*
+
+# DuckDB reads a NULL without a type as an INTEGER
+query I
+SELECT max(i) FROM s.rp_constant_keys GROUP BY NULL
+----
+3
+
+query II
+EXPLAIN SELECT max(i) FROM s.rp_constant_keys GROUP BY NULL
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY CAST\(NULL AS INTEGER\).*
+
+# an integer that is too wide for a position
+query I
+SELECT max(i) FROM s.rp_constant_keys GROUP BY 170141183460469231731687303715884105727
+----
+3
+
+query II
+EXPLAIN SELECT max(i) FROM s.rp_constant_keys GROUP BY 170141183460469231731687303715884105727
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY CAST\(170141183460469231731687303715884105727 AS NUMERIC\).*
+
+# beside a column, in the result and with a HAVING
+query II
+SELECT k, max(i) FROM s.rp_constant_keys GROUP BY k, true ORDER BY k
+----
+1	2
+2	3
+
+query TI
+SELECT 'x' AS c, max(i) FROM s.rp_constant_keys GROUP BY 'x' HAVING max(i) > 1
+----
+x	3
+
+# without a row there is no group, as with any other key
+query I
+SELECT max(i) FROM s.rp_constant_keys WHERE i > 5 GROUP BY true
+----
+
+# GROUPING of a literal stays with DuckDB
+query II
+SELECT GROUPING(NULL), max(i) FROM s.rp_constant_keys GROUP BY NULL
+----
+0	3
+
+query II
+EXPLAIN SELECT GROUPING(NULL), max(i) FROM s.rp_constant_keys GROUP BY NULL
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a literal key in several grouping sets stays with DuckDB
+query II
+SELECT k, max(i) FROM s.rp_constant_keys GROUP BY ROLLUP (k, 'x') ORDER BY k NULLS LAST, 2
+----
+1	2
+1	2
+2	3
+2	3
+NULL	3
+
+query II
+EXPLAIN SELECT k, max(i) FROM s.rp_constant_keys GROUP BY ROLLUP (k, 'x')
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT k, grouping(k), max(i) FROM s.rp_constant_keys GROUP BY GROUPING SETS ((k, 'x'), ('x')) ORDER BY 1 NULLS LAST
+----
+1	0	2
+2	0	3
+NULL	1	3
+
+# DuckDB and Postgres differ in where such a literal is NULL
+query II
+SELECT k, max(i) FROM s.rp_constant_keys GROUP BY GROUPING SETS ((k, true), (k)) HAVING true ORDER BY k, 2
+----
+1	2
+2	3
+
+query II
+SELECT true, count(*) FROM s.rp_constant_keys GROUP BY GROUPING SETS ((true), (CAST(true AS BOOLEAN)))
+ORDER BY 1 NULLS LAST
+----
+true	3
+NULL	3
+
+# grouping sets and GROUPING without a literal are pushed down
+query II
+EXPLAIN SELECT k, grouping(k), max(i) FROM s.rp_constant_keys GROUP BY ROLLUP (k)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUPING.*
+
+query II
+SELECT k, (SELECT max(i) FROM s.rp_constant_keys b WHERE b.k = a.k GROUP BY 'x') FROM s.rp_constant_keys a
+ORDER BY 1, 2
+----
+1	2
+1	2
+2	3
+
+query I
+WITH c AS (SELECT max(i) AS m FROM s.rp_constant_keys GROUP BY NULL) SELECT m FROM c GROUP BY m, false
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_constant_keys_target (m INTEGER, n INTEGER)
+
+statement ok
+INSERT INTO s.rp_constant_keys_target SELECT max(i), 0 FROM s.rp_constant_keys GROUP BY 'x'
+
+statement ok
+UPDATE s.rp_constant_keys_target SET n = (SELECT min(i) FROM s.rp_constant_keys GROUP BY true)
+
+query II
+SELECT m, n FROM s.rp_constant_keys_target
+----
+3	1
+
+# an integer is a position, and a constant with a type stays a constant
+query II
+EXPLAIN SELECT k, max(i) FROM s.rp_constant_keys GROUP BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*GROUP BY 1[^.].*
+
+query I
+SELECT max(i) FROM s.rp_constant_keys GROUP BY 1.5
+----
+3
+
+# a literal DISTINCT ON target is an error in DuckDB
+statement error
+SELECT DISTINCT ON (true) k FROM s.rp_constant_keys
+----
+DISTINCT ON non-integer literal has no effect
+
+# or is ignored, Postgres rejects it or reads a constant
+statement ok
+SET order_by_non_integer_literal = true
+
+query I rowsort
+SELECT DISTINCT ON (true) k FROM s.rp_constant_keys
+----
+1
+1
+2
+
+query I rowsort
+SELECT DISTINCT ON (1.5) k FROM s.rp_constant_keys
+----
+1
+1
+2
+
+query I rowsort
+SELECT DISTINCT ON ('x', k) k FROM s.rp_constant_keys
+----
+1
+2
+
+# a literal ORDER BY key stays with DuckDB
+query II
+EXPLAIN SELECT i FROM s.rp_constant_keys ORDER BY 'x', i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+statement ok
+RESET order_by_non_integer_literal
+
+# an ORDER BY position and a DISTINCT ON column are pushed down
+query II
+EXPLAIN SELECT i FROM s.rp_constant_keys ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 1 .*
+
+query II
+EXPLAIN SELECT DISTINCT ON (k) k FROM s.rp_constant_keys
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON.*
+
+statement ok
+DROP TABLE s.rp_constant_keys_target
+
+statement ok
+DROP TABLE s.rp_constant_keys
