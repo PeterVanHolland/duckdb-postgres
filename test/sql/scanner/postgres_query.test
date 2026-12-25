@@ -367,6 +367,83 @@ FROM postgres_query('s1', 'SELECT ''10.0.0.1''::INET AS ip, ''10.0.0.2''::INET A
 ----
 10.0.0.1/32	10.0.0.2/32
 
+# a result can have the name that DuckDB gives to another one
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS dup_orders, dup_customers')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE dup_orders (id INTEGER, customer INTEGER, id_1 INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO dup_orders VALUES (1, 10, 71), (2, 20, 72)')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE dup_customers (id INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO dup_customers VALUES (10), (20)')
+
+query I
+SELECT column_name FROM (DESCRIBE
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer'))
+----
+id
+id_1
+id_1_1
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+10
+20
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+WHERE id_1 = 10
+----
+10
+
+# also without the remote pushdown
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+10
+20
+
+statement ok
+RESET disabled_optimizers
+
+# and without a column of that name
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE dup_orders DROP COLUMN id_1')
+
+query I
+SELECT id
+FROM postgres_query('s1', 'SELECT o.id, c.id FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+1
+2
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+10
+20
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE dup_orders, dup_customers')
+
 # outer query reorders all the columns of the remote query
 
 statement ok
