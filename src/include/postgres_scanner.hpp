@@ -55,6 +55,8 @@ public:
 	vector<PostgresColumnType> postgres_column_types;
 	vector<string> names;
 	vector<LogicalType> types;
+	//! The columns of each primary key and unique constraint of the table
+	vector<vector<column_t>> unique_keys;
 
 	idx_t pages_per_task = DEFAULT_PAGES_PER_TASK;
 	string dsn;

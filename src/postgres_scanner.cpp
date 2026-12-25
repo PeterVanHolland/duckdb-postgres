@@ -65,6 +65,8 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	idx_t page_idx;
 	idx_t batch_idx;
 	idx_t max_threads;
+	//! Use one statement for key lookups
+	bool key_lookup = false;
 	unique_ptr<ColumnDataCollection> collection;
 	ColumnDataScanState scan_state;
 	bool used_main_thread = false;
@@ -79,7 +81,7 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 
 	bool TryOpenNewConnection(ClientContext &context, PostgresLocalState &lstate, const PostgresBindData &bind_data);
 	idx_t MaxThreads() const override {
-		return max_threads;
+		return key_lookup ? 1 : max_threads;
 	}
 
 private:
@@ -92,7 +94,7 @@ static void PostgresGetSnapshot(ClientContext &context, const PostgresBindData &
                                 PostgresGlobalState &gstate) {
 	// by default disable snapshotting
 	gstate.snapshot = string();
-	if (gstate.max_threads <= 1) {
+	if (gstate.max_threads <= 1 || (gstate.key_lookup && bind_data.can_use_main_thread)) {
 		return;
 	}
 	// SET TRANSACTION SNAPSHOT requires REPEATABLE READ or SERIALIZABLE
@@ -296,7 +298,7 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 }
 
 static void PostgresInitInternal(ClientContext &context, const PostgresBindData *bind_data_p,
-                                 PostgresLocalState &lstate, idx_t task_min, idx_t task_max) {
+                                 PostgresLocalState &lstate, idx_t task_min, idx_t task_max, bool page_range = true) {
 	D_ASSERT(bind_data_p);
 	D_ASSERT(task_min <= task_max);
 
@@ -312,7 +314,7 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 
 	lstate.exec = false;
 	lstate.done = false;
-	if (bind_data.pages_approx > 0) {
+	if (bind_data.pages_approx > 0 && page_range) {
 		filter = StringUtil::Format("WHERE ctid BETWEEN '(%d,0)'::tid AND '(%d,0)'::tid", task_min, task_max);
 	}
 	if (!filter_string.empty()) {
@@ -393,6 +395,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
                                                                     TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<PostgresBindData>();
 	auto result = make_uniq<PostgresGlobalState>(PostgresMaxThreads(context, input.bind_data.get()));
+	result->key_lookup = PostgresFilterPushdown::SelectsByKey(input.column_ids, input.filters.get(), bind_data);
 	optional_ptr<PostgresCatalog> pg_catalog = nullptr;
 	dbconnector::attached::AttachedCatalog attached_catalog;
 	D_ASSERT(!bind_data.catalog_name.empty());
@@ -560,8 +563,8 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
 		local_state->no_connection = true;
 		return std::move(local_state);
 	}
-	if (bind_data.pages_approx == 0 || bind_data.requires_materialization) {
-		PostgresInitInternal(context, &bind_data, *local_state, 0, POSTGRES_TID_MAX);
+	if (bind_data.pages_approx == 0 || bind_data.requires_materialization || gstate.key_lookup) {
+		PostgresInitInternal(context, &bind_data, *local_state, 0, POSTGRES_TID_MAX, !gstate.key_lookup);
 		lock_guard<mutex> parallel_lock(gstate.lock);
 		gstate.page_idx = POSTGRES_TID_MAX;
 	} else if (!PostgresParallelStateNext(context, input.bind_data.get(), *local_state, gstate)) {

@@ -78,6 +78,16 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 		result->types.push_back(col.GetType());
 	}
 	result->names = postgres_names;
+	for (auto &constraint : constraints) {
+		if (constraint->type != ConstraintType::UNIQUE) {
+			continue;
+		}
+		vector<column_t> key;
+		for (auto &index : constraint->Cast<UniqueConstraint>().GetLogicalIndexes(columns)) {
+			key.push_back(index.index);
+		}
+		result->unique_keys.push_back(std::move(key));
+	}
 	result->postgres_types = postgres_types;
 	result->postgres_type_names = postgres_type_names;
 	result->postgres_column_types = postgres_column_types;
