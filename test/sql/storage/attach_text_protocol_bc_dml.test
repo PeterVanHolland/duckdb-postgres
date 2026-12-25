@@ -1,0 +1,115 @@
+# name: test/sql/storage/attach_text_protocol_bc_dml.test
+# description: An UPDATE and a DELETE that DuckDB computes from BC values keep the era under the text protocol
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# DuckDB computes a statement that has a table of its own
+statement ok
+CREATE TABLE picked AS SELECT 1 AS id
+
+statement ok
+CREATE TABLE era AS SELECT DATE '0001-01-01' AS first_day
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.finds, public.finds_day, public.finds_tz')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.finds (id INTEGER, made TIMESTAMP, name TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.finds_day (id INTEGER, made DATE, name TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.finds_tz (id INTEGER, made TIMESTAMPTZ, name TEXT)')
+
+# the binary protocol keeps the era
+foreach plain FALSE TRUE
+
+statement ok
+SET pg_use_text_protocol = {plain}
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE public.finds, public.finds_day, public.finds_tz')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.finds VALUES (1, ''0044-03-15 12:00:00 BC'', ''coin''),
+(2, ''0100-07-12 08:00:00 BC'', ''vase''), (3, ''1200-06-01 09:30:00'', ''seal'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.finds_day SELECT id, made::DATE, name FROM public.finds')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.finds_tz SELECT id, made AT TIME ZONE ''UTC'', name FROM public.finds')
+
+statement ok
+UPDATE s.public.finds SET made = made + INTERVAL 1 HOUR FROM picked WHERE picked.id = finds.id
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, made::VARCHAR FROM public.finds ORDER BY id')
+----
+1	0044-03-15 13:00:00 BC
+2	0100-07-12 08:00:00 BC
+3	1200-06-01 09:30:00
+
+statement ok
+DELETE FROM s.public.finds USING era WHERE finds.made >= era.first_day
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, made::VARCHAR FROM public.finds ORDER BY id')
+----
+1	0044-03-15 13:00:00 BC
+2	0100-07-12 08:00:00 BC
+
+statement ok
+UPDATE s.public.finds_day SET made = made + 1 FROM picked WHERE picked.id = finds_day.id
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, made::VARCHAR FROM public.finds_day ORDER BY id')
+----
+1	0044-03-16 BC
+2	0100-07-12 BC
+3	1200-06-01
+
+statement ok
+DELETE FROM s.public.finds_day USING era WHERE finds_day.made >= era.first_day
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, made::VARCHAR FROM public.finds_day ORDER BY id')
+----
+1	0044-03-16 BC
+2	0100-07-12 BC
+
+# TIMESTAMPTZ arithmetic needs ICU, the cast through TIMESTAMP does not
+statement ok
+UPDATE s.public.finds_tz SET made = (made::TIMESTAMP + INTERVAL 1 HOUR)::TIMESTAMPTZ FROM picked
+WHERE picked.id = finds_tz.id
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, (made AT TIME ZONE ''UTC'')::VARCHAR FROM public.finds_tz ORDER BY id')
+----
+1	0044-03-15 13:00:00 BC
+2	0100-07-12 08:00:00 BC
+3	1200-06-01 09:30:00
+
+statement ok
+DELETE FROM s.public.finds_tz USING era WHERE finds_tz.made >= era.first_day
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, (made AT TIME ZONE ''UTC'')::VARCHAR FROM public.finds_tz ORDER BY id')
+----
+1	0044-03-15 13:00:00 BC
+2	0100-07-12 08:00:00 BC
+
+endloop
+
+statement ok
+RESET pg_use_text_protocol
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.finds, public.finds_day, public.finds_tz')

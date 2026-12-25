@@ -6,6 +6,7 @@
 #include "postgres_text_reader.hpp"
 #include "postgres_scanner.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 
 namespace duckdb {
 
@@ -357,6 +358,31 @@ static void ConvertGeometry(Vector &source, Vector &target, idx_t count) {
 	}
 }
 
+static constexpr const char *POSTGRES_ERA = " BC";
+static constexpr idx_t POSTGRES_ERA_SIZE = 3;
+
+static bool HasEra(const string_t &value) {
+	return value.GetSize() > POSTGRES_ERA_SIZE &&
+	       memcmp(value.GetData() + value.GetSize() - POSTGRES_ERA_SIZE, POSTGRES_ERA, POSTGRES_ERA_SIZE) == 0;
+}
+
+void PostgresTextReader::ConvertEra(Vector &source, Vector &target, idx_t count) {
+	// DuckDB expects (BC) after the date, Postgres writes BC after the value
+	Vector converted(LogicalType::VARCHAR, count);
+	StringVector::AddHeapReference(converted, source);
+	UnaryExecutor::Execute<string_t, string_t>(source, converted, count, [&](string_t input) {
+		if (!HasEra(input)) {
+			return input;
+		}
+		auto value = input.GetString();
+		value.resize(value.size() - POSTGRES_ERA_SIZE);
+		auto date_end = value.find(' ');
+		value.insert(date_end == string::npos ? value.size() : date_end, " (BC)");
+		return StringVector::AddString(converted, value);
+	});
+	VectorOperations::Cast(context, converted, target, count);
+}
+
 void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count) {
 	if (source.GetType().id() != LogicalTypeId::VARCHAR) {
 		throw InternalException("Source needs to be VARCHAR");
@@ -381,6 +407,11 @@ void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const Pos
 		break;
 	case LogicalTypeId::GEOMETRY:
 		ConvertGeometry(source, target, count);
+		break;
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		ConvertEra(source, target, count);
 		break;
 	default:
 		VectorOperations::Cast(context, source, target, count);
