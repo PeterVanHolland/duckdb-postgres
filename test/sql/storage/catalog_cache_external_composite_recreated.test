@@ -1,0 +1,166 @@
+# name: test/sql/storage/catalog_cache_external_composite_recreated.test
+# description: A composite type created again outside of DuckDB with another field type is an error, not wrong data
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database, the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+# the tables are scanned, a statement with a DuckDB table is not pushed down as a whole
+statement ok
+CREATE TABLE local_row AS SELECT 1 AS one
+
+statement ok
+CREATE TABLE local_five AS SELECT 5 AS threshold
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS composite_recreated, composite_recreated_copy')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_recreated_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_recreated_type AS (v BIGINT)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_recreated (id INTEGER, c composite_recreated_type)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_recreated VALUES (1, ROW(1)), (2, ROW(9))')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_recreated_copy (id INTEGER, w DOUBLE PRECISION)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+1	{'v': 1}
+2	{'v': 9}
+
+query I
+SELECT count(*) FROM s.public.composite_recreated_copy, local_row
+----
+0
+
+# the type and its table are created again, the field is a DOUBLE PRECISION now
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE composite_recreated')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_recreated_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_recreated_type AS (v DOUBLE PRECISION)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_recreated (id INTEGER, c composite_recreated_type)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_recreated VALUES (1, ROW(1.5)), (2, ROW(9.5))')
+
+# the column has the OID of the new type, the table is loaded again and the cached type stays
+statement error
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+The type of the column "c" of the Postgres table "public"."composite_recreated" was changed
+
+# the eight bytes of the field were read as a BIGINT
+statement error
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+expected a value of type BIGINT for field "v", got a value of the Postgres type with OID 701
+
+statement error
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+expected a value of type BIGINT for field "v", got a value of the Postgres type with OID 701
+
+# an INSERT that copies the field stores nothing
+statement error
+INSERT INTO s.public.composite_recreated_copy SELECT t.id, t.c.v FROM s.public.composite_recreated t, local_row
+----
+expected a value of type BIGINT for field "v", got a value of the Postgres type with OID 701
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT count(*) FROM composite_recreated_copy')
+----
+0
+
+# a DELETE that filters by the field removes nothing
+statement error
+DELETE FROM s.public.composite_recreated USING local_five WHERE composite_recreated.c.v > local_five.threshold
+----
+expected a value of type BIGINT for field "v", got a value of the Postgres type with OID 701
+
+query IT
+SELECT * FROM postgres_query('ext', 'SELECT id, (c).v::TEXT FROM composite_recreated ORDER BY id')
+----
+1	1.5
+2	9.5
+
+# the type is read again once the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+1	{'v': 1.5}
+2	{'v': 9.5}
+
+# without the check of the column types the reader is the first to see the field
+statement ok
+SET pg_check_column_types = false
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE composite_recreated')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_recreated_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_recreated_type AS (v BIGINT)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE composite_recreated (id INTEGER, c composite_recreated_type)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO composite_recreated VALUES (1, ROW(1)), (2, ROW(9))')
+
+statement error
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+expected a value of type DOUBLE for field "v", got a value of the Postgres type with OID 20
+
+statement error
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+expected a value of type DOUBLE for field "v", got a value of the Postgres type with OID 20
+
+statement ok
+RESET pg_check_column_types
+
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
+----
+1	{'v': 1}
+2	{'v': 9}
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE composite_recreated, composite_recreated_copy')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_recreated_type')
