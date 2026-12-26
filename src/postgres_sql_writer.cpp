@@ -58,6 +58,7 @@
 #include "duckdb/common/type_visitor.hpp"
 #include "postgres_utils.hpp"
 #include "storage/postgres_table_entry.hpp"
+#include "postgres_column_aliases.hpp"
 #include "storage/postgres_capabilities.hpp"
 #include "storage/postgres_catalog.hpp"
 
@@ -697,6 +698,8 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 	}
 }
 
+static string PostgresColumnAlias(const string &name, idx_t index);
+
 string PostgresSQLWriter::WriteColumnName(TableCatalogEntry &table, const ColumnDefinition &column) {
 	auto &pg_table = table.Cast<PostgresTableEntry>();
 	auto index = column.Logical().index;
@@ -706,6 +709,7 @@ string PostgresSQLWriter::WriteColumnName(TableCatalogEntry &table, const Column
 }
 
 void PostgresSQLWriter::CollectNames(QueryNode &node) {
+	query_depth++;
 	if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
 		auto table = LookupTable(node.Cast<InsertQueryNode>().qualified_name);
 		if (table) {
@@ -724,6 +728,16 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node, [&](unique_ptr<ParsedExpression> &child) { CollectNames(*child); },
 	    [&](TableRef &ref) { CollectNames(ref); });
+	query_depth--;
+	if (query_depth == 0) {
+		// the statement, the names of all its tables are known
+		auto lookup_table = [&](const BaseTableRef &ref) {
+			return LookupTable(ref);
+		};
+		for (auto &name : PostgresColumnAliases::AddToQueries(node, lookup_table, PostgresColumnAlias)) {
+			AddQueryName(name);
+		}
+	}
 }
 
 string PostgresSQLWriter::WriteIdentifier(const string &identifier) {
@@ -2554,9 +2568,6 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			result += join.type == JoinType::SEMI ? "EXISTS" : "NOT EXISTS";
 			result += " (SELECT 1 FROM " + WriteTableRef(*join.right, true) + " WHERE " +
 			          WriteExpression(*join.condition) + ")) AS " + WriteIdentifier(binding_name);
-			if (!left.column_name_alias.empty()) {
-				throw PostgresPushdownNotSupported("SEMI / ANTI join with column aliases");
-			}
 			return result + WriteTableAlias(ref);
 		}
 		string result = "(" + WriteTableRef(*join.left) + " ";

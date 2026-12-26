@@ -1,0 +1,1149 @@
+# name: test/sql/remote_pushdown/remote_pushdown_repeated_column_names.test
+# description: The columns of a subquery or CTE that repeats a column name have the names of DuckDB in a statement that is pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rcn_t, rp_rcn_u, rp_rcn_a, rp_rcn_b, rp_rcn_up, rp_rcn_sink, rp_rcn_keys, rp_rcn_vals, rp_rcn_rows, rp_rcn_ctas CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_t (x INTEGER, x_1 INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_t VALUES (1, 50), (7, 60)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_u (x_1 INTEGER, w INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_u VALUES (1, 1000), (50, 5000)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_a (id INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_a VALUES (1, 100), (2, 200)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_b (id INTEGER, z INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_b VALUES (2, 21), (3, 31)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_up ("ID" INTEGER, k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_up VALUES (2, 5), (3, 6)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_sink (v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_keys (k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_keys VALUES (1), (7), (50), (60)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_vals (k INTEGER, v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_vals VALUES (1, 10), (2, 20), (7, 70)')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rcn_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_rcn_pair AS (k INTEGER, v INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_rows (r rp_rcn_pair, k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_rows VALUES (ROW(5, 6), 1)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB names the columns x, x_1 and x_1_1
+query III
+SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+1	1	50
+7	7	60
+
+query II
+EXPLAIN SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# without the name of the subquery and in another case
+query III
+SELECT X_1, x, Q.X_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+1	1	50
+7	7	60
+
+query II
+EXPLAIN SELECT X_1, x, Q.X_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE, in the query and in a subquery
+query III
+WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT c.x, c.x_1, c.x_1_1 FROM c ORDER BY 1
+----
+1	1	50
+7	7	60
+
+query II
+EXPLAIN WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT c.x, c.x_1, c.x_1_1 FROM c ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT c.x_1 + 0 FROM (WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT * FROM c) c ORDER BY 1
+----
+1
+7
+
+query II
+EXPLAIN SELECT c.x_1 + 0 FROM (WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT * FROM c) c ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a star over a join
+query IIII
+SELECT q.id, q.y, q.id_1, q.z FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q ORDER BY 1
+----
+1	100	2	21
+2	200	3	31
+
+query II
+EXPLAIN SELECT q.id, q.y, q.id_1, q.z FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.ID_1 FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q WHERE q.Id = 1
+----
+2
+
+query II
+EXPLAIN SELECT q.ID_1 FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q WHERE q.Id = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT b.x, a.* FROM s.rp_rcn_t a JOIN s.rp_rcn_t b ON a.x = b.x) q ORDER BY 1
+----
+1	1	50
+7	7	60
+
+query II
+EXPLAIN SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT b.x, a.* FROM s.rp_rcn_t a JOIN s.rp_rcn_t b ON a.x = b.x) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT q.y, q.y_1, q.id FROM (SELECT *, a.id + 5 AS y FROM s.rp_rcn_a a) q ORDER BY 1
+----
+100	6	1
+200	7	2
+
+query II
+EXPLAIN SELECT q.y, q.y_1, q.id FROM (SELECT *, a.id + 5 AS y FROM s.rp_rcn_a a) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the names pass through the stars of other queries
+query III
+SELECT z.x, z.x_1, z.x_1_1 FROM (SELECT * FROM (SELECT q.* FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) p) z ORDER BY 1
+----
+1	1	50
+7	7	60
+
+query II
+EXPLAIN SELECT z.x, z.x_1, z.x_1_1 FROM (SELECT * FROM (SELECT q.* FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) p) z ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT z.x_1, z.x_1_1, z.x_1_2 FROM (SELECT q.x_1, q.x_1_1 AS x_1, q.x AS x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) z ORDER BY 1
+----
+1	50	1
+7	60	7
+
+query II
+EXPLAIN SELECT z.x_1, z.x_1_1, z.x_1_2 FROM (SELECT q.x_1, q.x_1_1 AS x_1, q.x AS x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) z ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE that is read twice and by another CTE
+query III
+WITH c AS (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id), d AS (SELECT * FROM c) SELECT p.id_1, r.id, d.id_1 FROM c p JOIN c r ON p.id_1 = r.id JOIN d ON d.id = r.id
+----
+2	2	3
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id), d AS (SELECT * FROM c) SELECT p.id_1, r.id, d.id_1 FROM c p JOIN c r ON p.id_1 = r.id JOIN d ON d.id = r.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE reads the ones in front of it, then the ones of the query around it
+query II
+WITH c AS (SELECT x AS m FROM s.rp_rcn_t) SELECT q.m, q.m_1 FROM (WITH d AS (SELECT c.*, c.* FROM c), c AS (SELECT x_1 AS n, x FROM s.rp_rcn_t) SELECT d.m, d.m_1 FROM d) q ORDER BY 1
+----
+1	1
+7	7
+
+query II
+EXPLAIN WITH c AS (SELECT x AS m FROM s.rp_rcn_t) SELECT q.m, q.m_1 FROM (WITH d AS (SELECT c.*, c.* FROM c), c AS (SELECT x_1 AS n, x FROM s.rp_rcn_t) SELECT d.m, d.m_1 FROM d) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH c AS (SELECT x AS m FROM s.rp_rcn_t) SELECT q.n, q.n_1 FROM (WITH c AS (SELECT x_1 AS n FROM s.rp_rcn_t) SELECT *, * FROM c) q ORDER BY 1
+----
+50	50
+60	60
+
+query II
+EXPLAIN WITH c AS (SELECT x AS m FROM s.rp_rcn_t) SELECT q.n, q.n_1 FROM (WITH c AS (SELECT x_1 AS n FROM s.rp_rcn_t) SELECT *, * FROM c) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a list of names renames the columns behind it
+query III
+SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT x_1, x, x_1 FROM s.rp_rcn_t) q(x) ORDER BY 1
+----
+50	1	50
+60	7	60
+
+query II
+EXPLAIN SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT x_1, x, x_1 FROM s.rp_rcn_t) q(x) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+WITH c(x) AS (SELECT x_1, x, x_1 FROM s.rp_rcn_t) SELECT c.x, c.x_1, c.x_1_1 FROM c ORDER BY 1
+----
+50	1	50
+60	7	60
+
+query II
+EXPLAIN WITH c(x) AS (SELECT x_1, x, x_1 FROM s.rp_rcn_t) SELECT c.x, c.x_1, c.x_1_1 FROM c ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH c AS (SELECT x, x_1 FROM s.rp_rcn_t) SELECT q.x_1, q.x_1_1 FROM c AS q(x_1) ORDER BY 1
+----
+1	50
+7	60
+
+query II
+EXPLAIN WITH c AS (SELECT x, x_1 FROM s.rp_rcn_t) SELECT q.x_1, q.x_1_1 FROM c AS q(x_1) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT q.x, q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q(m, x, x) WHERE q.m = 1
+----
+1	50
+
+query II
+EXPLAIN SELECT q.x, q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q(m, x, x) WHERE q.m = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT q.a, q.a_1, q.tail FROM (SELECT x, x_1, x + 10 FROM s.rp_rcn_t) q(a, a, tail) ORDER BY 1
+----
+1	50	11
+7	60	17
+
+query II
+EXPLAIN SELECT q.a, q.a_1, q.tail FROM (SELECT x, x_1, x + 10 FROM s.rp_rcn_t) q(a, a, tail) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT q.a, q.b FROM (SELECT x, x_1 FROM s.rp_rcn_t) q(a, b) ORDER BY 1
+----
+1	50
+7	60
+
+query II
+EXPLAIN SELECT q.a, q.b FROM (SELECT x, x_1 FROM s.rp_rcn_t) q(a, b) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT q.a, q.x_1, q.a_1 FROM (SELECT b.*, b.a FROM s.rp_rcn_t b(a)) q ORDER BY 1
+----
+1	50	1
+7	60	7
+
+# the query around the subquery has a column of the name
+query I
+SELECT (SELECT x_1 FROM (SELECT i.x, i.x FROM s.rp_rcn_t i WHERE i.x = 1) q) FROM s.rp_rcn_t o ORDER BY 1
+----
+1
+1
+
+query II
+EXPLAIN SELECT (SELECT x_1 FROM (SELECT i.x, i.x FROM s.rp_rcn_t i WHERE i.x = 1) q) FROM s.rp_rcn_t o ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# joins that compare the columns by name
+query I
+SELECT u.w FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q JOIN s.rp_rcn_u u USING (x_1)
+----
+1000
+
+query II
+EXPLAIN SELECT u.w FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q JOIN s.rp_rcn_u u USING (x_1)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT u.w FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q NATURAL JOIN s.rp_rcn_u u
+----
+1000
+
+query II
+EXPLAIN SELECT u.w FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q NATURAL JOIN s.rp_rcn_u u
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a set operation has the names of its first query
+query III
+SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT * FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) a UNION ALL SELECT x_1, x, x FROM s.rp_rcn_t) q ORDER BY 1, 2, 3
+----
+1	1	50
+7	7	60
+50	1	1
+60	7	7
+
+query II
+EXPLAIN SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT * FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) a UNION ALL SELECT x_1, x, x FROM s.rp_rcn_t) q ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT 0 AS n FROM s.rp_rcn_a WHERE id = 1 UNION ALL SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+0
+1
+7
+
+query II
+EXPLAIN SELECT 0 AS n FROM s.rp_rcn_a WHERE id = 1 UNION ALL SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.x_2 FROM (WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT c.*, c.x FROM c UNION ALL SELECT c.*, c.x FROM c) q ORDER BY 1
+----
+1
+1
+7
+7
+
+query II
+EXPLAIN SELECT q.x_2 FROM (WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT c.*, c.x FROM c UNION ALL SELECT c.*, c.x FROM c) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a list of values
+query III
+SELECT q.a, q.a_1, q.col2 FROM (VALUES (1, 2, 3)) q(a, a), s.rp_rcn_t t WHERE t.x = 1
+----
+1	2	3
+
+query II
+EXPLAIN SELECT q.a, q.a_1, q.col2 FROM (VALUES (1, 2, 3)) q(a, a), s.rp_rcn_t t WHERE t.x = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT q.col0, q.col0_1, q.col1 FROM (SELECT v.*, v.col1 + 5 AS col0 FROM (VALUES (1, 2)) v, s.rp_rcn_t t WHERE t.x = 1) q
+----
+1	7	2
+
+query II
+EXPLAIN SELECT q.col0, q.col0_1, q.col1 FROM (SELECT v.*, v.col1 + 5 AS col0 FROM (VALUES (1, 2)) v, s.rp_rcn_t t WHERE t.x = 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# aliases and expressions
+query II
+SELECT q.a, q.a_1 FROM (SELECT x AS a, x_1 AS a FROM s.rp_rcn_t) q ORDER BY 1
+----
+1	50
+7	60
+
+query II
+EXPLAIN SELECT q.a, q.a_1 FROM (SELECT x AS a, x_1 AS a FROM s.rp_rcn_t) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT q."(x + 1)", q."(x + 1)_1" FROM (SELECT x + 1, x + 1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+2	2
+8	8
+
+query II
+EXPLAIN SELECT q."(x + 1)", q."(x + 1)_1" FROM (SELECT x + 1, x + 1 FROM s.rp_rcn_t) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# an expression keeps the name that it has without the aliases inside it
+query I
+SELECT q."(SELECT max(z.a) FROM (SELECT 1 AS a, 2 AS a) AS z)" FROM (SELECT (SELECT max(z.a) FROM (SELECT 1 AS a, 2 AS a) z), t.x FROM s.rp_rcn_t t) q WHERE q.x = 1
+----
+1
+
+query II
+EXPLAIN SELECT q."(SELECT max(z.a) FROM (SELECT 1 AS a, 2 AS a) AS z)" FROM (SELECT (SELECT max(z.a) FROM (SELECT 1 AS a, 2 AS a) z), t.x FROM s.rp_rcn_t t) q WHERE q.x = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.a_name_that_is_longer_than_the_sixty_three_bytes_of_a_name_in_postgres FROM (SELECT (SELECT z.a_1 FROM (SELECT 1 AS a, t.x AS a) z) AS a_name_that_is_longer_than_the_sixty_three_bytes_of_a_name_in_postgres FROM s.rp_rcn_t t) q ORDER BY 1
+----
+1
+7
+
+query II
+EXPLAIN SELECT q.a_name_that_is_longer_than_the_sixty_three_bytes_of_a_name_in_postgres FROM (SELECT (SELECT z.a_1 FROM (SELECT 1 AS a, t.x AS a) z) AS a_name_that_is_longer_than_the_sixty_three_bytes_of_a_name_in_postgres FROM s.rp_rcn_t t) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a query that reads the tables in front of it, the nearest table of a name counts
+query IIII
+SELECT q.id, q.y, q.id_1, q.z FROM s.rp_rcn_a o, LATERAL (SELECT o.*, b.* FROM s.rp_rcn_b b WHERE b.id = o.id + 1) q ORDER BY 1
+----
+1	100	2	21
+2	200	3	31
+
+query II
+EXPLAIN SELECT q.id, q.y, q.id_1, q.z FROM s.rp_rcn_a o, LATERAL (SELECT o.*, b.* FROM s.rp_rcn_b b WHERE b.id = o.id + 1) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT q.id, q.id_1, q.z_1 FROM s.rp_rcn_a o, LATERAL (SELECT o.*, o.* FROM s.rp_rcn_b o) q WHERE o.id = 1 ORDER BY 1
+----
+2	2	21
+3	3	31
+
+query II
+EXPLAIN SELECT q.id, q.id_1, q.z_1 FROM s.rp_rcn_a o, LATERAL (SELECT o.*, o.* FROM s.rp_rcn_b o) q WHERE o.id = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT q.id_1 FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id WHERE a.id = o.id) q) FROM s.rp_rcn_a o ORDER BY 1
+----
+2
+3
+
+query II
+EXPLAIN SELECT (SELECT q.id_1 FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id WHERE a.id = o.id) q) FROM s.rp_rcn_a o ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the left side of a SEMI or ANTI JOIN keeps its names, the right side is not visible
+query III
+SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q SEMI JOIN s.rp_rcn_a a ON a.id = q.x_1
+----
+1	1	50
+
+query II
+EXPLAIN SELECT q.x, q.x_1, q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q SEMI JOIN s.rp_rcn_a a ON a.id = q.x_1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT z.x_1, z.x_1_1 FROM (SELECT * FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ANTI JOIN s.rp_rcn_a a ON a.id = q.x_1) z
+----
+7	60
+
+query II
+EXPLAIN SELECT z.x_1, z.x_1_1 FROM (SELECT * FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q ANTI JOIN s.rp_rcn_a a ON a.id = q.x_1) z
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT z.y_1 FROM (SELECT r.*, r.* FROM s.rp_rcn_b b SEMI JOIN s.rp_rcn_b r ON b.id = r.id WHERE b.id = 2) z) FROM s.rp_rcn_a r ORDER BY 1
+----
+100
+200
+
+query II
+EXPLAIN SELECT (SELECT z.y_1 FROM (SELECT r.*, r.* FROM s.rp_rcn_b b SEMI JOIN s.rp_rcn_b r ON b.id = r.id WHERE b.id = 2) z) FROM s.rp_rcn_a r ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT a.y FROM s.rp_rcn_a a SEMI JOIN (SELECT x, x, x_1 FROM s.rp_rcn_t) q ON a.id = q.x_1
+----
+100
+
+query II
+EXPLAIN SELECT a.y FROM s.rp_rcn_a a SEMI JOIN (SELECT x, x, x_1 FROM s.rp_rcn_t) q ON a.id = q.x_1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT z.id, z.id_1 FROM (SELECT *, a.id + 5 AS id FROM s.rp_rcn_a a SEMI JOIN s.rp_rcn_b b ON a.id = b.id) z
+----
+2	7
+
+query II
+EXPLAIN SELECT z.id, z.id_1 FROM (SELECT *, a.id + 5 AS id FROM s.rp_rcn_a a SEMI JOIN s.rp_rcn_b b ON a.id = b.id) z
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT z.id, z.id_1 FROM (SELECT *, a.id + 5 AS id FROM s.rp_rcn_a a ANTI JOIN (SELECT x AS id, x AS id, x_1 AS id_1 FROM s.rp_rcn_t) b ON a.id = b.id_1) z
+----
+2	7
+
+query II
+EXPLAIN SELECT z.id, z.id_1 FROM (SELECT *, a.id + 5 AS id FROM s.rp_rcn_a a ANTI JOIN (SELECT x AS id, x AS id, x_1 AS id_1 FROM s.rp_rcn_t) b ON a.id = b.id_1) z
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# its condition reads the right side, also when a table of the query around it has the name
+query I
+SELECT l.id FROM s.rp_rcn_a l ANTI JOIN s.rp_rcn_b r ON l.id = (SELECT q.id_1 - 5 FROM (SELECT r.*, r.id + 5 AS id) q)
+----
+1
+
+query II
+EXPLAIN SELECT l.id FROM s.rp_rcn_a l ANTI JOIN s.rp_rcn_b r ON l.id = (SELECT q.id_1 - 5 FROM (SELECT r.*, r.id + 5 AS id) q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT max(l.id) FROM s.rp_rcn_a l SEMI JOIN s.rp_rcn_b r ON l.id = (SELECT q.y - 5 FROM (SELECT r.*, r.id + 5 AS y) q)) FROM s.rp_rcn_a r
+----
+2
+2
+
+query II
+EXPLAIN SELECT (SELECT max(l.id) FROM s.rp_rcn_a l SEMI JOIN s.rp_rcn_b r ON l.id = (SELECT q.y - 5 FROM (SELECT r.*, r.id + 5 AS y) q)) FROM s.rp_rcn_a r
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a list of the statement itself on the left side is not pushed down
+query I
+SELECT q.n FROM (SELECT x, x_1 FROM s.rp_rcn_t) q(m, n) SEMI JOIN s.rp_rcn_a a ON a.id = q.m
+----
+50
+
+query II
+EXPLAIN SELECT q.n FROM (SELECT x, x_1 FROM s.rp_rcn_t) q(m, n) SEMI JOIN s.rp_rcn_a a ON a.id = q.m
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# subqueries without an alias
+query II
+SELECT x_1, unnamed_subquery.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) ORDER BY 1
+----
+1	50
+7	60
+
+query II
+EXPLAIN SELECT x_1, unnamed_subquery.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query IIII
+SELECT z.x, z.x_1, z.x_1_1, z.x_2 FROM (SELECT unnamed_subquery.*, 9 AS x FROM (SELECT x, x, x_1 FROM s.rp_rcn_t), (SELECT 8 AS k)) z ORDER BY 1
+----
+1	1	50	9
+7	7	60	9
+
+query II
+EXPLAIN SELECT z.x, z.x_1, z.x_1_1, z.x_2 FROM (SELECT unnamed_subquery.*, 9 AS x FROM (SELECT x, x, x_1 FROM s.rp_rcn_t), (SELECT 8 AS k)) z ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a table function
+query III
+SELECT q.f, q.f_1, q.x_1 FROM (SELECT f.*, f.f + 5 AS f, t.* FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+1	6	50
+2	7	50
+
+query II
+EXPLAIN SELECT q.f, q.f_1, q.x_1 FROM (SELECT f.*, f.f + 5 AS f, t.* FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT generate_series, q.x_1 FROM (SELECT t.x, t.x, f.generate_series FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+1	1
+2	1
+
+query II
+EXPLAIN SELECT generate_series, q.x_1 FROM (SELECT t.x, t.x, f.generate_series FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query IIII
+SELECT q.n, q.ordinality, q.n_1, q.ordinality_1 FROM (SELECT *, n + 5 AS n, ordinality FROM generate_series(5, 6) WITH ORDINALITY f(n)) q, s.rp_rcn_t t WHERE t.x = 1 ORDER BY 1
+----
+5	1	10	1
+6	2	11	2
+
+query II
+EXPLAIN SELECT q.n, q.ordinality, q.n_1, q.ordinality_1 FROM (SELECT *, n + 5 AS n, ordinality FROM generate_series(5, 6) WITH ORDINALITY f(n)) q, s.rp_rcn_t t WHERE t.x = 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.range_1 FROM (SELECT *, range + 10 AS range FROM range(1, 3), s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+11
+12
+
+query II
+EXPLAIN SELECT q.range_1 FROM (SELECT *, range + 10 AS range FROM range(1, 3), s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# Postgres names the column f.generate_series after the alias, a list with that name is not pushed down
+query II
+SELECT generate_series, q.x_1 FROM (SELECT f.generate_series, t.x, t.x FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+1	1
+2	1
+
+query II
+EXPLAIN SELECT generate_series, q.x_1 FROM (SELECT f.generate_series, t.x, t.x FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT generate_series FROM (SELECT generate_series, t.x, t.x FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT generate_series FROM (SELECT generate_series, t.x, t.x FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query III
+SELECT f.f, q.generate_series, q.x_1 FROM generate_series(1, 1) f, (SELECT generate_series, z.x, z.x FROM (SELECT x_1 AS generate_series, x FROM s.rp_rcn_t) z) q ORDER BY 2
+----
+1	50	1
+1	60	7
+
+query II
+EXPLAIN SELECT f.f, q.generate_series, q.x_1 FROM generate_series(1, 1) f, (SELECT generate_series, z.x, z.x FROM (SELECT x_1 AS generate_series, x FROM s.rp_rcn_t) z) q ORDER BY 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# unless the statement names it itself
+query II
+SELECT q.generate_series, q.x_1 FROM (SELECT f.generate_series, t.x, t.x FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q(generate_series) ORDER BY 1
+----
+1	1
+2	1
+
+query II
+EXPLAIN SELECT q.generate_series, q.x_1 FROM (SELECT f.generate_series, t.x, t.x FROM generate_series(1, 2) f, s.rp_rcn_t t WHERE t.x = 1) q(generate_series) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT q.generate_series, q.x_1 FROM (SELECT f.n AS generate_series, t.x, t.x FROM generate_series(1, 2) f(n), s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+1	1
+2	1
+
+query II
+EXPLAIN SELECT q.generate_series, q.x_1 FROM (SELECT f.n AS generate_series, t.x, t.x FROM generate_series(1, 2) f(n), s.rp_rcn_t t WHERE t.x = 1) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# queries inside expressions
+query I
+SELECT count(*) FROM s.rp_rcn_t o WHERE o.x IN (SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_rcn_t o WHERE o.x IN (SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT p.y FROM (SELECT a.y FROM s.rp_rcn_a a WHERE EXISTS (SELECT 1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE q.x_1 = a.id)) p
+----
+100
+
+query II
+EXPLAIN SELECT p.y FROM (SELECT a.y FROM s.rp_rcn_a a WHERE EXISTS (SELECT 1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE q.x_1 = a.id)) p
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT a.y FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON b.id = (SELECT max(q.id_1) FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q) ORDER BY 1
+----
+100
+200
+
+query II
+EXPLAIN SELECT a.y FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON b.id = (SELECT max(q.id_1) FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE with the name of a table, read by a query inside an expression
+query I
+SELECT q.n FROM (WITH rp_rcn_a AS (SELECT x AS id, x_1 AS p, 3 AS r FROM s.rp_rcn_t) SELECT (SELECT z.p + z.id_1 FROM (SELECT c.*, c.id FROM rp_rcn_a c) z WHERE z.id = 1) AS n FROM s.rp_rcn_t t WHERE t.x = 1) q
+----
+51
+
+query II
+EXPLAIN SELECT q.n FROM (WITH rp_rcn_a AS (SELECT x AS id, x_1 AS p, 3 AS r FROM s.rp_rcn_t) SELECT (SELECT z.p + z.id_1 FROM (SELECT c.*, c.id FROM rp_rcn_a c) z WHERE z.id = 1) AS n FROM s.rp_rcn_t t WHERE t.x = 1) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a recursive CTE that reads itself in a query that repeats a name
+query II
+WITH RECURSIVE r AS (SELECT x, x_1 AS y FROM s.rp_rcn_t WHERE x = 1 UNION ALL SELECT z.x + 1, z.x_1 FROM (SELECT r.x, r.x, r.* FROM r) z WHERE z.x_2 < 3) SELECT r.x, r.y FROM r ORDER BY 1
+----
+1	50
+2	1
+3	2
+
+query II
+EXPLAIN WITH RECURSIVE r AS (SELECT x, x_1 AS y FROM s.rp_rcn_t WHERE x = 1 UNION ALL SELECT z.x + 1, z.x_1 FROM (SELECT r.x, r.x, r.* FROM r) z WHERE z.x_2 < 3) SELECT r.x, r.y FROM r ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH RECURSIVE r(a, b) AS (SELECT x, x_1 FROM s.rp_rcn_t WHERE x = 1 UNION ALL SELECT z.a + 1, z.a_1 FROM (SELECT r.*, r.a FROM r) z WHERE z.a < 3) SELECT a, b FROM r ORDER BY 1
+----
+1	50
+2	1
+3	2
+
+query II
+EXPLAIN WITH RECURSIVE r(a, b) AS (SELECT x, x_1 FROM s.rp_rcn_t WHERE x = 1 UNION ALL SELECT z.a + 1, z.a_1 FROM (SELECT r.*, r.a FROM r) z WHERE z.a < 3) SELECT a, b FROM r ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# two spellings of a name
+query III
+SELECT q.id, q.id_1, q.k FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_up u ON a.id + 1 = u."ID") q ORDER BY 1
+----
+1	2	5
+2	3	6
+
+query II
+EXPLAIN SELECT q.id, q.id_1, q.k FROM (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_up u ON a.id + 1 = u."ID") q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# the list ends with the last column that DuckDB renames, a query without a repeated name has none
+query II
+EXPLAIN (FORMAT JSON) SELECT q.x_1, q.w FROM (SELECT t.x, t.x, u.w FROM s.rp_rcn_t t, s.rp_rcn_u u) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.* AS \\"q\\"\(\\"x\\", \\"x_1\\"\)\".*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT q.x_1, q.x FROM (SELECT * FROM s.rp_rcn_t) q
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.* AS \\"q\\"\".*
+
+query II
+EXPLAIN (FORMAT JSON) WITH c AS (SELECT * FROM s.rp_rcn_t) SELECT c.x_1, c.x FROM c
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WITH \\"c\\" AS \(.*
+
+# statements that write
+query II
+EXPLAIN INSERT INTO s.rp_rcn_sink SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+INSERT INTO s.rp_rcn_sink SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_rcn_sink ORDER BY 1')
+----
+1
+7
+
+query II
+EXPLAIN INSERT INTO s.rp_rcn_sink WITH c AS (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) SELECT c.id_1 FROM c
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+INSERT INTO s.rp_rcn_sink WITH c AS (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) SELECT c.id_1 FROM c
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT v FROM rp_rcn_sink ORDER BY 1')
+----
+1
+2
+3
+7
+
+query II
+EXPLAIN DELETE FROM s.rp_rcn_keys WHERE k IN (SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE q.x_1_1 = 50)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_rcn_keys WHERE k IN (SELECT q.x_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE q.x_1_1 = 50)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_rcn_keys ORDER BY 1')
+----
+7
+50
+60
+
+query II
+EXPLAIN DELETE FROM s.rp_rcn_keys USING (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE k = q.x_1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_rcn_keys USING (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE k = q.x_1
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_rcn_keys ORDER BY 1')
+----
+50
+60
+
+query II
+EXPLAIN UPDATE s.rp_rcn_vals SET v = (SELECT max(q.x_1) FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) WHERE k = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+UPDATE s.rp_rcn_vals SET v = (SELECT max(q.x_1) FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) WHERE k = 1
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_rcn_vals ORDER BY 1')
+----
+1	7
+2	20
+7	70
+
+query II
+EXPLAIN UPDATE s.rp_rcn_vals SET v = q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE k = q.x_1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+UPDATE s.rp_rcn_vals SET v = q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q WHERE k = q.x_1
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_rcn_vals ORDER BY 1')
+----
+1	50
+2	20
+7	60
+
+query II
+EXPLAIN MERGE INTO s.rp_rcn_vals t USING s.rp_rcn_a a ON t.k = a.id WHEN MATCHED AND t.k = (SELECT min(q.x_1) + 1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) THEN UPDATE SET v = 5
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query|Merge Into).*
+
+statement ok
+MERGE INTO s.rp_rcn_vals t USING s.rp_rcn_a a ON t.k = a.id WHEN MATCHED AND t.k = (SELECT min(q.x_1) + 1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q) THEN UPDATE SET v = 5
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_rcn_vals ORDER BY 1')
+----
+1	50
+2	5
+7	60
+
+query II
+EXPLAIN MERGE INTO s.rp_rcn_vals t USING (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q ON t.k = q.id_1 WHEN MATCHED THEN UPDATE SET v = q.id WHEN NOT MATCHED THEN INSERT VALUES (q.id_1, q.z)
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query|Merge Into).*
+
+statement ok
+MERGE INTO s.rp_rcn_vals t USING (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q ON t.k = q.id_1 WHEN MATCHED THEN UPDATE SET v = q.id WHEN NOT MATCHED THEN INSERT VALUES (q.id_1, q.z)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT k, v FROM rp_rcn_vals ORDER BY 1')
+----
+1	50
+2	1
+3	31
+7	60
+
+# the rows that a CTE returns from a statement that writes
+query III
+WITH d AS (UPDATE s.rp_rcn_vals SET v = v + 1 WHERE k = 1 RETURNING k, v, k) SELECT d.k, d.v, d.k_1 FROM d
+----
+1	51	1
+
+query IIII
+WITH d AS (DELETE FROM s.rp_rcn_vals WHERE k = 7 RETURNING *, v, k) SELECT d.k, d.v, d.v_1, d.k_1 FROM d
+----
+7	60	60	7
+
+query I
+WITH d AS (UPDATE s.rp_rcn_vals t SET v = t.v FROM s.rp_rcn_a a WHERE t.k = a.id AND a.id = 1 RETURNING t.*, t.k) SELECT d.k_1 FROM d
+----
+1
+
+query I
+WITH d AS (DELETE FROM s.rp_rcn_vals t USING s.rp_rcn_b b WHERE t.k = b.id AND b.id = 3 RETURNING t.*, t.k) SELECT d.k_1 FROM d
+----
+3
+
+# an alias in such a list is a known name
+query I
+WITH d AS (UPDATE s.rp_rcn_vals SET v = v WHERE k = 1 RETURNING k, k, 77 AS k_1) SELECT d.k_1 FROM d
+----
+1
+
+query I
+WITH d AS (DELETE FROM s.rp_rcn_keys WHERE k = 60 RETURNING k, k + 1 AS k, 77 AS k_1) SELECT d.k_1 FROM d
+----
+61
+
+# DuckDB names the expressions of such a list after their bound form, those names are not known
+query I
+WITH d AS (UPDATE s.rp_rcn_vals SET v = v WHERE k = 1 RETURNING CAST(k AS INTEGER), 99 AS "CAST(k AS INTEGER)", 77 AS "CAST(k AS INTEGER)_1") SELECT d."CAST(k AS INTEGER)_1" FROM d
+----
+77
+
+query I
+WITH d AS (DELETE FROM s.rp_rcn_keys WHERE k = 50 RETURNING CAST(k AS INTEGER), 99 AS "CAST(k AS INTEGER)", 77 AS "CAST(k AS INTEGER)_1") SELECT d."CAST(k AS INTEGER)_1" FROM d
+----
+77
+
+query I
+WITH d AS (UPDATE s.rp_rcn_rows SET k = k RETURNING r.k, 99 AS k, 77 AS k_1) SELECT d.k_1 FROM d
+----
+77
+
+query I
+WITH d AS (UPDATE s.rp_rcn_vals t SET v = v WHERE k = 1 RETURNING t, 99 AS t, 77 AS t_1) SELECT d.t_1 FROM d
+----
+77
+
+# a star returns the columns of all tables of the statement in Postgres, no column behind it is named
+statement error
+WITH d AS (UPDATE s.rp_rcn_vals SET v = v + 1 FROM s.rp_rcn_t t WHERE k = t.x RETURNING *, v, v) SELECT d.v_1 FROM d
+----
+column d.v_1 does not exist
+
+statement error
+WITH d AS (DELETE FROM s.rp_rcn_vals USING s.rp_rcn_t t WHERE k = t.x RETURNING *, v, v) SELECT d.v_1 FROM d
+----
+column d.v_1 does not exist
+
+statement error
+WITH d AS (UPDATE s.rp_rcn_vals SET v = v + 1 FROM s.rp_rcn_t t WHERE k = t.x RETURNING *) SELECT z.id_1 FROM (SELECT * FROM d, s.rp_rcn_a a, s.rp_rcn_b b) z
+----
+column z.id_1 does not exist
+
+statement error
+WITH d AS (UPDATE s.rp_rcn_vals SET v = v + 1 FROM s.rp_rcn_t t WHERE k = t.x RETURNING *) SELECT (SELECT z.k_1 FROM (SELECT r.*, r.k FROM d r) z) FROM s.rp_rcn_vals r
+----
+column z.k_1 does not exist
+
+query II
+WITH d(a, b) AS (UPDATE s.rp_rcn_vals SET v = v + 1 FROM s.rp_rcn_t t WHERE k = t.x RETURNING *) SELECT d.a, d.b FROM d
+----
+1	52
+
+# a table and a view of such a query
+statement ok
+CREATE TABLE s.rp_rcn_ctas AS SELECT q.x_1, q.x_1_1 FROM (SELECT x, x, x_1 FROM s.rp_rcn_t) q
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT x_1, x_1_1 FROM rp_rcn_ctas ORDER BY 1')
+----
+1	50
+7	60
+
+statement ok
+CREATE VIEW s.rp_rcn_view AS WITH c AS (SELECT x, x, x_1 FROM s.rp_rcn_t) SELECT c.x_1 AS second, q.id_1 AS other FROM c JOIN (SELECT * FROM s.rp_rcn_a a JOIN s.rp_rcn_b b ON a.id + 1 = b.id) q ON q.id = c.x
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT second, other FROM rp_rcn_view')
+----
+1	2
+
+# the column of a view keeps the name of its expression, a long name is cut
+statement ok
+CREATE VIEW s.rp_rcn_names AS SELECT 1 AS n, (SELECT count(*) FROM (SELECT x, x FROM s.rp_rcn_t) q WHERE 1 = 1)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT attname FROM pg_attribute WHERE attrelid = ''rp_rcn_names''::regclass AND attnum = 2')
+----
+(SELECT count_star() FROM (SELECT x, x FROM rp_rcn_t) AS q WH_1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rcn_t, rp_rcn_u, rp_rcn_a, rp_rcn_b, rp_rcn_up, rp_rcn_sink, rp_rcn_keys, rp_rcn_vals, rp_rcn_rows, rp_rcn_ctas CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_rcn_pair')
+
+# names that differ only in case
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rcn_case, rp_rcn_case_keys')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_case (id INTEGER, x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_case VALUES (1, 30), (2, 20)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_case_keys (k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_case_keys VALUES (1), (2), (20), (30)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB names the columns X and x_1
+query II
+SELECT q.X, q.x_1 FROM (SELECT b.id AS X, b.x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.X, q.x_1 FROM (SELECT b.id AS X, b.x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# also behind a list of names, of a subquery, of a CTE and of a reference to a CTE
+query II
+SELECT q.X, q.x_1 FROM (SELECT b.id, b.x FROM s.rp_rcn_case b) q(X) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.X, q.x_1 FROM (SELECT b.id, b.x FROM s.rp_rcn_case b) q(X) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH c(X) AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN WITH c(X) AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH c AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q(X) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN WITH c AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q(X) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a reference in the other case where the writer has one spelling of the name
+query II
+SELECT q.x, q.x_1 FROM (SELECT id, x FROM s.rp_rcn_case) q(X) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.x, q.x_1 FROM (SELECT id, x FROM s.rp_rcn_case) q(X) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# two results named x, and a constant with the name that DuckDB gives the second
+query II
+SELECT q.x, q.x_1 FROM (SELECT b.id AS x, b.x AS x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.x, q.x_1 FROM (SELECT b.id AS x, b.x AS x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q ORDER BY 1
+----
+20
+30
+
+query II
+EXPLAIN SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# statements that write
+query II
+EXPLAIN DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x FROM (SELECT id, x FROM s.rp_rcn_case) q(X))
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x FROM (SELECT id, x FROM s.rp_rcn_case) q(X))
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_rcn_case_keys ORDER BY 1')
+----
+20
+30
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_case_keys VALUES (1), (2)')
+
+query II
+EXPLAIN DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_rcn_case_keys ORDER BY 1')
+----
+1
+2
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rcn_case, rp_rcn_case_keys')
