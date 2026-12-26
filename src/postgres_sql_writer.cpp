@@ -803,7 +803,19 @@ void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 		auto &subquery = expr.Cast<SubqueryExpression>();
 		CollectNames(*subquery.SubqueryMutable()->node);
 	}
-	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { CollectNames(child); });
+	Value text;
+	if (PostgresCapabilities::IsStringLiteral(expr) && PostgresCapabilities::TryGetConstantValue(expr, text)) {
+		label_texts.insert(StringValue::Get(text));
+	}
+	bool is_comparison = expr.GetExpressionClass() == ExpressionClass::COMPARISON ||
+	                     expr.GetExpressionClass() == ExpressionClass::BETWEEN ||
+	                     expr.GetExpressionType() == ExpressionType::COMPARE_IN;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) {
+		// a text that is compared gives no expression its type
+		if (!is_comparison || !PostgresCapabilities::IsStringLiteral(child)) {
+			CollectNames(child);
+		}
+	});
 }
 
 void PostgresSQLWriter::CollectNames(TableRef &ref) {
@@ -822,6 +834,7 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 	}
 	for (auto &alias : ref.column_name_alias) {
 		AddQueryName(alias);
+		has_column_aliases = has_column_aliases || ref.type == TableReferenceType::BASE_TABLE;
 	}
 	if (ref.type == TableReferenceType::TABLE_FUNCTION && !ref.alias.empty() && ref.column_name_alias.empty() &&
 	    ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -873,6 +886,12 @@ void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
 			// operations on the column depend on the time zone
 			requires_time_zone = true;
 		}
+		TypeVisitor::Contains(column.Type(), [&](const LogicalType &type) {
+			if (type.id() == LogicalTypeId::ENUM) {
+				enum_types.push_back(type);
+			}
+			return false;
+		});
 		auto read_type = PostgresColumnReadType(table, column);
 		auto entry = column_read_types.find(name);
 		if (entry == column_read_types.end()) {
@@ -2453,22 +2472,216 @@ static bool PostgresIsText(const ParsedExpression &expr) {
 	return expr.GetExpressionClass() == ExpressionClass::CONSTANT && PostgresCapabilities::IsStringLiteral(expr);
 }
 
+static bool PostgresIsGreatestOrLeast(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+	return StringUtil::CIEquals(name, "greatest") || StringUtil::CIEquals(name, "least");
+}
+
+static optional_ptr<const TableRef> PostgresFindBinding(const TableRef &ref, const Identifier &name) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		auto left = PostgresFindBinding(*join.left, name);
+		return left ? left : PostgresFindBinding(*join.right, name);
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE && ref.alias.empty()) {
+		return ref.Cast<BaseTableRef>().Table() == name ? &ref : nullptr;
+	}
+	return ref.alias == name ? &ref : nullptr;
+}
+
+PostgresColumnInfo PostgresSQLWriter::FindColumn(const ColumnRefExpression &column_ref) {
+	PostgresColumnInfo result;
+	auto &names = column_ref.ColumnNames();
+	if (names.size() > 2 || table_scopes.empty()) {
+		return result;
+	}
+	optional_ptr<const TableRef> ref;
+	if (names.size() == 2) {
+		// the innermost query that has the name decides
+		idx_t scope = table_scopes.size();
+		for (; scope > 0 && !ref; scope--) {
+			for (auto &table_ref : table_scopes[scope - 1]) {
+				if (!ref && table_ref.get()) {
+					ref = PostgresFindBinding(*table_ref.get(), names[0]);
+				}
+			}
+		}
+		if (ref && ref->type == TableReferenceType::BASE_TABLE && !IsCTEReference(ref->Cast<BaseTableRef>())) {
+			auto table = LookupTable(ref->Cast<BaseTableRef>());
+			if (table && table->ColumnExists(names[1])) {
+				result.is_found = true;
+				result.is_table_column = true;
+				result.is_enum = table->GetColumn(names[1]).Type().id() == LogicalTypeId::ENUM;
+			}
+			return result;
+		}
+		if (!ref || scope + 1 != table_scopes.size()) {
+			// a subquery of an enclosing query, its columns are not known here
+			return result;
+		}
+	}
+	if (table_scopes.back().empty() || !table_scopes.back()[0].get()) {
+		return result;
+	}
+	// a qualified column is looked up in its subquery, another column in all the tables in scope
+	auto scope_table = ref ? ref.get() : table_scopes.back()[0].get().get();
+	auto entry = scope_columns.find(scope_table);
+	if (entry == scope_columns.end()) {
+		PostgresScopeColumns columns;
+		BoundStatement bound;
+		if (TryBindProbe(StarExpression(ref ? names[0] : Identifier()), false, bound)) {
+			for (idx_t i = 0; i < bound.names.size(); i++) {
+				columns.is_enum[bound.names[i]] |= bound.types[i].id() == LogicalTypeId::ENUM;
+			}
+		}
+		vector<reference<const BaseTableRef>> tables;
+		for (auto &table_ref : table_scopes.back()) {
+			if (table_ref.get()) {
+				CollectScopeTables(*table_ref.get(), tables, columns.only_tables);
+			}
+		}
+		entry = scope_columns.emplace(scope_table, std::move(columns)).first;
+	}
+	// a column that the tables in scope do not have is a column of an enclosing query
+	auto column = entry->second.is_enum.find(names.back());
+	if (column != entry->second.is_enum.end()) {
+		result.is_found = true;
+		result.is_table_column = entry->second.only_tables;
+		result.is_enum = column->second;
+	}
+	return result;
+}
+
+bool PostgresSQLWriter::IsScalarFunction(const FunctionExpression &func) {
+	EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, func.GetQualifiedName());
+	auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+	return entry && entry->type == CatalogType::SCALAR_FUNCTION_ENTRY;
+}
+
+bool PostgresSQLWriter::CanBeEnum(const ParsedExpression &expr, bool in_postgres) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CONSTANT:
+		return false;
+	case ExpressionClass::CAST: {
+		auto &cast = expr.Cast<CastExpression>();
+		// a cast to the type that DuckDB reads is not sent, Postgres reads what is cast
+		return in_postgres && CanBeEnum(cast.Child(), true) &&
+		       InferType(cast.Child()) == PostgresCapabilities::ResolveType(cast.TargetType());
+	}
+	case ExpressionClass::COLUMN_REF: {
+		auto column = FindColumn(expr.Cast<ColumnRefExpression>());
+		// Postgres can read the column of a subquery as an enum where DuckDB reads a text
+		return !column.is_found || column.is_enum || (in_postgres && !column.is_table_column);
+	}
+	case ExpressionClass::FUNCTION:
+		if (!PostgresIsGreatestOrLeast(expr) && IsScalarFunction(expr.Cast<FunctionExpression>())) {
+			// a scalar function has a result type of its own
+			return false;
+		}
+		break;
+	default:
+		break;
+	}
+	bool has_operand = false;
+	bool result = false;
+	std::function<void(const ParsedExpression &)> read_operand = [&](const ParsedExpression &operand) {
+		has_operand = true;
+		result = result || CanBeEnum(operand, in_postgres);
+	};
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::CASE:
+	case ExpressionClass::FUNCTION:
+		// a condition, a filter and an order do not give the expression its type
+		for (auto &operand : PostgresCapabilities::Operands(expr)) {
+			read_operand(operand.get());
+		}
+		return result;
+	case ExpressionClass::WINDOW:
+		for (auto &argument : expr.Cast<WindowExpression>().GetArguments()) {
+			read_operand(argument.GetExpression());
+		}
+		return result;
+	default:
+		ParsedExpressionIterator::EnumerateChildren(expr, read_operand);
+		// an expression without operands, e.g. a subquery, can have any type
+		return result || !has_operand;
+	}
+}
+
+bool PostgresSQLWriter::MayConvertEnum(const ParsedExpression &expr) {
+	auto operands = PostgresCapabilities::Operands(expr);
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// Postgres converts the arguments of these functions to a text itself, but not the separator
+		auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+		if (StringUtil::CIEquals(name, "concat") || name == "||") {
+			return false;
+		}
+		if (StringUtil::CIEquals(name, "concat_ws") && !operands.empty()) {
+			operands.resize(1, operands[0]);
+		}
+	}
+	for (auto &operand : operands) {
+		// with column aliases the types of the columns of a table are not known by their names
+		if (!enum_types.empty() && !has_column_aliases && CanBeEnum(operand.get(), false)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::HasLabel() {
+	for (auto &text : label_texts) {
+		for (auto &enum_type : enum_types) {
+			if (EnumType::GetPos(enum_type, string_t(text)) >= 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::MayKeepEnum(const ParsedExpression &operand, const LogicalType &type) {
+	// an enum stays an enum in Postgres beside a text that is one of its labels
+	return type.id() == LogicalTypeId::VARCHAR && HasLabel() && CanBeEnum(operand, true);
+}
+
 void PostgresSQLWriter::ConvertTextOperands(const ParsedExpression &expr) {
-	if (!PostgresCapabilities::HasTextBesideOther(expr)) {
+	bool has_text = PostgresCapabilities::HasTextBesideOther(expr);
+	if (!has_text && !MayConvertEnum(expr)) {
 		return;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION && !IsScalarFunction(expr.Cast<FunctionExpression>())) {
 		// an aggregate has no such arguments, and a macro is bound as its body
-		EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, expr.Cast<FunctionExpression>().GetQualifiedName());
-		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
-		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
-			return;
-		}
+		return;
 	}
 	auto operands = PostgresCapabilities::Operands(expr);
 	auto types = InferOperandTypes(expr);
+	// a scalar function gets a text from DuckDB also where no other operand is an enum
+	bool is_function = expr.GetExpressionClass() == ExpressionClass::FUNCTION && !PostgresIsGreatestOrLeast(expr);
 	if (types.size() != operands.size()) {
-		if (can_execute_locally && !has_returning) {
+		// DuckDB converts a text and an enum that stands beside another type or in a scalar function
+		bool has_enum = false;
+		bool has_one_type = !is_function;
+		LogicalType first_type;
+		for (auto &operand : operands) {
+			auto type = InferType(operand.get());
+			if (type.id() == LogicalTypeId::SQLNULL) {
+				// a NULL has the type of the operands beside it
+				continue;
+			}
+			if (first_type.id() == LogicalTypeId::INVALID) {
+				first_type = type;
+			}
+			has_enum = has_enum || type.id() == LogicalTypeId::ENUM ||
+			           (is_function && MayKeepEnum(operand.get(), type)) ||
+			           (type.id() == LogicalTypeId::INVALID && CanBeEnum(operand.get(), false));
+			has_one_type = has_one_type && type == first_type && type.id() == LogicalTypeId::ENUM;
+		}
+		bool is_converted = has_text || (has_enum && !has_one_type);
+		if (is_converted && can_execute_locally && !has_returning) {
 			// Postgres can read the text as a value of another type than DuckDB does
 			throw PostgresPushdownNotSupported("text beside operands whose types cannot be determined");
 		}
@@ -2497,6 +2710,17 @@ void PostgresSQLWriter::ConvertTextOperands(const ParsedExpression &expr) {
 			throw PostgresPushdownNotSupported("text that cannot be sent as a value of the type DuckDB converts it to");
 		}
 	}
+	// greatest and least compare such operands by the order of the labels in Postgres
+	bool reads_text = expr.GetExpressionClass() == ExpressionClass::FUNCTION || !enums.empty();
+	for (idx_t i = 0; i < operands.size() && !has_text && reads_text; i++) {
+		if (!MayKeepEnum(operands[i].get(), types[i].type)) {
+			continue;
+		}
+		if (can_execute_locally && !has_returning) {
+			throw PostgresPushdownNotSupported("operand that Postgres can read as an enum where DuckDB reads a text");
+		}
+		return;
+	}
 	if (enums.empty()) {
 		return;
 	}
@@ -2506,15 +2730,16 @@ void PostgresSQLWriter::ConvertTextOperands(const ParsedExpression &expr) {
 	for (idx_t i = 0; i < operands.size() && only_labels; i++) {
 		Value constant;
 		if (PostgresCapabilities::TryGetConstantValue(operands[i].get(), constant)) {
-			only_labels = constant.IsNull() || constant.TryCastAs(context, enum_type).has_value();
+			// a NULL with a type is sent with a cast to that type
+			bool is_untyped = constant.type().id() == LogicalTypeId::SQLNULL;
+			only_labels = constant.IsNull() ? is_untyped : constant.TryCastAs(context, enum_type).has_value();
 		} else {
 			only_labels = types[i].type == enum_type;
 		}
 	}
 	bool returns_enum = only_labels;
 	if (only_labels && expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-		auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-		returns_enum = StringUtil::CIEquals(name, "greatest") || StringUtil::CIEquals(name, "least");
+		returns_enum = PostgresIsGreatestOrLeast(expr);
 		if (returns_enum && can_execute_locally) {
 			// Postgres would compare by the order of the labels
 			throw PostgresPushdownNotSupported("greatest or least of an enum and its labels");
@@ -3792,6 +4017,8 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 		result += " WHERE " + WriteExpression(*info.set_info->condition);
 	}
 	on_conflict_target = nullptr;
+	// the tables of this scope are freed, another scope could get the address of the first
+	scope_columns.erase(target_table.get());
 	table_scopes.pop_back();
 	return result;
 }

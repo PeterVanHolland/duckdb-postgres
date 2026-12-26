@@ -1,0 +1,493 @@
+# name: test/sql/remote_pushdown/remote_pushdown_enum_operands.test
+# description: An enum that DuckDB converts to a text beside a text column or in a function is sent as a text
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_enum_operands')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_enum_plain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_enum_fields')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_enum_sizes')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_enum_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_enum_size')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_enum_mood')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_enum_mood AS ENUM (''sad'', ''ok'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_enum_size AS ENUM (''small'', ''big'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_enum_pair AS (m rp_enum_mood, n INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_enum_operands (id INTEGER, e rp_enum_mood, f rp_enum_mood, vc VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_enum_operands VALUES (1, NULL, ''sad'', ''v''), (2, ''ok'', ''ok'', ''w'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_enum_plain (id INTEGER, vc VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_enum_plain VALUES (1, ''p''), (2, ''q'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_enum_fields (id INTEGER, c rp_enum_pair, vc VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_enum_fields VALUES (1, ROW(''ok'', 1), ''x''), (2, NULL, ''y'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_enum_sizes (id INTEGER PRIMARY KEY, g rp_enum_size, vc VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_enum_sizes VALUES (1, ''big'', ''a''), (2, NULL, ''b'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB reads an enum beside a text column and as the argument of a text function as a text
+query IIII
+SELECT coalesce(e, vc), CASE WHEN id = 2 THEN e ELSE vc END, greatest(e, vc), left(e, 1)
+FROM s.rp_enum_operands ORDER BY id
+----
+v	v	v	NULL
+ok	ok	w	o
+
+query II
+EXPLAIN SELECT coalesce(e, vc), CASE WHEN id = 2 THEN e ELSE vc END, left(e, 1) FROM s.rp_enum_operands
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*THEN CAST\("e" AS TEXT\).*left\(CAST\("e" AS .*
+
+# enums of one type stay enums and a text column beside them is sent as it is written
+query II
+EXPLAIN SELECT coalesce(e, f) = f, left(vc, 1) FROM s.rp_enum_operands
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("e", "f"\) = "f".*left\("vc", 1\).*
+
+# DuckDB runs a function of an enum whose operand types it cannot determine alone
+query TT
+SELECT left(e, max(id)), left(coalesce(e, f), max(id)) FROM s.rp_enum_operands GROUP BY e, f ORDER BY 1
+----
+ok	ok
+NULL	s
+
+query II
+EXPLAIN SELECT left(e, max(id)) FROM s.rp_enum_operands GROUP BY e
+----
+physical_plan	<REGEX>:(?s).*Table: rp_enum_operands.*
+
+query II
+EXPLAIN SELECT left(coalesce(e, f), max(id)) FROM s.rp_enum_operands GROUP BY e, f
+----
+physical_plan	<REGEX>:(?s).*Table: rp_enum_operands.*
+
+query T
+SELECT left(coalesce(e, 'ok'), max(id)) FROM s.rp_enum_operands GROUP BY e ORDER BY 1
+----
+o
+ok
+
+query T
+SELECT left(CASE WHEN count(*) > 0 THEN e ELSE f END, 1) FROM s.rp_enum_operands GROUP BY e, f ORDER BY 1
+----
+o
+NULL
+
+query T
+SELECT starts_with(e, max(f)) FROM s.rp_enum_operands GROUP BY e ORDER BY 1
+----
+true
+NULL
+
+query T
+SELECT coalesce(o.e, max(n.g)) FROM s.rp_enum_operands o JOIN s.rp_enum_sizes n USING (id) GROUP BY o.e ORDER BY 1
+----
+big
+ok
+
+query T
+SELECT coalesce(CASE WHEN count(*) > 0 THEN e END, CASE WHEN count(*) > 0 THEN vc END)
+FROM s.rp_enum_operands GROUP BY e, vc ORDER BY 1
+----
+ok
+v
+
+query II
+EXPLAIN SELECT left(vc, count(e)), left(vc, count(*)), coalesce(max(e), max(f)), abs(length(vc) + count(e))
+FROM s.rp_enum_operands GROUP BY vc
+----
+physical_plan	<REGEX>:(?s).*left\("vc", CAST\(count\("e"\) AS INTEGER\)\).*abs\(.*
+
+query II
+EXPLAIN SELECT coalesce(e, max(f)), greatest(e, max(f)) FROM s.rp_enum_operands GROUP BY e
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("e", max\("f"\)\).*greatest\("e", max\("f"\)\).*
+
+# a NULL has the type of the operands beside it
+query II
+EXPLAIN SELECT coalesce(NULL, e, max(f)), least(e, max(f), NULL) FROM s.rp_enum_operands GROUP BY e
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(NULL, "e", max\("f"\)\).*least\("e", max\("f"\), NULL\).*
+
+# a NULL of the type of a text is no label
+query II
+SELECT coalesce(e, CAST(NULL AS VARCHAR)), coalesce(e, CAST(NULL AS VARCHAR), 'ok') FROM s.rp_enum_operands ORDER BY id
+----
+NULL	ok
+ok	ok
+
+# column names for a list of values, a condition, a filter and a partition change nothing
+query II
+EXPLAIN SELECT left(t.e, 1), abs(CASE WHEN e = 'ok' THEN id ELSE 0 END)
+FROM s.rp_enum_operands t CROSS JOIN (VALUES (1)) v(n)
+----
+physical_plan	<REGEX>:(?s).*left\(CAST\("t"."e" AS TEXT\), 1\).*abs\(CASE.*
+
+query II
+EXPLAIN SELECT greatest(max(vc) FILTER (WHERE coalesce(e, 'ok') = 'ok'), min(vc)),
+               least(max(vc) OVER (PARTITION BY e), vc)
+FROM s.rp_enum_operands GROUP BY e, vc
+----
+physical_plan	<REGEX>:(?s).*SQL.*greatest\(.*FILTER.*
+
+# a statement that gives the columns of a table other names is sent as it is written
+query II
+EXPLAIN SELECT coalesce(t.f, coalesce(CAST(t.vc AS VARCHAR), NULL)) FROM s.rp_enum_operands AS t(id, vc, f, e)
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("t"."f", COALESCE\(.*
+
+query T
+SELECT coalesce(t.f, coalesce(CAST(t.vc AS VARCHAR), NULL)) FROM s.rp_enum_operands AS t(id, vc, f, e) ORDER BY id
+----
+sad
+ok
+
+# an enum in an operand that is an expression or a subquery
+query II
+SELECT left(coalesce(e, f), 1), coalesce((SELECT e FROM s.rp_enum_operands WHERE id = 2), vc)
+FROM s.rp_enum_operands ORDER BY id
+----
+s	ok
+o	ok
+
+# an enum that is a field of a composite column
+query II
+SELECT coalesce(c.m, vc), left(c.m, 1) FROM s.rp_enum_fields ORDER BY id
+----
+ok	o
+y	NULL
+
+# the columns of a CTE and of derived tables that have a column of the same name
+query II
+WITH q AS (SELECT * FROM s.rp_enum_operands)
+SELECT coalesce(e, vc), left(vc, 1) FROM q ORDER BY id
+----
+v	v
+ok	w
+
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_enum_operands)
+SELECT coalesce(e, vc), left(vc, 1) FROM q
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*left\("vc", 1\).*
+
+query I
+SELECT coalesce(a.e, b.vc)
+FROM (SELECT id, e FROM s.rp_enum_operands) a JOIN (SELECT id, vc AS e, vc FROM s.rp_enum_operands) b USING (id)
+ORDER BY id
+----
+v
+ok
+
+query I
+SELECT coalesce(b.e, a.vc)
+FROM (SELECT id, vc AS e, vc FROM s.rp_enum_operands) a JOIN (SELECT id, e FROM s.rp_enum_operands) b USING (id)
+ORDER BY id
+----
+v
+ok
+
+# an enum of the enclosing query beside a column of a table without an enum, which has a column of its name
+query III
+SELECT (SELECT coalesce(o.e, p.vc) FROM s.rp_enum_plain p WHERE p.id = o.id),
+       (SELECT coalesce(o.e, p.e) FROM (SELECT id, vc AS e FROM s.rp_enum_plain) p WHERE p.id = o.id),
+       (SELECT coalesce(e, p.vc) FROM s.rp_enum_plain p WHERE p.id = o.id)
+FROM s.rp_enum_operands o ORDER BY o.id
+----
+p	p	p
+ok	ok	ok
+
+# an enum of a derived table of the enclosing query
+query T
+SELECT (SELECT left(q.vc, 1) FROM s.rp_enum_plain p WHERE p.id = q.id)
+FROM (SELECT id, e AS vc FROM s.rp_enum_operands) q ORDER BY q.id
+----
+NULL
+o
+
+# a text column of a derived table that a subquery reads first
+query II
+EXPLAIN SELECT (SELECT coalesce(q.vc, p.vc) FROM s.rp_enum_plain p WHERE p.id = q.id), left(q.vc, 1),
+               coalesce(e, 'ok')
+FROM (SELECT * FROM s.rp_enum_operands) q
+----
+physical_plan	<REGEX>:(?s).*SELECT \(SELECT COALESCE\("q"."vc", "p"."vc"\).*left\("q"."vc", 1\).*
+
+# an enum beside its labels stays an enum in Postgres, DuckDB runs a statement with an enum beside it
+query II
+SELECT coalesce(z, f), coalesce(coalesce(e, 'ok'), f)
+FROM (SELECT *, coalesce(e, 'ok') AS z FROM s.rp_enum_operands) q ORDER BY id
+----
+ok	ok
+ok	ok
+
+query II
+EXPLAIN SELECT coalesce(z, f) FROM (SELECT *, coalesce(e, 'ok') AS z FROM s.rp_enum_operands) q
+----
+physical_plan	<REGEX>:(?s).*Table: rp_enum_operands.*
+
+# a label in a branch of a UNION, a label that is cast and a cast that is not sent
+query II
+SELECT count(*), count(coalesce(e, z))
+FROM (SELECT e, e AS z FROM s.rp_enum_operands UNION ALL SELECT e, 'ok' FROM s.rp_enum_operands) q
+----
+4	3
+
+query T
+SELECT coalesce(z, f) FROM (SELECT *, coalesce(e, CAST('ok' AS VARCHAR)) AS z FROM s.rp_enum_operands) q ORDER BY id
+----
+ok
+ok
+
+query T
+SELECT coalesce(CAST(coalesce(e, 'ok') AS VARCHAR), f) FROM s.rp_enum_operands ORDER BY id
+----
+ok
+ok
+
+# an aggregate of such an enum and such an enum as the argument of a function
+query TT
+SELECT coalesce(max(coalesce(e, 'ok')), max(f)), max(left(coalesce(e, 'ok'), 1)) FROM s.rp_enum_operands
+----
+ok	o
+
+# DuckDB compares two such enums as texts
+query T
+SELECT greatest(coalesce(e, 'ok'), coalesce(f, 'ok')) FROM s.rp_enum_operands ORDER BY id
+----
+sad
+ok
+
+# a greatest of two such columns of a subquery beside an enum
+query T
+SELECT coalesce(greatest(z, w), e)
+FROM (SELECT id, e, coalesce(e, 'ok') AS z, coalesce(f, 'ok') AS w FROM s.rp_enum_operands) q ORDER BY id
+----
+sad
+ok
+
+# a statement with RETURNING, which DuckDB cannot run, is sent as it is written
+query I
+UPDATE s.rp_enum_operands SET vc = greatest(vc, (SELECT 'ok')) WHERE id = 0 RETURNING id
+----
+
+# an enum beside its label in a subquery that has the alias of a table inside it
+query I
+SELECT coalesce(t.vc, o.f)
+FROM (SELECT id, coalesce(e, 'ok') AS vc FROM s.rp_enum_operands t) t JOIN s.rp_enum_operands o USING (id) ORDER BY id
+----
+ok
+ok
+
+# a cast of an enum to a text is sent and a function of an enum is a text, also beside a label
+query II
+EXPLAIN SELECT coalesce(e, 'ok'), coalesce(f, CAST(e AS VARCHAR)), coalesce(f, left(e, 1)) FROM s.rp_enum_operands
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("f" AS TEXT\), CAST\("e" AS TEXT\)\).*COALESCE\(CAST\("f" AS TEXT\), left.*
+
+# a function of a text column of a subquery or of the enclosing query is sent as it is written beside a label
+query II
+EXPLAIN SELECT left(vc, 1), left(q.vc, 1), starts_with(vc, 'v')
+FROM (SELECT * FROM s.rp_enum_operands) q WHERE coalesce(e, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*SELECT left\("vc", 1\).*left\("q"."vc", 1\).*starts_with\("vc", 'v'\).*
+
+# a text column of a subquery that has the name of an enum of a joined table
+query II
+EXPLAIN SELECT left(vc, 1), left(q.e, 1)
+FROM (SELECT id, vc AS e FROM s.rp_enum_plain) q JOIN s.rp_enum_operands o USING (id) WHERE coalesce(f, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*SELECT left\("vc", 1\).*left\("q"."e", 1\).*
+
+# text columns of a CTE, of a table by its name and of a joined table, a COALESCE of texts
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_enum_operands) SELECT left(q.vc, 1) FROM q WHERE coalesce(e, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*SELECT left\("q"."vc", 1\).*
+
+query II
+EXPLAIN SELECT left(p.vc, 1), left(rp_enum_operands.vc, 1)
+FROM s.rp_enum_operands JOIN s.rp_enum_plain p USING (id) WHERE coalesce(e, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*SELECT left\("p"."vc", 1\).*left\("rp_enum_operands"."vc", 1\).*
+
+query II
+EXPLAIN SELECT coalesce((SELECT max(vc) FROM s.rp_enum_plain), vc)
+FROM s.rp_enum_operands WHERE coalesce(e, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*SELECT COALESCE\(\(SELECT max\(.*
+
+query II
+EXPLAIN SELECT (SELECT left(t.vc, 1)) FROM s.rp_enum_operands t WHERE coalesce(e, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*SELECT left\("t"."vc", 1\).*
+
+# Postgres converts the arguments of concat and of || itself, but not the separator of concat_ws
+query II
+EXPLAIN SELECT concat(e, vc), e || vc FROM (SELECT * FROM s.rp_enum_operands) q WHERE coalesce(e, 'ok') = 'ok'
+----
+physical_plan	<REGEX>:(?s).*concat\("e", "vc"\).*\("e" \|\| "vc"\).*
+
+query II
+EXPLAIN SELECT concat_ws(vc, e, f) FROM (SELECT * FROM s.rp_enum_operands) q WHERE coalesce(f, 'sad') = 'sad'
+----
+physical_plan	<REGEX>:(?s).*concat_ws\("vc", "e", "f"\).*
+
+query II
+EXPLAIN SELECT concat_ws(e, vc, vc) FROM s.rp_enum_operands
+----
+physical_plan	<REGEX>:(?s).*concat_ws\(CAST\("e" AS TEXT\), "vc", "vc"\).*
+
+# a label that is only compared changes nothing for the columns of a subquery
+query II
+EXPLAIN SELECT coalesce(e, vc) FROM (SELECT * FROM s.rp_enum_operands) q WHERE f = 'ok'
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*
+
+query II
+EXPLAIN SELECT coalesce(e, vc) FROM (SELECT * FROM s.rp_enum_operands) q WHERE f IN ('ok', 'sad')
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*
+
+query II
+EXPLAIN SELECT coalesce(e, vc) FROM (SELECT * FROM s.rp_enum_operands) q WHERE f BETWEEN 'ok' AND 'sad'
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*
+
+query T
+SELECT coalesce(e, vc) FROM (SELECT * FROM s.rp_enum_operands) q WHERE f = 'sad' ORDER BY id
+----
+v
+
+# a text that is no label of the enum changes nothing for the columns of a CTE
+query II
+EXPLAIN WITH q AS (SELECT * FROM s.rp_enum_operands)
+SELECT coalesce(vc, 'x'), coalesce(e, vc) FROM q
+----
+physical_plan	<REGEX>:(?s).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*
+
+# an enum beside an operand that Postgres reads like DuckDB is sent as a text in such a statement
+query II
+EXPLAIN SELECT coalesce(e, 'ok'), coalesce(e, vc), coalesce(t.e, t.vc), left(e, 1), coalesce(e, CAST(id AS VARCHAR)),
+               coalesce(coalesce(e, f), vc), starts_with(e, coalesce(vc, 'ok'))
+FROM s.rp_enum_operands t
+----
+physical_plan	<REGEX>:(?s).*COALESCE\("e", 'ok'\).*COALESCE\(CAST\("e" AS TEXT\), "vc"\).*starts_with\(CAST\("e" AS .*
+
+query IIIIIII
+SELECT coalesce(e, 'ok'), coalesce(e, vc), coalesce(t.e, t.vc), left(e, 1), coalesce(e, CAST(id AS VARCHAR)),
+       coalesce(coalesce(e, f), vc), starts_with(e, coalesce(vc, 'ok'))
+FROM s.rp_enum_operands t ORDER BY id
+----
+ok	v	v	NULL	1	sad	NULL
+ok	ok	ok	o	ok	ok	false
+
+statement ok
+UPDATE s.rp_enum_operands SET vc = coalesce(e, vc) WHERE left(e, 1) = 'o'
+
+query IT
+SELECT id, vc FROM s.rp_enum_operands ORDER BY id
+----
+1	v
+2	ok
+
+# an enum beside a text column in an ON CONFLICT clause
+statement ok
+INSERT INTO s.rp_enum_sizes VALUES (1, 'small', 'c')
+ON CONFLICT (id) DO UPDATE SET vc = coalesce(excluded.g, rp_enum_sizes.vc)
+
+query IT
+SELECT id, vc FROM s.rp_enum_sizes ORDER BY id
+----
+1	small
+2	b
+
+# DuckDB returns the same rows without the pushdown
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query IIII
+SELECT coalesce(e, vc), CASE WHEN id = 1 THEN e ELSE vc END, greatest(e, vc), left(e, 1)
+FROM s.rp_enum_operands ORDER BY id
+----
+v	NULL	v	NULL
+ok	ok	ok	o
+
+query II
+SELECT left(coalesce(e, f), 1), coalesce((SELECT e FROM s.rp_enum_operands WHERE id = 2), vc)
+FROM s.rp_enum_operands ORDER BY id
+----
+s	ok
+o	ok
+
+statement ok
+SET disabled_optimizers = ''
+
+query IIII
+SELECT coalesce(e, vc), CASE WHEN id = 1 THEN e ELSE vc END, greatest(e, vc), left(e, 1)
+FROM s.rp_enum_operands ORDER BY id
+----
+v	NULL	v	NULL
+ok	ok	ok	o
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_enum_operands')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_enum_plain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_enum_fields')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_enum_sizes')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_enum_pair')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_enum_size')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_enum_mood')
