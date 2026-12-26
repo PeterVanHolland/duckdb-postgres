@@ -167,6 +167,8 @@ private:
 	//! Throws when DuckDB converts a branch of a set operation to a type with a text in it, or for a text constant in
 	//! front of the first star beside a value of an unknown type - an error once a node that writes has been entered
 	void VerifySetOperationTextTypes(const SetOperationNode &node);
+	//! Throws for a construct that is not pushed down. DuckDB executes a query instead, a statement that writes fails
+	void RefuseStatement(const string &reason);
 	string WriteSetOperationNode(const SetOperationNode &node);
 	string WriteRecursiveCTENode(const RecursiveCTENode &node);
 	string WriteUpdateNode(const UpdateQueryNode &node);

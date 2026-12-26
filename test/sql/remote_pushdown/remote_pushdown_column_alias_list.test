@@ -1,0 +1,467 @@
+# name: test/sql/remote_pushdown/remote_pushdown_column_alias_list.test
+# description: A statement with a list of column aliases of a table is not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_cal_view, rp_cal_made')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_cal, rp_cal_bool, rp_cal_num, rp_cal_keys, rp_cal_ctas, rp_cal_two')
+
+statement ok
+CREATE TABLE s.rp_cal (id INTEGER, i INTEGER, d DOUBLE)
+
+statement ok
+INSERT INTO s.rp_cal VALUES (1, 7, 2.0), (2, 8, 1.5)
+
+statement ok
+CREATE TABLE s.rp_cal_bool (id INTEGER, i INTEGER, bo BOOLEAN)
+
+statement ok
+INSERT INTO s.rp_cal_bool VALUES (1, 1, true), (2, 0, false)
+
+statement ok
+CREATE TABLE s.rp_cal_keys (k INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO s.rp_cal_keys VALUES (1, 0), (2, 0), (3, 0)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_cal_num (id INTEGER, i INTEGER, n NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_cal_num VALUES (1, 3, 0.1), (2, 4, 2.5)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW rp_cal_view AS SELECT id, i, d FROM rp_cal')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the list gives the DOUBLE column the name of the INTEGER column and the other way round
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+2
+
+query II
+EXPLAIN SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id FROM s.rp_cal AS t(id, d, i) WHERE EXISTS (SELECT 1 FROM s.rp_cal p WHERE p.id = t.id AND t.i = '1.5')
+----
+2
+
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i IN ('1.5')
+----
+2
+
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i BETWEEN '1.4' AND '1.6'
+----
+2
+
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE t.i = '1.5'
+----
+2
+
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE '1.5' = i
+----
+2
+
+# the name of the table as its alias
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS rp_cal(id, d, i) WHERE i = '1.5'
+----
+2
+
+# the name of the DOUBLE column is the INTEGER column, the text is rounded to 8
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE d = '7.5'
+----
+2
+
+query IT
+SELECT id + 0 AS z, i = '1.5' AS e FROM s.rp_cal AS t(id, d, i) ORDER BY z
+----
+1	false
+2	true
+
+# the table inside a subquery and beside another table
+query I
+SELECT p.id + 0 AS z FROM s.rp_cal p WHERE EXISTS (SELECT 1 FROM s.rp_cal AS t(id, d, i) WHERE t.id = p.id AND i = '1.5')
+----
+2
+
+query II
+EXPLAIN SELECT p.id + 0 AS z FROM s.rp_cal p WHERE EXISTS (SELECT 1 FROM s.rp_cal AS t(id, d, i) WHERE t.id = p.id AND i = '1.5')
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT (SELECT id FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5')) AS z
+----
+2
+
+query II
+EXPLAIN SELECT (SELECT (SELECT id FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5')) AS z
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT p.id + 0 AS z FROM s.rp_cal AS p JOIN s.rp_cal AS t(id, d, i) ON p.id = t.id WHERE t.i = '1.5'
+----
+2
+
+query I
+SELECT t.id + 0 AS z FROM s.rp_cal AS t(id, d, i) JOIN s.rp_cal AS u ON t.id = u.id WHERE t.i = '1.5' AND u.i = '8'
+----
+2
+
+# the table under its name with the schema of the database
+query I
+SELECT id + 0 AS z FROM s.public.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+2
+
+query II
+EXPLAIN SELECT id + 0 AS z FROM s.public.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a list of two names for a table of two columns
+statement ok
+CREATE TABLE s.rp_cal_two (i INTEGER, d DOUBLE)
+
+statement ok
+INSERT INTO s.rp_cal_two VALUES (7, 2.0), (8, 1.5)
+
+query I
+SELECT d + 0 AS z FROM s.rp_cal_two AS t(d, i) WHERE i = '1.5'
+----
+8
+
+# a list for the first column only, whose name another column of the table has
+query I
+SELECT i + 0 AS z FROM s.rp_cal AS t(i) WHERE i = '2'
+----
+2
+
+query I
+SELECT x + 0 AS z FROM s.rp_cal AS t(x) WHERE d = '1.5'
+----
+2
+
+# a cast to the type of the table column of that name
+query II
+SELECT id + 0 AS z, CAST(i AS INTEGER) + 0 AS c FROM s.rp_cal_bool AS t(id, bo, i) ORDER BY z
+----
+1	1
+2	0
+
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE CAST(i AS INTEGER) = 2 ORDER BY z
+----
+1
+2
+
+query IT
+SELECT id + 0 AS z, i::VARCHAR AS c FROM s.rp_cal AS t(id, d, i) ORDER BY z
+----
+1	2.0
+2	1.5
+
+# a NUMERIC column that DuckDB reads as a DOUBLE, under the name of another column and under a new name
+query IR
+SELECT id + 0 AS z, i + 0.2 AS c FROM s.rp_cal_num AS t(id, n, i) ORDER BY z
+----
+1	0.30000000000000004
+2	2.7
+
+query IR
+SELECT id + 0 AS z, x + 0.2 AS c FROM s.rp_cal_num AS t(id, y, x) ORDER BY z
+----
+1	0.30000000000000004
+2	2.7
+
+query II
+EXPLAIN SELECT id + 0 AS z, x + 0.2 AS c FROM s.rp_cal_num AS t(id, y, x) ORDER BY z
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a view of the database is a table for the scanner
+query I
+SELECT id + 0 AS z FROM s.rp_cal_view AS t(id, d, i) WHERE i = '1.5'
+----
+2
+
+query II
+EXPLAIN SELECT id + 0 AS z FROM s.rp_cal_view AS t(id, d, i) WHERE i = '1.5'
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a list that is not the list of a table is pushed down as before
+query I
+SELECT id + 0 AS z FROM (SELECT id, i, d FROM s.rp_cal) AS t(id, d, i) WHERE i = '1.5'
+----
+2
+
+query II
+EXPLAIN SELECT id + 0 AS z FROM (SELECT id, i, d FROM s.rp_cal) AS t(id, d, i) WHERE i = '1.5'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH c AS (SELECT id, i, d FROM s.rp_cal) SELECT id + 0 AS z FROM c AS t(id, d, i) WHERE i = '1.5'
+----
+2
+
+query II
+EXPLAIN WITH c AS (SELECT id, i, d FROM s.rp_cal) SELECT id + 0 AS z FROM c AS t(id, d, i) WHERE i = '1.5'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH c(id, d, i) AS (SELECT id, i, d FROM s.rp_cal) SELECT id + 0 AS z FROM c WHERE i = '1.5'
+----
+2
+
+query II
+EXPLAIN WITH c(id, d, i) AS (SELECT id, i, d FROM s.rp_cal) SELECT id + 0 AS z FROM c WHERE i = '1.5'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT a.id + 0 AS z FROM s.rp_cal a, (VALUES (1.5)) AS v(i) WHERE a.d = v.i AND v.i = '1.5'
+----
+2
+
+query II
+EXPLAIN SELECT a.id + 0 AS z FROM s.rp_cal a, (VALUES (1.5)) AS v(i) WHERE a.d = v.i AND v.i = '1.5'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT id + 0 AS z FROM s.rp_cal AS t WHERE d = '1.5'
+----
+2
+
+query II
+EXPLAIN SELECT id + 0 AS z FROM s.rp_cal AS t WHERE d = '1.5'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE under a list in a statement that writes, also a CTE that has the name of a table
+statement ok
+WITH c0 AS (SELECT 43 AS k) INSERT INTO s.rp_cal_keys SELECT k, 1 FROM c0 AS c(k)
+
+statement ok
+WITH rp_cal AS (SELECT 42 AS k) INSERT INTO s.rp_cal_keys SELECT k, 1 FROM rp_cal AS c(k)
+
+query II
+SELECT k, v FROM s.rp_cal_keys WHERE k > 40 ORDER BY k
+----
+42	1
+43	1
+
+statement ok
+DELETE FROM s.rp_cal_keys WHERE k > 40
+
+# a statement that writes is not handed to DuckDB, it fails and changes nothing
+statement error
+DELETE FROM s.rp_cal_keys WHERE k IN (SELECT id FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5')
+----
+list of column aliases of a table
+
+statement error
+UPDATE s.rp_cal_keys SET v = 5 FROM s.rp_cal AS t(id, d, i) WHERE k = t.id AND t.i = '1.5'
+----
+list of column aliases of a table
+
+statement error
+INSERT INTO s.rp_cal_keys SELECT id + 10, 1 FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+list of column aliases of a table
+
+statement error
+INSERT INTO s.rp_cal_keys SELECT id + 20, 2 FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5' RETURNING k
+----
+list of column aliases of a table
+
+statement error
+CREATE TABLE s.rp_cal_ctas AS SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+list of column aliases of a table
+
+statement error
+CREATE VIEW s.rp_cal_made AS SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+----
+list of column aliases of a table
+
+# a CTE that writes, in front of the table and behind it
+statement error
+WITH w AS (DELETE FROM s.rp_cal_keys WHERE k = 3 RETURNING k), r AS (SELECT id FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5') SELECT id FROM r
+----
+list of column aliases of a table
+
+statement error
+WITH r AS (SELECT id FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'), w AS (DELETE FROM s.rp_cal_keys WHERE k = 3 RETURNING k) SELECT id FROM r
+----
+data-modifying statement must be at the top level
+
+query II
+SELECT k, v FROM s.rp_cal_keys ORDER BY k
+----
+1	0
+2	0
+3	0
+
+# without the pushdown the statements run in DuckDB, with the row of the DOUBLE column
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+DELETE FROM s.rp_cal_keys WHERE k IN (SELECT id FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5')
+
+statement ok
+INSERT INTO s.rp_cal_keys SELECT id + 10, 1 FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+
+statement ok
+CREATE TABLE s.rp_cal_ctas AS SELECT id + 0 AS z FROM s.rp_cal AS t(id, d, i) WHERE i = '1.5'
+
+statement ok
+SET disabled_optimizers = ''
+
+query II
+SELECT k, v FROM s.rp_cal_keys ORDER BY k
+----
+1	0
+3	0
+12	1
+
+query I
+SELECT z FROM s.rp_cal_ctas
+----
+2
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW rp_cal_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_cal, rp_cal_bool, rp_cal_num, rp_cal_keys, rp_cal_ctas, rp_cal_two')
+
+# an alias that differs from another column of the table only in case
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_cal_short_list, rp_cal_short_keys')
+
+statement ok
+CREATE TABLE s.rp_cal_short_list (id INTEGER, x INTEGER)
+
+statement ok
+INSERT INTO s.rp_cal_short_list VALUES (1, 30), (2, 20)
+
+statement ok
+CREATE TABLE s.rp_cal_short_keys (k INTEGER)
+
+statement ok
+INSERT INTO s.rp_cal_short_keys VALUES (1), (2), (20), (30)
+
+query I
+SELECT q.X FROM s.rp_cal_short_list AS q(X) ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.X FROM s.rp_cal_short_list AS q(X) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the same with a second alias and with the case of the other column
+query I
+SELECT q.X FROM s.rp_cal_short_list AS q(X, y) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT q.x FROM s.rp_cal_short_list AS q(x) ORDER BY 1
+----
+1
+2
+
+# a list that exchanges the names of the two columns
+query II
+SELECT q.x, q.id FROM s.rp_cal_short_list AS q(x, id) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.x, q.id FROM s.rp_cal_short_list AS q(x, id) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a DELETE by such a query fails and removes nothing
+statement error
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.X FROM s.rp_cal_short_list AS q(X))
+----
+list of column aliases of a table
+
+statement error
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.id FROM s.rp_cal_short_list AS q(x, id))
+----
+list of column aliases of a table
+
+query I
+SELECT k FROM s.rp_cal_short_keys ORDER BY ALL
+----
+1
+2
+20
+30
+
+# without the pushdown the statements run in DuckDB, with the columns that the lists name
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+SELECT q.X FROM s.rp_cal_short_list AS q(X) ORDER BY 1
+----
+1
+2
+
+statement ok
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.X FROM s.rp_cal_short_list AS q(X))
+
+query I
+SELECT k FROM s.rp_cal_short_keys ORDER BY ALL
+----
+20
+30
+
+statement ok
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.id FROM s.rp_cal_short_list AS q(x, id))
+
+statement ok
+SET disabled_optimizers = ''
+
+query I
+SELECT count(*) FROM s.rp_cal_short_keys
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_cal_short_list, rp_cal_short_keys')

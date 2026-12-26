@@ -2540,6 +2540,10 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			// a column alias list requires a table alias
 			alias = " AS " + WriteIdentifier(base.Table()) + alias;
 		}
+		if (!ref.column_name_alias.empty() && !IsCTEReference(base)) {
+			// the writer finds the type and the spelling of a column by the name that the column has in its table
+			RefuseStatement("list of column aliases of a table");
+		}
 		return result + alias;
 	}
 	case TableReferenceType::JOIN: {
@@ -3965,6 +3969,17 @@ static bool PostgresModifiesData(const QueryNode &node) {
 	}
 }
 
+void PostgresSQLWriter::RefuseStatement(const string &reason) {
+	if (modifies_data) {
+		// DuckDB does not execute a statement that writes as Postgres does (defaults, triggers), so it fails
+		throw NotImplementedException("The statement cannot be executed in Postgres (%s) - use \"SET "
+		                              "pg_enable_remote_pushdown = false\" before attaching the database to execute "
+		                              "it without remote pushdown",
+		                              reason);
+	}
+	throw PostgresPushdownNotSupported(reason);
+}
+
 void PostgresSQLWriter::VerifySetOperationTextTypes(const SetOperationNode &node) {
 	// DuckDB converts the branches of a set operation to one type, also to a text - Postgres does not convert a value
 	// to a text, and it reads a text constant as a value of the type of the other branches
@@ -4023,16 +4038,7 @@ void PostgresSQLWriter::VerifySetOperationTextTypes(const SetOperationNode &node
 		if (!converted_to_text && !(column.text_constant && (column.unknown || i >= unknown_from))) {
 			continue;
 		}
-		string reason = "set operation of a text and a value that is not known to be a text";
-		if (modifies_data) {
-			// DuckDB does not execute a statement that writes as Postgres does (defaults, triggers): no fallback
-			throw NotImplementedException(
-			    "The statement cannot be executed in Postgres (%s) - use \"SET "
-			    "pg_enable_remote_pushdown = false\" before attaching the database to execute "
-			    "it without remote pushdown",
-			    reason);
-		}
-		throw PostgresPushdownNotSupported(reason);
+		RefuseStatement("set operation of a text and a value that is not known to be a text");
 	}
 }
 
