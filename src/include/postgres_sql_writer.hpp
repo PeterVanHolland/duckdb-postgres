@@ -85,6 +85,12 @@ struct PostgresWriterResult {
 	unique_ptr<PostgresColumnCheck> column_check;
 };
 
+//! The types that a term of a recursive CTE is cast from and to
+struct PostgresTermTypes {
+	vector<LogicalType> source_types;
+	vector<LogicalType> target_types;
+};
+
 //! Serializes a parsed query tree into Postgres SQL.
 //! This mirrors the structure of the DuckDB ToString() methods, with Postgres-specific differences
 //! applied during serialization:
@@ -129,8 +135,16 @@ private:
 	bool IsCTEReference(const BaseTableRef &ref);
 
 	void CollectResultNodes(const QueryNode &node);
-	string WriteResultCast(const string &expr, idx_t column_index);
-	string WriteResultCast(const string &expr, const LogicalType &type);
+	//! Collect the names of a statement and decide whether its integer constants keep their type
+	void CollectStatement(QueryNode &node);
+	string WriteResultCast(const string &expr, idx_t column_index, bool integer_constant = false);
+	string WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant = false);
+	//! Collect the types of the terms of a recursive CTE, false when the terms cannot be cast
+	bool CollectTermTypes(const RecursiveCTENode &node, const identifier_set_t &table_names);
+	string WriteTermCast(const string &expr_str, const LogicalType &source_type, const LogicalType &type);
+	//! Whether DuckDB binds an expression as a SMALLINT
+	bool IsSmallint(const ParsedExpression &expr);
+	bool IsSmallintInternal(const ParsedExpression &expr);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
@@ -148,7 +162,8 @@ private:
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
-	string WriteOrderedExpression(const ParsedExpression &expr);
+	string WriteOrderedExpression(const ParsedExpression &expr, bool typed = false,
+	                              optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteStringOperand(const ParsedExpression &expr);
 	string WriteCast(const ParsedExpression &child, const LogicalType &target_type);
 	string WriteCast(const string &child_str, const LogicalType &source_type, const LogicalType &target_type);
@@ -186,17 +201,25 @@ private:
 	string WriteResultModifiers(const QueryNode &node,
 	                            optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
 	//! "node" - the query whose result is ordered, nullptr for the ORDER BY of a window / aggregate
-	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
+	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr,
+	                      bool skip_constants = false);
 
 	string WriteTableRef(const TableRef &ref, bool lateral = false);
 	string WriteTableAlias(const TableRef &ref);
 
 	string WriteExpression(const ParsedExpression &expr);
-	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ");
+	//! The Postgres type that an integer constant or a call with an INTEGER result in Postgres keeps, a constant
+	//! above BIGINT follows the type of the operation
+	string TypedConstantType(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
+	//! Write an operand whose integer constant keeps its type
+	string WriteTypedExpression(const ParsedExpression &expr, optional_ptr<const ParsedExpression> operation = nullptr);
+	string WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions, const string &separator = ", ",
+	                           bool typed = false, optional_ptr<const ParsedExpression> operation = nullptr);
 	string WriteArgumentList(const vector<FunctionArgument> &arguments);
 	string WriteFunction(const FunctionExpression &func);
+	//! Write a call, function is the expression of a scalar function or an aggregate and null for a window function
 	string WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children, bool distinct,
-	                         const string &order_by);
+	                         const string &order_by, optional_ptr<const FunctionExpression> function = nullptr);
 	string WriteAggregate(const FunctionExpression &func, const string &name);
 	bool TryWriteSpecialFunction(const string &name, const vector<FunctionArgument> &children, string &result);
 	string WriteDatePart(const string &part, const ParsedExpression &arg);
@@ -246,7 +269,24 @@ private:
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
+	//! The query of the statement when DuckDB computes its results for every row that it returns
+	optional_ptr<const QueryNode> computed_node;
 	optional_ptr<const vector<LogicalType>> result_types;
+	//! Whether the result is the columns of a view, which have the types that Postgres infers
+	bool view_result = false;
+	//! The terms of the recursive CTEs whose results are cast
+	unordered_map<const QueryNode *, PostgresTermTypes> term_types;
+	//! Whether a BIGINT constant keeps its type, not beside a recursive CTE whose terms are written as they are
+	bool typed_constants = true;
+	//! Whether the statement keeps its types, not one with an UHUGEINT constant
+	bool typed_statement = true;
+	//! Whether the statement has a SMALLINT column or a cast to SMALLINT
+	bool smallint_values = false;
+	//! Whether a number takes the type of a SMALLINT beside it, in a result that DuckDB computes for every row
+	bool smallint_numbers = false;
+	unordered_map<const ParsedExpression *, bool> smallint_cache;
+	//! Whether a constant above BIGINT and the value of an aggregate or a window function keep their type
+	bool typed_values = true;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
