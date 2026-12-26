@@ -20,6 +20,45 @@ RESET pg_enable_remote_pushdown
 statement ok
 ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
 
+# under the default the check of the column types fails the statement first
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS array_element_checked')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE array_element_checked (arr INTEGER[])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO array_element_checked VALUES (ARRAY[1, 2])')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM s.array_element_checked
+----
+[1, 2]
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE array_element_checked ALTER COLUMN arr TYPE REAL[]
+    USING ARRAY[1.5, 2.5]::REAL[]')
+
+statement error
+SELECT * FROM s.array_element_checked
+----
+The type of the column "arr" of the Postgres table "public"."array_element_checked" was changed
+
+query T
+SELECT * FROM s.array_element_checked
+----
+[1.5, 2.5]
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE array_element_checked')
+
+# the rest of the file reads the changed columns without that check, the reader sees the elements
+statement ok
+SET pg_check_column_types = false
+
 foreach mode COPY_BINARY PLAIN_QUERY_BINARY
 
 statement ok
@@ -369,6 +408,9 @@ SELECT l FROM s.array_element_created
 expected an array with elements of type INTEGER, got an array with elements of the Postgres type with OID 700
 
 endloop
+
+statement ok
+RESET pg_check_column_types
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS array_element, array_element_dims, array_element_text, array_element_numeric, array_element_enum_t, array_element_comp_t, array_element_cast, array_element_created, array_element_domain_dims')
