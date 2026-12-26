@@ -123,6 +123,8 @@ public:
 	//! The error of a composite value that does not have the fields of the type it is read as. For a table of an
 	//! attached database the cached type is out of date, the cache is cleared at the end of the statement
 	[[noreturn]] static void ThrowCompositeMismatch(const string &message);
+	//! Marks the extra info of an error in the same way
+	static void SetCompositeMismatch(unordered_map<string, string> &info);
 	static bool IsCompositeMismatch(ErrorData &error);
 
 	static bool UseInformationSchemaIntrospection(optional_ptr<ClientContext> context);

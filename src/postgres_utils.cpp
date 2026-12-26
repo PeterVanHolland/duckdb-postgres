@@ -54,9 +54,13 @@ unordered_map<string, string> PostgresUtils::GetErrorInfo(PGresult *result) {
 
 static constexpr const char *COMPOSITE_MISMATCH_INFO = "postgres_composite_mismatch";
 
+void PostgresUtils::SetCompositeMismatch(unordered_map<string, string> &info) {
+	info[COMPOSITE_MISMATCH_INFO] = "true";
+}
+
 void PostgresUtils::ThrowCompositeMismatch(const string &message) {
 	unordered_map<string, string> info;
-	info[COMPOSITE_MISMATCH_INFO] = "true";
+	SetCompositeMismatch(info);
 	throw InvalidInputException(info, message);
 }
 
