@@ -4132,11 +4132,11 @@ string PostgresSQLWriter::WriteSetClause(const UpdateSetInfo &set_info, TableCat
 				source_type = &table.GetColumn(names[1]).Type();
 			}
 		}
-		// DuckDB computes the value for every row that it updates, without the GROUP BY of a query around it
-		bool computed = !on_conflict && HasComputedValues() && IsPlainArithmetic(expr);
+		// DuckDB computes the value for every row that Postgres updates, without the GROUP BY of a query around it
+		bool computed = HasComputedValues() && IsPlainArithmetic(expr);
 		PostgresFlagScope number_scope(smallint_numbers, computed);
 		PostgresFlagScope key_scope(key_operands, false);
-		// DuckDB cannot run every statement with an UPDATE itself
+		// DuckDB cannot run every statement that changes a table itself
 		PostgresFlagScope order_scope(order_required, has_local_fallback);
 		result += WriteColumnName(table, column) + " = " + WriteAssignment(expr, table, column, source_type);
 	}
@@ -4360,6 +4360,7 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 	}
 	auto target_binding = node.table_ref ? node.table_ref->alias : Identifier();
 	if (node.on_conflict_info) {
+		PostgresFlagScope fallback_scope(has_local_fallback, CanRunLocally(node, node.returning_list));
 		result +=
 		    WriteOnConflict(*node.on_conflict_info, table, target_binding, target_columns, values_list.get(), columns);
 	}

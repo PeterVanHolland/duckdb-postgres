@@ -173,11 +173,11 @@ physical_plan	<REGEX>:(?s).*\(\("sm" \+ 1\) - CAST\('1\.5' AS NUMERIC\(2,1\)\)\)
 statement ok
 UPDATE s.rp_smallint_dml SET i = q.sm + 1 + 1 FROM (SELECT CAST(32767 AS SMALLINT) AS sm) q WHERE false
 
-# so does the SET of an ON CONFLICT clause
+# the SET of an ON CONFLICT clause has the numbers of DuckDB
 query II
 EXPLAIN INSERT INTO s.rp_smallint_dml VALUES (2, 1, 1, 1) ON CONFLICT (k) DO UPDATE SET i = (excluded.sm + 1) - 1
 ----
-physical_plan	<REGEX>:(?s).*DO UPDATE SET "i" = CAST\(\(\("excluded"\."sm" \+ 1\) - 1\) AS INTEGER\).*
+physical_plan	<REGEX>:(?s).*\(\("excluded"\."sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\) AS INTEGER\).*
 
 # DuckDB cannot run a statement with a RETURNING list itself, a sum whose order cannot be written is sent as before
 query II

@@ -1,0 +1,101 @@
+# name: test/sql/remote_pushdown/remote_pushdown_smallint_on_conflict.test
+# description: A number keeps the type of DuckDB and a sum its order in the SET of an ON CONFLICT clause
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_smallint_conflict')
+
+statement ok
+CREATE TABLE s.rp_smallint_conflict (k INTEGER PRIMARY KEY, sm SMALLINT, i INTEGER, j INTEGER, b BIGINT)
+
+statement ok
+INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 5, 2000000000, 0), (2, 3, -2000000000, -2000000000, 0)
+
+# DuckDB computes the value of the SET for a row that is there, with the number as a SMALLINT
+statement error
+INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 5, 2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = (excluded.sm + 1) - 1
+----
+smallint out of range
+
+query II
+EXPLAIN INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 5, 2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = (excluded.sm + 1) - 1
+----
+physical_plan	<REGEX>:(?s).*\(\("excluded"\."sm" \+ CAST\(1 AS SMALLINT\)\) - CAST\(1 AS SMALLINT\)\) AS INTEGER\).*
+
+statement error
+INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 5, 2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = excluded.sm * 2
+----
+smallint out of range
+
+# also with the row of the table
+statement error
+INSERT INTO s.rp_smallint_conflict VALUES (1, 4, 5, 2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = (rp_smallint_conflict.sm + 1) - 1
+----
+smallint out of range
+
+query III
+SELECT sm, i, b FROM s.rp_smallint_conflict WHERE k = 1
+----
+32767	5	0
+
+# values in range are stored
+statement ok
+INSERT INTO s.rp_smallint_conflict VALUES (2, 7, 5, 5, 0)
+ON CONFLICT (k) DO UPDATE SET i = (excluded.sm + 1) - 1, sm = excluded.sm * 2
+
+query II
+SELECT sm, i FROM s.rp_smallint_conflict WHERE k = 2
+----
+14	7
+
+# DuckDB adds the numbers of a sum first, as it is written the sum of the columns is out of range
+statement ok
+INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 5, 2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET b = (excluded.j + rp_smallint_conflict.j) + (-2000000000) + (-1)
+
+query I
+SELECT b FROM s.rp_smallint_conflict WHERE k = 1
+----
+1999999999
+
+# a sum that is out of range in the order of DuckDB and in range as it is written
+statement error
+INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 2147483647, -10, 0)
+ON CONFLICT (k) DO UPDATE SET i = excluded.i + excluded.j + 1 + 2 + 3
+----
+out of range
+
+# DuckDB runs an INSERT with a sum whose order cannot be written itself and raises its error
+statement error
+INSERT INTO s.rp_smallint_conflict VALUES (2, 3, -2000000000, -2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = excluded.i + 2000000000 + excluded.j + 2000000000
+----
+Overflow in addition of INT32
+
+# it cannot run one with a RETURNING list, the sum is sent as before
+query I
+INSERT INTO s.rp_smallint_conflict VALUES (2, 3, -2000000000, -2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = excluded.i + 2000000000 + excluded.j + 2000000000 RETURNING i
+----
+0
+
+# an expression with more than columns, whole numbers, sums, differences and products stays as it is written
+query II
+EXPLAIN INSERT INTO s.rp_smallint_conflict VALUES (1, 32767, 5, 2000000000, 0)
+ON CONFLICT (k) DO UPDATE SET i = abs((excluded.sm + 1) - 1)
+----
+physical_plan	<REGEX>:(?s).*SET "i" = CAST\(abs\(\(\("excluded"\."sm" \+ 1\) - 1\)\) AS INTEGER\).*
+
+statement ok
+DROP TABLE s.rp_smallint_conflict
