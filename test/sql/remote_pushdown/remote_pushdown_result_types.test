@@ -16,7 +16,7 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rt_ren, rp_rt_chg, rp_rt_field_t, rp_rt_empty_t, rp_rt_made_t')
 
 statement ok
-CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_mood, rp_rt_ip')
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_late, rp_rt_mood, rp_rt_ip')
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rt_field, rp_rt_empty, rp_rt_made')
@@ -377,7 +377,7 @@ RESET pg_staleness_query_enabled
 statement ok
 CALL postgres_clear_cache()
 
-# a column that was changed to another composite outside of DuckDB keeps its values
+# a column that was changed to another composite outside of DuckDB keeps its values without the check of the types
 query IT
 SELECT id, x FROM s.rp_rt_chg ORDER BY id
 ----
@@ -386,10 +386,44 @@ SELECT id, x FROM s.rp_rt_chg ORDER BY id
 statement ok
 CALL postgres_execute('rp_rt_ext', 'ALTER TABLE rp_rt_chg ALTER COLUMN x TYPE rp_rt_other USING x::TEXT::rp_rt_other')
 
+statement ok
+SET pg_check_column_types = false
+
 query IT
 SELECT id, x FROM s.rp_rt_chg ORDER BY id
 ----
 1	{'a': 1, 'b': x, 'd': y}
+
+statement ok
+RESET pg_check_column_types
+
+# the check fails the statement, the next one reads the new type
+statement error
+SELECT id, x FROM s.rp_rt_chg ORDER BY id
+----
+The type of the column "x" of the Postgres table "public"."rp_rt_chg" was changed
+
+query IT
+SELECT id, x FROM s.rp_rt_chg ORDER BY id
+----
+1	{'a': 1, 'b': x, 'e': y}
+
+# the next statement loads a composite that was created after the types were cached
+statement ok
+CALL postgres_execute('rp_rt_ext', 'CREATE TYPE rp_rt_late AS (a INT, b TEXT, f TEXT)')
+
+statement ok
+CALL postgres_execute('rp_rt_ext', 'ALTER TABLE rp_rt_chg ALTER COLUMN x TYPE rp_rt_late USING x::TEXT::rp_rt_late')
+
+statement error
+SELECT id, x FROM s.rp_rt_chg ORDER BY id
+----
+The type of the column "x" of the Postgres table "public"."rp_rt_chg" was changed
+
+query IT
+SELECT id, x FROM s.rp_rt_chg ORDER BY id
+----
+1	{'a': 1, 'b': x, 'f': y}
 
 # a composite whose field was replaced by one of another type outside of DuckDB fails like a table scan
 query IT
@@ -452,7 +486,7 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE rp_rt_ren, rp_rt_chg, rp_rt_field_t, rp_rt_empty_t, rp_rt_made_t')
 
 statement ok
-CALL postgres_execute('s', 'DROP TYPE rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_mood, rp_rt_ip')
+CALL postgres_execute('s', 'DROP TYPE rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_late, rp_rt_mood, rp_rt_ip')
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE rp_rt_field, rp_rt_empty, rp_rt_made')
