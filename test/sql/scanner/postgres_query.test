@@ -1037,6 +1037,41 @@ WHERE query = 'SELECT "id_1" FROM (SELECT 1 AS id, 2 AS id, 3 AS id_1) AS __unna
 statement ok
 CALL disable_logging()
 
+# a query that its statement made invalid fails with the error of Postgres
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_dropped')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_dropped (i INTEGER)')
+
+statement error
+SELECT x FROM postgres_query('s1', 'SELECT 1 AS x, 2 AS x FROM early_dropped',
+preliminary_queries=['DROP TABLE early_dropped'])
+----
+relation "early_dropped" does not exist
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_dropped')
+
+# a read finds a result by the 63 bytes that Postgres keeps of a name
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_cut')
+
+statement ok
+CALL postgres_execute('s1', replace('CREATE TABLE early_cut (q INTEGER, c INTEGER)', 'q', repeat('q', 63)))
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_cut VALUES (7, 5)')
+
+query I
+SELECT #3 FROM postgres_query('s1', replace('SELECT t.*, 2 AS q FROM early_cut AS t', 'q', repeat('q', 63)),
+preliminary_queries=[replace('ALTER TABLE early_cut DROP COLUMN q', 'q', repeat('q', 63))])
+----
+2
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_cut')
+
 # outer query reorders all the columns of the remote query
 
 statement ok

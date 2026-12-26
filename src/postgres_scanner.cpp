@@ -246,10 +246,20 @@ static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector
 	return false;
 }
 
+//! Postgres cuts a name of more than 63 bytes, what is left can be the name of another result
+static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
+
+//! The name as Postgres cuts it, without a part of a character of several bytes
+static string CutIdentifier(const string &name) {
+	idx_t size = MinValue<idx_t>(name.size(), MAX_IDENTIFIER_LENGTH);
+	while (size > 0 && size < name.size() && (static_cast<uint8_t>(name[size]) & 0xC0) == 0x80) {
+		size--;
+	}
+	return name.substr(0, size);
+}
+
 //! The names for the results of a wrapped query when Postgres would cut one of DuckDB's names, else empty
 static vector<string> GetWrappedNames(const PostgresBindData &bind_data) {
-	// a name of more than 63 bytes is cut and can become the name of another result
-	static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
 	bool is_cut = false;
 	for (auto &name : bind_data.names) {
 		is_cut = is_cut || name.size() > MAX_IDENTIFIER_LENGTH;
@@ -271,7 +281,7 @@ static bool IsSafeByName(const PostgresBindData &bind_data, const PostgresLocalS
 			continue;
 		}
 		auto &name = bind_data.names[column_id];
-		if (std::count(described_names.begin(), described_names.end(), name) != 1 ||
+		if (std::count(described_names.begin(), described_names.end(), CutIdentifier(name)) != 1 ||
 		    (is_bound && described_names[column_id] != name)) {
 			return false;
 		}
@@ -279,13 +289,21 @@ static bool IsSafeByName(const PostgresBindData &bind_data, const PostgresLocalS
 	return true;
 }
 
+//! The names of the results as Postgres describes them now, a describe that fails raises the error of Postgres
 static vector<string> DescribeNames(ClientContext &context, PostgresConnection &con, const string &sql) {
 	vector<PostgresDescribeCommand> commands;
 	commands.emplace_back(string(), sql);
 	con.PrepareAndDescribe(context, commands);
+	for (auto &result : {commands[0].prepare_result.get(), commands[0].describe_result.get()}) {
+		PGresult *res = result ? result->res : nullptr;
+		if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+			throw Exception(PostgresUtils::GetErrorInfo(res), ExceptionType::INVALID,
+			                "Failed to describe query: " + PostgresUtils::GetErrorMessage(res, con.GetConn()));
+		}
+	}
 	auto &described = commands[0].describe_result;
 	vector<string> names;
-	for (idx_t i = 0; described && i < NumericCast<idx_t>(PQnfields(described->res)); i++) {
+	for (idx_t i = 0; i < NumericCast<idx_t>(PQnfields(described->res)); i++) {
 		names.emplace_back(PQfname(described->res, i));
 	}
 	return names;
