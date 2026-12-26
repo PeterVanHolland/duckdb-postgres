@@ -1,0 +1,183 @@
+# name: test/sql/remote_pushdown/remote_pushdown_folded_operands.test
+# description: The order of a sum with an operand that DuckDB folds to a number or with a cast that DuckDB drops
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_folded')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_folded_wide')
+
+statement ok
+CREATE TABLE s.rp_folded (k INTEGER, a SMALLINT, b SMALLINT, x BIGINT, y BIGINT, d DOUBLE)
+
+statement ok
+INSERT INTO s.rp_folded VALUES (1, 32767, -10, 9223372036854775807, -10, 0.25), (2, 5, 6, 7, 8, 0.25),
+(3, 5, 6, 5000000000000000000, 0, 0.25), (4, -30000, 0, 0, 0, 0.25)
+
+# DuckDB folds the CASE to its number and adds the numbers first, as it is written the sum is out of range
+query I
+SELECT a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b AS z FROM s.rp_folded WHERE k = 1
+----
+32757
+
+query II
+EXPLAIN SELECT a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("a" \+ "b"\) AS.*
+
+# DuckDB drops a cast to the type that its child has and adds the numbers behind it as well
+query I
+SELECT CAST(CAST(a + 1 AS SMALLINT) + 1 AS SMALLINT) + (-2) + b AS z FROM s.rp_folded WHERE k = 1
+----
+32757
+
+query II
+EXPLAIN SELECT CAST(a + 1 AS SMALLINT) + 1 + b AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\(CAST\(2 AS SMALLINT\) \+ "a"\) \+ "b"\) AS.*
+
+# also behind two casts
+query I
+SELECT CAST(CAST(a + 1 AS SMALLINT) AS SMALLINT) + (-1) + b AS z FROM s.rp_folded WHERE k = 1
+----
+32757
+
+query II
+EXPLAIN SELECT CAST(CAST(a + 1 AS SMALLINT) AS SMALLINT) + (-1) + b AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("a" \+ "b"\) AS.*
+
+# also in a statement without a SMALLINT value
+statement ok
+CREATE TABLE s.rp_folded_wide (k INTEGER, x BIGINT, y BIGINT)
+
+statement ok
+INSERT INTO s.rp_folded_wide VALUES (1, 9223372036854775807, -10)
+
+query I
+SELECT x + CASE WHEN false THEN x ELSE 9000000000000000000 END + y + (-9000000000000000000) AS z
+FROM s.rp_folded_wide WHERE k = 1
+----
+9223372036854775797
+
+# an operand in front that DuckDB does not fold is none of the numbers
+query I
+SELECT abs(a - 1) + CASE WHEN true THEN 2 ELSE a END + (-2) + b AS z FROM s.rp_folded WHERE k = 1
+----
+32756
+
+query II
+EXPLAIN SELECT abs(a - 1) + CASE WHEN true THEN 2 ELSE a END + (-2) + b AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(CAST\(abs\(.*\) AS SMALLINT\) \+ "b"\) AS.*
+
+# a SMALLINT sum inside a wider one is a sum of its own
+query I
+SELECT (a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b) + y AS z FROM s.rp_folded WHERE k = 1
+----
+32747
+
+query II
+EXPLAIN SELECT (a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b) + y AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("a" \+ "b"\) \+ "y"\) AS.*
+
+# also as the last operand, where the others keep their places
+query II
+EXPLAIN SELECT a + b + (-30000) + CASE WHEN true THEN 30000 ELSE a END AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \("a" \+ "b"\) AS.*
+
+# the numbers that are left stand in front
+query II
+EXPLAIN SELECT a + CASE WHEN true THEN 5 ELSE a END + 1 + b AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\(CAST\(6 AS SMALLINT\) \+ "a"\) \+ "b"\) AS.*
+
+statement error
+SELECT a + CASE WHEN true THEN 5 ELSE a END + 1 + b AS z FROM s.rp_folded WHERE k = 1
+----
+out of range
+
+# DuckDB multiplies with the number of a product last, also with one that it has folded
+query I
+SELECT x * CASE WHEN true THEN 2 ELSE x END * y AS z FROM s.rp_folded WHERE k = 3
+----
+0
+
+query I
+SELECT x * CASE WHEN true THEN 2 ELSE x END * 0 AS z FROM s.rp_folded WHERE k = 1
+----
+0
+
+# in the argument of a function and of an aggregate, and beside an aggregate that DuckDB folds away
+query II
+EXPLAIN SELECT k, abs(max(a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b)) FROM s.rp_folded GROUP BY k
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*abs\(max\(\("a" \+ "b"\)\)\).*
+
+query II
+SELECT k, abs(max(a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b)) FROM s.rp_folded WHERE k = 1 GROUP BY k
+----
+1	32757
+
+query I
+SELECT max(a) + CASE WHEN true THEN 5 ELSE max(b) END + (-5) + min(b) AS z FROM s.rp_folded
+----
+32757
+
+# a CASE that DuckDB does not fold, a function and a cast to another type stay as they are written
+query II
+EXPLAIN SELECT a + CASE WHEN k > 0 THEN 30000 ELSE a END + (-30000) + b, a + abs(b - 1) + 1 + b,
+CAST(a + 1 AS INTEGER) + 1 + b FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*\("k" > 0\) THEN CAST\(30000 AS SMALLINT\).*\+ abs\(.*\) AS INTEGER\) \+ 1\) \+ "b"\).*
+
+# a sum that is no integer keeps its numbers where they are written
+query II
+EXPLAIN SELECT CAST(d + 1.5 AS DOUBLE) + 2.5 + d AS z FROM s.rp_folded
+----
+physical_plan	<REGEX>:(?s).*\("d" \+ CAST\('1\.5' AS NUMERIC\(2,1\)\)\) \+ CAST\('2\.5' AS NUMERIC\(2,1\)\)\) \+ "d"\).*
+
+query R
+SELECT CAST(d + 1.5 AS DOUBLE) + 2.5 + d AS z FROM s.rp_folded WHERE k = 2
+----
+4.5
+
+# DuckDB folds the CASE to a sum and adds its number away, it runs a statement itself whose sum cannot be listed
+query I
+SELECT b + CASE WHEN true THEN a + 30000 ELSE a END + (-30000) AS z FROM s.rp_folded WHERE k = 1
+----
+32757
+
+# DuckDB cannot add numbers that are out of range, it runs the statement itself and raises its error
+statement error
+SELECT a + CASE WHEN true THEN 30000 ELSE a END + 30000 + b AS z FROM s.rp_folded WHERE k = 4
+----
+Overflow in addition of INT16 (30000 + 30000)
+
+# without its expression rewriter DuckDB computes a sum as it is written
+statement ok
+SET disabled_optimizers = 'expression_rewriter'
+
+statement error
+SELECT a + CASE WHEN true THEN 30000 ELSE a END + (-30000) + b AS z FROM s.rp_folded WHERE k = 1
+----
+out of range
+
+statement ok
+SET disabled_optimizers = ''
+
+statement ok
+DROP TABLE s.rp_folded_wide
+
+statement ok
+DROP TABLE s.rp_folded
