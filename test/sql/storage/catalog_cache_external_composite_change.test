@@ -172,15 +172,37 @@ CALL postgres_execute('ext', 'CREATE TYPE composite_change_other AS (x INTEGER, 
 statement ok
 CALL postgres_execute('ext', 'ALTER TABLE composite_change ALTER COLUMN c TYPE composite_change_other USING ROW((c).a, 6, 7)::composite_change_other')
 
+# the check of the column types fails the statement first and the cached types are cleared
 statement error
 SELECT * FROM s.composite_change
 ----
-expected 1 field(s) for a value of type STRUCT(a INTEGER), got 3
+The type of the column "c" of the Postgres table "public"."composite_change" was changed
 
 query IT
 SELECT * FROM s.composite_change
 ----
 1	{'x': 1, 'y': 6, 'w': 7}
+
+# without that check the reader sees the other number of fields
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change ALTER COLUMN c TYPE composite_change_type
+    USING ROW((c).x)::composite_change_type')
+
+statement ok
+SET pg_check_column_types = false
+
+statement error
+SELECT * FROM s.composite_change
+----
+expected 3 field(s) for a value of type STRUCT(x INTEGER, y INTEGER, w INTEGER), got 1
+
+statement ok
+RESET pg_check_column_types
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'a': 1}
 
 endloop
 
