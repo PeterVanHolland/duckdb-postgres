@@ -1012,3 +1012,138 @@ CALL postgres_execute('s', 'DROP TABLE rp_rcn_t, rp_rcn_u, rp_rcn_a, rp_rcn_b, r
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE rp_rcn_pair')
+
+# names that differ only in case
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rcn_case, rp_rcn_case_keys')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_case (id INTEGER, x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_case VALUES (1, 30), (2, 20)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rcn_case_keys (k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_case_keys VALUES (1), (2), (20), (30)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB names the columns X and x_1
+query II
+SELECT q.X, q.x_1 FROM (SELECT b.id AS X, b.x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.X, q.x_1 FROM (SELECT b.id AS X, b.x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# also behind a list of names, of a subquery, of a CTE and of a reference to a CTE
+query II
+SELECT q.X, q.x_1 FROM (SELECT b.id, b.x FROM s.rp_rcn_case b) q(X) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.X, q.x_1 FROM (SELECT b.id, b.x FROM s.rp_rcn_case b) q(X) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH c(X) AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN WITH c(X) AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+WITH c AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q(X) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN WITH c AS (SELECT b.id, b.x FROM s.rp_rcn_case b) SELECT q.X, q.x_1 FROM c q(X) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a reference in the other case where the writer has one spelling of the name
+query II
+SELECT q.x, q.x_1 FROM (SELECT id, x FROM s.rp_rcn_case) q(X) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.x, q.x_1 FROM (SELECT id, x FROM s.rp_rcn_case) q(X) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# two results named x, and a constant with the name that DuckDB gives the second
+query II
+SELECT q.x, q.x_1 FROM (SELECT b.id AS x, b.x AS x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.x, q.x_1 FROM (SELECT b.id AS x, b.x AS x FROM s.rp_rcn_case b) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q ORDER BY 1
+----
+20
+30
+
+query II
+EXPLAIN SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# statements that write
+query II
+EXPLAIN DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x FROM (SELECT id, x FROM s.rp_rcn_case) q(X))
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x FROM (SELECT id, x FROM s.rp_rcn_case) q(X))
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_rcn_case_keys ORDER BY 1')
+----
+20
+30
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rcn_case_keys VALUES (1), (2)')
+
+query II
+EXPLAIN DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DELETE FROM s.rp_rcn_case_keys WHERE k IN (SELECT q.x_1 FROM (SELECT b.id AS x, b.x AS x, 99 AS x_1 FROM s.rp_rcn_case b) q)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT k FROM rp_rcn_case_keys ORDER BY 1')
+----
+1
+2
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_rcn_case, rp_rcn_case_keys')
