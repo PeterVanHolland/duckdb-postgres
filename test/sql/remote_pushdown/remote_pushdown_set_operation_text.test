@@ -1,0 +1,696 @@
+# name: test/sql/remote_pushdown/remote_pushdown_set_operation_text.test
+# description: DuckDB converts the branches of a set operation to a text where Postgres does not, and Postgres reads a text constant as a value of the other type: such a set operation is not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_sot_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_sot, rp_sot_pair, rp_sot_out, rp_sot_copy, rp_sot_ctas, rp_sot_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_sot_mood')
+
+statement ok
+CREATE TABLE s.rp_sot (i INTEGER, vc VARCHAR, d DATE, f DOUBLE, b BOOLEAN)
+
+statement ok
+INSERT INTO s.rp_sot VALUES (1, 'abc', DATE '2020-01-02', 1.5, true), (10, '9', DATE '2021-03-04', 2, false)
+
+statement ok
+CREATE TABLE s.rp_sot_pair (i INTEGER, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_sot_pair VALUES (1, '01'), (2, '1'), (3, 'zz')
+
+statement ok
+CREATE TABLE s.rp_sot_out (x VARCHAR)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_sot_mood AS ENUM (''01'', ''sad'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_sot_types (e rp_sot_mood, i INTEGER, a TEXT[], b INTEGER[], u UUID, j JSON)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_sot_types VALUES (''01'', 1, ARRAY[''01''], ARRAY[1], ''00000000-0000-0000-0000-000000000001'', ''{"a": 1}'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a text constant beside a number: the number becomes a text
+query T
+SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+01
+01
+1
+10
+
+query II
+EXPLAIN SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT x || 'z' FROM (SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) q ORDER BY 1
+----
+01z
+01z
+10z
+1z
+
+query II
+EXPLAIN SELECT x || 'z' FROM (SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (SELECT '01' AS x FROM s.rp_sot UNION SELECT i FROM s.rp_sot) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT '01' AS x FROM s.rp_sot UNION SELECT i FROM s.rp_sot) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT CAST('01' AS VARCHAR) AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+01
+01
+1
+10
+
+query II
+EXPLAIN SELECT CAST('01' AS VARCHAR) AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT i AS x FROM s.rp_sot UNION ALL SELECT '01' FROM s.rp_sot ORDER BY x
+----
+01
+01
+1
+10
+
+query II
+EXPLAIN SELECT i AS x FROM s.rp_sot UNION ALL SELECT '01' FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a text that is no number, a text column, a NULL with a type
+query T
+SELECT 'abc' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+1
+10
+abc
+abc
+
+query II
+EXPLAIN SELECT 'abc' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT vc AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+1
+10
+9
+abc
+
+query II
+EXPLAIN SELECT vc AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT CAST(NULL AS INTEGER) AS x FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot ORDER BY x
+----
+9
+abc
+NULL
+NULL
+
+query II
+EXPLAIN SELECT CAST(NULL AS INTEGER) AS x FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# three branches, a nested set operation, INTERSECT and EXCEPT
+query T
+SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot ORDER BY x
+----
+01
+01
+1
+10
+9
+abc
+
+query II
+EXPLAIN SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT x FROM ((SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) EXCEPT SELECT vc FROM s.rp_sot) q ORDER BY x
+----
+01
+1
+10
+
+query II
+EXPLAIN SELECT x FROM ((SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) EXCEPT SELECT vc FROM s.rp_sot) q ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT x FROM (SELECT '010' AS x FROM s.rp_sot INTERSECT SELECT i FROM s.rp_sot) q ORDER BY x
+----
+
+query II
+EXPLAIN SELECT x FROM (SELECT '010' AS x FROM s.rp_sot INTERSECT SELECT i FROM s.rp_sot) q ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT x FROM (SELECT i AS x FROM s.rp_sot EXCEPT SELECT '010' FROM s.rp_sot) q ORDER BY x
+----
+1
+10
+
+query II
+EXPLAIN SELECT x FROM (SELECT i AS x FROM s.rp_sot EXCEPT SELECT '010' FROM s.rp_sot) q ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# in a CTE, in a subquery of a filter, behind a star
+query TT
+WITH c AS (SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) SELECT max(x), min(x) FROM c
+----
+10	01
+
+query II
+EXPLAIN WITH c AS (SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) SELECT max(x), min(x) FROM c
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT vc FROM s.rp_sot WHERE vc IN (SELECT x || '' FROM (SELECT '09' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) q) ORDER BY vc
+----
+
+query II
+EXPLAIN SELECT vc FROM s.rp_sot WHERE vc IN (SELECT x || '' FROM (SELECT '09' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot) q) ORDER BY vc
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query IT
+SELECT * FROM s.rp_sot_pair UNION ALL SELECT 5, 6 FROM s.rp_sot ORDER BY 1, 2
+----
+1	01
+2	1
+3	zz
+5	6
+5	6
+
+query II
+EXPLAIN SELECT * FROM s.rp_sot_pair UNION ALL SELECT 5, 6 FROM s.rp_sot ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# other types beside a text constant
+query T
+SELECT '2020-1-2' AS x FROM s.rp_sot UNION SELECT d FROM s.rp_sot ORDER BY x
+----
+2020-01-02
+2020-1-2
+2021-03-04
+
+query II
+EXPLAIN SELECT '2020-1-2' AS x FROM s.rp_sot UNION SELECT d FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT '1.50' AS x FROM s.rp_sot UNION SELECT f FROM s.rp_sot ORDER BY x
+----
+1.5
+1.50
+2.0
+
+query II
+EXPLAIN SELECT '1.50' AS x FROM s.rp_sot UNION SELECT f FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT 'yes' AS x FROM s.rp_sot UNION ALL SELECT b FROM s.rp_sot ORDER BY x
+----
+false
+true
+yes
+yes
+
+query II
+EXPLAIN SELECT 'yes' AS x FROM s.rp_sot UNION ALL SELECT b FROM s.rp_sot ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# an enum beside another type and a list of texts beside a list of numbers are converted to texts too
+query T
+SELECT e AS x FROM s.rp_sot_types UNION SELECT i FROM s.rp_sot_types ORDER BY x
+----
+01
+1
+
+query II
+EXPLAIN SELECT e AS x FROM s.rp_sot_types UNION SELECT i FROM s.rp_sot_types ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT a AS x FROM s.rp_sot_types UNION SELECT b FROM s.rp_sot_types ORDER BY x
+----
+[01]
+[1]
+
+query II
+EXPLAIN SELECT a AS x FROM s.rp_sot_types UNION SELECT b FROM s.rp_sot_types ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a branch that reads a column of the outer query has no types of its own: a text constant beside it is not pushed down
+query II
+SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION SELECT t.i) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION SELECT t.i) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT i FROM s.rp_sot t WHERE t.vc IN (SELECT '9' UNION ALL SELECT t.i) ORDER BY i
+----
+10
+
+query II
+EXPLAIN SELECT i FROM s.rp_sot t WHERE t.vc IN (SELECT '9' UNION ALL SELECT t.i) ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT 'a' AS x UNION SELECT t.vc) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT 'a' AS x UNION SELECT t.vc) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION SELECT t.i UNION SELECT NULL) q) FROM s.rp_sot t ORDER BY i
+----
+1	3
+10	3
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION SELECT t.i UNION SELECT NULL) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the constants of such a branch have their types
+query II
+SELECT i, (SELECT count(*) FROM (SELECT 5 AS x WHERE t.i > 0 UNION ALL SELECT vc FROM s.rp_sot_pair) q) FROM s.rp_sot t ORDER BY i
+----
+1	4
+10	4
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT 5 AS x WHERE t.i > 0 UNION ALL SELECT vc FROM s.rp_sot_pair) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT 'a' AS x WHERE t.i > 0 UNION ALL SELECT i FROM s.rp_sot_pair) q) FROM s.rp_sot t ORDER BY i
+----
+1	4
+10	4
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT 'a' AS x WHERE t.i > 0 UNION ALL SELECT i FROM s.rp_sot_pair) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# such a branch has no entries from its first star on, or none at all when it is a set operation: those columns are unknown
+query II
+SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION SELECT * FROM (SELECT t.i AS x) v) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION SELECT * FROM (SELECT t.i AS x) v) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT 0 AS a, '01' AS b UNION SELECT * FROM (SELECT 0 AS a, t.i AS b) v) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT 0 AS a, '01' AS b UNION SELECT * FROM (SELECT 0 AS a, t.i AS b) v) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION (SELECT t.i INTERSECT SELECT t.i)) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT '01' AS x UNION (SELECT t.i INTERSECT SELECT t.i)) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT '01' AS x, 0 AS y UNION SELECT * FROM (SELECT t.i AS x, 0 AS y) v UNION SELECT NULL, * FROM (SELECT 0 AS y WHERE t.i > 0) w) q) FROM s.rp_sot t ORDER BY i
+----
+1	3
+10	3
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT '01' AS x, 0 AS y UNION SELECT * FROM (SELECT t.i AS x, 0 AS y) v UNION SELECT NULL, * FROM (SELECT 0 AS y WHERE t.i > 0) w) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a NULL of the type VARCHAR is a text constant too
+query II
+SELECT i, (SELECT count(*) FROM (SELECT CAST(NULL AS VARCHAR) AS x UNION SELECT t.i) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT CAST(NULL AS VARCHAR) AS x UNION SELECT t.i) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT CAST(NULL AS VARCHAR) AS x UNION ALL SELECT t.vc) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT CAST(NULL AS VARCHAR) AS x UNION ALL SELECT t.vc) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# still pushed down: a text beside a text, a NULL, constants of one kind, numbers (the plans without an ORDER BY of a text)
+query T
+SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot ORDER BY x
+----
+01
+01
+9
+abc
+
+query II
+EXPLAIN SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT '01' AS "x" FROM "public"\."rp_sot"\) UNION ALL \(SELECT "vc" FROM.*
+
+query T
+SELECT NULL AS x FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot ORDER BY x
+----
+9
+abc
+NULL
+NULL
+
+query II
+EXPLAIN SELECT NULL AS x FROM s.rp_sot UNION ALL SELECT vc FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT NULL AS "x" FROM "public"\."rp_sot"\) UNION ALL \(SELECT "vc" FROM.*
+
+query I
+SELECT NULL AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot ORDER BY x
+----
+1
+10
+NULL
+NULL
+
+query II
+EXPLAIN SELECT NULL AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT NULL AS "x" FROM "public"\."rp_sot"\) UNION ALL \(SELECT "i" FROM.*
+
+query TI
+SELECT 'a' AS tag, i FROM s.rp_sot UNION ALL SELECT 'b', i + 1 FROM s.rp_sot ORDER BY tag, i
+----
+a	1
+a	10
+b	2
+b	11
+
+query II
+EXPLAIN SELECT 'a' AS tag, i FROM s.rp_sot UNION ALL SELECT 'b', i + 1 FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT 'a' AS "tag", "i" FROM "public"\."rp_sot"\) UNION ALL \(SELECT 'b' AS.*
+
+query I
+SELECT i AS x FROM s.rp_sot UNION SELECT i + 1 FROM s.rp_sot ORDER BY x
+----
+1
+2
+10
+11
+
+query II
+EXPLAIN SELECT i AS x FROM s.rp_sot UNION SELECT i + 1 FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "i" AS "x" FROM "public"\."rp_sot"\) UNION \(SELECT.*
+
+query I
+SELECT i AS x FROM s.rp_sot UNION ALL SELECT count(*) FROM s.rp_sot ORDER BY x
+----
+1
+2
+10
+
+query II
+EXPLAIN SELECT i AS x FROM s.rp_sot UNION ALL SELECT count(*) FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "i" AS "x" FROM "public"\."rp_sot"\) UNION ALL \(SELECT count\(\*\).*
+
+query T
+SELECT 'x' AS x FROM s.rp_sot_types UNION ALL SELECT j FROM s.rp_sot_types ORDER BY x
+----
+x
+{"a": 1}
+
+query II
+EXPLAIN SELECT 'x' AS x FROM s.rp_sot_types UNION ALL SELECT j FROM s.rp_sot_types
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT 'x' AS "x" FROM "public"\."rp_sot_types"\) UNION ALL \(SELECT CAST\("j" AS TEXT\) FROM.*
+
+query IT
+SELECT * FROM s.rp_sot_pair UNION ALL SELECT i + 1, 'z' FROM s.rp_sot ORDER BY 1, 2
+----
+1	01
+2	1
+2	z
+3	zz
+11	z
+
+query II
+EXPLAIN SELECT * FROM s.rp_sot_pair UNION ALL SELECT i + 1, 'z' FROM s.rp_sot
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT \* FROM "public"\."rp_sot_pair"\) UNION ALL \(SELECT.*
+
+# still pushed down: DuckDB converts a text beside a UUID to the UUID, as Postgres does
+query T
+SELECT '00000000-0000-0000-0000-000000000001' AS x FROM s.rp_sot_types UNION SELECT u FROM s.rp_sot_types
+----
+00000000-0000-0000-0000-000000000001
+
+query II
+EXPLAIN SELECT '00000000-0000-0000-0000-000000000001' AS x FROM s.rp_sot_types UNION SELECT u FROM s.rp_sot_types
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT '00000000-0000-0000-0000-000000000001' AS "x" FROM "public"\."rp_sot_types"\) UNION \(SELECT "u" FROM.*
+
+query I
+SELECT count(*) FROM (SELECT *, 'x' FROM (SELECT i, i + 1 AS k FROM s.rp_sot) q UNION ALL SELECT i, i, vc FROM s.rp_sot) u
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT *, 'x' FROM (SELECT i, i + 1 AS k FROM s.rp_sot) q UNION ALL SELECT i, i, vc FROM s.rp_sot) u
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT \*, 'x' AS.*
+
+# still pushed down with a column of the outer query: text constants, numbers, no constant
+query II
+SELECT i, (SELECT count(*) FROM (SELECT 'a' AS x UNION ALL SELECT 'b' WHERE t.i > 5) q) FROM s.rp_sot t ORDER BY i
+----
+1	1
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT 'a' AS x UNION ALL SELECT 'b' WHERE t.i > 5) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT 'a' AS "x"\) UNION ALL \(SELECT 'b' AS.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT 5 AS x UNION SELECT t.i) q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT 5 AS x UNION SELECT t.i) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT 5 AS "x"\) UNION \(SELECT "t"\."i"\).*
+
+query I
+SELECT i FROM s.rp_sot t WHERE EXISTS (SELECT 1 FROM s.rp_sot_pair u WHERE u.i = t.i UNION ALL SELECT 2 FROM s.rp_sot_pair u WHERE u.i = t.i + 7) ORDER BY i
+----
+1
+
+query II
+EXPLAIN SELECT i FROM s.rp_sot t WHERE EXISTS (SELECT 1 FROM s.rp_sot_pair u WHERE u.i = t.i UNION ALL SELECT 2 FROM s.rp_sot_pair u WHERE u.i = t.i + 7) ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*UNION ALL \(SELECT 2 AS.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT t.vc AS x UNION ALL SELECT t.vc || 'z') q) FROM s.rp_sot t ORDER BY i
+----
+1	2
+10	2
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT t.vc AS x UNION ALL SELECT t.vc || 'z') q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "t"\."vc" AS "x"\) UNION ALL \(SELECT.*
+
+query II
+SELECT i, (SELECT count(*) FROM (SELECT vc AS x FROM s.rp_sot_pair UNION ALL SELECT t.vc) q) FROM s.rp_sot t ORDER BY i
+----
+1	4
+10	4
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM (SELECT vc AS x FROM s.rp_sot_pair UNION ALL SELECT t.vc) q) FROM s.rp_sot t ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "vc" AS "x" FROM "public"\."rp_sot_pair"\) UNION ALL \(SELECT "t"\."vc"\).*
+
+# a statement that writes fails and stores nothing: DuckDB does not execute it the way Postgres does
+statement error
+INSERT INTO s.rp_sot_out SELECT '01' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT i FROM s.rp_sot WHERE i = 1
+----
+set operation of a text and a value that is not known to be a text
+
+statement error
+INSERT INTO s.rp_sot_out SELECT '03' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot RETURNING x
+----
+set operation of a text and a value that is not known to be a text
+
+statement ok
+CREATE TABLE s.rp_sot_copy AS SELECT * FROM s.rp_sot_pair
+
+statement error
+UPDATE s.rp_sot_copy SET i = i + 10 WHERE vc IN (SELECT x || '' FROM (SELECT '01' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT i FROM s.rp_sot WHERE i = 1) q)
+----
+set operation of a text and a value that is not known to be a text
+
+statement error
+DELETE FROM s.rp_sot_copy WHERE vc NOT IN (SELECT x || '' FROM (SELECT '01' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT i FROM s.rp_sot WHERE i = 1) q)
+----
+set operation of a text and a value that is not known to be a text
+
+statement error
+CREATE TABLE s.rp_sot_ctas AS SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot
+----
+set operation of a text and a value that is not known to be a text
+
+statement error
+CREATE VIEW s.rp_sot_view AS SELECT '01' AS x FROM s.rp_sot UNION ALL SELECT i FROM s.rp_sot
+----
+set operation of a text and a value that is not known to be a text
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_class WHERE relname IN (''rp_sot_ctas'', ''rp_sot_view'')), (SELECT count(*) FROM rp_sot_out)')
+----
+0	0
+
+query IT
+SELECT i, vc FROM s.rp_sot_copy ORDER BY vc
+----
+1	01
+2	1
+3	zz
+
+# a MERGE is pushed down from PostgreSQL 15 on: it fails there, an older server leaves it to DuckDB
+statement maybe
+MERGE INTO s.rp_sot_out AS o USING (SELECT '02' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT i + 1 FROM s.rp_sot WHERE i = 1) q ON o.x = q.x WHEN NOT MATCHED THEN INSERT VALUES (q.x)
+----
+set operation of a text and a value that is not known to be a text
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT (count(*) = 0) = (current_setting(''server_version_num'')::int >= 150000) FROM rp_sot_out')
+----
+true
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM rp_sot_out')
+
+# with the values converted in the statement it is pushed down and stores DuckDB's values
+query II
+EXPLAIN INSERT INTO s.rp_sot_out SELECT '01' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT CAST(i AS VARCHAR) FROM s.rp_sot WHERE i = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO "public"\."rp_sot_out".*UNION ALL \(SELECT CAST\("i" AS TEXT\).*
+
+statement ok
+INSERT INTO s.rp_sot_out SELECT '01' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT CAST(i AS VARCHAR) FROM s.rp_sot WHERE i = 1
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT string_agg(x, '','' ORDER BY x) FROM rp_sot_out')
+----
+01,1
+
+# a statement that writes into DuckDB reads the set operation in DuckDB
+statement ok
+CREATE TABLE local_sot AS SELECT '01' AS x FROM s.rp_sot WHERE i = 1 UNION ALL SELECT i FROM s.rp_sot WHERE i = 1
+
+query T
+SELECT x FROM local_sot ORDER BY x
+----
+01
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_sot, rp_sot_pair, rp_sot_out, rp_sot_copy, rp_sot_types')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_sot_mood')
