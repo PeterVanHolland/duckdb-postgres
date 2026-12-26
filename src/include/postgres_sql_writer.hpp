@@ -123,6 +123,8 @@ private:
 	void AddCatalogName(const string &name);
 	void AddCatalogColumnName(const string &name);
 	void AddQueryName(const Identifier &name);
+	//! Whether DuckDB binds an unqualified column to another type than the read type of the table column of its name
+	bool BindsToOtherType(const ColumnRefExpression &column_ref, const string &read_type);
 	optional_ptr<TableCatalogEntry> LookupTable(const BaseTableRef &ref);
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
 	void AddTableNames(TableCatalogEntry &table);
@@ -223,6 +225,8 @@ private:
 private:
 	ClientContext &context;
 	PostgresCatalog &catalog;
+	//! The names that the query gives a table or a column (aliases, column alias lists, CTE names)
+	case_insensitive_set_t query_names;
 	//! The Postgres spelling of identifiers, keyed case-insensitively
 	case_insensitive_map_t<string> identifier_spelling;
 	//! The names of the columns of the tables referenced by the query

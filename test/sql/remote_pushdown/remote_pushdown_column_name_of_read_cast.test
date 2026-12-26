@@ -1,0 +1,712 @@
+# name: test/sql/remote_pushdown/remote_pushdown_column_name_of_read_cast.test
+# description: A column that has the name of a table column with a read cast and another type is not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_scc_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_scc, rp_scc_u, rp_scc_j, rp_scc_i, rp_scc_c, rp_scc_keys, rp_scc_big, rp_scc_text, rp_scc_ctas')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_scc_row')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc (id INTEGER, n NUMERIC, vc VARCHAR, b BIGINT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc VALUES (1, 1.5, ''7'', 9007199254740993), (2, 5, ''08'', 4)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_u (id INTEGER, m NUMERIC, k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc_u VALUES (1, 0.1, 7), (2, 2.5, 8)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_j (id INTEGER, j JSONB, t TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc_j VALUES (1, ''{"a": 1}'', ''x''), (2, ''[1, 2]'', ''yy'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_i (id INTEGER, n INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc_i VALUES (1, 10), (2, 20)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_scc_row AS (n VARCHAR, z INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_c (id INTEGER, c rp_scc_row)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc_c VALUES (1, ROW(''08'', 1)), (2, ROW(''7'', 2))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_keys (k INTEGER, v VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc_keys VALUES (1, ''a''), (2, ''b''), (3, ''c'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_big (k BIGINT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_scc_big VALUES (9007199254740992), (9007199254740993), (4), (5)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_scc_text (t VARCHAR)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a text and a BIGINT under the name of the NUMERIC column
+query T
+SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+7
+08
+
+query II
+EXPLAIN SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT n FROM (SELECT b AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+9007199254740993
+4
+
+query T
+WITH c AS (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) SELECT n FROM c ORDER BY x
+----
+7
+08
+
+query II
+EXPLAIN WITH c AS (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) SELECT n FROM c ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+SELECT n FROM (SELECT 'abc' AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+abc
+abc
+
+# the name with the name of the subquery is pushed down without a cast
+query T
+SELECT q.n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+7
+08
+
+query II
+EXPLAIN (FORMAT JSON) SELECT q.n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \\"q\\".\\"n\\" FROM.*
+
+# other types under the name
+query I
+SELECT n FROM (SELECT DATE '2020-01-02' + id AS n FROM s.rp_scc) q ORDER BY 1
+----
+2020-01-03
+2020-01-04
+
+query I
+SELECT n FROM (SELECT id = 1 AS n FROM s.rp_scc) q ORDER BY 1
+----
+false
+true
+
+query I
+SELECT n FROM (SELECT b::DECIMAL(20,2) AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+9007199254740993.00
+4.00
+
+query II
+EXPLAIN SELECT n FROM (SELECT b::DECIMAL(20,2) AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a list of column aliases, VALUES and a set operation give the name
+query T
+SELECT n FROM (SELECT vc, id FROM s.rp_scc) q(n, x) ORDER BY x
+----
+7
+08
+
+query T
+WITH c(n, x) AS (SELECT vc, id FROM s.rp_scc) SELECT n FROM c ORDER BY x
+----
+7
+08
+
+query T
+SELECT n FROM (VALUES ('08'), ('7')) v(n) WHERE EXISTS (SELECT 1 FROM s.rp_scc a WHERE a.id = 1) ORDER BY 1
+----
+08
+7
+
+query T
+SELECT n FROM (SELECT vc AS n FROM s.rp_scc UNION ALL SELECT 'x' FROM s.rp_scc) q ORDER BY 1
+----
+08
+7
+x
+x
+
+query II
+EXPLAIN SELECT n FROM (VALUES ('08'), ('7')) v(n) WHERE EXISTS (SELECT 1 FROM s.rp_scc a WHERE a.id = 1) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a field of a row and a column with the name of its table give the name without an alias
+query T
+SELECT n FROM (SELECT c.n, id FROM s.rp_scc_c) q WHERE EXISTS (SELECT 1 FROM s.rp_scc) ORDER BY id
+----
+08
+7
+
+query II
+EXPLAIN SELECT n FROM (SELECT c.n, id FROM s.rp_scc_c) q WHERE EXISTS (SELECT 1 FROM s.rp_scc) ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query R
+SELECT m + 0.2 AS c FROM (SELECT u.m, u.id FROM s.rp_scc_u u) q ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT m + 0.2 AS c FROM (SELECT u.m, u.id FROM s.rp_scc_u u) q ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT \(CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+# filters, aggregates and a window on the column of the subquery
+query I
+SELECT id + 0 AS z FROM (SELECT vc AS n, id FROM s.rp_scc) q WHERE n = '8'
+----
+
+query I
+SELECT id + 0 AS z FROM (SELECT vc AS n, id FROM s.rp_scc) q WHERE n < '1'
+----
+2
+
+query T
+SELECT max(n) FROM (SELECT vc AS n FROM s.rp_scc) q
+----
+7
+
+query I
+SELECT sum(n) FROM (SELECT b AS n FROM s.rp_scc) q
+----
+9007199254740997
+
+query TI
+SELECT n, row_number() OVER (ORDER BY n) AS r FROM (SELECT vc AS n FROM s.rp_scc) q ORDER BY 2
+----
+08	1
+7	2
+
+# joins, also when a table of the join that is not visible has the column
+query T
+SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q JOIN s.rp_scc_u u ON u.id = q.id ORDER BY 1
+----
+08
+7
+
+query T
+SELECT n FROM s.rp_scc_u u JOIN (SELECT vc AS n, id FROM s.rp_scc) q USING (id) ORDER BY 1
+----
+08
+7
+
+query T
+SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q SEMI JOIN s.rp_scc a ON a.id = q.id ORDER BY 1
+----
+08
+7
+
+query T
+SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q ANTI JOIN s.rp_scc a ON a.id = q.id + 1 ORDER BY 1
+----
+08
+
+query I
+SELECT u.id + 0 AS z FROM s.rp_scc_u u JOIN (SELECT vc AS n, id FROM s.rp_scc) q ON q.id = u.id AND n < '1' ORDER BY 1
+----
+2
+
+query II
+EXPLAIN SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q SEMI JOIN s.rp_scc a ON a.id = q.id ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the NUMERIC column of the visible table of a SEMI join is pushed down with its cast
+query R
+SELECT m + 0.2 AS c FROM s.rp_scc_u u SEMI JOIN (SELECT vc AS m, id FROM s.rp_scc) q ON u.id = q.id ORDER BY 1
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT m + 0.2 AS c FROM s.rp_scc_u u SEMI JOIN (SELECT vc AS m, id FROM s.rp_scc) q ON u.id = q.id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+# the NUMERIC column itself is pushed down with its cast behind a star, a subquery and CTEs
+query R
+SELECT m + 0.2 AS c FROM (SELECT * FROM s.rp_scc_u) q ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT m + 0.2 AS c FROM (SELECT * FROM s.rp_scc_u) q ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+# also when the query gives the name to another column
+query R
+SELECT m + 0.2 AS c FROM (SELECT * FROM s.rp_scc_u) q WHERE EXISTS (SELECT 1 AS m) ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT m + 0.2 AS c FROM (SELECT * FROM s.rp_scc_u) q WHERE EXISTS (SELECT 1 AS m) ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+query R
+WITH c AS (SELECT * FROM s.rp_scc_u) SELECT m + 0.2 AS c FROM c ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) WITH c AS (SELECT * FROM s.rp_scc_u) SELECT m + 0.2 AS c FROM c ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+query R
+WITH c AS (SELECT m, id FROM s.rp_scc_u), d AS (SELECT m, id FROM c) SELECT m + 0.2 AS c FROM d ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) WITH c AS (SELECT m, id FROM s.rp_scc_u), d AS (SELECT m, id FROM c) SELECT m + 0.2 AS c FROM d ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+# a DOUBLE under the name is pushed down
+query R
+SELECT n FROM (SELECT n * 2 AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+3.0
+10.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT n FROM (SELECT n * 2 AS n, id + 0 AS x FROM s.rp_scc) q ORDER BY x
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*SELECT CAST\(\\"n\\" AS DOUBLE PRECISION\) FROM.*
+
+# a subquery of the FROM clause that refers to the outer query
+query T
+SELECT (SELECT m FROM (SELECT vc AS m FROM s.rp_scc a WHERE a.id = u.id) q) AS c FROM s.rp_scc_u u ORDER BY id
+----
+7
+08
+
+query II
+EXPLAIN SELECT (SELECT m FROM (SELECT vc AS m FROM s.rp_scc a WHERE a.id = u.id) q) AS c FROM s.rp_scc_u u ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT (SELECT count(*) FROM (SELECT vc AS m FROM s.rp_scc a WHERE a.id = u.id) q WHERE m < '1') AS c FROM s.rp_scc_u u ORDER BY id
+----
+0
+1
+
+query I
+SELECT (SELECT max(m) FROM (SELECT b AS m FROM s.rp_scc a WHERE a.id <= u.id) q) AS c FROM s.rp_scc_u u ORDER BY id
+----
+9007199254740993
+9007199254740993
+
+query T
+SELECT (SELECT (SELECT m FROM (SELECT vc AS m FROM s.rp_scc a WHERE a.id = u.id) q)) AS c FROM s.rp_scc_u u ORDER BY id
+----
+7
+08
+
+# a column of a subquery or a CTE of an outer query
+query T
+SELECT (SELECT n FROM s.rp_scc_u u WHERE u.id = q.id) AS c FROM (SELECT vc AS n, id FROM s.rp_scc) q ORDER BY 1
+----
+08
+7
+
+query II
+EXPLAIN SELECT (SELECT n FROM s.rp_scc_u u WHERE u.id = q.id) AS c FROM (SELECT vc AS n, id FROM s.rp_scc) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query T
+WITH c AS (SELECT vc AS n, id FROM s.rp_scc) SELECT (SELECT n FROM s.rp_scc_u u WHERE u.id = c.id) AS z FROM c ORDER BY 1
+----
+08
+7
+
+query I
+SELECT l.z FROM (SELECT b AS n, id FROM s.rp_scc) q, LATERAL (SELECT n AS z FROM s.rp_scc_u u WHERE u.id = q.id) l ORDER BY 1
+----
+4
+9007199254740993
+
+query T
+SELECT (SELECT n FROM s.rp_scc_u u WHERE u.id = q.id) AS c FROM (SELECT vc AS n, id FROM s.rp_scc) q SEMI JOIN s.rp_scc a ON a.id = q.id ORDER BY q.id
+----
+7
+08
+
+# the NUMERIC column of an outer table is pushed down with its cast
+query R
+SELECT (SELECT m + 0.2 FROM s.rp_scc a WHERE a.id = u.id) AS c FROM s.rp_scc_u u ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query R
+SELECT (SELECT m + 0.2 FROM (SELECT k FROM s.rp_scc_u) q LIMIT 1) AS c FROM s.rp_scc_u u ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT (SELECT m + 0.2 FROM (SELECT k FROM s.rp_scc_u) q LIMIT 1) AS c FROM s.rp_scc_u u ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+query R
+SELECT (SELECT m + 0.2 FROM (SELECT k FROM s.rp_scc_u) q LIMIT 1) AS c FROM s.rp_scc_u u WHERE EXISTS (SELECT 1 AS m) ORDER BY id
+----
+0.30000000000000004
+2.7
+
+query II
+EXPLAIN (FORMAT JSON) SELECT (SELECT m + 0.2 FROM (SELECT k FROM s.rp_scc_u) q LIMIT 1) AS c FROM s.rp_scc_u u WHERE EXISTS (SELECT 1 AS m) ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+query I
+SELECT id + 0 AS z FROM s.rp_scc_u u WHERE (SELECT m + 0.2 FROM (SELECT k FROM s.rp_scc_u u2 WHERE u2.id = u.id) q) > 0.3 ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id + 0 AS z FROM s.rp_scc_u u WHERE (SELECT m + 0.2 FROM (SELECT k FROM s.rp_scc_u u2 WHERE u2.id = u.id) q) > 0.3 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+# a column whose type is not known is pushed down with its cast
+query I
+SELECT id FROM s.rp_scc_u u WHERE (WITH c AS (SELECT * FROM s.rp_scc_u a WHERE a.id = u.id) SELECT m + 0.2 FROM c) > 0.3 AND EXISTS (SELECT 1 AS m) ORDER BY id
+----
+1
+2
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM s.rp_scc_u u WHERE (WITH c AS (SELECT * FROM s.rp_scc_u a WHERE a.id = u.id) SELECT m + 0.2 FROM c) > 0.3 AND EXISTS (SELECT 1 AS m) ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+# a join condition sees the two sides of its join, also the table that a SEMI join hides
+query I
+SELECT count(*) FROM (SELECT 0.3 AS cutoff) l SEMI JOIN s.rp_scc_u u ON u.id = 1 AND m + 0.2 > l.cutoff CROSS JOIN (SELECT 42 AS m) later
+----
+1
+
+query II
+EXPLAIN (FORMAT JSON) SELECT count(*) FROM (SELECT 0.3 AS cutoff) l SEMI JOIN s.rp_scc_u u ON u.id = 1 AND m + 0.2 > l.cutoff CROSS JOIN (SELECT 42 AS m) later
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"m\\" AS DOUBLE PRECISION\).*
+
+query I
+SELECT u.id + 0 AS z FROM (SELECT vc AS n, id FROM s.rp_scc) q JOIN s.rp_scc_u u ON q.id = u.id AND n < '1' ORDER BY 1
+----
+2
+
+query II
+EXPLAIN SELECT u.id + 0 AS z FROM (SELECT vc AS n, id FROM s.rp_scc) q JOIN s.rp_scc_u u ON q.id = u.id AND n < '1' ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# and not a table that is joined later
+query I
+SELECT (SELECT count(*) FROM s.rp_scc_u u JOIN s.rp_scc_j k ON u.id = k.id AND n < '1' CROSS JOIN s.rp_scc later) AS c FROM (SELECT vc AS n, id FROM s.rp_scc) q ORDER BY 1
+----
+0
+4
+
+query II
+EXPLAIN SELECT (SELECT count(*) FROM s.rp_scc_u u JOIN s.rp_scc_j k ON u.id = k.id AND n < '1' CROSS JOIN s.rp_scc later) AS c FROM (SELECT vc AS n, id FROM s.rp_scc) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a later CTE with the name of an outer one
+query I
+WITH z AS (SELECT * FROM s.rp_scc_u) SELECT id FROM (WITH a AS (SELECT id, m + 0.2 AS v FROM z), z AS (SELECT 'unused' AS m) SELECT * FROM a) q WHERE v > 0.3 ORDER BY id
+----
+1
+2
+
+# a column that is read as a text
+query I
+SELECT j FROM (SELECT id + 0 AS j FROM s.rp_scc_j) q ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT j FROM (SELECT id + 0 AS j FROM s.rp_scc_j) q ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT length(j) AS l FROM (SELECT * FROM s.rp_scc_j) q ORDER BY id
+----
+8
+6
+
+query II
+EXPLAIN (FORMAT JSON) SELECT length(j) AS l FROM (SELECT * FROM s.rp_scc_j) q ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"j\\" AS TEXT\).*
+
+query T
+SELECT j || '|' AS z FROM (SELECT t AS j, id + 0 AS x FROM s.rp_scc_j) q ORDER BY x
+----
+x|
+yy|
+
+query II
+EXPLAIN (FORMAT JSON) SELECT j || '|' AS z FROM (SELECT t AS j, id + 0 AS x FROM s.rp_scc_j) q ORDER BY x
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"j\\" AS TEXT\).*
+
+# a name that two tables read in two ways is not pushed down
+query T
+SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q WHERE EXISTS (SELECT 1 FROM s.rp_scc_i i WHERE i.id = q.id) ORDER BY 1
+----
+08
+7
+
+query II
+EXPLAIN SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q WHERE EXISTS (SELECT 1 FROM s.rp_scc_i i WHERE i.id = q.id) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a statement that writes with such a name runs in DuckDB as before
+statement ok
+INSERT INTO s.rp_scc_text SELECT n FROM (SELECT vc AS n, id FROM s.rp_scc) q WHERE EXISTS (SELECT 1 FROM s.rp_scc_i i WHERE i.id = q.id)
+
+query T
+SELECT t FROM s.rp_scc_text ORDER BY t
+----
+08
+7
+
+statement ok
+DELETE FROM s.rp_scc_text
+
+# a column of a table is cast as before
+query R
+SELECT n + 0.2 AS c FROM s.rp_scc ORDER BY id
+----
+1.7
+5.2
+
+query R
+SELECT a.n + 0.2 AS c FROM s.rp_scc a ORDER BY id
+----
+1.7
+5.2
+
+query II
+EXPLAIN (FORMAT JSON) SELECT n + 0.2 AS c FROM s.rp_scc ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*CAST\(\\"n\\" AS DOUBLE PRECISION\).*
+
+query R
+SELECT n AS n FROM s.rp_scc UNION ALL SELECT n FROM s.rp_scc ORDER BY n
+----
+1.5
+1.5
+5.0
+5.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT n AS n FROM s.rp_scc UNION ALL SELECT n FROM s.rp_scc ORDER BY n
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*ORDER BY CAST\(\\"n\\" AS DOUBLE PRECISION\).*
+
+# the column of the target of a statement with RETURNING, which gives the name to its own column
+query RI
+INSERT INTO s.rp_scc (id, n) SELECT id + 10, n AS n FROM s.rp_scc WHERE id = 1 RETURNING n, id
+----
+1.5	11
+
+query R
+DELETE FROM s.rp_scc WHERE id = 11 RETURNING n + 0.2 AS c
+----
+1.7
+
+# a statement that writes is not handed to DuckDB, it fails and changes nothing
+statement error
+DELETE FROM s.rp_scc_keys WHERE k IN (SELECT x FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q WHERE n = '08')
+----
+column n that has the name of a table column of another type
+
+statement error
+DELETE FROM s.rp_scc_keys USING (SELECT vc AS n, id FROM s.rp_scc) q WHERE k = q.id AND n = '08'
+----
+column n that has the name of a table column of another type
+
+statement error
+DELETE FROM s.rp_scc_big WHERE k IN (SELECT n FROM (SELECT b AS n, id + 0 AS x FROM s.rp_scc) q)
+----
+column n that has the name of a table column of another type
+
+statement error
+UPDATE s.rp_scc_big SET k = (SELECT n FROM (SELECT b AS n, id + 0 AS x FROM s.rp_scc) q WHERE x = 1) WHERE k = 5
+----
+column n that has the name of a table column of another type
+
+statement error
+UPDATE s.rp_scc_keys SET v = n FROM (SELECT vc AS n, id FROM s.rp_scc) q WHERE k = q.id
+----
+column n that has the name of a table column of another type
+
+statement error
+INSERT INTO s.rp_scc_text SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q
+----
+column n that has the name of a table column of another type
+
+statement error
+INSERT INTO s.rp_scc_text SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q RETURNING t
+----
+column n that has the name of a table column of another type
+
+statement error
+INSERT INTO s.rp_scc_text WITH c AS (SELECT vc AS n FROM s.rp_scc) SELECT n FROM c
+----
+column n that has the name of a table column of another type
+
+statement error
+INSERT INTO s.rp_scc_text VALUES ((SELECT n FROM (SELECT vc AS n FROM s.rp_scc WHERE id = 2) q))
+----
+column n that has the name of a table column of another type
+
+statement error
+INSERT INTO s.rp_scc_text VALUES ((SELECT (SELECT n FROM s.rp_scc_u u WHERE u.id = q.id) FROM (SELECT vc AS n, id FROM s.rp_scc WHERE id = 2) q))
+----
+column n that has the name of a table column of another type
+
+statement error
+CREATE TABLE s.rp_scc_ctas AS SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q
+----
+column n that has the name of a table column of another type
+
+statement error
+CREATE VIEW s.rp_scc_view AS SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q
+----
+column n that has the name of a table column of another type
+
+query IT
+SELECT k, v FROM s.rp_scc_keys ORDER BY k
+----
+1	a
+2	b
+3	c
+
+query I
+SELECT k FROM s.rp_scc_big ORDER BY k
+----
+4
+5
+9007199254740992
+9007199254740993
+
+query I
+SELECT count(*) FROM s.rp_scc_text
+----
+0
+
+# a statement that writes and reads the NUMERIC column itself is pushed down
+statement ok
+INSERT INTO s.rp_scc_text SELECT (m + 0.2)::VARCHAR FROM (SELECT * FROM s.rp_scc_u) q WHERE id = 1
+
+query T
+SELECT t FROM s.rp_scc_text
+----
+0.30000000000000004
+
+statement ok
+DELETE FROM s.rp_scc_text
+
+# without the pushdown the statements run in DuckDB
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+DELETE FROM s.rp_scc_keys WHERE k IN (SELECT x FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q WHERE n = '08')
+
+statement ok
+DELETE FROM s.rp_scc_big WHERE k IN (SELECT n FROM (SELECT b AS n, id + 0 AS x FROM s.rp_scc) q)
+
+statement ok
+INSERT INTO s.rp_scc_text SELECT n FROM (SELECT vc AS n, id + 0 AS x FROM s.rp_scc) q
+
+statement ok
+SET disabled_optimizers = ''
+
+query IT
+SELECT k, v FROM s.rp_scc_keys ORDER BY k
+----
+1	a
+3	c
+
+query I
+SELECT k FROM s.rp_scc_big ORDER BY k
+----
+5
+9007199254740992
+
+query T
+SELECT t FROM s.rp_scc_text ORDER BY t
+----
+08
+7
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_scc, rp_scc_u, rp_scc_j, rp_scc_i, rp_scc_c, rp_scc_keys, rp_scc_big, rp_scc_text')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_scc_row')
