@@ -408,7 +408,7 @@ SELECT id, x FROM s.rp_rt_chg ORDER BY id
 ----
 1	{'a': 1, 'b': x, 'e': y}
 
-# a type that was created after the types were cached is read as a composite behind that error too
+# the next statement loads a composite that was created after the types were cached
 statement ok
 CALL postgres_execute('rp_rt_ext', 'CREATE TYPE rp_rt_late AS (a INT, b TEXT, f TEXT)')
 

@@ -68,7 +68,7 @@ CALL postgres_execute('ext', 'CREATE TABLE composite_recreated (id INTEGER, c co
 statement ok
 CALL postgres_execute('ext', 'INSERT INTO composite_recreated VALUES (1, ROW(1.5)), (2, ROW(9.5))')
 
-# the column has the OID of the new type: the statement fails and the cached types are cleared
+# the check of the column types fails the statement and the cached types are cleared
 statement error
 SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
 ----
@@ -84,10 +84,11 @@ SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
 statement ok
 INSERT INTO s.public.composite_recreated_copy SELECT t.id, t.c.v FROM s.public.composite_recreated t, local_row
 
-query I
-SELECT * FROM postgres_query('ext', 'SELECT count(*) FROM composite_recreated_copy')
+query IT
+SELECT * FROM postgres_query('ext', 'SELECT id, w::TEXT FROM composite_recreated_copy ORDER BY id')
 ----
-2
+1	1.5
+2	9.5
 
 # a DELETE that filters by the field removes the row above 5
 statement ok
