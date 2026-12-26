@@ -1,0 +1,192 @@
+# name: test/sql/storage/foreign_table_raw_write_scan.test
+# description: Scans of a postgres_fdw table see the raw writes and the snapshot of their transaction
+# group: [storage]
+
+# The test needs the postgres_fdw extension of Postgres (contrib) and a superuser. Its foreign server is the server
+# of the tests itself, reached with the connection settings of the tests
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+require-env PGHOST
+
+require-env PGPORT
+
+require-env PGUSER
+
+require-env PGPASSWORD
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS ft_write CASCADE;
+DROP SERVER IF EXISTS ft_write_loopback CASCADE;
+CREATE SCHEMA ft_write;
+CREATE EXTENSION IF NOT EXISTS postgres_fdw SCHEMA ft_write;
+CREATE TABLE ft_write.local AS SELECT 1 AS i FROM generate_series(1, 10000);
+$$, prepare = false)
+
+# the connection settings of the tests become options of the foreign server, quoted for Postgres
+statement ok
+CREATE MACRO pg_literal(x) AS '''' || replace(x, '''', '''''') || ''''
+
+statement ok
+SET VARIABLE ft_write_database = (SELECT * FROM postgres_query('s', 'SELECT current_database()'))
+
+statement ok
+CALL postgres_execute('s', 'CREATE SERVER ft_write_loopback FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ' ||
+    pg_literal('{PGHOST}') || ', port ' || pg_literal('{PGPORT}') || ', dbname ' ||
+    pg_literal(getvariable('ft_write_database')) || ')')
+
+# over a socket directory the server connects as its own user
+statement ok
+CALL postgres_execute('s', 'CREATE USER MAPPING FOR CURRENT_USER SERVER ft_write_loopback' || CASE
+    WHEN '{PGHOST}' LIKE '/%' THEN '' ELSE ' OPTIONS (user ' || pg_literal('{PGUSER}') || ', password ' ||
+    pg_literal('{PGPASSWORD}') || ')' END)
+
+statement ok
+CALL postgres_execute('s', $$
+CREATE FOREIGN TABLE ft_write.remote (i INTEGER) SERVER ft_write_loopback
+    OPTIONS (schema_name 'ft_write', table_name 'local')
+$$)
+
+# the foreign server sees the table once it is committed
+statement ok
+CALL postgres_execute('s', 'ANALYZE ft_write.remote')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_pages_per_task = 1
+
+statement ok
+SET threads = 4
+
+# ANALYZE has counted pages for the foreign table
+query I
+SELECT * FROM postgres_query('s', 'SELECT relpages > 1 FROM pg_class WHERE oid = ''ft_write.remote''::regclass')
+----
+true
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+10000	10000
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'UPDATE ft_write.remote SET i = 2')
+
+# the write runs on the connection of the wrapper, Postgres gives the transaction no id for it
+query III
+SELECT * FROM postgres_query('s',
+    'SELECT sum(i), count(*), pg_current_xact_id_if_assigned() IS NOT NULL FROM ft_write.remote')
+----
+20000	10000	false
+
+query II
+SELECT (SELECT sum(i) FROM s.ft_write.remote), (SELECT count(*) FROM s.ft_write.remote)
+----
+20000	10000
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+20000	10000
+
+statement ok
+ROLLBACK
+
+# the wrapper keeps its snapshot for the transaction, a later scan does not mix it with a newer one
+statement ok
+BEGIN
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+10000	10000
+
+statement ok con2
+CALL postgres_execute('s', 'UPDATE ft_write.local SET i = 3')
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+10000	10000
+
+statement ok
+COMMIT
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+30000	10000
+
+# rows that DuckDB inserts keep the foreign table on one reader
+statement ok
+INSERT INTO s.ft_write.remote SELECT 1 FROM range(100000)
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'UPDATE ft_write.remote SET i = 2')
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+220000	110000
+
+query II
+SELECT (SELECT sum(i) FROM s.ft_write.remote), (SELECT count(*) FROM s.ft_write.remote)
+----
+220000	110000
+
+statement ok
+ROLLBACK
+
+# a table that is loaded from the information schema has no kind, its inserts keep it on one reader too
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+INSERT INTO s.ft_write.remote SELECT 1 FROM range(100000)
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'UPDATE ft_write.remote SET i = 2')
+
+query II
+SELECT sum(i), count(*) FROM s.ft_write.remote
+----
+420000	210000
+
+query II
+SELECT (SELECT sum(i) FROM s.ft_write.remote), (SELECT count(*) FROM s.ft_write.remote)
+----
+420000	210000
+
+statement ok
+ROLLBACK
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SERVER IF EXISTS ft_write_loopback CASCADE;
+DROP SCHEMA ft_write CASCADE;
+$$, prepare = false)

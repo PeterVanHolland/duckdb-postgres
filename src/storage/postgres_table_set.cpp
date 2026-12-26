@@ -84,8 +84,8 @@ WHERE relkind = 'v' ${CONDITION})";
 string PostgresTableSet::GetInitializeQuery(PostgresVersion version, const vector<string> &schemas,
                                             const string &table) {
 	string base_query = R"(
-SELECT pg_namespace.oid AS namespace_id, relname, relpages, attname,
-    pg_type.typname type_name, atttypmod type_modifier, pg_attribute.attndims ndim,
+SELECT pg_namespace.oid AS namespace_id, relname, CASE WHEN relkind = 'f' THEN -1 ELSE relpages END AS relpages,
+    attname, pg_type.typname type_name, atttypmod type_modifier, pg_attribute.attndims ndim,
     attnum, pg_attribute.attnotnull AS notnull, NULL constraint_id,
     NULL constraint_type, NULL constraint_key, type_ns.nspname AS type_schema,
     col_desc.description AS column_comment,

@@ -482,7 +482,11 @@ SinkFinalizeType PostgresInsert::FinalizeCopy(Pipeline &pipeline, Event &event, 
 	idx_t bytes_per_page = 8192;
 	idx_t bytes_per_row = gstate.table.GetColumns().LogicalColumnCount() * 8;
 	idx_t rows_per_page = MaxValue<idx_t>(1, bytes_per_page / bytes_per_row);
-	gstate.table.approx_num_pages.fetch_add(gstate.insert_count / rows_per_page, std::memory_order_acq_rel);
+	// no ctid scans for a foreign table (a negative count) or a table of a kind that is not known
+	auto &pages = gstate.table.approx_num_pages;
+	if (pages.load(std::memory_order_acquire) >= 0 && !PostgresUtils::UseInformationSchemaIntrospection(&context)) {
+		pages.fetch_add(gstate.insert_count / rows_per_page, std::memory_order_acq_rel);
+	}
 	return SinkFinalizeType::READY;
 }
 
