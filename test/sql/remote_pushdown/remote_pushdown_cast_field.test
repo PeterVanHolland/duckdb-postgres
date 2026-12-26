@@ -17,7 +17,7 @@ CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_cf_less_t, rp_cf_one_t')
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_cf_many, rp_cf_outer, rp_cf_pair, rp_cf_less, rp_cf_less_old,
-rp_cf_one')
+rp_cf_less_new, rp_cf_one')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rp_cf_dom')
@@ -264,15 +264,43 @@ statement ok
 CALL postgres_execute('rp_cf_scan', 'ALTER TABLE rp_cf_less_t ALTER COLUMN c TYPE rp_cf_less
 USING ROW((c).txt, (c).addr, 42)::rp_cf_less')
 
+# the check of the column types fails the statement first
 statement error
 SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
 ----
-expected 2 field(s) for a value of type STRUCT(txt VARCHAR, addr VARCHAR), got 0
+The type of the column "c" of the Postgres table "public"."rp_cf_less_t" was changed
 
 query TI
 SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
 ----
 {'txt': a, 'addr': 10.0.0.1/32, 'extra': 42}	1
+
+# without that check the reader sees the other fields when the first type takes the name again
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_less RENAME TO rp_cf_less_new')
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_less_old RENAME TO rp_cf_less')
+
+statement ok
+CALL postgres_execute('rp_cf_scan', 'ALTER TABLE rp_cf_less_t ALTER COLUMN c TYPE rp_cf_less
+USING ROW((c).txt, (c).addr)::rp_cf_less')
+
+statement ok
+SET pg_check_column_types = false
+
+statement error
+SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
+----
+column "extra" not found in data type rp_cf_less
+
+statement ok
+RESET pg_check_column_types
+
+query TI
+SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
+----
+{'txt': a, 'addr': 10.0.0.1/32}	1
 
 # a transaction with an older snapshot is asked for the fields that the composite has by now
 statement ok con1
@@ -359,7 +387,7 @@ CALL postgres_execute('s', 'DROP TABLE rp_cf_row, rp_cf_col, rp_cf_dom_t, rp_cf_
 rp_cf_one_t')
 
 statement ok
-CALL postgres_execute('s', 'DROP TYPE rp_cf_many, rp_cf_outer, rp_cf_pair, rp_cf_less, rp_cf_less_old, rp_cf_one')
+CALL postgres_execute('s', 'DROP TYPE rp_cf_many, rp_cf_outer, rp_cf_pair, rp_cf_less, rp_cf_less_new, rp_cf_one')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN rp_cf_dom')
