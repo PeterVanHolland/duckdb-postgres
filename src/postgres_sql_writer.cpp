@@ -2366,6 +2366,20 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			throw PostgresPushdownNotSupported("operands cannot be compared");
 		}
 	}
+	// Postgres ignores the trailing blanks when it compares a CHARACTER(n) column with a string constant, DuckDB
+	// reads the column without them and compares it as a string, so that it is never equal to a constant that
+	// ends with a blank. The operands that are compared with such a constant are cast to TEXT, that is the value
+	// DuckDB reads: the constant is compared as TEXT then (the cast of the constant is not enough for an IN list)
+	bool has_trailing_blanks = false;
+	if (target.id() == LogicalTypeId::VARCHAR) {
+		for (idx_t i = 0; i < operands.size(); i++) {
+			if (!is_constant[i] || values[i].IsNull() || values[i].type().id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
+			auto &str = StringValue::Get(values[i]);
+			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
+		}
+	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
 			if (values[i].type() == target || values[i].IsNull()) {
@@ -2380,7 +2394,12 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			result.push_back(types[i] == target ? expr_str : WriteCast(expr_str, types[i], target));
+			if (types[i] != target) {
+				expr_str = WriteCast(expr_str, types[i], target);
+			} else if (has_trailing_blanks) {
+				expr_str = "CAST(" + expr_str + " AS TEXT)";
+			}
+			result.push_back(std::move(expr_str));
 		}
 	}
 	if (pin_collation) {
@@ -3207,11 +3226,10 @@ string PostgresSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	return result;
 }
 
-//! The types of the result columns of a query, as bound by DuckDB - "unsupported_reason" is the reason pushdown is
-//! not supported when the query cannot be bound, the binder error is thrown when it is not set
-static vector<LogicalType> PostgresBindQueryTypes(ClientContext &context, const Identifier &catalog_name,
-                                                  const QueryNode &node, const CommonTableExpressionMap &cte_map,
-                                                  const char *unsupported_reason) {
+//! Binds a query with DuckDB: the plan and the types of its result columns - "unsupported_reason" is the reason
+//! pushdown is not supported when the query cannot be bound, the binder error is thrown when it is not set
+static BoundStatement PostgresBindQuery(ClientContext &context, const Identifier &catalog_name, const QueryNode &node,
+                                        const CommonTableExpressionMap &cte_map, const char *unsupported_reason) {
 	auto bind_node = node.Copy();
 	for (auto &cte : cte_map.map) {
 		bind_node->cte_map.map.insert(cte.first, cte.second->Copy());
@@ -3219,7 +3237,7 @@ static vector<LogicalType> PostgresBindQueryTypes(ClientContext &context, const 
 	PostgresSQLWriter::QualifyTables(*bind_node, catalog_name);
 	try {
 		auto binder = Binder::CreateBinder(context);
-		return binder->Bind(*bind_node).types;
+		return binder->Bind(*bind_node);
 	} catch (std::exception &) {
 		if (!unsupported_reason) {
 			throw;
@@ -3345,8 +3363,9 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 			}
 		}
 		auto &select = *node.select_statement->node;
-		auto source_types = PostgresBindQueryTypes(context, catalog.GetName(), select, node.cte_map,
-		                                           "cannot determine the types of the inserted values");
+		auto source_types = PostgresBindQuery(context, catalog.GetName(), select, node.cte_map,
+		                                      "cannot determine the types of the inserted values")
+		                        .types;
 		if (source_types.size() != columns.size()) {
 			throw PostgresPushdownNotSupported("INSERT column count mismatch");
 		}
@@ -3716,6 +3735,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	if (!create_table) {
 		throw InternalException("PostgresSQLWriter: CREATE TABLE statement was not bound to a LogicalCreateTable");
 	}
+	result.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	auto &bound_info = create_table->info->Base();
 	vector<LogicalType> source_types;
 	for (auto &column : bound_info.columns.Logical()) {
@@ -3783,7 +3803,9 @@ void PostgresSQLWriter::WriteCreateView(CreateViewInfo &info, PostgresWriterResu
 	auto &query = *info.query->node;
 	// bind the query to determine the types DuckDB binds the result to - the view returns these types. The query does
 	// not reference an outer query, so DuckDB reports the same error for it as for the view when it cannot be bound
-	auto result_types = PostgresBindQueryTypes(context, catalog.GetName(), query, CommonTableExpressionMap(), nullptr);
+	auto bound = PostgresBindQuery(context, catalog.GetName(), query, CommonTableExpressionMap(), nullptr);
+	auto &result_types = bound.types;
+	result.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	CollectStatement(query);
 	// all tables must be tables of this database
 	auto query_copy = query.Copy();
