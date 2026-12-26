@@ -275,7 +275,7 @@ SELECT c, id + 0 AS i FROM s.rp_cf_less_t ORDER BY id
 ----
 {'txt': a, 'addr': 10.0.0.1/32, 'extra': 42}	1
 
-# without that check the reader sees the other fields when the first type takes the name again
+# without that check a field that the type lost fails the statement and the cached types are cleared
 statement ok
 CALL postgres_execute('rp_cf_scan', 'ALTER TYPE rp_cf_less RENAME TO rp_cf_less_new')
 
