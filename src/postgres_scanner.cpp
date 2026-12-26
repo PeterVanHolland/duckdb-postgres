@@ -390,8 +390,8 @@ static void HandleCatalogCache(ClientContext &context, const PostgresBindData &b
 	catalog.ClearCache();
 }
 
-static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,
-                                                                    TableFunctionInitInput &input) {
+static unique_ptr<GlobalTableFunctionState> PostgresCreateGlobalState(ClientContext &context,
+                                                                      TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<PostgresBindData>();
 	auto result = make_uniq<PostgresGlobalState>(PostgresMaxThreads(context, input.bind_data.get()));
 	optional_ptr<PostgresCatalog> pg_catalog = nullptr;
@@ -491,6 +491,40 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		PostgresGetSnapshot(context, bind_data, *result);
 	}
 	return std::move(result);
+}
+
+//! Whether Postgres does not have the entry of the statement: undefined_object, undefined_table, invalid_schema_name
+static bool IsMissingEntryError(std::exception &ex) {
+	ErrorData error(ex);
+	auto &extra_info = error.ExtraInfo();
+	auto entry = extra_info.find("sqlstate");
+	if (entry == extra_info.end()) {
+		return false;
+	}
+	return entry->second == "42704" || entry->second == "42P01" || entry->second == "3F000";
+}
+
+static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContext &context,
+                                                                    TableFunctionInitInput &input) {
+	try {
+		return PostgresCreateGlobalState(context, input);
+	} catch (std::exception &ex) {
+		auto &bind_data = input.bind_data->Cast<PostgresBindData>();
+		if (!bind_data.invalidations || !IsMissingEntryError(ex)) {
+			throw;
+		}
+		// the entry that the statement drops leaves the cache as well, the error stays the statement's own
+		try {
+			auto attached_catalog = PostgresCatalog::Lookup(context, bind_data.catalog_name);
+			for (auto &invalidation : bind_data.invalidations->entries) {
+				if (invalidation.dropped) {
+					attached_catalog.Get<PostgresCatalog>().InvalidateCacheEntry(context, invalidation);
+				}
+			}
+		} catch (...) { // NOLINT
+		}
+		throw;
+	}
 }
 
 static bool PostgresParallelStateNext(ClientContext &context, const FunctionData *bind_data_p,
