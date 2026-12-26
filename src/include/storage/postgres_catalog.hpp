@@ -142,6 +142,8 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	//! Whether the scans of the tables check that the types of the columns are still the ones in the catalog
+	bool CheckColumnTypes(ClientContext &context) const;
 	//! The number of times that the cache was cleared
 	idx_t CacheClears() const;
 	//! The start and the end of a transaction's read of the list of schemas with an older snapshot
