@@ -32,10 +32,12 @@
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 
 namespace duckdb {
 
@@ -337,8 +339,84 @@ static bool PostgresSupportsAggregateArgumentCount(const string &name, idx_t arg
 	return SINGLE_ARGUMENT_AGGREGATES.count(name) == 0 || argument_count == 1;
 }
 
-static bool PostgresIsAggregateFunction(const string &name) {
+bool PostgresCapabilities::IsAggregateFunction(const string &name) {
 	return PostgresAggregateFunctions().count(name) > 0 || PostgresRewrittenAggregateFunctions().count(name) > 0;
+}
+
+bool PostgresCapabilities::IsSystemColumn(const string &name) {
+	static const unordered_set<string> SYSTEM_COLUMNS = {"tableoid", "xmin", "cmin", "xmax", "cmax", "ctid"};
+	return SYSTEM_COLUMNS.count(name) > 0;
+}
+
+Identifier PostgresCapabilities::GetTableName(const TableRef &ref) {
+	if (!ref.alias.empty()) {
+		return ref.alias;
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		return ref.Cast<BaseTableRef>().Table();
+	}
+	if (ref.type == TableReferenceType::TABLE_FUNCTION) {
+		return ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName();
+	}
+	return Identifier();
+}
+
+bool PostgresCapabilities::HasTable(const TableRef &ref, const Identifier &name, const Identifier &schema,
+                                    const Identifier &default_schema) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		// only the condition of a SEMI or ANTI join sees its right side
+		bool has_right = join.type != JoinType::SEMI && join.type != JoinType::ANTI;
+		return HasTable(*join.left, name, schema, default_schema) ||
+		       (has_right && HasTable(*join.right, name, schema, default_schema));
+	}
+	if (!schema.empty()) {
+		// a table with an alias has no schema
+		if (ref.type != TableReferenceType::BASE_TABLE || !ref.alias.empty()) {
+			return false;
+		}
+		auto &table_schema = ref.Cast<BaseTableRef>().GetQualifiedName().Schema();
+		if ((table_schema.empty() ? default_schema : table_schema) != schema) {
+			return false;
+		}
+	}
+	auto table_name = GetTableName(ref);
+	if (table_name.empty()) {
+		// DuckDB adds a number to the name of the second subquery without an alias
+		return ref.type == TableReferenceType::SUBQUERY &&
+		       StringUtil::StartsWith(StringUtil::Lower(name.GetIdentifierName()), "unnamed_subquery");
+	}
+	return table_name == name;
+}
+
+void PostgresCapabilities::CollectTables(TableRef &ref, vector<reference<TableRef>> &tables) {
+	if (ref.type != TableReferenceType::JOIN) {
+		tables.push_back(ref);
+		return;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	CollectTables(*join.left, tables);
+	if (join.type != JoinType::SEMI && join.type != JoinType::ANTI) {
+		CollectTables(*join.right, tables);
+	}
+}
+
+bool PostgresCapabilities::HasSameTable(const TableRef &left, TableRef &right) {
+	vector<reference<TableRef>> tables;
+	CollectTables(right, tables);
+	return std::any_of(tables.begin(), tables.end(), [&](const TableRef &table) {
+		auto name = GetTableName(table);
+		return !name.empty() && HasTable(left, name);
+	});
+}
+
+bool PostgresCapabilities::HasSemiJoin(const TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	return join.type == JoinType::SEMI || join.type == JoinType::ANTI || HasSemiJoin(*join.left) ||
+	       HasSemiJoin(*join.right);
 }
 
 bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
@@ -514,7 +592,7 @@ bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
 		// EXTRACT returns an exact NUMERIC from Postgres 14
 		return false;
 	}
-	return SCALAR_FUNCTIONS.count(function_name) > 0 || PostgresIsAggregateFunction(function_name);
+	return SCALAR_FUNCTIONS.count(function_name) > 0 || IsAggregateFunction(function_name);
 }
 
 static bool PostgresIsLikeFunction(const string &name) {
@@ -1012,7 +1090,7 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 			return false;
 		}
 		bool has_order_by = func.OrderBy() && !func.OrderBy()->orders.empty();
-		if ((func.Filter() || has_order_by) && !PostgresIsAggregateFunction(function_name)) {
+		if ((func.Filter() || has_order_by) && !IsAggregateFunction(function_name)) {
 			return false;
 		}
 		if (has_order_by && (PostgresRewrittenAggregateFunctions().count(function_name) > 0 ||
@@ -1670,6 +1748,227 @@ static bool PostgresIsTypeDependentFunction(const string &name) {
 	return TYPE_DEPENDENT_FUNCTIONS.count(name) > 0;
 }
 
+//! Whether DuckDB and Postgres can find a name, an aggregate or GROUPING of a statement in different queries
+struct PostgresNameCheck {
+	struct Scope {
+		explicit Scope(vector<reference<TableRef>> tables) : tables(std::move(tables)) {
+		}
+
+		//! The number of the parts of the scope that have a table
+		idx_t TableCount(const Identifier &name) const {
+			auto has_table = [&](const TableRef &table) {
+				return PostgresCapabilities::HasTable(table, name);
+			};
+			return NumericCast<idx_t>(std::count_if(tables.begin(), tables.end(), has_table));
+		}
+
+		//! The FROM clause or both sides of a join
+		vector<reference<TableRef>> tables;
+		//! The aliases that an expression can use
+		case_insensitive_set_t aliases;
+		//! The keys of the GROUP BY
+		vector<const_reference<ParsedExpression>> groups;
+		//! The results of a query with a GROUP BY, which can be keys by their position or alias
+		vector<const_reference<ParsedExpression>> results;
+		//! Whether DuckDB only finds the groups of the tables at the current position, as in a HAVING clause
+		bool only_groups = false;
+	};
+
+	//! The queries and the sides of joins around the current position
+	vector<Scope> scopes;
+	//! The names of the results of the queries so far, which can be rows with fields
+	case_insensitive_set_t result_names;
+
+	bool IsAmbiguous(QueryNode &node);
+	bool IsAmbiguous(SelectNode &select);
+	bool IsAmbiguous(TableRef &ref);
+	bool IsAmbiguous(ParsedExpression &expr, bool in_aggregate = false);
+};
+
+bool PostgresNameCheck::IsAmbiguous(ParsedExpression &expr, bool in_aggregate) {
+	bool result = expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION && scopes.size() > 1;
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::STAR: {
+		auto &table = expr.Cast<StarExpression>().RelationName();
+		return !table.empty() && scopes.back().TableCount(table) == 0;
+	}
+	case ExpressionClass::COLUMN_REF: {
+		auto &column = expr.Cast<ColumnRefExpression>();
+		auto &names = column.ColumnNames();
+		auto &name = column.GetColumnName().GetIdentifierName();
+		// alias.x is the alias x in DuckDB, a column of a table with the name alias is refused as well
+		result = ExpressionBinder::IsPotentialAlias(column) &&
+		         (column.IsQualified() || PostgresCapabilities::IsSystemColumn(StringUtil::Lower(name)));
+		result = result ||
+		         (column.IsQualified() && scopes.size() > 1 && result_names.count(names[0].GetIdentifierName()) > 0);
+		bool has_schema = names.size() > 2;
+		bool is_row = false;
+		idx_t table_count = 0;
+		for (idx_t i = 0; i < scopes.size(); i++) {
+			auto &scope = scopes[i];
+			auto is_column = [&](const_reference<ParsedExpression> expr) {
+				return expr.get().Equals(column);
+			};
+			bool is_group = std::any_of(scope.groups.begin(), scope.groups.end(), is_column);
+			bool is_result = std::any_of(scope.results.begin(), scope.results.end(), is_column);
+			// a HAVING clause can use all columns in its own aggregates
+			bool only_groups = scope.only_groups && !is_group && !(in_aggregate && i + 1 == scopes.size());
+			auto scope_table_count = scope.TableCount(names[0]) + (has_schema ? scope.TableCount(names[1]) : 0);
+			table_count += scope_table_count;
+			// a schema and a table are the row of the table
+			is_row = is_row || (names.size() == 2 && scope.TableCount(names[1]) > 0);
+			// DuckDB finds the row of a table before an alias, Postgres finds the columns of all queries before it
+			bool is_other = scope_table_count > 0 ? i > 0 : scope.aliases.count(name) > 0;
+			result = result || (!column.IsQualified() && is_other) ||
+			         (i > 0 && ((in_aggregate && (is_group || is_result)) || only_groups)) ||
+			         (has_schema &&
+			          std::any_of(scope.tables.begin(), scope.tables.end(), PostgresCapabilities::HasSemiJoin));
+		}
+		return result || table_count > 1 || (is_row && table_count == 0);
+	}
+	case ExpressionClass::FUNCTION:
+		if (PostgresCapabilities::IsAggregateFunction(
+		        expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+			in_aggregate = true;
+			result = expr.HasSubquery() && scopes.size() > 1;
+		}
+		break;
+	case ExpressionClass::SUBQUERY:
+		result = IsAmbiguous(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node);
+		break;
+	default:
+		break;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](ParsedExpression &child) { result = result || IsAmbiguous(child, in_aggregate); });
+	return result;
+}
+
+bool PostgresNameCheck::IsAmbiguous(TableRef &ref) {
+	for (auto &name : ref.column_name_alias) {
+		result_names.insert(name.GetIdentifierName());
+	}
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		return IsAmbiguous(*ref.Cast<SubqueryRef>().subquery->node);
+	}
+	bool result = false;
+	if (ref.type != TableReferenceType::JOIN) {
+		// DuckDB computes an aggregate in a row or in an argument in a query without tables
+		EmptyTableRef no_tables;
+		scopes.push_back(Scope({no_tables}));
+		ParsedExpressionIterator::EnumerateTableRefChildren(
+		    ref, [&](unique_ptr<ParsedExpression> &child) { result = result || IsAmbiguous(*child); });
+		scopes.pop_back();
+		return result;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	bool is_semi = join.type == JoinType::SEMI || join.type == JoinType::ANTI;
+	// Postgres does not find the left side in the condition of a join on the right side
+	result = join.right->type == TableReferenceType::JOIN || IsAmbiguous(*join.left) ||
+	         (is_semi && !scopes.empty() && PostgresCapabilities::HasSameTable(*join.left, *join.right));
+	scopes.push_back(Scope({*join.left}));
+	result = result || IsAmbiguous(*join.right);
+	scopes.back().tables.push_back(*join.right);
+	result = result || (join.condition && IsAmbiguous(*join.condition));
+	scopes.pop_back();
+	return result;
+}
+
+bool PostgresNameCheck::IsAmbiguous(SelectNode &select) {
+	bool result = IsAmbiguous(*select.from_table);
+	Scope scope({*select.from_table});
+	case_insensitive_set_t aliases;
+	vector<reference<ParsedExpression>> expressions;
+	auto &groups = select.groups.group_expressions;
+	for (auto &group : groups) {
+		scope.groups.push_back(*group);
+	}
+	for (auto &entry : select.select_list) {
+		expressions.push_back(*entry);
+		if (!groups.empty()) {
+			scope.results.push_back(*entry);
+		}
+		if (!entry->HasAlias()) {
+			if (entry->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+				result_names.insert(entry->Cast<ColumnRefExpression>().GetColumnName().GetIdentifierName());
+			}
+			continue;
+		}
+		// a result that reads the name of its own alias finds it in a table
+		auto &alias = entry->GetAlias().GetIdentifierName();
+		result_names.insert(alias);
+		case_insensitive_set_t names;
+		if (!entry->HasSubquery()) {
+			PostgresCollectColumnRefs(*entry, names);
+		}
+		if (names.count(alias) == 0) {
+			aliases.insert(alias);
+		}
+	}
+	result = result || (!scopes.empty() && select.groups.grouping_sets.size() > 1);
+	scopes.push_back(std::move(scope));
+	auto add_key = [&](ParsedExpression &key) {
+		if (key.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			// Postgres finds an alias of the query itself as well
+			result = result || IsAmbiguous(key);
+		} else {
+			expressions.push_back(key);
+		}
+	};
+	for (auto &group : groups) {
+		add_key(*group);
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			// Postgres finds an alias before the row of a table
+			auto &name = group->Cast<ColumnRefExpression>().GetColumnName();
+			result = result || (PostgresCapabilities::HasTable(*select.from_table, name) &&
+			                    std::any_of(select.select_list.begin(), select.select_list.end(),
+			                                [&](const unique_ptr<ParsedExpression> &entry) {
+				                                return entry->HasAlias() && entry->GetAlias() == name;
+			                                }));
+		}
+	}
+	ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+	    select, [&](unique_ptr<ParsedExpression> &child) { add_key(*child); });
+	if (select.where_clause) {
+		expressions.push_back(*select.where_clause);
+	}
+	scopes.back().aliases = std::move(aliases);
+	for (auto &expr : expressions) {
+		result = result || IsAmbiguous(expr.get());
+	}
+	if (select.having) {
+		scopes.back().only_groups = true;
+		result = result || IsAmbiguous(*select.having);
+	}
+	scopes.pop_back();
+	return result;
+}
+
+bool PostgresNameCheck::IsAmbiguous(QueryNode &node) {
+	bool result = false;
+	for (auto &cte : node.cte_map.map) {
+		for (auto &name : cte.second->aliases) {
+			result_names.insert(name.GetIdentifierName());
+		}
+		result = result || (cte.second->query_node && IsAmbiguous(*cte.second->query_node));
+	}
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE:
+		return result || IsAmbiguous(node.Cast<SelectNode>());
+	case QueryNodeType::SET_OPERATION_NODE:
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			result = result || IsAmbiguous(*child);
+		}
+		return result;
+	case QueryNodeType::RECURSIVE_CTE_NODE: {
+		auto &cte = node.Cast<RecursiveCTENode>();
+		return result || IsAmbiguous(*cte.left) || IsAmbiguous(*cte.right);
+	}
+	default:
+		return result;
+	}
+}
+
 bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 	if (!SupportsPushdown(expr)) {
 		return false;
@@ -1822,7 +2121,8 @@ bool PostgresCapabilities::SupportsPushdown(const SQLStatement &statement) {
 					return false;
 				}
 			}
-			return StatementCapabilities().SupportsQueryTypeIndependent(*query);
+			return !PostgresNameCheck().IsAmbiguous(*query) &&
+			       StatementCapabilities().SupportsQueryTypeIndependent(*query);
 		}
 		case CatalogType::VIEW_ENTRY: {
 			auto &view_info = create_info.Cast<CreateViewInfo>();

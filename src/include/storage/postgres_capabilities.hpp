@@ -57,6 +57,21 @@ public:
 	//! Resolve a cast target / column type expression against the built-in DuckDB types,
 	//! returns LogicalTypeId::INVALID for types that are not built-in
 	static LogicalType ResolveType(const TypeExpression &type_expr);
+	//! Whether a function is an aggregate that can be pushed down
+	static bool IsAggregateFunction(const string &name);
+	//! Whether a name is that of a column which Postgres adds to its tables
+	static bool IsSystemColumn(const string &name);
+	//! Whether a FROM clause has a table, a subquery or a function with a name, or a table with a name and a schema
+	static bool HasTable(const TableRef &ref, const Identifier &name, const Identifier &schema = Identifier(),
+	                     const Identifier &default_schema = Identifier());
+	//! The name of a table, a subquery or a function, empty for a subquery without an alias
+	static Identifier GetTableName(const TableRef &ref);
+	//! The tables, subqueries and functions that a query finds in its FROM clause
+	static void CollectTables(TableRef &ref, vector<reference<TableRef>> &tables);
+	//! Whether two FROM clauses have a table with the same name
+	static bool HasSameTable(const TableRef &left, TableRef &right);
+	//! Whether a FROM clause has a SEMI or ANTI join, which is written as a subquery
+	static bool HasSemiJoin(const TableRef &ref);
 	//! Constant INTERVAL values are represented as add(add(to_months(m), to_days(d)), to_microseconds(us)) -
 	//! recognize this representation
 	static bool TryGetIntervalLiteral(const ParsedExpression &expr, interval_t &result);
@@ -73,6 +88,7 @@ private:
 	                             optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
 	bool SupportsOrderEntries(const vector<OrderByNode> &orders,
 	                          optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
+	//! Whether no alias seems to be used where Postgres does not find it, the writer verifies the names
 	bool SupportsSelectAliasUsage(const SelectNode &select);
 	bool SupportsCastType(const LogicalType &type);
 	//! Whether an expression / query can be serialized without depending on the types it operates on
