@@ -39,6 +39,13 @@ bool PostgresSchemaEntry::SchemaIsInternal(const string &name) {
 	return false;
 }
 
+void PostgresSchemaEntry::ReloadReplacedContents() {
+	// types before tables, the column types are current then
+	types.ReloadAsCleared();
+	indexes.ReloadAtNextUse();
+	tables.ReloadAtNextUse();
+}
+
 void PostgresSchemaEntry::ReloadContents(ClientContext &context) {
 	vector<reference<PostgresInSchemaSet>> sets {tables, types, indexes};
 	for (auto &set : sets) {

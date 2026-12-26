@@ -249,6 +249,24 @@ void PostgresSchemaSet::OlderReadEnded() {
 	SetNotLoaded();
 }
 
+void PostgresSchemaSet::ChangesCommitted(const changed_entries_t &changed) {
+	vector<shared_ptr<CatalogEntry>> older;
+	// after a load that has read the schemas before the commit
+	SetNotLoaded([&]() {
+		for (auto &entry : changed) {
+			auto noted = older_entries.find(entry.first);
+			auto schema = noted == older_entries.end() ? nullptr : noted->second.lock();
+			if (schema) {
+				older.push_back(std::move(schema));
+			}
+		}
+	});
+	// without the load lock, a load of the tables can wait for the list of schemas
+	for (auto &schema : older) {
+		schema->Cast<PostgresSchemaEntry>().ReloadReplacedContents();
+	}
+}
+
 void PostgresSchemaSet::UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
                                     const vector<shared_ptr<CatalogEntry>> &created, idx_t clears) {
 	lock_guard<mutex> l(undo_lock);

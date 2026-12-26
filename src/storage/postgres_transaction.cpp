@@ -392,6 +392,8 @@ string PostgresTransaction::OwnRowCondition(const string &row) {
 void PostgresTransaction::ReloadSets(bool committed) {
 	if (!committed) {
 		UndoChanges();
+	} else if (!changed_schemas.empty()) {
+		postgres_catalog.SchemaChangesCommitted(changed_schemas);
 	}
 	for (auto &entry : reload_sets) {
 		auto &set = entry.first.get();

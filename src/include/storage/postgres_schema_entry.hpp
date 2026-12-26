@@ -62,6 +62,8 @@ public:
 	static bool SchemaIsInternal(const string &name);
 	//! Loads the tables, types and indexes again at the next use, also the sets without entries
 	void ReloadContents(ClientContext &context);
+	//! Loads the contents of a replaced schema again at the next use, also the types that the cache has
+	void ReloadReplacedContents();
 
 	//! Remove an entry from the cache - after it was modified by a statement that was executed in Postgres
 	void InvalidateEntry(ClientContext &context, CatalogType type, const string &name, bool dropped);
