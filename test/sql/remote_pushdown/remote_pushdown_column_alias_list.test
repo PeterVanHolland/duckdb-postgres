@@ -361,3 +361,107 @@ CALL postgres_execute('s', 'DROP VIEW rp_cal_view')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE rp_cal, rp_cal_bool, rp_cal_num, rp_cal_keys, rp_cal_ctas, rp_cal_two')
+
+# an alias that differs from another column of the table only in case
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_cal_short_list, rp_cal_short_keys')
+
+statement ok
+CREATE TABLE s.rp_cal_short_list (id INTEGER, x INTEGER)
+
+statement ok
+INSERT INTO s.rp_cal_short_list VALUES (1, 30), (2, 20)
+
+statement ok
+CREATE TABLE s.rp_cal_short_keys (k INTEGER)
+
+statement ok
+INSERT INTO s.rp_cal_short_keys VALUES (1), (2), (20), (30)
+
+query I
+SELECT q.X FROM s.rp_cal_short_list AS q(X) ORDER BY 1
+----
+1
+2
+
+query II
+EXPLAIN SELECT q.X FROM s.rp_cal_short_list AS q(X) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the same with a second alias and with the case of the other column
+query I
+SELECT q.X FROM s.rp_cal_short_list AS q(X, y) ORDER BY 1
+----
+1
+2
+
+query I
+SELECT q.x FROM s.rp_cal_short_list AS q(x) ORDER BY 1
+----
+1
+2
+
+# a list that exchanges the names of the two columns
+query II
+SELECT q.x, q.id FROM s.rp_cal_short_list AS q(x, id) ORDER BY 1
+----
+1	30
+2	20
+
+query II
+EXPLAIN SELECT q.x, q.id FROM s.rp_cal_short_list AS q(x, id) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a DELETE by such a query fails and removes nothing
+statement error
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.X FROM s.rp_cal_short_list AS q(X))
+----
+list of column aliases of a table
+
+statement error
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.id FROM s.rp_cal_short_list AS q(x, id))
+----
+list of column aliases of a table
+
+query I
+SELECT k FROM s.rp_cal_short_keys ORDER BY ALL
+----
+1
+2
+20
+30
+
+# without the pushdown the statements run in DuckDB, with the columns that the lists name
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+SELECT q.X FROM s.rp_cal_short_list AS q(X) ORDER BY 1
+----
+1
+2
+
+statement ok
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.X FROM s.rp_cal_short_list AS q(X))
+
+query I
+SELECT k FROM s.rp_cal_short_keys ORDER BY ALL
+----
+20
+30
+
+statement ok
+DELETE FROM s.rp_cal_short_keys WHERE k IN (SELECT q.id FROM s.rp_cal_short_list AS q(x, id))
+
+statement ok
+SET disabled_optimizers = ''
+
+query I
+SELECT count(*) FROM s.rp_cal_short_keys
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_cal_short_list, rp_cal_short_keys')
