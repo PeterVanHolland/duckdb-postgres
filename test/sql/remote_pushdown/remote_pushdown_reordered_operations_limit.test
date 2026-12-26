@@ -1,0 +1,322 @@
+# name: test/sql/remote_pushdown/remote_pushdown_reordered_operations_limit.test
+# description: A sum or a product of integers in the order of DuckDB behind a LIMIT and in the query of a statement
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_limit')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_target')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_keyed')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_ctas')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_ctas_kept')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_ctas_edge')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_ctas_empty')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_reordered_ctas_distinct')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_reordered_view')
+
+statement ok
+CREATE TABLE s.rp_reordered_limit (k INTEGER, i INTEGER, j INTEGER, x BIGINT, y BIGINT, sm SMALLINT)
+
+statement ok
+INSERT INTO s.rp_reordered_limit VALUES
+(1, 2000000000, 2000000000, 9000000000000000000, 9000000000000000000, 1), (2, 2147483647, -10, 1, 1, 32767),
+(3, -2000000000, -2000000000, 1, 1, 3)
+
+statement ok
+CREATE TABLE s.rp_reordered_target (k INTEGER, z INTEGER)
+
+statement ok
+CREATE TABLE s.rp_reordered_keyed (k INTEGER PRIMARY KEY, z INTEGER)
+
+# DuckDB adds the numbers of a sum first, as it is written the sum of the columns is out of range
+query I
+SELECT (i + j) + (-2000000000) + (-1) AS z FROM s.rp_reordered_limit WHERE k = 1 LIMIT 1
+----
+1999999999
+
+query II
+EXPLAIN SELECT (i + j) + (-2000000000) + (-1) AS z FROM s.rp_reordered_limit LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\(\(-2000000001\) \+ "i"\) \+ "j"\) AS.*LIMIT 1.*
+
+query I
+SELECT (i + j) + (-2000000000) + (-1) AS z FROM s.rp_reordered_limit WHERE k = 1 ORDER BY k LIMIT 3
+----
+1999999999
+
+# only a result of plain arithmetic, the argument of an aggregate and an ORDER BY key stay as they are written
+query I
+SELECT max(i + j + 1 + 2 + 3) AS z FROM s.rp_reordered_limit WHERE k = 2 LIMIT 1
+----
+2147483643
+
+query I
+SELECT k FROM s.rp_reordered_limit WHERE k = 2 ORDER BY i + j + 1 + 2 + 3 LIMIT 1
+----
+2
+
+# Postgres computes with a constant while it plans the statement, DuckDB computes no row here
+query I
+SELECT ((CASE WHEN true THEN 32767 ELSE sm END) + 1) - 1 FROM s.rp_reordered_limit WHERE false LIMIT 1
+----
+
+# behind a LIMIT DuckDB leaves out rows of the groups that it does not return, a GROUP BY and a DISTINCT stay as written
+statement error
+SELECT k + 2147483647 + (-2147483647) + 1 AS z FROM s.rp_reordered_limit WHERE k = 2 GROUP BY k LIMIT 1
+----
+out of range
+
+query I
+SELECT DISTINCT i + j + 1 + 2 + 3 AS z FROM s.rp_reordered_limit WHERE k = 2 LIMIT 1
+----
+2147483643
+
+# DuckDB multiplies with the number of a product last
+query I
+SELECT (x * y) * 2 * 0 AS z FROM s.rp_reordered_limit WHERE k = 1 LIMIT 1
+----
+0
+
+# a sum that is out of range in the order of DuckDB and in range as it is written
+statement error
+SELECT i + j + 1 + 2 + 3 AS z FROM s.rp_reordered_limit WHERE k = 2 LIMIT 1
+----
+out of range
+
+# a number beside a SMALLINT has the type of DuckDB
+statement error
+SELECT (sm + 1) - 1 AS z FROM s.rp_reordered_limit WHERE k = 2 LIMIT 1
+----
+out of range
+
+# Postgres computes the rows that an OFFSET skips, DuckDB can leave them out, the sum stays as it is written
+query II
+EXPLAIN SELECT i + j + 1 + 2 + 3 AS z FROM s.rp_reordered_limit LIMIT 1 OFFSET 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\(\(\("i" \+ "j"\) \+ 1\) \+ 2\) \+ 3\) AS.*
+
+query I
+SELECT i + j + 1 + 2 + 3 AS z FROM s.rp_reordered_limit WHERE k = 2 LIMIT 1 OFFSET 0
+----
+2147483643
+
+# DuckDB computes no row behind a LIMIT 0, Postgres computes with the constants of a view while it plans the statement
+statement ok
+CREATE VIEW s.rp_reordered_view AS SELECT 2147483647 AS i, -10 AS j
+
+query I
+SELECT i + j + 1 + 2 + 3 FROM s.rp_reordered_view LIMIT 0
+----
+
+# DuckDB folds the expression of a LIMIT before the pushdown, this one is sent as LIMIT 0
+query I
+SELECT i + j + 1 + 2 + 3 FROM s.rp_reordered_view LIMIT 1 - 1
+----
+
+statement error
+SELECT i + j + 1 + 2 + 3 FROM s.rp_reordered_view LIMIT 1
+----
+out of range
+
+# and with the constants of a subquery, its column is no column of a table and the sum stays as it is written
+query I
+SELECT i + j + 1 + 2 + 3 FROM (SELECT 2147483647 AS i, -10 AS j FROM s.rp_reordered_limit WHERE false) q LIMIT 1
+----
+
+# also the subquery of a join and a CTE
+query I
+SELECT q.i + q.j + 1 + 2 + 3 FROM s.rp_reordered_limit t
+JOIN (SELECT 2147483647 AS i, -10 AS j, 1 AS k FROM s.rp_reordered_limit WHERE false) q ON t.k = q.k LIMIT 1
+----
+
+query I
+WITH c AS (SELECT 2147483647 AS i, -10 AS j FROM s.rp_reordered_limit WHERE false)
+SELECT i + j + 1 + 2 + 3 FROM c LIMIT 1
+----
+
+statement ok
+CREATE TABLE s.rp_reordered_ctas_empty AS
+SELECT i + j + 1 + 2 + 3 AS z FROM (SELECT 2147483647 AS i, -10 AS j FROM s.rp_reordered_limit WHERE false) q
+
+statement ok
+INSERT INTO s.rp_reordered_target
+SELECT 9, i + j + 1 + 2 + 3 FROM (SELECT 2147483647 AS i, -10 AS j FROM s.rp_reordered_limit WHERE false) q
+
+# a CTE of the INSERT is no table either
+statement ok
+WITH c AS (SELECT 2147483647 AS i, -10 AS j FROM s.rp_reordered_limit WHERE false)
+INSERT INTO s.rp_reordered_target SELECT 9, i + j + 1 + 2 + 3 FROM c
+
+# the column of a table in a join is one
+query I
+SELECT (t.i + u.j) + (-2000000000) + (-1) FROM s.rp_reordered_limit t JOIN s.rp_reordered_limit u USING (k)
+WHERE k = 1 LIMIT 1
+----
+1999999999
+
+# a CTE can change a table, DuckDB cannot run such a statement itself, it stays as it is written behind a LIMIT
+query I
+WITH u AS (UPDATE s.rp_reordered_limit SET j = j WHERE k = 3 RETURNING k)
+SELECT i + 2000000000 + j + 2000000000 FROM s.rp_reordered_limit WHERE k = 3 LIMIT 1
+----
+0
+
+# DuckDB computes every row of the query of a CREATE TABLE AS
+statement ok
+CREATE TABLE s.rp_reordered_ctas AS
+SELECT (i + j) + (-2000000000) + (-1) AS z, (x * y) * 2 * 0 AS p FROM s.rp_reordered_limit WHERE k = 1
+
+query II
+SELECT z, p FROM s.rp_reordered_ctas
+----
+1999999999	0
+
+statement error
+CREATE TABLE s.rp_reordered_ctas_edge AS SELECT i + j + 1 + 2 + 3 AS z FROM s.rp_reordered_limit WHERE k = 2
+----
+out of range
+
+statement error
+CREATE TABLE s.rp_reordered_ctas_edge AS SELECT (sm + 1) - 1 AS z FROM s.rp_reordered_limit WHERE k = 2
+----
+out of range
+
+# Postgres wants the ORDER BY keys of a DISTINCT written like its results, such a query stays as it is written
+statement ok
+CREATE TABLE s.rp_reordered_ctas_distinct AS
+SELECT DISTINCT i + 1 + 1 AS z FROM s.rp_reordered_limit WHERE k = 3 ORDER BY i + 1 + 1
+
+# DuckDB cannot add numbers that are out of range on their own, the statement has no other way and stays as written
+statement ok
+CREATE TABLE s.rp_reordered_ctas_kept AS
+SELECT i + 2000000000 + j + 2000000000 AS z FROM s.rp_reordered_limit WHERE k = 3
+
+query I
+SELECT z FROM s.rp_reordered_ctas_kept
+----
+0
+
+# and every row of the query of an INSERT
+statement ok
+INSERT INTO s.rp_reordered_target SELECT k, (i + j) + (-2000000000) + (-1) FROM s.rp_reordered_limit WHERE k = 1
+
+query II
+EXPLAIN INSERT INTO s.rp_reordered_target SELECT k, (i + j) + (-2000000000) + (-1) FROM s.rp_reordered_limit
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT "k", \(\(\(-2000000001\) \+ "i"\) \+ "j"\) AS.*
+
+statement error
+INSERT INTO s.rp_reordered_target SELECT k, i + j + 1 + 2 + 3 FROM s.rp_reordered_limit WHERE k = 2
+----
+out of range
+
+statement error
+INSERT INTO s.rp_reordered_target SELECT k, (sm + 1) - 1 FROM s.rp_reordered_limit WHERE k = 2
+----
+out of range
+
+query I
+INSERT INTO s.rp_reordered_target SELECT k, (i + j) + (-2000000000) + (-1) FROM s.rp_reordered_limit WHERE k = 1
+RETURNING z
+----
+1999999999
+
+# the GROUP BY of the query is not the one of a sum in the RETURNING list
+query I
+INSERT INTO s.rp_reordered_target SELECT k, max(i) FROM s.rp_reordered_limit WHERE k = 1 GROUP BY k
+RETURNING (z + z) + (-2000000000) + (-1)
+----
+1999999999
+
+# DuckDB runs an INSERT with a sum whose order cannot be written itself and raises its error
+statement error
+INSERT INTO s.rp_reordered_target SELECT k, i + 2000000000 + j + 2000000000 FROM s.rp_reordered_limit WHERE k = 3
+----
+Overflow in addition of INT32
+
+# also one with an ON CONFLICT clause
+statement error
+INSERT INTO s.rp_reordered_keyed SELECT k, i + 2000000000 + j + 2000000000 FROM s.rp_reordered_limit WHERE k = 3
+ON CONFLICT DO NOTHING
+----
+Overflow in addition of INT32
+
+statement ok
+INSERT INTO s.rp_reordered_keyed SELECT k, (SELECT i) + NULL + 1 FROM s.rp_reordered_limit WHERE k = 2
+ON CONFLICT DO NOTHING
+
+statement ok
+INSERT INTO s.rp_reordered_keyed SELECT k, (i + j) + (-2000000000) + (-1) FROM s.rp_reordered_limit WHERE k = 1
+ON CONFLICT DO NOTHING
+
+query II
+SELECT k, z FROM s.rp_reordered_keyed ORDER BY k
+----
+1	1999999999
+2	NULL
+
+# it cannot run one with a RETURNING list, and a CTE can change a table, the sum is sent as before
+query I
+INSERT INTO s.rp_reordered_target SELECT k, i + 2000000000 + j + 2000000000 FROM s.rp_reordered_limit WHERE k = 3
+RETURNING z
+----
+0
+
+statement ok
+WITH c AS (SELECT 3 AS n) INSERT INTO s.rp_reordered_target
+SELECT k, i + 2000000000 + j + 2000000000 FROM s.rp_reordered_limit WHERE k = (SELECT n FROM c)
+
+query II
+SELECT k, z FROM s.rp_reordered_target ORDER BY ALL
+----
+1	1999999999
+1	1999999999
+1	2000000000
+3	0
+3	0
+
+statement ok
+DROP VIEW s.rp_reordered_view
+
+statement ok
+DROP TABLE s.rp_reordered_ctas_empty
+
+statement ok
+DROP TABLE s.rp_reordered_ctas_distinct
+
+statement ok
+DROP TABLE s.rp_reordered_ctas
+
+statement ok
+DROP TABLE s.rp_reordered_ctas_kept
+
+statement ok
+DROP TABLE s.rp_reordered_target
+
+statement ok
+DROP TABLE s.rp_reordered_keyed
+
+statement ok
+DROP TABLE s.rp_reordered_limit

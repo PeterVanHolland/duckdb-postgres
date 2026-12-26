@@ -152,7 +152,7 @@ physical_plan	<REGEX>:(?s).*Postgres Query.*\(\(-2147483648\) \+ "sm"\).*\(1 \+ 
 query II
 EXPLAIN SELECT CAST(3000000000 AS BIGINT) + i, CAST(5 AS INTEGER) + sm, CAST(1 AS SMALLINT) + sm,
 substr(vc, CAST(2 AS BIGINT)), lag(i, CAST(1 AS BIGINT)) OVER (ORDER BY i) FROM s.rp_typed_const
-ORDER BY i LIMIT CAST(1 AS BIGINT)
+ORDER BY i LIMIT CAST(1 AS BIGINT) OFFSET 0
 ----
 physical_plan	<REGEX>:(?s).*\(3000000000 \+ "i"\).*\(5 \+ "sm"\).*\(1 \+ "sm"\).*substr\("vc", 2\).*lag\("i", 1\).*
 
