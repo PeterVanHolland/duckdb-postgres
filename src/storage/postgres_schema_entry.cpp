@@ -66,8 +66,6 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 	info.SetQualifiedName(Identifier(), name, Identifier(entry_name));
 	info.cascade = false;
 	info.if_not_found = OnEntryNotFound::RETURN_NULL;
-	// the indexes and the partitions of a replaced table go with it
-	InvalidateDependentEntries(context, catalog_type, entry_name);
 	// a CREATE statement replaces the entry of its own name only
 	DropWithIndexes(context, info, entry_name);
 }
@@ -75,6 +73,11 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info, const string &entry_name) {
 	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
 	bool drops_table = info.type == CatalogType::TABLE_ENTRY;
+	PostgresDescendants descendants;
+	if (drops_table) {
+		descendants = postgres_catalog.GetDescendants(context, name.GetIdentifierName(), entry_name);
+	}
+	InvalidateDependentEntries(context, info.type, entry_name);
 	vector<PostgresIndexedColumns> columns_before;
 	if (drops_table || info.cascade) {
 		// a CASCADE can drop columns
@@ -91,6 +94,7 @@ void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info
 		indexes.TableChanged(context, entry_name);
 	}
 	postgres_catalog.IndexedColumnsChanged(context, columns_before, false);
+	postgres_catalog.InvalidateDescendants(context, descendants);
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
@@ -258,9 +262,6 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	NoteChange(context, transaction, info.type, entry_name);
-	// Postgres drops the indexes of a table and its partitions (with their indexes) with it, and the indexes of
-	// the partitions with the index of a partitioned table: they are removed from the cache as well
-	InvalidateDependentEntries(context, info.type, entry_name);
 	DropWithIndexes(context, info, entry_name);
 	if (info.cascade) {
 		ParentCatalog().Cast<PostgresCatalog>().InvalidateDependents(context);
@@ -297,6 +298,15 @@ void PostgresSchemaEntry::NoteChange(ClientContext &context, PostgresTransaction
 	} else if (type == CatalogType::TYPE_ENTRY) {
 		transaction.ReloadAtEnd(context, types, name, removed);
 	}
+}
+
+void PostgresSchemaEntry::InvalidateDroppedTables(ClientContext &context, const unordered_set<string> &table_names) {
+	for (auto &table_name : table_names) {
+		InvalidateEntry(context, CatalogType::TABLE_ENTRY, table_name, /*dropped=*/true);
+	}
+	// the tables are read again, also after a rollback and when another transaction loads them before the commit
+	tables.ReloadAtNextUse(context);
+	indexes.ReloadAtNextUse(context);
 }
 
 void PostgresSchemaEntry::InvalidateTables() {

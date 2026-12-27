@@ -67,6 +67,13 @@ struct PostgresIndexedColumns {
 	vector<string> columns;
 };
 
+//! The partitions and inheritance children of a table at any depth, Postgres drops them with the table
+struct PostgresDescendants {
+	unordered_map<string, unordered_set<string>> tables;
+	//! Whether the list can miss descendants
+	bool incomplete = false;
+};
+
 //! A catalog entry that is modified by a statement, and has to be removed from the cache
 struct PostgresCacheInvalidation {
 	CatalogType type;
@@ -87,6 +94,8 @@ struct PostgresCacheInvalidation {
 	bool renames_column = false;
 	//! The tables with cached indexes before the statement, when it can drop or rename what they have
 	vector<PostgresIndexedColumns> indexed_columns;
+	//! The partitions and children that Postgres drops with the table, read before the statement
+	PostgresDescendants descendants;
 };
 
 //! The cache invalidations of a statement, attached to the call that executes it

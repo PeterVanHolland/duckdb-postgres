@@ -1,0 +1,399 @@
+# name: test/sql/storage/drop_table_child_schemas.test
+# description: A partitioned table is dropped with its partitions in other schemas
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_part_parent CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS drop_part_schema, drop_part_far CASCADE')
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA drop_part_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA drop_part_far')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+# a partition in another schema that has a partition of its own in a third schema
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_schema.drop_part_child PARTITION OF drop_part_parent
+    FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE drop_part_far."Drop_Part_Grandchild" PARTITION OF drop_part_schema.drop_part_child DEFAULT')
+
+# a table in the schema of the partition that is no partition
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_schema.drop_part_other (j INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX drop_part_j ON drop_part_parent (j)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_far	Drop_Part_Grandchild
+drop_part_schema	drop_part_child
+drop_part_schema	drop_part_other
+public	drop_part_parent
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'drop_part_%' ORDER BY 1
+----
+Drop_Part_Grandchild_j_idx
+drop_part_child_j_idx
+drop_part_j
+
+# a rollback brings the partitions back
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.public.drop_part_parent
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+
+statement ok
+ROLLBACK
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_far	Drop_Part_Grandchild
+drop_part_schema	drop_part_child
+drop_part_schema	drop_part_other
+public	drop_part_parent
+
+query I
+SELECT count(*) FROM s.drop_part_far.drop_part_grandchild
+----
+0
+
+# Postgres drops the partitions and their indexes with the table
+statement ok
+DROP TABLE s.public.drop_part_parent
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'drop_part_%'
+----
+0
+
+statement error
+SELECT * FROM s.drop_part_schema.drop_part_child
+----
+Table with name drop_part_child does not exist
+
+statement error
+SELECT * FROM s.drop_part_far.drop_part_grandchild
+----
+Table with name drop_part_grandchild does not exist
+
+# the name that found the partition finds a new table that differs in case
+statement ok
+CREATE TABLE s.drop_part_far."DROP_PART_GRANDCHILD" (i INTEGER)
+
+query I
+SELECT count(*) FROM s.drop_part_far.drop_part_grandchild
+----
+0
+
+statement ok
+DROP TABLE s.drop_part_far."DROP_PART_GRANDCHILD"
+
+# and with a table that replaces it
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s',
+    'CREATE TABLE drop_part_far.drop_part_grandchild PARTITION OF drop_part_parent DEFAULT')
+
+# the schema of the partition is not loaded when the table is replaced
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE TABLE s.public.drop_part_parent AS SELECT 1 AS i
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+public	drop_part_parent
+
+# a partition that another connection creates after the snapshot of the transaction
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE drop_part_parent')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_schema.drop_part_child PARTITION OF drop_part_parent
+    FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.drop_part_schema.drop_part_other
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_far.drop_part_new PARTITION OF drop_part_parent
+    FOR VALUES FROM (100) TO (200)')
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_part_%'
+----
+4
+
+statement ok con1
+DROP TABLE s.public.drop_part_parent
+
+# and loads the partitions again before the commit
+query I con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_part_%'
+----
+4
+
+statement ok con1
+COMMIT
+
+query II con2
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+
+# the transaction has written before, no connection sees its changes and the new partition
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_schema.drop_part_child PARTITION OF drop_part_parent
+    FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.drop_part_schema.drop_part_other
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_far.drop_part_new PARTITION OF drop_part_parent
+    FOR VALUES FROM (100) TO (200)')
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'drop_part_%'
+----
+4
+
+statement ok con1
+ALTER TABLE s.public.drop_part_parent RENAME TO drop_part_renamed
+
+statement ok con1
+DROP TABLE s.public.drop_part_renamed
+
+statement ok con1
+COMMIT
+
+query II con2
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA drop_part_schema, drop_part_far CASCADE')
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# without a free connection for the catalog as it is now the tables of every schema are read again
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA drop_part_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA drop_part_far')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_schema.drop_part_child PARTITION OF drop_part_parent
+    FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_schema.drop_part_other (j INTEGER)')
+
+statement ok
+SET pg_pool_max_connections = 2
+
+statement ok
+SET pg_pool_acquire_mode = 'wait'
+
+statement ok
+SET pg_pool_wait_timeout_millis = 100
+
+statement ok
+SET pg_staleness_query_enabled = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS two (TYPE POSTGRES)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM two.drop_part_schema.drop_part_other
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_far.drop_part_new PARTITION OF drop_part_parent
+    FOR VALUES FROM (100) TO (200)')
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'two' AND table_name LIKE 'drop_part_%'
+----
+4
+
+# a third connection holds the other connection of the pool
+statement ok con3
+BEGIN
+
+query I con3
+SELECT count(*) FROM two.drop_part_schema.drop_part_other
+----
+0
+
+statement ok con1
+DROP TABLE two.public.drop_part_parent
+
+statement ok con1
+COMMIT
+
+statement ok con3
+COMMIT
+
+query II con2
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 'two' AND table_name LIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+
+statement ok
+DETACH two
+
+statement ok
+RESET pg_pool_max_connections
+
+statement ok
+RESET pg_pool_acquire_mode
+
+statement ok
+RESET pg_pool_wait_timeout_millis
+
+statement ok
+RESET pg_staleness_query_enabled
+
+# the information schema does not tell which tables have partitions
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_parent (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_same PARTITION OF drop_part_parent
+    FOR VALUES FROM (0) TO (100)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_part_far.drop_part_new PARTITION OF drop_part_parent DEFAULT')
+
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS info (TYPE POSTGRES)
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 'info' AND table_name LIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_far	drop_part_new
+drop_part_schema	drop_part_other
+public	drop_part_parent
+public	drop_part_same
+
+statement ok
+DROP TABLE info.public.drop_part_parent
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 'info' AND table_name LIKE 'drop_part_%' ORDER BY 2
+----
+drop_part_schema	drop_part_other
+
+statement ok
+DETACH info
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA drop_part_schema, drop_part_far CASCADE')

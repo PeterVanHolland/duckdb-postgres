@@ -33,6 +33,7 @@ namespace duckdb {
 class PostgresCatalog;
 class PostgresSchemaEntry;
 struct PostgresCacheInvalidation;
+struct PostgresDescendants;
 struct PostgresIndexedColumns;
 
 class PostgresCatalog : public Catalog {
@@ -170,6 +171,10 @@ public:
 	                           bool renamed);
 	//! Reads the indexes of the descendants of a table again after a column of the table is renamed
 	void ReloadIndexesOfChildren(ClientContext &context, const string &schema_name, const string &table_name);
+	//! The partitions and children of a cached table, read before a statement drops it
+	PostgresDescendants GetDescendants(ClientContext &context, const string &schema_name, const string &table_name);
+	//! Takes the tables that Postgres has dropped with their parent out of the cache
+	void InvalidateDescendants(ClientContext &context, const PostgresDescendants &descendants);
 	//! Notes what the cache needs from before the statement of an invalidation runs
 	void PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation);
 	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
@@ -204,6 +209,8 @@ private:
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
 	//! The schemas as a list, a load of one of their sets must not run inside a scan of the schemas
 	vector<reference<PostgresSchemaEntry>> GetSchemaEntries(ClientContext &context);
+	//! The cached schema of this name, the transaction keeps it until its end
+	optional_ptr<PostgresSchemaEntry> GetCachedSchema(ClientContext &context, const string &schema_name);
 
 	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
 	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);
