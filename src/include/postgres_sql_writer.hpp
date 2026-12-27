@@ -185,6 +185,14 @@ private:
 	string WriteCTEMap(const CommonTableExpressionMap &cte_map);
 	string WriteResultModifiers(const QueryNode &node,
 	                            optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
+	//! Write an average or a variance of integers or decimals, Postgres computes a NUMERIC and DuckDB a DOUBLE
+	bool TryWriteDoubleAggregate(const ParsedExpression &expr, string &result);
+	//! Whether DuckDB rewrites the averages in the plan of the statement to sum(x) / count(x) in DOUBLE, by their
+	//! numbers. It divides the exact sum of the others
+	const unordered_map<idx_t, bool> &GetPlannedAverages();
+	//! DuckDB plans neither what repeats a group nor an ORDER BY key that repeats a result. Their averages are
+	//! computed as those of the group or of the result
+	void PlanRepeatedAverages(const SelectNode &node);
 	//! "node" - the query whose result is ordered, nullptr for the ORDER BY of a window / aggregate
 	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
 
@@ -241,6 +249,13 @@ private:
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone
 	bool requires_time_zone = false;
+	//! The aggregates that are written in place of others, type_cache refers to them
+	vector<unique_ptr<ParsedExpression>> replaced_aggregates;
+	//! The statement that is being written
+	optional_ptr<const QueryNode> written_statement;
+	//! The number of averages in the statement and the result of GetPlannedAverages
+	idx_t average_count = 0;
+	unique_ptr<unordered_map<idx_t, bool>> planned_averages;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
