@@ -1992,11 +1992,8 @@ static PostgresStringOrdering PostgresGetStringOrdering(const LogicalType &type)
 string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const vector<FunctionArgument> &children,
                                             bool distinct, const string &order_by) {
 	auto name = StringUtil::Lower(function_name);
-	static const case_insensitive_map_t<vector<idx_t>> INTEGER_ARGUMENTS = {
-	    {"left", {1}},   {"right", {1}},        {"lpad", {1}},     {"rpad", {1}},
-	    {"repeat", {1}}, {"substring", {1, 2}}, {"substr", {1, 2}}};
-	auto integer_arguments = INTEGER_ARGUMENTS.find(name);
-	if (integer_arguments != INTEGER_ARGUMENTS.end()) {
+	auto &integer_arguments = PostgresCapabilities::IntegerArguments(name);
+	if (!integer_arguments.empty()) {
 		// these functions only accept INTEGER arguments in Postgres
 		if ((name == "lpad" || name == "rpad") && children.size() == 3) {
 			Value fill;
@@ -2011,7 +2008,7 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 			auto &child = children[i].GetExpression();
 			auto arg = WriteExpression(child);
 			bool is_integer_argument = false;
-			for (auto index : integer_arguments->second) {
+			for (auto index : integer_arguments) {
 				is_integer_argument = is_integer_argument || index == i;
 			}
 			if (is_integer_argument) {

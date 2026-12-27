@@ -143,15 +143,37 @@ bool PostgresCapabilities::HasTextBesideOther(const ParsedExpression &expr) {
 	return has_text && has_other;
 }
 
+const vector<idx_t> &PostgresCapabilities::IntegerArguments(const string &function_name) {
+	static const case_insensitive_map_t<vector<idx_t>> INTEGER_ARGUMENTS = {
+	    {"left", {1}},   {"right", {1}},        {"lpad", {1}},     {"rpad", {1}},
+	    {"repeat", {1}}, {"substring", {1, 2}}, {"substr", {1, 2}}};
+	static const vector<idx_t> NO_ARGUMENTS;
+	auto entry = INTEGER_ARGUMENTS.find(function_name);
+	return entry == INTEGER_ARGUMENTS.end() ? NO_ARGUMENTS : entry->second;
+}
+
 //! Whether DuckDB converts a text to the type of the operands beside it
 static bool PostgresHasConvertedText(const ParsedExpression &expr) {
-	static const case_insensitive_set_t CONVERTING_FUNCTIONS = {"+", "-", "*", "greatest", "least"};
-	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
-	    CONVERTING_FUNCTIONS.count(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()) == 0) {
-		// this check has no types, only these functions are known to convert a text argument
-		return false;
+	// this check has no types, only these functions and those with INTEGER arguments are known to keep a text
+	static const case_insensitive_set_t TEXT_FUNCTIONS = {
+	    "~~", "!~~", "trim", "ltrim", "rtrim", "replace", "strpos", "instr", "position", "prefix", "starts_with"};
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return PostgresCapabilities::HasTextBesideOther(expr);
 	}
-	return PostgresCapabilities::HasTextBesideOther(expr);
+	auto &func = expr.Cast<FunctionExpression>();
+	auto &function_name = func.FunctionName().GetIdentifierName();
+	auto &integer_arguments = PostgresCapabilities::IntegerArguments(function_name);
+	if (integer_arguments.empty() && TEXT_FUNCTIONS.count(function_name) == 0) {
+		return PostgresCapabilities::HasTextBesideOther(expr);
+	}
+	// a text in the place of a number is converted
+	auto &arguments = func.GetArguments();
+	for (auto index : integer_arguments) {
+		if (index < arguments.size() && PostgresCapabilities::IsStringLiteral(arguments[index].GetExpression())) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static bool PostgresSupportsValue(const Value &value) {
