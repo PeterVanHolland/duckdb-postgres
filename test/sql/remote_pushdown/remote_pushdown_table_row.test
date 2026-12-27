@@ -252,11 +252,23 @@ SELECT t FROM s.rp_tr_alias t ORDER BY n
 ----
 can't be cast to the destination type ENUM('ok')[]
 
+# the check of the column types refuses a domain with the name of an enum in another case first
+statement error
+SELECT t FROM s.rp_tr_case_t t ORDER BY n
+----
+The type of the column "e" of the Postgres table "public"."rp_tr_case_t" was changed
+
+statement ok
+SET pg_check_column_types = false
+
 # nor a domain with the name of an enum in another case
 statement error
 SELECT t FROM s.rp_tr_case_t t ORDER BY n
 ----
 Could not convert string '1633837924' to ENUM('abcd')
+
+statement ok
+RESET pg_check_column_types
 
 # the binary reader strips the space of a "char", in the row Postgres casts it and a list of it to its text
 query T
@@ -382,6 +394,27 @@ SELECT * FROM postgres_query('rp_tr_up', 'SELECT ROW(1.5, ''{"a": 1}'')::rp_tr_s
 statement ok
 DETACH rp_tr_up
 
+# under the default the check of the column types refuses a changed column before its row is read
+query T
+SELECT t FROM s.rp_tr_scale t ORDER BY id
+----
+{'id': 1, 'amount': 1.50}
+
+statement ok
+CALL postgres_execute('rp_tr_ext', 'ALTER TABLE rp_tr_scale ALTER COLUMN amount TYPE NUMERIC(10,3)')
+
+statement error
+SELECT t FROM s.rp_tr_scale t ORDER BY id
+----
+The type of the column "amount" of the Postgres table "public"."rp_tr_scale" was changed
+
+statement ok
+CALL postgres_execute('rp_tr_ext', 'ALTER TABLE rp_tr_scale ALTER COLUMN amount TYPE NUMERIC(10,2)')
+
+# the rows of the next two changed columns are read without that check
+statement ok
+SET pg_check_column_types = false
+
 # a scale that was changed in Postgres is not read as another number
 query T
 SELECT t FROM s.rp_tr_scale t ORDER BY id
@@ -418,6 +451,10 @@ SELECT t FROM s.rp_tr_oid t ORDER BY i
 ----
 expected a value of type INTEGER for field "i", got a value of the Postgres type with OID 26
 
+statement ok
+RESET pg_check_column_types
+
+# the column check reads a "char" like a CHAR(n) and lets it pass
 # a CHAR(n) column that is a "char" in Postgres by now is refused as well, its read would strip a space
 query T
 SELECT t FROM s.rp_tr_pad t ORDER BY n
@@ -434,6 +471,12 @@ expected a value of type VARCHAR for field "c", got a value of the Postgres type
 
 statement ok
 CALL postgres_execute('rp_tr_ext', 'ALTER TABLE rp_tr_pad ALTER COLUMN c TYPE CHAR(1) USING ''x''::CHAR(1)')
+
+# the error has cleared the cache, the next change needs the table loaded again
+query T
+SELECT t FROM s.rp_tr_pad t ORDER BY n
+----
+{'n': 1.50, 'c': x, 'cs': [x]}
 
 statement ok
 CALL postgres_execute('rp_tr_ext', 'ALTER TABLE rp_tr_pad ALTER COLUMN cs TYPE "char"[] USING ARRAY['' ''::"char"]')

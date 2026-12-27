@@ -13,6 +13,14 @@ SET pg_enable_remote_pushdown = false
 statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
+# an attachment of its own for every statement that fails below, each with a cache of its own
+foreach name list nested update
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s_{name} (TYPE POSTGRES)
+
+endloop
+
 statement ok
 RESET pg_enable_remote_pushdown
 
@@ -94,14 +102,19 @@ SELECT * FROM s.composite_field
 1	{'a': 1, 'b': 2}
 
 query T
-SELECT * FROM s.composite_field_list
+SELECT * FROM s_list.composite_field_list
 ----
 [{'a': 1, 'b': 2}]
 
 query T
-SELECT * FROM s.composite_field_nested
+SELECT * FROM s_nested.composite_field_nested
 ----
 {'i': {'a': 1, 'b': 2}, 'k': 9}
+
+query IT
+SELECT * FROM s_update.composite_field
+----
+1	{'a': 1, 'b': 2}
 
 # the INTEGER attribute is replaced by a TEXT attribute, its four bytes were read as an INTEGER
 statement ok
@@ -125,18 +138,18 @@ SELECT * FROM s.composite_field
 expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
 
 statement error
-SELECT * FROM s.composite_field_list
+SELECT * FROM s_list.composite_field_list
 ----
 expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
 
 statement error
-SELECT * FROM s.composite_field_nested
+SELECT * FROM s_nested.composite_field_nested
 ----
 expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
 
 # an UPDATE that reads the field stores nothing
 statement error
-UPDATE s.composite_field SET id = c.b
+UPDATE s_update.composite_field SET id = c.b
 ----
 expected a value of type INTEGER for field "b", got a value of the Postgres type with OID 25
 
@@ -145,24 +158,26 @@ SELECT * FROM postgres_query('ext', 'SELECT id FROM composite_field')
 ----
 1
 
-# the type is read again once the cache is cleared
-statement ok
-CALL postgres_clear_cache()
-
+# the type is read again by the next statement
 query IT
 SELECT * FROM s.composite_field
 ----
 1	{'a': 1, 'b': abcd}
 
 query T
-SELECT * FROM s.composite_field_list
+SELECT * FROM s_list.composite_field_list
 ----
 [{'a': 1, 'b': abcd}]
 
 query T
-SELECT * FROM s.composite_field_nested
+SELECT * FROM s_nested.composite_field_nested
 ----
 {'i': {'a': 1, 'b': abcd}, 'k': 9}
+
+query IT
+SELECT * FROM s_update.composite_field
+----
+1	{'a': 1, 'b': abcd}
 
 # a VARCHAR and a CHAR attribute are read like the TEXT attribute they replace, the CHAR with its padding
 statement ok
