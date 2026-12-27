@@ -239,6 +239,7 @@ static bool ReadsValueInRow(idx_t type_oid, const LogicalType &type, PostgresTyp
 		value_postgres_type.get().info = writes_casts && dimensions <= 1 ? PostgresTypeAnnotation::CAST_TO_VARCHAR
 		                                                                 : PostgresTypeAnnotation::STANDARD;
 		return true;
+	case BYTEAARRAYOID:
 	case OIDOID:
 	case OIDARRAYOID:
 	case POINTOID:

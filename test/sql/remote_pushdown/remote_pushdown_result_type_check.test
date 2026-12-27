@@ -11,7 +11,7 @@ ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rc_ch, rp_rc_case, rp_rc_comp, rp_rc_lists, rp_rc_enum, rp_rc_image,
-rp_rc_iv, rp_rc_made_t')
+rp_rc_iv, rp_rc_bytes, rp_rc_made_t')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS "RP_RC_REC"')
@@ -83,6 +83,12 @@ statement ok
 CALL postgres_execute('s', 'INSERT INTO rp_rc_iv VALUES (1, ''1 day'')')
 
 statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rc_bytes (id INT, bs BYTEA[], bb BYTEA[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rc_bytes VALUES (1, ''{a,NULL}'', ''{{a},{b}}''), (2, ''{}'', NULL)')
+
+statement ok
 CALL postgres_clear_cache()
 
 # the binary reader strips the space of a "char", Postgres casts it and a list of it to its text
@@ -148,6 +154,13 @@ query T
 SELECT t FROM s.rp_rc_lists t ORDER BY id
 ----
 {'id': 1, 'ps': [{'a': 1, 'c': ' '}], 'cc': [[' ', x]]}
+
+# a list of BYTEA is read in binary, DuckDB cannot cast its text
+query T
+SELECT t FROM s.rp_rc_bytes t ORDER BY id
+----
+{'id': 1, 'bs': [a, NULL], 'bb': [[a], [b]]}
+{'id': 2, 'bs': [], 'bb': NULL}
 
 # a list that is read as its text stays cast as a whole
 statement ok
@@ -218,7 +231,7 @@ USE memory
 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE rp_rc_ch, rp_rc_case, rp_rc_comp, rp_rc_lists, rp_rc_enum, rp_rc_image,
-rp_rc_made_t')
+rp_rc_bytes, rp_rc_made_t')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN "RP_RC_REC"')
