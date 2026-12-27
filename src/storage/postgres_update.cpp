@@ -50,7 +50,7 @@ public:
 };
 
 string CreateUpdateTable(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index,
-                         bool native_types) {
+                         bool native_types, vector<column_t> &native_columns) {
 	string result;
 	result = "CREATE LOCAL TEMPORARY TABLE " + PostgresUtils::QuotePostgresIdentifier(name);
 	result += "(";
@@ -65,6 +65,9 @@ string CreateUpdateTable(const string &name, PostgresTableEntry &table, const ve
 		auto type_id = col.GetType().id();
 		bool keep_type = native_types && known && !native_type.empty() &&
 		                 (type_id == LogicalTypeId::VARCHAR || type_id == LogicalTypeId::ENUM);
+		if (keep_type) {
+			native_columns.push_back(col.Logical().index);
+		}
 		result += keep_type ? native_type : PostgresUtils::TypeToString(col.GetType());
 		result += ", ";
 	}
@@ -118,7 +121,9 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 	result->update_table_name = "update_data_" + UUID::ToString(UUID::GenerateRandomUUID());
 	// the introspection through information_schema does not give the name of every type
 	bool native_types = !PostgresUtils::UseInformationSchemaIntrospection(context);
-	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types));
+	vector<column_t> native_columns;
+	connection.Execute(
+	    context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types, native_columns));
 	// generate the final UPDATE sql
 	result->update_sql = GetUpdateSQL(result->update_table_name, postgres_table, columns);
 	// initialize the insertion chunk
@@ -134,6 +139,9 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 	result->insert_chunk.Initialize(context, insert_types);
 	// the temporary table has the types of the catalog, the values are converted to them
 	result->write_check = PostgresWriteCheck(context, postgres_table, columns, true);
+	// a type name of the catalog has to denote the type that the column has now
+	result->write_check.VerifyTypeNames(
+	    context, connection, PostgresUtils::QuotePostgresIdentifier(result->update_table_name), native_columns);
 	return std::move(result);
 }
 
