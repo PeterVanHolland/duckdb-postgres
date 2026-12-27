@@ -354,6 +354,12 @@ void PostgresColumnCheck::EnumerateStatements(
 			col_names +=
 			    (columns.empty() ? "" : ", ") + qualifier + PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
 			columns.emplace_back(table_index, column_id);
+			if (HasInputType(bind_data, column_id) && !RequiresCheck(bind_data, column_id) &&
+			    !bind_data.postgres_input_type_names[column_id].empty()) {
+				// the type that the statement names for the text is compared like the column itself
+				col_names += ", CAST(NULL AS " + bind_data.postgres_input_type_names[column_id] + ")";
+				columns.emplace_back(table_index, column_id);
+			}
 		}
 	}
 	flush();

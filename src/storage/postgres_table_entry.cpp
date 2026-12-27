@@ -86,6 +86,7 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 	result->postgres_type_names = postgres_type_names;
 	result->postgres_column_types = postgres_column_types;
 	result->postgres_input_types = postgres_input_types;
+	result->postgres_input_type_names = postgres_interval_array_types;
 	result->check_column_types = pg_catalog.CheckColumnTypes(context);
 	result->read_only = transaction.IsReadOnly();
 	result->type_config = PostgresTypeConfig::FromContext(context);

@@ -279,7 +279,8 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	int64_t interval_modifier = -1;
 	string interval_array_type;
 	PostgresColumnType input_type;
-	if (!result.IsNull(row, column_index + 2) &&
+	// a server of an unknown kind has no check of the column types, the type is not used there
+	if (!result.IsNull(row, column_index + 2) && type_info.instance_type != PostgresInstanceType::UNKNOWN &&
 	    IsIntervalWithFields(type_info.type_schema, type_info.type_name, type_info.type_modifier, true)) {
 		interval_array_type = IntervalArrayTypeName(type_info.type_modifier);
 		input_type = postgres_column_type;
