@@ -278,9 +278,11 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	table_info.postgres_assignment_type_names.push_back(std::move(assignment_type_name));
 	int64_t interval_modifier = -1;
 	string interval_array_type;
+	PostgresColumnType input_type;
 	if (!result.IsNull(row, column_index + 2) &&
 	    IsIntervalWithFields(type_info.type_schema, type_info.type_name, type_info.type_modifier, true)) {
 		interval_array_type = IntervalArrayTypeName(type_info.type_modifier);
+		input_type = postgres_column_type;
 	}
 	if (!result.IsNull(row, 19) && !result.IsNull(row, 20)) {
 		interval_modifier =
@@ -289,10 +291,11 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 		                         true)) {
 			// the input function of the domain reads a text with the modifier of its base type
 			interval_array_type = table_info.postgres_type_names.back();
+			input_type.oid = INTERVALARRAYOID;
+			input_type.type_modifier = result.GetInt64(row, 20);
 		}
 	}
 	table_info.postgres_interval_modifiers.push_back(interval_modifier);
-	PostgresColumnType input_type;
 	if (interval_modifier >= 0) {
 		// a column of a domain is described with the base type of the domain
 		input_type.oid = INTERVALOID;
