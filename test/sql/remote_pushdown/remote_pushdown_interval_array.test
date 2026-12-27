@@ -242,6 +242,62 @@ CALL postgres_execute('ext', 'DROP DOMAIN {domain_name}')
 
 endloop
 
+# the column gets another domain with the same fields and its old domain is created again with other fields: the type
+# that the statement names is compared as well
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS rp_interval_array_renamed')
+
+foreach domain_name rp_renamed_minute_array rp_renamed_minute_array_2
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN IF EXISTS {domain_name}')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN {domain_name} AS INTERVAL MINUTE[]')
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE rp_interval_array_renamed (id INTEGER PRIMARY KEY, v TEXT, d rp_renamed_minute_array)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO rp_interval_array_renamed (id, v) VALUES (1, ''{90}'')')
+
+statement ok
+UPDATE s.rp_interval_array_renamed SET d = v
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE rp_interval_array_renamed ALTER COLUMN d TYPE rp_renamed_minute_array_2 USING NULL')
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN rp_renamed_minute_array')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN rp_renamed_minute_array AS INTERVAL HOUR[]')
+
+statement maybe
+UPDATE s.rp_interval_array_renamed SET d = v
+----
+was changed since the table was loaded into the catalog
+
+statement ok
+UPDATE s.rp_interval_array_renamed SET d = '{90}'
+
+query T
+SELECT d FROM s.rp_interval_array_renamed
+----
+{01:30:00}
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE rp_interval_array_renamed')
+
+foreach domain_name rp_renamed_minute_array rp_renamed_minute_array_2
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN {domain_name}')
+
+endloop
+
 # the same for an array column that is read as text, whose type is written with the fields of the catalog
 statement ok
 SET pg_array_as_varchar = true
