@@ -8,6 +8,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
+#include "postgres_column_check.hpp"
 #include "postgres_connection.hpp"
 #include "postgres_sql_writer.hpp"
 #include "duckdb/common/types/uuid.hpp"
@@ -37,6 +38,7 @@ public:
 	string update_table_name;
 	idx_t update_count;
 	bool copy_is_active = false;
+	PostgresWriteCheck write_check;
 
 	void FinishCopyTo(ClientContext &context, PostgresConnection &connection) {
 		if (!copy_is_active) {
@@ -48,7 +50,7 @@ public:
 };
 
 string CreateUpdateTable(const string &name, PostgresTableEntry &table, const vector<PhysicalIndex> &index,
-                         bool native_types) {
+                         bool native_types, vector<column_t> &native_columns) {
 	string result;
 	result = "CREATE LOCAL TEMPORARY TABLE " + PostgresUtils::QuotePostgresIdentifier(name);
 	result += "(";
@@ -63,6 +65,9 @@ string CreateUpdateTable(const string &name, PostgresTableEntry &table, const ve
 		auto type_id = col.GetType().id();
 		bool keep_type = native_types && known && !native_type.empty() &&
 		                 (type_id == LogicalTypeId::VARCHAR || type_id == LogicalTypeId::ENUM);
+		if (keep_type) {
+			native_columns.push_back(col.Logical().index);
+		}
 		result += keep_type ? native_type : PostgresUtils::TypeToString(col.GetType());
 		result += ", ";
 	}
@@ -117,7 +122,9 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 	// the introspection through information_schema gives the name of every type only in some databases
 	bool native_types = !PostgresUtils::UseInformationSchemaIntrospection(context) ||
 	                    postgres_table.catalog.Cast<PostgresCatalog>().InformationSchemaHasTypeNames();
-	connection.Execute(context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types));
+	vector<column_t> native_columns;
+	connection.Execute(
+	    context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types, native_columns));
 	// generate the final UPDATE sql
 	result->update_sql = GetUpdateSQL(result->update_table_name, postgres_table, columns);
 	// initialize the insertion chunk
@@ -131,6 +138,11 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 		insert_types.push_back(LogicalType::BIGINT);
 	}
 	result->insert_chunk.Initialize(context, insert_types);
+	// the temporary table has the types of the catalog, the values are converted to them
+	result->write_check = PostgresWriteCheck(context, postgres_table, columns, true);
+	// a type name of the catalog has to denote the type that the column has now
+	result->write_check.VerifyTypeNames(
+	    context, connection, PostgresUtils::QuotePostgresIdentifier(result->update_table_name), native_columns);
 	return std::move(result);
 }
 
@@ -184,6 +196,10 @@ SinkResultType PostgresUpdate::Sink(ExecutionContext &context, DataChunk &chunk,
 
 	auto &transaction = PostgresTransaction::Get(context.client, gstate.table.catalog);
 	auto &connection = transaction.GetConnection(context.client);
+	if (gstate.write_check.HasNewColumns(gstate.insert_chunk)) {
+		gstate.FinishCopyTo(context.client, connection);
+		gstate.write_check.Run(context.client, connection);
+	}
 	if (!gstate.copy_is_active) {
 		// begin the COPY TO
 		string schema_name;
@@ -210,7 +226,13 @@ SinkFinalizeType PostgresUpdate::Finalize(Pipeline &pipeline, Event &event, Clie
 	auto &connection = transaction.GetConnection(context);
 	gstate.FinishCopyTo(context, connection);
 	// merge the update_info table into the actual table (i.e. perform the actual update)
-	auto result = connection.Query(context, gstate.update_sql);
+	unique_ptr<PostgresResult> result;
+	try {
+		result = connection.Query(context, gstate.update_sql);
+	} catch (std::exception &ex) {
+		PostgresColumnCheck::ThrowTypeError(gstate.table.name.GetIdentifierName(), ex);
+		throw;
+	}
 	gstate.table.VerifyAffectedRows("UPDATE", result->AffectedRows(), gstate.update_count);
 	return SinkFinalizeType::READY;
 }
