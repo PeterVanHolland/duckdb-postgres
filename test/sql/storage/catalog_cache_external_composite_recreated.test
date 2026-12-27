@@ -104,7 +104,7 @@ SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
 ----
 1	{'v': 1.5}
 
-# without the check of the column types the reader is the first to see the field
+# without the check of the column types the reader fails the statement and the cached types are cleared
 statement ok
 SET pg_check_column_types = false
 
@@ -128,22 +128,14 @@ SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
 ----
 expected a value of type DOUBLE for field "v", got a value of the Postgres type with OID 20
 
-statement error
-SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
-----
-expected a value of type DOUBLE for field "v", got a value of the Postgres type with OID 20
-
-statement ok
-RESET pg_check_column_types
-
-statement ok
-CALL postgres_clear_cache()
-
 query IT
 SELECT id, c FROM s.public.composite_recreated, local_row ORDER BY id
 ----
 1	{'v': 1}
 2	{'v': 9}
+
+statement ok
+RESET pg_check_column_types
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE composite_recreated, composite_recreated_copy')

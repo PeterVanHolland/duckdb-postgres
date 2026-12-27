@@ -425,7 +425,7 @@ SELECT id, x FROM s.rp_rt_chg ORDER BY id
 ----
 1	{'a': 1, 'b': x, 'f': y}
 
-# a composite whose field was replaced by one of another type outside of DuckDB fails like a table scan
+# a composite whose field was replaced by one of another type outside of DuckDB fails, which clears the cache
 query IT
 SELECT id, c FROM s.rp_rt_field_t ORDER BY id
 ----
@@ -445,15 +445,12 @@ SELECT id, c FROM s.rp_rt_field_t ORDER BY id
 ----
 expected a value of type INTEGER for field "b"
 
-statement ok
-CALL postgres_clear_cache()
-
 query ITT
 SELECT id, c, typeof(c) FROM s.rp_rt_field_t ORDER BY id
 ----
 1	{'a': 1, 'b': 1234}	STRUCT(a INTEGER, b VARCHAR)
 
-# and so does a composite that lost a field, which clears the cache
+# and so does a composite that lost a field
 query IT
 SELECT id, c FROM s.rp_rt WHERE id = 1 ORDER BY id
 ----

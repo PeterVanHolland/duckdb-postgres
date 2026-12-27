@@ -281,10 +281,10 @@ void PostgresBinaryParser::CheckFieldOid(uint32_t value_oid, const LogicalType &
 		return;
 	}
 	if (!ReadsOidAsType(value_oid, field_type, field_postgres_type, reads_file, postgres_type.oid != 0)) {
-		throw InvalidInputException("Postgres binary reader - expected a value of type %s for field \"%s\", got a "
-		                            "value of the Postgres type with OID %u",
-		                            field_type.ToString(), StructType::GetChildName(type, field).GetIdentifierName(),
-		                            value_oid);
+		PostgresUtils::ThrowCompositeMismatch(StringUtil::Format(
+		    "Postgres binary reader - expected a value of type %s for field \"%s\", got a "
+		    "value of the Postgres type with OID %u",
+		    field_type.ToString(), StructType::GetChildName(type, field).GetIdentifierName(), value_oid));
 	}
 	accepted_field_oids[field_postgres_type] = value_oid;
 }
