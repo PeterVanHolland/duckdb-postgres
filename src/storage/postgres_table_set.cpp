@@ -195,6 +195,12 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	string type_name =
 	    type_info.type_schema.empty() ? string() : PostgresUtils::WriteIdentifier(type_info.type_schema) + ".";
 	table_info.postgres_type_names.push_back(type_name + PostgresUtils::WriteIdentifier(type_info.type_name));
+	PostgresColumnType postgres_column_type;
+	if (!result.IsNull(row, 17)) {
+		postgres_column_type.oid = NumericCast<idx_t>(result.GetInt64(row, 17));
+	}
+	postgres_column_type.type_modifier = type_info.type_modifier;
+	table_info.postgres_column_types.push_back(postgres_column_type);
 	auto column_default = PostgresColumnDefault::NONE;
 	if (!result.IsNull(row, 15)) {
 		column_default =
