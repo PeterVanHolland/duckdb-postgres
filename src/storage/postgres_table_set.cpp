@@ -14,6 +14,7 @@
 #include "duckdb/common/string_util.hpp"
 
 #include "postgres_conversion.hpp"
+#include "postgres_type_oids.hpp"
 #include "postgres_utils.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
@@ -266,6 +267,13 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 		    IntervalFieldsModifier(result.GetString(row, 18), result.GetString(row, 19), result.GetInt64(row, 20));
 	}
 	table_info.postgres_interval_modifiers.push_back(interval_modifier);
+	PostgresColumnType input_type;
+	if (interval_modifier >= 0) {
+		// a column of a domain is described with the base type of the domain
+		input_type.oid = INTERVALOID;
+		input_type.type_modifier = interval_modifier;
+	}
+	table_info.postgres_input_types.push_back(input_type);
 	auto column_default = PostgresColumnDefault::NONE;
 	if (!result.IsNull(row, 15)) {
 		column_default =

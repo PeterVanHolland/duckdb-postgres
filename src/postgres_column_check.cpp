@@ -50,6 +50,11 @@ static bool RequiresCheck(const PostgresBindData &bind_data, column_t column_id)
 	return PostgresColumnCheck::GetReadCast(bind_data, column_id).empty();
 }
 
+//! Whether a text that is assigned to the column is read with a type modifier of the catalog
+static bool HasInputType(const PostgresBindData &bind_data, column_t column_id) {
+	return column_id < bind_data.postgres_input_types.size() && bind_data.postgres_input_types[column_id].oid != 0;
+}
+
 static string GetTableName(const PostgresBindData &bind_data) {
 	return PostgresUtils::WriteIdentifier(bind_data.schema_name) + "." +
 	       PostgresUtils::WriteIdentifier(bind_data.table_name);
@@ -64,9 +69,15 @@ static void VerifyColumn(const PostgresBindData &bind_data, column_t column_id, 
 	PostgresColumnType column_type;
 	column_type.oid = PQftype(result, NumericCast<int>(result_index));
 	column_type.type_modifier = PQfmod(result, NumericCast<int>(result_index));
-	if (PostgresUtils::ColumnTypeMatches(bind_data.instance_type, bind_data.type_config, column_type,
-	                                     bind_data.postgres_column_types[column_id], bind_data.types[column_id],
-	                                     bind_data.postgres_types[column_id])) {
+	if (HasInputType(bind_data, column_id) && !RequiresCheck(bind_data, column_id)) {
+		// a written column that is read with a cast: its texts are read with exactly this type
+		auto &input_type = bind_data.postgres_input_types[column_id];
+		if (column_type.oid == input_type.oid && column_type.type_modifier == input_type.type_modifier) {
+			return;
+		}
+	} else if (PostgresUtils::ColumnTypeMatches(bind_data.instance_type, bind_data.type_config, column_type,
+	                                            bind_data.postgres_column_types[column_id], bind_data.types[column_id],
+	                                            bind_data.postgres_types[column_id])) {
 		return;
 	}
 	auto type_name = bind_data.types[column_id].ToString();
@@ -164,10 +175,11 @@ PostgresColumnCheck::PostgresColumnCheck(ClientContext &context, unique_ptr<Logi
 	AddOperator(context, *plan);
 }
 
-void PostgresColumnCheck::AddColumns(const PostgresBindData &bind_data, const vector<column_t> &column_ids) {
+void PostgresColumnCheck::AddColumns(const PostgresBindData &bind_data, const vector<column_t> &column_ids,
+                                     bool written) {
 	vector<column_t> checked_columns;
 	for (auto column_id : column_ids) {
-		if (RequiresCheck(bind_data, column_id)) {
+		if (RequiresCheck(bind_data, column_id) || (written && HasInputType(bind_data, column_id))) {
 			checked_columns.push_back(column_id);
 		}
 	}
@@ -243,7 +255,7 @@ void PostgresColumnCheck::AddWrittenColumns(ClientContext &context, TableCatalog
 		column_ids.push_back(table.GetColumns().GetColumn(column).Logical().index);
 	}
 	written_tables.push_back(std::move(bind_data));
-	AddColumns(postgres_bind_data, column_ids);
+	AddColumns(postgres_bind_data, column_ids, true);
 }
 
 void PostgresColumnCheck::AddWrittenColumns(ClientContext &context, LogicalOperator &op) {
