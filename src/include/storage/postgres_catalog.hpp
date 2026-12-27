@@ -142,6 +142,8 @@ public:
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
 	void ClearCache();
+	//! Whether the scans of the tables check that the types of the columns are still the ones in the catalog
+	bool CheckColumnTypes(ClientContext &context) const;
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
 	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
