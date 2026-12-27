@@ -1443,6 +1443,11 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 		}
 		return false;
 	}
+	if (name == "sign" && children.size() == 1) {
+		// DuckDB returns a TINYINT, and 0 for a NaN as Postgres does for a DOUBLE PRECISION
+		result = "CAST(sign(" + PostgresFloat8(WriteExpression(arg(0))) + ") AS INTEGER)";
+		return true;
+	}
 	if (name == "chr") {
 		require_types(is_integer);
 		result = "chr(CAST(" + WriteExpression(arg(0)) + " AS INTEGER))";

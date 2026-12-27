@@ -138,6 +138,37 @@ endloop
 statement ok
 RESET disabled_optimizers
 
+# Postgres adds the signs of integers as DOUBLE PRECISION values
+query II
+EXPLAIN SELECT 'groups' AS name, g AS k, avg(sign(id % 5 - 2)) AS r FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'filter', g, avg(sign(id % 5 - 2)) FILTER (WHERE id % 2 = 0) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'distinct', g, avg(DISTINCT sign(id % 5 - 2) ORDER BY sign(id % 5 - 2)) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'maximum', g, avg(max(sign(id % 5 - 2))) OVER (ORDER BY g) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'sum', g, avg(sum(sign(id % 5 - 2))) OVER (ORDER BY g) FROM s.rp_avg GROUP BY g
+UNION ALL SELECT 'window', id, avg(sign(id % 5 - 2)) OVER (PARTITION BY g ORDER BY id) FROM s.rp_avg
+----
+physical_plan	<!REGEX>:.*Postgres Scan.*
+
+foreach s s plain
+
+statement ok
+CREATE OR REPLACE TABLE rows_{s} AS SELECT 'groups' AS name, g AS k, avg(sign(id % 5 - 2)) AS r FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'filter', g, avg(sign(id % 5 - 2)) FILTER (WHERE id % 2 = 0) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'distinct', g, avg(DISTINCT sign(id % 5 - 2) ORDER BY sign(id % 5 - 2)) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'maximum', g, avg(max(sign(id % 5 - 2))) OVER (ORDER BY g) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'sum', g, avg(sum(sign(id % 5 - 2))) OVER (ORDER BY g) FROM {s}.rp_avg GROUP BY g
+UNION ALL SELECT 'window', id, avg(sign(id % 5 - 2)) OVER (PARTITION BY g ORDER BY id) FROM {s}.rp_avg
+
+endloop
+
+query III
+FROM rows_s EXCEPT ALL FROM rows_plain
+----
+
+query III
+FROM rows_plain EXCEPT ALL FROM rows_s
+----
+
 # the average of the seven values in the second group is 0.39999999999999997 in DOUBLE
 statement ok
 CREATE OR REPLACE TABLE s.rp_avg7 AS
@@ -168,6 +199,11 @@ query I
 SELECT avg(DISTINCT d) = 0.25 FROM s.rp_avg7 WHERE id IN (1, 4, 8)
 ----
 true
+
+query I
+SELECT floor(avg(id) * 3) FROM s.rp_avg7 WHERE id IN (3, 4, 6)
+----
+13
 
 # DuckDB orders by the result that a key repeats
 foreach key avg(d) avg(t.d) avg(D) avg(d)*2 avg(t.d)*2
