@@ -46,6 +46,10 @@ static bool RequiresCheck(const PostgresBindData &bind_data, column_t column_id)
 		// a late-binding view: the types of its columns are only known by their formatted names
 		return false;
 	}
+	if (bind_data.table_name.empty() && PostgresUtils::ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
+		// the query writes the row with the casts of its fields, the reader checks the types of the fields
+		return false;
+	}
 	// Postgres converts a column that is read with a cast, whatever its type is
 	return PostgresColumnCheck::GetReadCast(bind_data, column_id).empty();
 }
