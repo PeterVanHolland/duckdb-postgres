@@ -174,11 +174,23 @@ SELECT t FROM s.rp_rc_enum t ORDER BY id
 ----
 Could not convert string 'abcd' to INT32
 
+# the check of the column types refuses a domain with the name of a composite in another case first
+statement error
+SELECT t FROM s.rp_rc_image t ORDER BY id
+----
+The type of the column "c" of the Postgres table "public"."rp_rc_image" was changed
+
+statement ok
+SET pg_check_column_types = false
+
 # a domain with the name of a composite in another case is no composite, the image of a record in it is not read
 statement error
 SELECT t FROM s.rp_rc_image t ORDER BY id
 ----
 can't be cast to the destination type STRUCT(a INTEGER, b VARCHAR)
+
+statement ok
+RESET pg_check_column_types
 
 # a composite that was created through DuckDB has no OID for its enum field, the row of its table is cast from its text
 statement ok
