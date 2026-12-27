@@ -224,8 +224,8 @@ SELECT t FROM s.rp_tr_grid t ORDER BY id
 {'id': 1, 'txt': 'NULL', 'grid': [[1, 2], [3, 4]]}
 {'id': 2, 'txt': NULL, 'grid': NULL}
 
-# only a type that the scanner knows by its OID is read like the column of the table. A type of another schema
-# with the name of a builtin type is read as that type by its name
+# a type of another schema with the name of a builtin type is taken for that type by its name, it does not have the
+# OID of the builtin type and the row keeps the text cast
 statement error
 SELECT t FROM s.rp_tr_enum t ORDER BY n
 ----
