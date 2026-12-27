@@ -56,6 +56,7 @@
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 
@@ -2821,7 +2822,15 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 	}
 	vector<LogicalType> types;
 	for (idx_t i = 0; i < operands.size(); i++) {
-		types.push_back(is_constant[i] ? values[i].type() : InferType(operands[i].get()));
+		auto &operand = operands[i].get();
+		// a constant with an alias is an expression that DuckDB folded
+		bool is_literal = operand.GetExpressionClass() == ExpressionClass::CONSTANT && !operand.HasAlias();
+		if (is_literal && can_execute_locally) {
+			// DuckDB gives a literal the type beside it and raises its error for a text that does not fit
+			types.push_back(ExpressionBinder::GetExpressionReturnType(BoundConstantExpression(values[i])));
+		} else {
+			types.push_back(is_constant[i] ? values[i].type() : InferType(operand));
+		}
 		if (types.back().id() == LogicalTypeId::INVALID) {
 			throw PostgresPushdownNotSupported("cannot determine the type of a comparison operand");
 		}
