@@ -30,6 +30,8 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 			column_defaults.push_back(PostgresColumnDefault::NONE);
 		}
 	}
+	// the OIDs of the types are not known until the table is loaded from Postgres
+	postgres_column_types.resize(columns.LogicalColumnCount());
 	approx_num_pages.store(0, std::memory_order_release);
 }
 
@@ -37,11 +39,13 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
     : TableCatalogEntry(catalog, schema, *info.create_info), columns(std::move(info.create_info->columns)),
       postgres_types(std::move(info.postgres_types)), postgres_names(std::move(info.postgres_names)),
       postgres_type_names(std::move(info.postgres_type_names)),
+      postgres_column_types(std::move(info.postgres_column_types)),
       postgres_assignment_type_names(std::move(info.postgres_assignment_type_names)),
       postgres_interval_modifiers(std::move(info.postgres_interval_modifiers)),
       postgres_interval_array_types(std::move(info.postgres_interval_array_types)),
-      column_defaults(std::move(info.column_defaults)) {
+      postgres_input_types(std::move(info.postgres_input_types)), column_defaults(std::move(info.column_defaults)) {
 	if (postgres_types.size() != columns.LogicalColumnCount() ||
+	    postgres_column_types.size() != columns.LogicalColumnCount() ||
 	    column_defaults.size() != columns.LogicalColumnCount()) {
 		throw InternalException("PostgresTableEntry: column count mismatch - %llu columns, %llu types, %llu defaults",
 		                        columns.LogicalColumnCount(), postgres_types.size(), column_defaults.size());
@@ -80,6 +84,9 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 	result->names = postgres_names;
 	result->postgres_types = postgres_types;
 	result->postgres_type_names = postgres_type_names;
+	result->postgres_column_types = postgres_column_types;
+	result->postgres_input_types = postgres_input_types;
+	result->check_column_types = pg_catalog.CheckColumnTypes(context);
 	result->read_only = transaction.IsReadOnly();
 	result->type_config = PostgresTypeConfig::FromContext(context);
 	PostgresScanFunction::PrepareBind(pg_catalog.GetPostgresVersion(), context, *result,
