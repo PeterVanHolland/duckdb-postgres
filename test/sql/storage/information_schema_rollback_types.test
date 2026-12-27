@@ -291,11 +291,71 @@ SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_
 ----
 [COMMIT]
 
+# The second connection rolls back as well. Its statement waited for the first rollback and replaced the type from
+# before both transactions
+concurrentforeach end ROLLBACK rollback
+
+statement ok
+CALL postgres_execute('ext', 'SELECT is_rb_wait_created(''{end}'')')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.is_rb_wait AS ENUM ('{end}')
+
+statement ok
+CALL postgres_execute('s', 'SELECT pg_advisory_xact_lock(4711) WHERE ''{end}'' = ''ROLLBACK''')
+
+statement ok
+CALL postgres_execute('s', 'SELECT is_rb_wait_blocked(''{end}'')')
+
+statement ok
+{end}
+
+endloop
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_wait'
+----
+[COMMIT]
+
 statement ok
 DROP TYPE s.is_rb_wait
 
 # the same for an index
 concurrentforeach end ROLLBACK COMMIT
+
+statement ok
+CALL postgres_execute('ext', 'SELECT is_rb_wait_created(''{end}'')')
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX IF EXISTS s.is_rb_indexed_i
+
+statement ok
+CREATE INDEX is_rb_indexed_i ON s.is_rb_indexed (i)
+
+statement ok
+CALL postgres_execute('s', 'SELECT pg_advisory_xact_lock(4711) WHERE ''{end}'' = ''ROLLBACK''')
+
+statement ok
+CALL postgres_execute('s', 'SELECT is_rb_wait_blocked(''{end}'')')
+
+statement ok
+{end}
+
+endloop
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'is_rb_indexed_i'
+----
+1
+
+# and the index from before both transactions is back when the second connection rolls back as well
+concurrentforeach end ROLLBACK rollback
 
 statement ok
 CALL postgres_execute('ext', 'SELECT is_rb_wait_created(''{end}'')')
@@ -528,6 +588,55 @@ ROLLBACK
 
 statement ok
 DROP TYPE s.is_rb_other
+
+# An entry that a rollback puts back after a DROP that Postgres has skipped is not the entry from before, for the
+# transaction that created it and for one that finds an entry kept for the name
+statement ok plain
+SET pg_use_information_schema_introspection = false
+
+statement ok plain
+BEGIN
+
+statement ok plain
+CREATE TYPE s.is_rb_plain AS ENUM ('one')
+
+statement ok other
+BEGIN
+
+statement ok other
+DROP TYPE IF EXISTS s.is_rb_plain
+
+statement ok other
+ROLLBACK
+
+statement ok plain
+CREATE OR REPLACE TYPE s.is_rb_plain AS ENUM ('two')
+
+statement ok other
+BEGIN
+
+statement ok other
+DROP TYPE IF EXISTS s.is_rb_plain
+
+statement ok plain
+ROLLBACK
+
+statement ok other
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.is_rb_plain AS ENUM ('three')
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_plain'
+----
+0
 
 statement ok
 DETACH s

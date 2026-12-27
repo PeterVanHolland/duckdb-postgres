@@ -883,7 +883,7 @@ void PostgresInSchemaSet::ReloadAsCleared() {
 	});
 }
 
-shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &name) {
+shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &name, bool &was_kept) {
 	{
 		lock_guard<mutex> l(changed_lock);
 		auto kept = changed_entries.find(name);
@@ -892,12 +892,22 @@ shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &n
 			auto entry = std::move(kept->second);
 			changed_entries.erase(kept);
 			removed_names.erase(name);
+			was_kept = true;
 			return entry;
 		}
 	}
 	// the entry of exactly this name
 	auto entry = GetCachedEntry(name);
 	return entry && entry->name.GetIdentifierName() == name ? entry : nullptr;
+}
+
+bool PostgresInSchemaSet::WasPutBack(const shared_ptr<CatalogEntry> &entry) {
+	lock_guard<mutex> l(changed_lock);
+	if (!entry) {
+		return false;
+	}
+	auto noted = put_back.find(entry->name.GetIdentifierName());
+	return noted != put_back.end() && noted->second.lock() == entry;
 }
 
 bool PostgresInSchemaSet::HasKeptEntries() {
@@ -971,6 +981,14 @@ void PostgresInSchemaSet::UndoChanges(PostgresTransaction &transaction, const ch
 		}
 	}
 	UndoEntries(transaction, removed, created);
+	for (auto entry = put_back.begin(); entry != put_back.end();) {
+		entry = entry->second.expired() ? put_back.erase(entry) : std::next(entry);
+	}
+	for (auto &entry : removed) {
+		if (entry.second && GetCachedEntry(entry.first) == entry.second) {
+			put_back[entry.first] = entry.second;
+		}
+	}
 }
 
 void PostgresCatalogSet::UndoEntries(PostgresTransaction &transaction, const changed_entries_t &removed,
