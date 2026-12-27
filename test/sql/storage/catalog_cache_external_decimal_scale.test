@@ -21,6 +21,43 @@ ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 statement ok
 ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
 
+# under the default the check of the column types fails the statement first
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS decimal_scale_checked')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE decimal_scale_checked (id INTEGER, d NUMERIC(10,1))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO decimal_scale_checked VALUES (1, 1.5), (2, 20.0)')
+
+query IT
+SELECT * FROM s.decimal_scale_checked ORDER BY id
+----
+1	1.5
+2	20.0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE decimal_scale_checked ALTER COLUMN d TYPE NUMERIC(10,3)')
+
+statement error
+SELECT * FROM s.decimal_scale_checked ORDER BY id
+----
+The type of the column "d" of the Postgres table "public"."decimal_scale_checked" was changed
+
+query TIT
+SELECT typeof(d), id, d FROM s.decimal_scale_checked ORDER BY id
+----
+DECIMAL(10,3)	1	1.500
+DECIMAL(10,3)	2	20.000
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE decimal_scale_checked')
+
+# the rest of the file reads the changed columns without that check, the reader sees the values
+statement ok
+SET pg_check_column_types = false
+
 foreach mode COPY_BINARY PLAIN_QUERY_BINARY
 
 statement ok
@@ -295,6 +332,9 @@ SELECT id, c FROM s.decimal_scale_comp_t
 cannot read a NUMERIC with scale 2 as DECIMAL(20,0) without losing decimal places
 
 endloop
+
+statement ok
+RESET pg_check_column_types
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS decimal_scale, decimal_scale_arr, decimal_scale_values, decimal_scale_sizes, decimal_scale_comp_t')
