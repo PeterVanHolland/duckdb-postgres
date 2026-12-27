@@ -1,0 +1,119 @@
+# name: test/sql/storage/attach_drop_type_index_missing.test
+# description: A DROP INDEX or DROP TYPE that fails because Postgres no longer has the entry removes it from the catalog
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database: the cache of "s" does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_missing_table')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS drop_missing_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_missing_table (i INTEGER, j INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX drop_missing_index ON drop_missing_table (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE drop_missing_type AS ENUM (''a'', ''b'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_missing_index'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_missing_type'
+----
+1
+
+# another client drops the index and the type
+statement ok
+CALL postgres_execute('ext', 'DROP INDEX drop_missing_index')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE drop_missing_type')
+
+# Postgres refuses the DROP of an index that it does not have, the index leaves the catalog
+statement error
+DROP INDEX s.drop_missing_index
+----
+index "drop_missing_index" does not exist
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_missing_index'
+----
+0
+
+statement ok
+CREATE INDEX IF NOT EXISTS drop_missing_index ON s.drop_missing_table (i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_missing_index''')
+----
+1
+
+# an index that the session created
+statement ok
+CREATE INDEX drop_missing_plain ON s.drop_missing_table (j)
+
+statement ok
+CALL postgres_execute('ext', 'DROP INDEX drop_missing_plain')
+
+statement error
+DROP INDEX s.drop_missing_plain
+----
+index "drop_missing_plain" does not exist
+
+statement ok
+CREATE INDEX drop_missing_plain ON s.drop_missing_table (j)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_missing_plain''')
+----
+1
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_missing%' ORDER BY 1
+----
+drop_missing_index
+drop_missing_plain
+
+# the same for a type
+statement error
+DROP TYPE s.drop_missing_type
+----
+type "public.drop_missing_type" does not exist
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_missing_type'
+----
+0
+
+statement ok
+CREATE TYPE s.drop_missing_type AS ENUM ('c', 'd')
+
+query TT
+SELECT type_name, labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_missing_type'
+----
+drop_missing_type	[c, d]
+
+statement ok
+DROP TABLE s.drop_missing_table
+
+statement ok
+DROP TYPE s.drop_missing_type
