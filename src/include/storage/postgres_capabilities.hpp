@@ -70,6 +70,8 @@ public:
 	static bool IsStringLiteral(const ParsedExpression &expr);
 	//! Whether a text stands beside an operand that is no text and no NULL without a type
 	static bool HasTextBesideOther(const ParsedExpression &expr);
+	//! The arguments of a function that Postgres only accepts as an INTEGER, none for another function
+	static const vector<idx_t> &IntegerArguments(const string &function_name);
 
 private:
 	bool SupportsFunction(const FunctionExpression &func);

@@ -28,6 +28,9 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_operands_copy')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_operands_other')
+
+statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_text_operands_key')
 
 statement ok
@@ -360,6 +363,51 @@ query II
 EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT least(sm, '8') AS z FROM s.rp_text_operands
 ----
 physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+# a function that takes numbers converts a text as well
+statement ok
+CREATE TABLE s.rp_text_operands_other AS SELECT atan2(sm, 'abc') AS z FROM s.rp_text_operands WHERE id = 3
+
+query I
+SELECT count(*) FROM s.rp_text_operands_other
+----
+0
+
+statement ok
+DROP TABLE s.rp_text_operands_other
+
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT atan2(sm, '2') AS z FROM s.rp_text_operands
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+# and so does a function that takes texts where it takes a number
+statement ok
+CREATE TABLE s.rp_text_operands_other AS SELECT left(vc, 'abc') AS z FROM s.rp_text_operands_key WHERE id = 3
+
+query I
+SELECT count(*) FROM s.rp_text_operands_other
+----
+0
+
+statement ok
+DROP TABLE s.rp_text_operands_other
+
+# the other arguments of these functions are texts
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT left('abc', id) AS a, right('abc', id) AS b,
+	lpad(vc, 5, 'x') AS c, rpad(vc, 5, 'x') AS d, repeat('ab', id) AS e, substr(vc, 2) AS f, substring(vc, 2, 1) AS g
+FROM s.rp_text_operands_key
+----
+physical_plan	<REGEX>:(?s).*INSERT INTO.*
+
+query II
+EXPLAIN CREATE TABLE s.rp_text_operands_other AS SELECT vc LIKE 'a%' AS a, vc NOT LIKE 'a%' AS b,
+	trim(vc, 'a') AS c, ltrim(vc, 'a') AS d, rtrim(vc, 'a') AS e, strpos(vc, 'a') AS f, instr(vc, 'a') AS g,
+	position('a' IN vc) AS h, prefix(vc, 'a') AS i, starts_with(vc, 'a') AS j
+FROM s.rp_text_operands_key
+----
+physical_plan	<REGEX>:(?s).*INSERT INTO.*
 
 # the query of a view holds the converted value
 statement ok
