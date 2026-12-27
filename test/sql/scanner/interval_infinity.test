@@ -4,6 +4,10 @@
 
 require postgres_scanner
 
+# a test runner that autoloads extensions does not load this one for a COPY
+statement ok
+LOAD postgres_scanner
+
 # the binary format holds infinity as the largest and -infinity as the smallest value of all three fields
 statement ok
 COPY (SELECT to_months(2147483647) + to_days(2147483647) + to_microseconds(9223372036854775807) AS iv)
