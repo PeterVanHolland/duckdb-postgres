@@ -222,6 +222,11 @@ void PostgresBinaryParser::ReadValue(const LogicalType &type, const PostgresType
 	ParseValue(type, postgres_type, value_len, out_vec, output_offset);
 }
 
+static void CheckValueEnd(int32_t value_len, const_data_ptr_t value_start, const_data_ptr_t value_end,
+                          const LogicalType &type) {
+	CheckValueLength(value_len, UnsafeNumericCast<idx_t>(value_end - value_start), type);
+}
+
 void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresType &postgres_type, int32_t value_len,
                                       Vector &out_vec, idx_t output_offset) {
 	if (value_len == -1) { // NULL
@@ -258,7 +263,9 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		break;
 	case LogicalTypeId::DOUBLE: {
 		if (postgres_type.info == PostgresTypeAnnotation::NUMERIC_AS_DOUBLE) {
+			auto value_start = buffer_ptr;
 			auto dec = ReadDecimalAsDouble();
+			CheckValueEnd(value_len, value_start, buffer_ptr, type);
 			double double_value = 0;
 			switch (dec.kind) {
 			case PostgresDecimalKind::ORDINARY:
@@ -322,6 +329,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		if (value_len < sizeof(uint16_t) * 4) {
 			throw InvalidInputException("Need at least 8 bytes to read a Postgres decimal. Got %d", value_len);
 		}
+		auto value_start = buffer_ptr;
 		switch (type.InternalType()) {
 		case PhysicalType::INT16: {
 			PostgresDecimal<int16_t> dec = ReadDecimal<int16_t>();
@@ -354,6 +362,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		default:
 			throw InvalidInputException("Unsupported decimal storage type");
 		}
+		CheckValueEnd(value_len, value_start, buffer_ptr, type);
 		break;
 	}
 
@@ -418,6 +427,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			interval.days = NumericCast<int32_t>(micros / Interval::MICROS_PER_DAY);
 			interval.micros = micros % Interval::MICROS_PER_DAY;
 		} else {
+			CheckValueLength(value_len, sizeof(int64_t) + 2 * sizeof(int32_t), type);
 			interval = ReadInterval();
 		}
 		FlatVector::GetDataMutable<interval_t>(out_vec)[output_offset] = interval;
@@ -431,6 +441,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 	case LogicalTypeId::LIST: {
 		auto &list_entry = FlatVector::GetDataMutable<list_entry_t>(out_vec)[output_offset];
 		auto child_offset = ListVector::GetListSize(out_vec);
+		auto value_start = buffer_ptr;
 
 		if (value_len < 1) {
 			list_entry.offset = child_offset;
@@ -445,6 +456,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		case PostgresTypeAnnotation::GEOM_POLYGON:
 		case PostgresTypeAnnotation::GEOM_CIRCLE:
 			ReadGeometry(type, postgres_type, out_vec, output_offset);
+			CheckValueEnd(value_len, value_start, buffer_ptr, type);
 			return;
 		default:
 			break;
@@ -460,6 +472,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		if (array_dim == 0) {
 			list_entry.offset = child_offset;
 			list_entry.length = 0;
+			CheckValueEnd(value_len, value_start, buffer_ptr, type);
 			return;
 		}
 		idx_t expected_dimensions = 0;
@@ -482,6 +495,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			auto lb = ReadInteger<uint32_t>(); // index lower bounds for each dimension -- we don't need them
 		}
 		ReadArray(type, postgres_type, out_vec, output_offset, 1, dimensions.get(), array_dim);
+		CheckValueEnd(value_len, value_start, buffer_ptr, type);
 		break;
 	}
 	case LogicalTypeId::STRUCT: {
@@ -492,6 +506,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			FlatVector::GetDataMutable<double>(child_entries[1])[output_offset] = ReadDouble();
 			break;
 		}
+		auto value_start = buffer_ptr;
 		auto entry_count = ReadInteger<uint32_t>();
 		if (entry_count != child_entries.size()) {
 			throw InternalException("Mismatch in entry count: expected %d but got %d", child_entries.size(),
@@ -502,6 +517,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			auto value_oid = ReadInteger<uint32_t>();
 			ReadValue(child.GetType(), postgres_type.children[c], child, output_offset);
 		}
+		CheckValueEnd(value_len, value_start, buffer_ptr, type);
 		break;
 	}
 	default:
