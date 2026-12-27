@@ -88,7 +88,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, relpages, lbv.col_name AS attn
     NULL constraint_type, NULL constraint_key, NULL AS type_schema,
     NULL AS column_comment,
     tbl_desc.description AS table_comment,
-    NULL AS column_default, false AS has_children, NULL AS base_type_schema, NULL AS base_type_name
+    NULL AS column_default, false AS has_children, NULL AS type_oid, NULL AS base_type_schema, NULL AS base_type_name
 FROM (
     SELECT view_schema, view_name, col_name, col_type, col_num, STRPOS(col_type, '(') AS paren,
         CASE WHEN STRPOS(col_type, '(') > 0
@@ -113,7 +113,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, relpages, attname,
     col_desc.description AS column_comment,
     tbl_desc.description AS table_comment,
     ${COLUMN_DEFAULT} AS column_default,
-    (relkind = 'p' OR relhassubclass) AS has_children, ${BASE_TYPE}
+    (relkind = 'p' OR relhassubclass) AS has_children, atttypid AS type_oid, ${BASE_TYPE}
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_attribute ON pg_class.oid=pg_attribute.attrelid
@@ -128,7 +128,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, NULL relpages, NULL attname, N
     pg_constraint.oid AS constraint_id, contype AS constraint_type,
     conkey AS constraint_key, NULL AS type_schema,
     NULL AS column_comment, NULL AS table_comment, NULL AS column_default, NULL AS has_children,
-    NULL AS base_type_schema, NULL AS base_type_name
+    NULL AS type_oid, NULL AS base_type_schema, NULL AS base_type_name
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_constraint ON (pg_class.oid=pg_constraint.conrelid)
@@ -172,7 +172,7 @@ SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, colum
     NULL AS constraint_id, NULL AS constraint_type, NULL AS constraint_key,
     NULL AS type_schema, NULL AS column_comment, NULL AS table_comment,
     CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children,
-    NULL AS base_type_schema, NULL AS base_type_name
+    NULL AS type_oid, NULL AS base_type_schema, NULL AS base_type_name
 FROM information_schema.columns
 WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'pg_toast') ${CONDITION}
 ORDER BY table_schema, table_name, ordinal_position;
@@ -233,11 +233,17 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	string type_name =
 	    type_info.type_schema.empty() ? string() : PostgresUtils::WriteIdentifier(type_info.type_schema) + ".";
 	table_info.postgres_type_names.push_back(type_name + PostgresUtils::WriteIdentifier(type_info.type_name));
+	PostgresColumnType postgres_column_type;
+	if (!result.IsNull(row, 17)) {
+		postgres_column_type.oid = NumericCast<idx_t>(result.GetInt64(row, 17));
+	}
+	postgres_column_type.type_modifier = type_info.type_modifier;
+	table_info.postgres_column_types.push_back(postgres_column_type);
 	string assignment_type_name;
-	if (!result.IsNull(row, 18) && CastCutsToLength(result.GetString(row, 17), result.GetString(row, 18))) {
+	if (!result.IsNull(row, 19) && CastCutsToLength(result.GetString(row, 18), result.GetString(row, 19))) {
 		// the assignment of a value of the base type checks the length of the domain
-		assignment_type_name = PostgresUtils::WriteIdentifier(result.GetString(row, 17)) + "." +
-		                       PostgresUtils::WriteIdentifier(result.GetString(row, 18));
+		assignment_type_name = PostgresUtils::WriteIdentifier(result.GetString(row, 18)) + "." +
+		                       PostgresUtils::WriteIdentifier(result.GetString(row, 19));
 	}
 	table_info.postgres_assignment_type_names.push_back(std::move(assignment_type_name));
 	auto column_default = PostgresColumnDefault::NONE;

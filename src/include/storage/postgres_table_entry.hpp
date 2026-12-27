@@ -52,6 +52,7 @@ struct PostgresTableInfo {
 	vector<PostgresType> postgres_types;
 	vector<string> postgres_names;
 	vector<string> postgres_type_names;
+	vector<PostgresColumnType> postgres_column_types;
 	vector<string> postgres_assignment_type_names;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
@@ -108,6 +109,8 @@ public:
 	vector<string> postgres_names;
 	//! The (schema qualified, quoted) names of the column types within Postgres - empty if not known
 	vector<string> postgres_type_names;
+	//! The types of the columns within Postgres, a scan checks that they have not changed
+	vector<PostgresColumnType> postgres_column_types;
 	//! The names of the types that assigned values are cast to instead of the column types, empty for most columns.
 	//! A cast to a domain over a character or bit string type cuts a value to the length of the domain
 	vector<string> postgres_assignment_type_names;
