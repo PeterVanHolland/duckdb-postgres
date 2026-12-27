@@ -151,3 +151,96 @@ endloop
 
 statement ok
 RESET pg_enable_remote_pushdown
+
+# another client changes the type of a column after the table was loaded: the temporary table of an UPDATE that is
+# not pushed down does not read the text as the old type
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS update_native_changed')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE update_native_changed (id INTEGER, j JSONB, n NUMERIC)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO update_native_changed VALUES (1, ''{"a": 1}'', 1.5)')
+
+statement ok
+UPDATE s.update_native_changed SET j = '{"a": 2}' WHERE id = 1
+
+query T
+SELECT j FROM s.update_native_changed
+----
+{"a": 2}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed ALTER COLUMN j TYPE TEXT')
+
+# the statement fails once, or the text is already stored as it is
+statement maybe
+UPDATE s.update_native_changed SET j = '{"a":1,"a":2}' WHERE id = 1
+----
+was changed since the table was loaded into the catalog
+
+statement ok
+UPDATE s.update_native_changed SET j = '{"a":1,"a":2}' WHERE id = 1
+
+query T
+SELECT * FROM postgres_query('ext', 'SELECT j FROM update_native_changed')
+----
+{"a":1,"a":2}
+
+# NUMERIC read as VARCHAR: no rounded value is stored in a column that became an INTEGER
+statement ok
+SET pg_numeric_as_varchar = true
+
+statement ok
+UPDATE s.update_native_changed SET n = '2.5' WHERE id = 1
+
+query T
+SELECT n FROM s.update_native_changed
+----
+2.5
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed ALTER COLUMN n TYPE INTEGER USING 1')
+
+statement maybe
+UPDATE s.update_native_changed SET n = '1.7' WHERE id = 1
+----
+was changed since the table was loaded into the catalog
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT n FROM update_native_changed')
+----
+1
+
+statement ok
+UPDATE s.update_native_changed SET n = '2.7' WHERE id = 1
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT n FROM update_native_changed')
+----
+3
+
+statement ok
+RESET pg_numeric_as_varchar
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE update_native_changed')
+
+statement ok
+DETACH s
+
+statement ok
+DETACH ext
+
+statement ok
+RESET pg_enable_remote_pushdown
