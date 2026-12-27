@@ -130,6 +130,10 @@ unique_ptr<FunctionData> PostgresBinaryCopyFunction::PostgresBinaryReadBind(Clie
                                                                             vector<LogicalType> &expected_types) {
 	auto result = make_uniq<PostgresBinaryReadBindData>();
 	result->file_path = info.info.file_path;
+	auto buffer_size = info.info.options.find("buffer_size");
+	if (buffer_size != info.info.options.end()) {
+		result->buffer_size = buffer_size->second[0].GetValue<uint64_t>();
+	}
 	result->names = expected_names;
 	result->types = expected_types;
 	for (auto &type : expected_types) {
@@ -212,7 +216,12 @@ static unique_ptr<FunctionData> PostgresBinaryReadDeserialize(Deserializer &dese
 	return std::move(result);
 }
 
+static void PostgresBinaryListCopyOptions(ClientContext &context, CopyOptionsInput &input) {
+	input.options["buffer_size"] = CopyOption(LogicalType::UBIGINT, CopyOptionMode::READ_ONLY);
+}
+
 PostgresBinaryCopyFunction::PostgresBinaryCopyFunction() : CopyFunction("postgres_binary") {
+	copy_options = PostgresBinaryListCopyOptions;
 	copy_to_bind = PostgresBinaryWriteBind;
 	copy_to_initialize_global = PostgresBinaryWriteInitializeGlobal;
 	copy_to_initialize_local = PostgresBinaryWriteInitializeLocal;
