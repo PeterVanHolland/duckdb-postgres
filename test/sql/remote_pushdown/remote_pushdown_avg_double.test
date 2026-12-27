@@ -1,0 +1,157 @@
+# name: test/sql/remote_pushdown/remote_pushdown_avg_double.test
+# description: Test remote pushdown of avg over DOUBLE values into Postgres
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_avg_double (g INTEGER, i INTEGER, d DOUBLE, r REAL)
+
+statement ok
+INSERT INTO s.rp_avg_double VALUES (1, 1, 1e160, 1.5), (1, 2, 3e160, 2.5), (2, 3, 1.5, 3.5), (2, 4, 2.5, NULL),
+	(3, 5, 1e200, 4.5), (3, 6, 1e200, 5.5), (4, 7, NULL, NULL)
+
+# the avg of Postgres also sums the squares of the distances between the values, which overflows in group 1
+query II
+SELECT g, avg(d) FROM s.rp_avg_double GROUP BY g ORDER BY g
+----
+1	2e+160
+2	2.0
+3	1e+200
+4	NULL
+
+query II
+EXPLAIN SELECT g, avg(d) FROM s.rp_avg_double GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ELSE sum\("d"\) / count\("d"\) END\) AS.*
+
+# no row
+query I
+SELECT avg(d) FROM s.rp_avg_double WHERE g > 9
+----
+NULL
+
+# a quotient that rounds to zero is an underflow error in Postgres, a CASE returns the zero
+query II
+EXPLAIN SELECT avg(d) FROM s.rp_avg_double
+----
+physical_plan	<REGEX>:(?s).*WHEN abs\(sum\("d"\)\) <= \(count\("d"\) / 2\) \* CAST\('5e-324' AS DOUBLE PRECISION\).*
+
+# the smallest and the largest values and negative zeros, the results are compared as text
+statement ok
+CREATE OR REPLACE TABLE s.rp_avg_edge AS SELECT * FROM (VALUES (1, 5e-324), (1, 0.0), (2, -5e-324), (2, 0.0),
+	(3, 1e-323), (3, 0.0), (4, 1.5e-323), (4, 0.0), (4, 0.0), (4, 0.0), (5, 1e308), (6, -1.7976931348623157e308),
+	(7, 1e308), (7, -1e308), (8, '-0'::DOUBLE), (8, '-0'::DOUBLE)) t(g, d)
+
+query II
+EXPLAIN CREATE OR REPLACE TEMP TABLE rp_avg_edge_result AS SELECT g, avg(d) AS a FROM s.rp_avg_edge GROUP BY g
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ELSE sum\("d"\) / count\("d"\) END\) AS.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_avg_edge_result AS SELECT g, avg(d) AS a FROM s.rp_avg_edge GROUP BY g
+
+query IT
+SELECT g, a::VARCHAR FROM rp_avg_edge_result ORDER BY g
+----
+1	0.0
+2	-0.0
+3	5e-324
+4	5e-324
+5	1e+308
+6	-1.7976931348623157e+308
+7	0.0
+8	0.0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_avg_edge_result AS
+SELECT DISTINCT g, avg(d) OVER (PARTITION BY g) AS a FROM s.rp_avg_edge
+
+query IT
+SELECT g, a::VARCHAR FROM rp_avg_edge_result ORDER BY g
+----
+1	0.0
+2	-0.0
+3	5e-324
+4	5e-324
+5	1e+308
+6	-1.7976931348623157e+308
+7	0.0
+8	0.0
+
+statement ok
+DROP TABLE s.rp_avg_edge
+
+# DISTINCT and FILTER belong to both aggregates
+query IIII
+SELECT g, avg(DISTINCT d), avg(d) FILTER (WHERE i < 6), avg(DISTINCT d) FILTER (WHERE i < 6)
+FROM s.rp_avg_double GROUP BY g ORDER BY g
+----
+1	2e+160	2e+160	2e+160
+2	2.0	2.0	2.0
+3	1e+200	1e+200	1e+200
+4	NULL	NULL	NULL
+
+query II
+EXPLAIN SELECT g, avg(DISTINCT d) FROM s.rp_avg_double GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*ELSE sum\(DISTINCT "d"\) / count\(DISTINCT "d"\) END\) AS.*
+
+query II
+EXPLAIN SELECT g, avg(d) FILTER (WHERE i < 6) FROM s.rp_avg_double GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*sum\("d"\) FILTER \(WHERE \("i" < 6\)\) / count\("d"\) FILTER \(WHERE \("i" < 6\)\) END.*
+
+query II
+EXPLAIN SELECT g, avg(DISTINCT d) FILTER (WHERE i < 6) FROM s.rp_avg_double GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*ELSE sum\(DISTINCT "d"\) FILTER \(WHERE.*\) / count\(DISTINCT "d"\) FILTER \(WHERE.*\) END.*
+
+# a window belongs to both aggregates as well
+query III
+SELECT i, avg(d) OVER (PARTITION BY g),
+	avg(d) FILTER (WHERE i <> 5) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM s.rp_avg_double ORDER BY i
+----
+1	2e+160	1e+160
+2	2e+160	2e+160
+3	2.0	1.5e+160
+4	2.0	2.0
+5	1e+200	2.5
+6	1e+200	1e+200
+7	NULL	1e+200
+
+query II
+EXPLAIN SELECT i, avg(d) OVER (PARTITION BY g) FROM s.rp_avg_double ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*ELSE sum\("d"\) OVER \(PARTITION BY "g"\) / count\("d"\) OVER \(PARTITION BY "g"\) END.*
+
+query II
+EXPLAIN SELECT i, avg(d) FILTER (WHERE i <> 5) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM s.rp_avg_double ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*sum\("d"\) FILTER \(WHERE.*\) OVER \(ORDER.*\) / count\("d"\) FILTER \(WHERE.*\) OVER \(.*
+
+# other argument types keep avg, an expression of type DOUBLE does not
+query IIII
+SELECT avg(i), avg(r), avg(d + 1), avg(d ORDER BY i) FROM s.rp_avg_double WHERE g = 2
+----
+3.5	3.5	3.0	2.0
+
+query II
+EXPLAIN SELECT avg(i), avg(r) FROM s.rp_avg_double WHERE g = 2
+----
+physical_plan	<REGEX>:(?s).*avg\("i"\) AS.*avg\("r"\) AS.*
+
+query II
+EXPLAIN SELECT avg(d + 1), avg(d ORDER BY i) FROM s.rp_avg_double WHERE g = 2
+----
+physical_plan	<REGEX>:(?s).*sum\(\("d" \+ 1\)\) / count\(\("d" \+ 1\)\) END.*sum\("d" ORDER.*\) / count\("d" ORDER.*
+
+statement ok
+DROP TABLE s.rp_avg_double

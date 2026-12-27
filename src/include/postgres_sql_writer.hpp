@@ -206,6 +206,10 @@ private:
 	bool HasDefaultDivisionSemantics();
 	string WriteFrameOffset(const WindowExpression &window, const ParsedExpression &offset, const string &mode);
 	string WriteWindow(const WindowExpression &window);
+	//! Whether an aggregate is an avg over DOUBLE values, which is written as sum / count
+	bool IsDoubleAverage(const Identifier &name, const vector<FunctionArgument> &arguments);
+	static string WriteAverage(const string &sum, const string &count);
+	string WriteWindowAverage(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
