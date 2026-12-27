@@ -305,6 +305,76 @@ SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablena
 ----
 0
 
+# a unique index of a table that is dropped and created again is created again in Postgres
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS info_idx_kept, info_idx_made')
+
+statement ok
+CREATE TABLE s.info_idx_kept (i INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_idx_kept_index ON s.info_idx_kept (i)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_idx_kept_index ON s.info_idx_kept (i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_idx_kept_index''')
+----
+1
+
+statement ok
+INSERT INTO s.info_idx_kept VALUES (1)
+
+statement error
+INSERT INTO s.info_idx_kept VALUES (1)
+----
+duplicate key value violates unique constraint
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_idx_kept')
+----
+1
+
+statement ok
+CREATE TABLE s.info_idx_made (i INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_idx_made_index ON s.info_idx_made (i)
+
+statement ok
+DROP TABLE s.info_idx_made
+
+statement ok
+CREATE TABLE s.info_idx_made (i INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_idx_made_index ON s.info_idx_made (i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_idx_made_index''')
+----
+1
+
+statement ok
+INSERT INTO s.info_idx_made VALUES (1)
+
+statement error
+INSERT INTO s.info_idx_made VALUES (1)
+----
+duplicate key value violates unique constraint
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_idx_made')
+----
+1
+
+statement ok
+DROP TABLE s.info_idx_kept
+
+statement ok
+DROP TABLE s.info_idx_made
+
 statement ok
 DETACH s
 
