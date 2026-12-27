@@ -412,7 +412,7 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	}
 	auto check = RunStalenessCheck(context, transaction, entry_name, /*use_transaction_connection=*/false);
 
-	lock_guard<mutex> l(entry_lock);
+	unique_lock<mutex> l(entry_lock);
 	if (!is_loaded) {
 		return;
 	}
@@ -436,6 +436,8 @@ void PostgresCatalogSet::VerifyEntry(ClientContext &context, PostgresTransaction
 	// changed or dropped in Postgres (or loaded without a marker): the entry is loaded again when it is used
 	InvalidateEntryLocked(entry_name);
 	transaction.SetReconciled(*this, entry_name, current_signature, check.checked_at);
+	l.unlock();
+	EntryChangedInPostgres(context);
 }
 
 void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransaction &transaction) {
@@ -459,7 +461,7 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 	}
 	auto check = RunStalenessCheck(context, transaction, string(), /*use_transaction_connection=*/false);
 
-	lock_guard<mutex> load_guard(load_lock);
+	unique_lock<mutex> load_guard(load_lock);
 	bool reload = false;
 	// the entries that are not the same in Postgres, with their markers there (empty if they do not exist)
 	vector<pair<string, string>> changed;
@@ -536,6 +538,10 @@ void PostgresCatalogSet::VerifyEntries(ClientContext &context, PostgresTransacti
 	}
 	for (auto &entry : changed) {
 		transaction.SetReconciled(*this, entry.first, entry.second, check.checked_at);
+	}
+	load_guard.unlock();
+	if (reload || !changed.empty()) {
+		EntryChangedInPostgres(context);
 	}
 }
 

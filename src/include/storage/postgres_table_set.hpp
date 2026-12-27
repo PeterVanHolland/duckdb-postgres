@@ -47,6 +47,7 @@ public:
 	//! The tables are read again as a whole, with what is known about their names
 	void ReloadAtNextUse(changed_entries_t changed = changed_entries_t()) override;
 	using PostgresInSchemaSet::ReloadAtNextUse;
+	void EntryChangedInPostgres(ClientContext &context) override;
 
 	static string GetInitializeQuery(PostgresVersion version, const string &schema, const string &table = string());
 	//! The query with a further condition on pg_class and pg_namespace

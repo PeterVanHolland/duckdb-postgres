@@ -1,0 +1,160 @@
+# name: test/sql/storage/catalog_cache_external_drop_table_indexes.test
+# description: The indexes of a table that another connection has dropped leave the cache with the table
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment makes the changes that the cache of s does not know
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_dropped_indexed')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_dropped_keep')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_dropped_keep (i INTEGER)')
+
+# the table is found gone by a statement that fails in Postgres, or by the staleness check of the table
+foreach staleness FALSE TRUE
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = {staleness}
+
+# an index that is read from Postgres
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_dropped_indexed (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX ext_dropped_index ON ext_dropped_indexed (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+ext_dropped_index	ext_dropped_indexed
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_dropped_indexed')
+
+statement error
+SELECT count(*) FROM s.ext_dropped_indexed
+----
+does not exist
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+0
+
+# the name of the index is free
+statement ok
+CREATE INDEX ext_dropped_index ON s.ext_dropped_keep (i)
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+ext_dropped_index	ext_dropped_keep
+
+statement ok
+DROP INDEX s.ext_dropped_index
+
+# an index that the session has created
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_dropped_indexed (i INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE INDEX ext_dropped_index ON s.ext_dropped_indexed (i)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_dropped_indexed')
+
+statement error
+SELECT count(*) FROM s.ext_dropped_indexed
+----
+does not exist
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+0
+
+statement ok
+CREATE INDEX ext_dropped_index ON s.ext_dropped_keep (i)
+
+statement ok
+DROP INDEX s.ext_dropped_index
+
+endloop
+
+# the staleness check of all tables finds the table gone
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_dropped_indexed (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX ext_dropped_index ON ext_dropped_indexed (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_dropped_indexed')
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'ext_dropped_indexed'
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+0
+
+# a check that finds the tables unchanged does not read the indexes again
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_dropped_keep VALUES (1)')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'ext_dropped_keep'
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ext_dropped_index'
+----
+0
+
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%FROM pg_index%'), count(*) FILTER (WHERE query LIKE '%relnamespace%') > 0
+FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+0	true
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_dropped_keep')
