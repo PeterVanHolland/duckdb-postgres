@@ -66,7 +66,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, relpages, lbv.col_name AS attn
     NULL constraint_type, NULL constraint_key, NULL AS type_schema,
     NULL AS column_comment,
     tbl_desc.description AS table_comment,
-    NULL AS column_default, false AS has_children, true AS is_view
+    NULL AS column_default, false AS has_children, NULL AS type_oid, true AS is_view
 FROM (
     SELECT view_schema, view_name, col_name, col_type, col_num, STRPOS(col_type, '(') AS paren,
         CASE WHEN STRPOS(col_type, '(') > 0
@@ -91,7 +91,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, relpages, attname,
     col_desc.description AS column_comment,
     tbl_desc.description AS table_comment,
     ${COLUMN_DEFAULT} AS column_default,
-    (relkind = 'p' OR relhassubclass) AS has_children,
+    (relkind = 'p' OR relhassubclass) AS has_children, atttypid AS type_oid,
     relkind = 'v' AS is_view
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
@@ -107,7 +107,7 @@ SELECT pg_namespace.oid AS namespace_id, relname, NULL relpages, NULL attname, N
     pg_constraint.oid AS constraint_id, contype AS constraint_type,
     conkey AS constraint_key, NULL AS type_schema,
     NULL AS column_comment, NULL AS table_comment, NULL AS column_default, NULL AS has_children,
-    NULL AS is_view
+    NULL AS type_oid, NULL AS is_view
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
 JOIN pg_constraint ON (pg_class.oid=pg_constraint.conrelid)
@@ -142,7 +142,7 @@ SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, colum
     NULL AS constraint_id, NULL AS constraint_type, NULL AS constraint_key,
     NULL AS type_schema, NULL AS column_comment, NULL AS table_comment,
     CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children,
-    NULL AS is_view
+    NULL AS type_oid, NULL AS is_view
 FROM information_schema.columns
 WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'pg_toast') ${CONDITION}
 ORDER BY table_schema, table_name, ordinal_position;
@@ -194,6 +194,12 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	string type_name =
 	    type_info.type_schema.empty() ? string() : PostgresUtils::WriteIdentifier(type_info.type_schema) + ".";
 	table_info.postgres_type_names.push_back(type_name + PostgresUtils::WriteIdentifier(type_info.type_name));
+	PostgresColumnType postgres_column_type;
+	if (!result.IsNull(row, 17)) {
+		postgres_column_type.oid = NumericCast<idx_t>(result.GetInt64(row, 17));
+	}
+	postgres_column_type.type_modifier = type_info.type_modifier;
+	table_info.postgres_column_types.push_back(postgres_column_type);
 	auto column_default = PostgresColumnDefault::NONE;
 	if (!result.IsNull(row, 15)) {
 		column_default =
@@ -275,7 +281,7 @@ void PostgresTableSet::CreateEntries(ClientContext &context, PostgresTransaction
 			info = make_uniq<PostgresTableInfo>(schema, table_name);
 			info->approx_num_pages = result.IsNull(row, 2) ? 0 : result.GetInt64(row, 2);
 			info->has_children = ReadHasChildren(result, row);
-			info->is_view = result.GetBool(row, 17);
+			info->is_view = result.GetBool(row, 18);
 			// Read table-level comment from column 14
 			if (!result.IsNull(row, 14)) {
 				info->create_info->comment = Value(result.GetString(row, 14));
@@ -402,7 +408,7 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 	}
 	table_info->approx_num_pages = result.IsNull(0, 2) ? 0 : result.GetInt64(0, 2);
 	table_info->has_children = ReadHasChildren(result, 0);
-	table_info->is_view = result.GetBool(0, 17);
+	table_info->is_view = result.GetBool(0, 18);
 	// Read table-level comment from 14
 	if (!result.IsNull(0, 14)) {
 		table_info->create_info->comment = Value(result.GetString(0, 14));
@@ -440,7 +446,7 @@ unique_ptr<PostgresTableInfo> PostgresTableSet::GetTableInfo(ClientContext &cont
 	}
 	table_info->approx_num_pages = result->IsNull(0, 2) ? 0 : result->GetInt64(0, 2);
 	table_info->has_children = ReadHasChildren(*result, 0);
-	table_info->is_view = result->GetBool(0, 17);
+	table_info->is_view = result->GetBool(0, 18);
 	// Read table-level comment
 	if (!result->IsNull(0, 14)) {
 		table_info->create_info->comment = Value(result->GetString(0, 14));
