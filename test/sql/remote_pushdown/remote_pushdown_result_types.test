@@ -16,6 +16,9 @@ statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rt_ren, rp_rt_chg, rp_rt_field_t, rp_rt_empty_t, rp_rt_made_t')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rt_sys')
+
+statement ok
 CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_rt_outer, rp_rt_comp, rp_rt_other, rp_rt_late, rp_rt_mood, rp_rt_ip')
 
 statement ok
@@ -89,6 +92,12 @@ CALL postgres_execute('s', 'INSERT INTO rp_rt_text VALUES (1, ''{1,2}'', ''{10.0
 
 statement ok
 CALL postgres_execute('s', 'UPDATE rp_rt_text SET dp = ''(1,2)'', ci = ''(1,10.0.0.1)'' WHERE id = 1')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_rt_sys (id INT, oa OID[], na NAME[], ba BYTEA[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_rt_sys VALUES (1, ''{16,NULL}'', ''{a}'', ''{b}''), (2, ''{}'', NULL, NULL)')
 
 statement ok
 CALL postgres_execute('s', 'CREATE TABLE rp_rt_geo (id INT, p POINT, bx BOX, ln LINE, ls LSEG, pa PATH, pg POLYGON)')
@@ -187,6 +196,13 @@ SELECT id, da, ia FROM s.rp_rt_text ORDER BY id
 ----
 1	[1, 2]	[10.0.0.1/32, NULL]
 2	[]	NULL
+
+# arrays of builtin types that the fixed list of type names does not hold
+query ITTT
+SELECT id, oa, na, ba FROM s.rp_rt_sys ORDER BY id
+----
+1	[16, NULL]	[a]	[b]
+2	[]	NULL	NULL
 
 # geometric types
 query ITTT
