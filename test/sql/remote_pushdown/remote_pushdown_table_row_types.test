@@ -189,6 +189,20 @@ SELECT t FROM s.rp_trt_solo t ORDER BY amount
 ----
 {'amount': 1.50, 'e': NULL}
 
+# the check of the column types refuses a domain with the name of an enum or a composite in another case first
+statement error
+SELECT t FROM s.rp_trt_pad t ORDER BY amount
+----
+The type of the column "e" of the Postgres table "public"."rp_trt_pad" was changed
+
+statement error
+SELECT t FROM s.rp_trt_image t ORDER BY amount
+----
+The type of the column "c" of the Postgres table "public"."rp_trt_image" was changed
+
+statement ok
+SET pg_check_column_types = false
+
 # a domain with the name of an enum in another case is no enum, its value is not cast to the text of a label
 query T
 SELECT t FROM s.rp_trt_pad t ORDER BY amount
@@ -200,6 +214,9 @@ statement error
 SELECT t FROM s.rp_trt_image t ORDER BY amount
 ----
 can't be cast to the destination type STRUCT(a INTEGER, b VARCHAR)
+
+statement ok
+RESET pg_check_column_types
 
 # a label that the cached enum does not have is refused as in a scan
 statement ok
