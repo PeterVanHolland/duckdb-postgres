@@ -176,3 +176,115 @@ statement ok
 CALL postgres_execute('s', 'DROP DOMAIN {domain_name}')
 
 endloop
+
+# another client changes the domain of a column after the table was loaded: no text is read with the old fields
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS rp_interval_array_changed')
+
+foreach domain_name rp_changed_minute_array rp_changed_second_array
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN IF EXISTS {domain_name}')
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN rp_changed_minute_array AS INTERVAL MINUTE[]')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE DOMAIN rp_changed_second_array AS INTERVAL SECOND[]')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE rp_interval_array_changed (id INTEGER PRIMARY KEY, v TEXT, d rp_changed_minute_array)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO rp_interval_array_changed (id, v) VALUES (1, ''{60}''), (2, ''{90}''), (3, ''{1}'')')
+
+statement ok
+UPDATE s.rp_interval_array_changed SET d = v
+
+query IT
+SELECT id, d FROM s.rp_interval_array_changed ORDER BY id
+----
+1	{01:00:00}
+2	{01:30:00}
+3	{00:01:00}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE rp_interval_array_changed ALTER COLUMN d TYPE rp_changed_second_array USING NULL')
+
+# the statement fails once, or it is already written with the new domain
+statement maybe
+UPDATE s.rp_interval_array_changed SET d = v
+----
+was changed since the table was loaded into the catalog
+
+statement ok
+UPDATE s.rp_interval_array_changed SET d = v
+
+query IT
+SELECT id, d FROM s.rp_interval_array_changed ORDER BY id
+----
+1	{00:01:00}
+2	{00:01:30}
+3	{00:00:01}
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE rp_interval_array_changed')
+
+foreach domain_name rp_changed_minute_array rp_changed_second_array
+
+statement ok
+CALL postgres_execute('ext', 'DROP DOMAIN {domain_name}')
+
+endloop
+
+# the same for an array column that is read as text, whose type is written with the fields of the catalog
+statement ok
+SET pg_array_as_varchar = true
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS rp_interval_array_text_changed')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE rp_interval_array_text_changed (id INTEGER PRIMARY KEY, v TEXT, a INTERVAL MINUTE[])')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO rp_interval_array_text_changed (id, v) VALUES (1, ''{60}''), (2, ''{90}''), (3, ''{1}'')')
+
+statement ok
+UPDATE s.rp_interval_array_text_changed SET a = v
+
+query IT
+SELECT id, a FROM s.rp_interval_array_text_changed ORDER BY id
+----
+1	{01:00:00}
+2	{01:30:00}
+3	{00:01:00}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE rp_interval_array_text_changed ALTER COLUMN a TYPE INTERVAL SECOND[] USING NULL')
+
+statement maybe
+UPDATE s.rp_interval_array_text_changed SET a = v
+----
+was changed since the table was loaded into the catalog
+
+statement ok
+UPDATE s.rp_interval_array_text_changed SET a = v
+
+query IT
+SELECT id, a FROM s.rp_interval_array_text_changed ORDER BY id
+----
+1	{00:01:00}
+2	{00:01:30}
+3	{00:00:01}
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE rp_interval_array_text_changed')
+
+statement ok
+RESET pg_array_as_varchar
