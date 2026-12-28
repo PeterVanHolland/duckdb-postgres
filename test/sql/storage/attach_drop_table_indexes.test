@@ -14,6 +14,9 @@ CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_idx_table, drop_idx_other,
 deferred_drop_idx, drop_idx_parted')
 
 statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_idx_items')
+
+statement ok
 CALL postgres_execute('s', 'CREATE TABLE drop_idx_table (i INTEGER)')
 
 statement ok
@@ -626,6 +629,210 @@ ALTER TABLE s.drop_idx_renamed RENAME TO drop_idx_other
 
 statement ok
 DETACH s
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+# the name of an index that went with a dropped column is free for a new index
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a table that is dropped and created again
+statement ok
+CREATE TABLE s.drop_idx_items (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_code ON s.drop_idx_items (code)
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (1, 10)
+
+statement ok
+DROP TABLE s.drop_idx_items
+
+statement ok
+CREATE TABLE s.drop_idx_items (id INTEGER, code VARCHAR)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_code ON s.drop_idx_items (code)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_idx_code''')
+----
+1
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (2, 'a')
+
+statement error
+INSERT INTO s.drop_idx_items VALUES (3, 'a')
+----
+duplicate key value violates unique constraint "drop_idx_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_idx_items WHERE code = ''a''')
+----
+1
+
+statement ok
+DROP TABLE s.drop_idx_items
+
+# a column that is dropped and added again, with a clear of the cache
+statement ok
+CREATE TABLE s.drop_idx_items (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_code ON s.drop_idx_items (code)
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (1, 10)
+
+statement ok
+ALTER TABLE s.drop_idx_items DROP COLUMN code
+
+statement ok
+ALTER TABLE s.drop_idx_items ADD COLUMN code VARCHAR
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_code ON s.drop_idx_items (code)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_idx_code''')
+----
+1
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (2, 'a')
+
+statement error
+INSERT INTO s.drop_idx_items VALUES (3, 'a')
+----
+duplicate key value violates unique constraint "drop_idx_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_idx_items WHERE code = ''a''')
+----
+1
+
+statement ok
+DROP TABLE s.drop_idx_items
+
+# and without the clear
+statement ok
+CREATE TABLE s.drop_idx_items (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_code ON s.drop_idx_items (code)
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (1, 10)
+
+statement ok
+ALTER TABLE s.drop_idx_items DROP COLUMN code
+
+statement ok
+ALTER TABLE s.drop_idx_items ADD COLUMN code VARCHAR
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_code ON s.drop_idx_items (code)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_idx_code''')
+----
+1
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (2, 'a')
+
+statement error
+INSERT INTO s.drop_idx_items VALUES (3, 'a')
+----
+duplicate key value violates unique constraint "drop_idx_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_idx_items WHERE code = ''a''')
+----
+1
+
+statement ok
+DROP TABLE s.drop_idx_items
+
+# a column that is only dropped, the new index on another column
+statement ok
+CREATE TABLE s.drop_idx_items (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_code ON s.drop_idx_items (code)
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (1, 10)
+
+statement ok
+ALTER TABLE s.drop_idx_items DROP COLUMN code
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_code ON s.drop_idx_items (id)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_idx_code''')
+----
+1
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (2)
+
+statement error
+INSERT INTO s.drop_idx_items VALUES (2)
+----
+duplicate key value violates unique constraint "drop_idx_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_idx_items WHERE id = 2')
+----
+1
+
+statement ok
+DROP TABLE s.drop_idx_items
+
+# a CREATE INDEX without IF NOT EXISTS
+statement ok
+CREATE TABLE s.drop_idx_items (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_code ON s.drop_idx_items (code)
+
+statement ok
+INSERT INTO s.drop_idx_items VALUES (1, 10)
+
+statement ok
+ALTER TABLE s.drop_idx_items DROP COLUMN code
+
+statement ok
+ALTER TABLE s.drop_idx_items ADD COLUMN code VARCHAR
+
+statement ok
+CREATE UNIQUE INDEX drop_idx_code ON s.drop_idx_items (code)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_idx_code''')
+----
+1
+
+statement ok
+DROP TABLE s.drop_idx_items
+
+statement ok
+DETACH s
+
+endloop
 
 statement ok
 RESET pg_enable_remote_pushdown
