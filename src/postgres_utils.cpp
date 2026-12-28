@@ -333,7 +333,7 @@ static bool TryRedshiftTypeToLogicalType(const PostgresTypeData &type_info, Post
 	return true;
 }
 
-LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> transaction,
+LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<ClientContext> context,
                                              optional_ptr<PostgresSchemaEntry> schema,
                                              const PostgresTypeConfig &type_config, const PostgresTypeData &type_info,
                                              PostgresType &postgres_type) {
@@ -364,7 +364,7 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 		child_type_info.type_schema = type_info.type_schema;
 		PostgresType child_pg_type;
 		auto child_type =
-		    PostgresUtils::TypeToLogicalType(transaction, schema, type_config, child_type_info, child_pg_type);
+		    PostgresUtils::TypeToLogicalType(context, schema, type_config, child_type_info, child_pg_type);
 		// populate the child OID from the actual Postgres type name
 		if (child_pg_type.oid == 0) {
 			child_pg_type.oid = TypeNameToPostgresOid(child_type_info.type_name);
@@ -473,16 +473,11 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 		return LogicalType::LIST(LogicalType::DOUBLE);
 	}
 
-	if (!transaction || !schema || type_info.type_schema.empty()) {
+	if (!context || !schema || type_info.type_schema.empty()) {
 		// unsupported, or no type schema to resolve custom types in
 		// (information_schema introspection) - fallback to varchar
 		postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
 		return LogicalType::VARCHAR;
-	}
-
-	auto context = transaction->GetContext();
-	if (!context) {
-		throw InternalException("Context is destroyed!?");
 	}
 
 	Identifier type_schema = Identifier(type_info.type_schema);
@@ -509,6 +504,79 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 	// either schema or type is not available so fallback to varchar
 	postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
 	return LogicalType::VARCHAR;
+}
+
+//! Redshift describes the GEOMETRY columns of a query with another OID than its catalog has
+static idx_t NormalizeRedshiftOid(idx_t oid) {
+	return oid == 3999 ? 3000 : oid;
+}
+
+bool PostgresUtils::ColumnTypeMatches(PostgresInstanceType instance_type, const PostgresTypeConfig &type_config,
+                                      const PostgresColumnType &described, const PostgresColumnType &expected,
+                                      const LogicalType &expected_type, const PostgresType &expected_postgres_type) {
+	if (expected_postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		// Postgres casts the values to VARCHAR, whatever their type is
+		return true;
+	}
+	bool redshift = instance_type == PostgresInstanceType::REDSHIFT;
+	bool same_oid = redshift ? NormalizeRedshiftOid(described.oid) == NormalizeRedshiftOid(expected.oid)
+	                         : described.oid == expected.oid;
+	if (same_oid && described.type_modifier == expected.type_modifier) {
+		return true;
+	}
+	// another type is fine when it is read in the same way, e.g. VARCHAR(10) and TEXT
+	PostgresTypeData type_data;
+	type_data.instance_type = instance_type;
+	if (redshift) {
+		type_data.type_name = RedshiftOidToName(NumericCast<uint32_t>(described.oid));
+	}
+	if (type_data.type_name.empty()) {
+		type_data.type_name = PostgresOidToName(NumericCast<uint32_t>(described.oid));
+	}
+	type_data.type_modifier = described.type_modifier;
+	PostgresType postgres_type;
+	auto type = TypeToLogicalType(nullptr, nullptr, type_config, type_data, postgres_type);
+	if (expected.oid == 0 && postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		// neither type is known by its OID: a table that was created by DuckDB with a column of a user-defined
+		// type (or of an array of it)
+		switch (expected_type.id()) {
+		case LogicalTypeId::ENUM:
+		case LogicalTypeId::STRUCT:
+		case LogicalTypeId::LIST:
+		case LogicalTypeId::GEOMETRY:
+			return true;
+		default:
+			return false;
+		}
+	}
+	if (postgres_type.info != expected_postgres_type.info) {
+		return false;
+	}
+	// the number of dimensions of an array is not a part of its type in Postgres: compare the types of the elements
+	const_reference<LogicalType> element_type = type;
+	const_reference<PostgresType> element_postgres_type = postgres_type;
+	const_reference<LogicalType> expected_element_type = expected_type;
+	const_reference<PostgresType> expected_element_postgres_type = expected_postgres_type;
+	if (type.id() == LogicalTypeId::LIST && expected_type.id() == LogicalTypeId::LIST) {
+		while (element_type.get().id() == LogicalTypeId::LIST && !element_postgres_type.get().children.empty()) {
+			element_type = ListType::GetChildType(element_type.get());
+			element_postgres_type = element_postgres_type.get().children[0];
+		}
+		while (expected_element_type.get().id() == LogicalTypeId::LIST &&
+		       !expected_element_postgres_type.get().children.empty()) {
+			expected_element_type = ListType::GetChildType(expected_element_type.get());
+			expected_element_postgres_type = expected_element_postgres_type.get().children[0];
+		}
+	}
+	if (element_postgres_type.get().info != expected_element_postgres_type.get().info) {
+		return false;
+	}
+	if (element_type.get().id() == LogicalTypeId::VARCHAR &&
+	    expected_element_type.get().id() == LogicalTypeId::VARCHAR) {
+		// a column that was created by DuckDB can have an alias (JSON)
+		return true;
+	}
+	return element_type.get() == expected_element_type.get();
 }
 
 LogicalType PostgresUtils::ToPostgresType(const LogicalType &input) {
