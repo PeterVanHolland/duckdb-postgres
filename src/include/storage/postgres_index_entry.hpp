@@ -24,7 +24,7 @@ struct PostgresIndexKey {
 	}
 };
 
-//! A column that an index of the session uses
+//! A column that the definition of an index of the session names
 struct PostgresIndexColumn {
 	//! The name in Postgres, as the session has it
 	string name;

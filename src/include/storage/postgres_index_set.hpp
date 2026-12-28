@@ -60,6 +60,8 @@ protected:
 	              const std::function<PostgresIndexChange(CreateIndexInfo &, vector<PostgresIndexColumn> &)> &change);
 
 private:
+	//! Whether the name of a definition stands for the row of the table
+	bool ReadsTableRow(ClientContext &context, const string &table_name, const string &server_name);
 	//! The retained indexes stay as they are cached, the ones of a renamed table keep their definitions
 	void CreateEntries(PostgresTransaction &transaction, const vector<PostgresIndexRows> &indexes,
 	                   const unordered_set<string> &retained, unordered_map<string, PostgresChangedIndex> &renamed);
