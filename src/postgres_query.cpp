@@ -5,6 +5,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "postgres_column_check.hpp"
 #include "postgres_parameters.hpp"
 #include "postgres_prepared_statement.hpp"
 #include "postgres_scanner.hpp"
@@ -228,9 +230,18 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 
 	PostgresConnection &con = *con_ptr;
 
+	// the columns that a query that is pushed down was written for
+	unique_ptr<PostgresColumnCheck> column_check;
+	if (pinned_connection_id == 0 && use_transaction) {
+		column_check = Transaction::Get(context, catalog).Cast<PostgresTransaction>().TakeColumnCheck(sql);
+	}
+
 	if (!ExtractFlag(input, "prepare", true)) {
 		if (param_values.size() > 0) {
 			throw BinderException("query parameters cannot be used with 'prepare=FALSE'");
+		}
+		if (column_check) {
+			column_check->Run(context, con);
 		}
 		return BindDML(context, input, return_types, names, catalog, con, std::move(preliminary_queries),
 		               std::move(sql), use_transaction, pinned_connection_id, PostgresParameters(), nullptr);
@@ -251,30 +262,38 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 			// suppress
 		}
 	});
-	PGresult *describe_prepared = nullptr;
-	if (ReadsWithBinaryCopy(context, catalog, query_mode, param_values)) {
-		// COPY does not execute the statement, so it is only needed for the description: use the unnamed statement,
-		// which needs no Close, and send Parse and Describe together
-		PGresult *prepared_res_ptr;
-		if (con.PrepareAndDescribeUnnamed(context, sql, prepared_res_ptr, describe_prepared)) {
-			PostgresResult describe_owner(describe_prepared);
-			prepared = make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, string(), sql,
-			                                                prepared_res_ptr);
-			describe_owner.res = nullptr;
+	// COPY does not execute the statement, so it is only needed for the description: use the unnamed statement, which
+	// needs no Close
+	string stmt_name = ReadsWithBinaryCopy(context, catalog, query_mode, param_values)
+	                       ? string()
+	                       : PostgresPreparedStatement::GenerateName();
+	// the checked columns are described first: when their types have changed the query itself can be invalid
+	vector<PostgresDescribeCommand> commands;
+	if (column_check) {
+		commands = column_check->GetCommands();
+	}
+	commands.emplace_back(stmt_name, sql);
+	con.PrepareAndDescribe(context, commands);
+	auto &command = commands.back();
+	auto take_prepared = [&]() {
+		PGresult *prepare_result = nullptr;
+		if (command.prepare_result) {
+			std::swap(prepare_result, command.prepare_result->res);
 		}
+		prepared =
+		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepare_result);
+	};
+	if (command.prepare_result && PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK) {
+		take_prepared();
+	}
+	if (column_check) {
+		column_check->Verify(con, commands);
 	}
 	if (!prepared) {
-		string stmt_name = PostgresPreparedStatement::GenerateName();
-		if (PostgresConnection::DebugPrintQueries()) {
-			Printer::Print("PREPARE " + stmt_name + ": " + sql + "\n");
-		}
-		PGresult *prepared_res_ptr = con.Prepare(context, stmt_name, sql);
-		prepared =
-		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepared_res_ptr);
-		// use describe_prepared
-		describe_prepared = con.DescribePrepared(context, prepared->GetName());
+		// reports the error
+		take_prepared();
 	}
-	PostgresResult describe_wrapper(describe_prepared);
+	PGresult *describe_prepared = command.describe_result ? command.describe_result->res : nullptr;
 	PostgresPreparedStatement::VerifyDescription(con.GetConn(), describe_prepared);
 	int nparams = PQnparams(describe_prepared);
 	if (nparams != param_values.size()) {
@@ -309,6 +328,10 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		type_data.type_modifier = PQfmod(describe_prepared, c);
 		auto converted_type = PostgresUtils::TypeToLogicalType(nullptr, nullptr, type_config, type_data, postgres_type);
 		result->postgres_types.push_back(postgres_type);
+		PostgresColumnType column_type;
+		column_type.oid = PQftype(describe_prepared, c);
+		column_type.type_modifier = type_data.type_modifier;
+		result->postgres_column_types.push_back(column_type);
 		return_types.emplace_back(converted_type);
 		char *name_ptr = PQfname(describe_prepared, c);
 		string name = name_ptr ? name_ptr : "unnamed";
@@ -317,6 +340,8 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	PostgresUtils::DeduplicateColumns(names);
 
 	// set up the bind data
+	result->check_column_types = PostgresColumnCheck::IsEnabled(context);
+	result->bind_transaction = MetaTransaction::Get(context).global_transaction_id;
 	result->type_config = type_config;
 	result->dsn = con.GetDSN();
 	result->types = return_types;
