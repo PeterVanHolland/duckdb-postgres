@@ -24,11 +24,15 @@ public:
 public:
 	static string GetInitializeQuery(const vector<string> &schemas);
 
-	optional_ptr<CatalogEntry> CreateIndex(PostgresTransaction &transaction, CreateIndexInfo &info,
-	                                       TableCatalogEntry &table);
+	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
+	                                       CreateIndexInfo &info, TableCatalogEntry &table);
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void EntriesCleared() override;
+
+private:
+	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
