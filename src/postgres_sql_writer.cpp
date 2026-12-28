@@ -464,6 +464,731 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	return result;
 }
 
+//! The select-list entry with an alias, the last one if several have it
+static optional_idx PostgresFindAlias(const vector<unique_ptr<ParsedExpression>> &select_list, const Identifier &name) {
+	optional_idx result;
+	for (idx_t i = 0; i < select_list.size(); i++) {
+		if (select_list[i]->GetAlias() == name) {
+			result = i;
+		}
+	}
+	return result;
+}
+
+static idx_t PostgresFirstStar(const vector<unique_ptr<ParsedExpression>> &select_list);
+
+static bool PostgresIsAggregateCall(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	       PostgresCapabilities::IsAggregateFunction(
+	           expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+}
+
+//! The tables, subqueries and functions that a query finds in the parts of its FROM clause
+static vector<reference<TableRef>> PostgresCollectTables(const vector<reference<TableRef>> &from_tables) {
+	vector<reference<TableRef>> result;
+	for (auto &table : from_tables) {
+		PostgresCapabilities::CollectTables(table, result);
+	}
+	return result;
+}
+
+void PostgresSQLWriter::PushScope(vector<reference<TableRef>> from_tables) {
+	// the columns of a join do not include the system columns of its tables
+	bool has_system_columns = std::any_of(from_tables.begin(), from_tables.end(), [&](TableRef &table) {
+		return table.type == TableReferenceType::BASE_TABLE && !IsCTEReference(table.Cast<BaseTableRef>());
+	});
+	FromClause from_clause(std::move(from_tables), name_scopes.size());
+	name_scopes.emplace_back(std::move(from_clause), cte_scopes.size(), has_system_columns);
+}
+
+void PostgresSQLWriter::HideScopes(bool is_hidden) {
+	for (idx_t i = current_from_clause.scope_count; i < name_scopes.size(); i++) {
+		name_scopes[i].is_hidden = is_hidden;
+	}
+}
+
+//! A FROM clause with copies of the parts of another one
+static unique_ptr<TableRef> PostgresCopyTables(const vector<reference<TableRef>> &from_tables) {
+	auto result = from_tables[0].get().Copy();
+	for (idx_t i = 1; i < from_tables.size(); i++) {
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = std::move(result);
+		join->right = from_tables[i].get().Copy();
+		result = std::move(join);
+	}
+	return result;
+}
+
+static unique_ptr<SelectStatement> PostgresSelectFrom(unique_ptr<ParsedExpression> expr,
+                                                      unique_ptr<TableRef> from_table) {
+	auto node = make_uniq<SelectNode>();
+	node->select_list.push_back(std::move(expr));
+	node->from_table = std::move(from_table);
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(node);
+	return statement;
+}
+
+static unique_ptr<ParsedExpression> PostgresScalarSubquery(unique_ptr<SelectStatement> query) {
+	auto result = make_uniq<SubqueryExpression>();
+	result->GetSubqueryTypeMutable() = SubqueryType::SCALAR;
+	result->SubqueryMutable() = std::move(query);
+	return std::move(result);
+}
+
+//! A query that returns the rows of another one as a single column
+static unique_ptr<SelectStatement> PostgresSelectRows(unique_ptr<SelectStatement> query, const Identifier &name) {
+	return PostgresSelectFrom(make_uniq<ColumnRefExpression>(name), make_uniq<SubqueryRef>(std::move(query), name));
+}
+
+LogicalType PostgresSQLWriter::InferNestedType(unique_ptr<SelectStatement> query, idx_t scope_count) {
+	vector<reference<SelectNode>> outer_queries;
+	auto add_query = [&](unique_ptr<TableRef> from_table) {
+		query = PostgresSelectFrom(PostgresScalarSubquery(std::move(query)), std::move(from_table));
+	};
+	idx_t cte_count = cte_scopes.size();
+	while (true) {
+		// a CTE can use the columns of the scopes around its WITH clause and the CTEs around it
+		idx_t outer_count = scope_count > 0 ? name_scopes[scope_count - 1].cte_count : 0;
+		for (; cte_count > outer_count; cte_count--) {
+			add_query(make_uniq<EmptyTableRef>());
+			auto &ctes = cte_scopes[cte_count - 1].get();
+			auto count = VisibleCTECount(ctes);
+			for (auto cte = ctes.map.begin(); count > 0; cte++, count--) {
+				query->node->cte_map.map.insert(cte->first, cte->second->Copy());
+			}
+		}
+		if (scope_count == 0) {
+			break;
+		}
+		add_query(PostgresCopyTables(name_scopes[--scope_count].tables));
+		outer_queries.push_back(query->node->Cast<SelectNode>());
+	}
+	auto types = BindTypes(*query->node->Copy());
+	if (types.empty() && !outer_queries.empty()) {
+		// an aggregate or GROUPING of an outer query is only valid with its groups
+		for (idx_t i = 0; i < outer_queries.size(); i++) {
+			auto &keys = outer_queries[outer_queries.size() - i - 1].get().groups.group_expressions;
+			for (auto &group : name_scopes[i].groups) {
+				if (group.get().GetExpressionClass() == ExpressionClass::STAR) {
+					auto &table = group.get().Cast<StarExpression>().RelationName();
+					for (auto &column : GetColumns(i, table)) {
+						keys.push_back(make_uniq<ColumnRefExpression>(column.first, table));
+					}
+				} else if (group.get().GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+					// Postgres only finds the columns among the keys of an outer query
+					keys.push_back(group.get().Copy());
+				}
+			}
+		}
+		types = BindTypes(*query->node);
+	}
+	return types.empty() ? LogicalType(LogicalType::INVALID) : types[0];
+}
+
+Identifier PostgresSQLWriter::GetUnusedName() {
+	string result = "postgres_row";
+	while (identifier_spelling.count(result) > 0 || ambiguous_identifiers.count(result) > 0) {
+		result += "_";
+	}
+	return Identifier(result);
+}
+
+bool PostgresSQLWriter::HasColumns(TableRef &table) {
+	if (table_columns.count(&table) > 0 || table.type == TableReferenceType::EMPTY_FROM) {
+		return true;
+	}
+	if (table.type != TableReferenceType::BASE_TABLE || !table.column_name_alias.empty() ||
+	    IsCTEReference(table.Cast<BaseTableRef>())) {
+		return false;
+	}
+	auto entry = LookupTable(table.Cast<BaseTableRef>());
+	if (!entry) {
+		return false;
+	}
+	auto &columns = table_columns[&table];
+	for (auto &column : entry->GetColumns().Logical()) {
+		columns.emplace(column.Name(), column.Type());
+	}
+	return true;
+}
+
+void PostgresSQLWriter::AddColumns(TableRef &table, const LogicalType &row_type) {
+	auto &columns = table_columns[&table];
+	for (auto &column : StructType::GetChildTypes(row_type)) {
+		columns.emplace(column.first, column.second);
+	}
+	if (table.type == TableReferenceType::TABLE_FUNCTION && !table.alias.empty() && table.column_name_alias.empty()) {
+		// a column with the alias of its function has the name of the function as well
+		auto entry = columns.find(table.alias);
+		if (entry != columns.end()) {
+			auto &function = table.Cast<TableFunctionRef>().function->Cast<FunctionExpression>();
+			columns.emplace(function.FunctionName(), entry->second);
+		}
+	}
+}
+
+bool PostgresSQLWriter::InferColumns(TableRef &table) {
+	auto query = PostgresSelectFrom(make_uniq<StarExpression>(), table.Copy());
+	auto type = InferNestedType(PostgresSelectRows(std::move(query), GetUnusedName()), 0);
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	AddColumns(table, type);
+	return true;
+}
+
+bool PostgresSQLWriter::InferColumns(const FromClause &from_clause) {
+	auto name = GetUnusedName();
+	auto query = make_uniq<SelectNode>();
+	query->from_table = PostgresCopyTables(from_clause.tables);
+	auto copies = PostgresCollectTables({*query->from_table});
+	auto tables = PostgresCollectTables(from_clause.tables);
+	vector<reference<TableRef>> unknown_tables;
+	idx_t unnamed_count = 0;
+	for (idx_t i = 0; i < tables.size(); i++) {
+		auto &copy = copies[i].get();
+		if (PostgresCapabilities::GetTableName(copy).empty()) {
+			// the name that DuckDB gives to a subquery without an alias
+			unnamed_count++;
+			copy.alias = Identifier("unnamed_subquery" + (unnamed_count > 1 ? to_string(unnamed_count) : ""));
+		}
+		if (HasColumns(tables[i]) || InferColumns(tables[i])) {
+			continue;
+		}
+		// a query finds the row of a table behind its columns, a star finds the table
+		auto star = make_uniq<StarExpression>(PostgresCapabilities::GetTableName(copy));
+		auto rows = PostgresSelectRows(PostgresSelectFrom(std::move(star), make_uniq<EmptyTableRef>()), name);
+		query->select_list.push_back(PostgresScalarSubquery(std::move(rows)));
+		unknown_tables.push_back(tables[i]);
+	}
+	auto statement = make_uniq<SelectStatement>();
+	statement->node = std::move(query);
+	auto type = InferNestedType(PostgresSelectRows(std::move(statement), name), from_clause.scope_count);
+	if (type.id() != LogicalTypeId::STRUCT) {
+		return false;
+	}
+	for (idx_t i = 0; i < unknown_tables.size(); i++) {
+		AddColumns(unknown_tables[i], StructType::GetChildType(type, i));
+	}
+	return true;
+}
+
+const identifier_map_t<LogicalType> &PostgresSQLWriter::GetColumns(idx_t scope_index, const Identifier &name) {
+	auto &scope = name_scopes[scope_index];
+	auto entry = scope.columns.find(name);
+	if (entry != scope.columns.end()) {
+		return entry->second;
+	}
+	identifier_map_t<LogicalType> result;
+	auto all_ctes = cte_scopes;
+	cte_scopes.erase(cte_scopes.begin() + NumericCast<int64_t>(scope.cte_count), cte_scopes.end());
+	for (auto &table : PostgresCollectTables(scope.tables)) {
+		if (!name.empty() && !PostgresCapabilities::HasTable(table, name)) {
+			continue;
+		}
+		// most tables use neither the tables in front of them nor the scopes around them
+		if (!HasColumns(table) && !InferColumns(table) && !InferColumns(scope.from_clause)) {
+			// e.g. a CTE that nothing uses and that is not valid, DuckDB does not bind it
+			throw PostgresPushdownNotSupported("cannot determine the columns of a table");
+		}
+		auto &columns = table_columns[&table.get()];
+		result.insert(columns.begin(), columns.end());
+	}
+	cte_scopes = std::move(all_ctes);
+	return scope.columns.emplace(name, std::move(result)).first->second;
+}
+
+idx_t PostgresSQLWriter::WrittenColumnIndex(const vector<Identifier> &names) {
+	if (names.size() >= 2 && table_bindings.count(names[0].GetIdentifierName()) > 0) {
+		return 1;
+	}
+	return names.size() >= 3 && table_bindings.count(names[1].GetIdentifierName()) > 0 ? 2 : 0;
+}
+
+bool PostgresSQLWriter::IsSystemColumn(const Identifier &name) {
+	return PostgresCapabilities::IsSystemColumn(GetSpelling(name.GetIdentifierName()));
+}
+
+bool PostgresSQLWriter::HasTable(const NameScope &scope, const vector<Identifier> &names, idx_t count) {
+	if (count == 0 || count > 2) {
+		return count == 0;
+	}
+	auto &name = names[count - 1];
+	auto schema = count == 2 ? names[0] : Identifier();
+	// a CTE has no schema
+	auto default_schema = count == 2 && HasCTE(name, scope.cte_count) ? Identifier() : *catalog.GetDefaultSchema();
+	return std::any_of(scope.tables.begin(), scope.tables.end(), [&](const TableRef &table) {
+		return PostgresCapabilities::HasTable(table, name, schema, default_schema);
+	});
+}
+
+optional_ptr<const LogicalType> PostgresSQLWriter::FindColumn(idx_t scope_index, const vector<Identifier> &names,
+                                                              idx_t column_index) {
+	if (!HasTable(name_scopes[scope_index], names, column_index)) {
+		return nullptr;
+	}
+	auto &columns = GetColumns(scope_index, column_index > 0 ? names[column_index - 1] : Identifier());
+	auto entry = columns.find(names[column_index]);
+	return entry == columns.end() ? nullptr : &entry->second;
+}
+
+PostgresSQLWriter::NameKind PostgresSQLWriter::MatchName(idx_t scope_index, const ColumnRefExpression &column,
+                                                         bool any_type) {
+	auto &names = column.ColumnNames();
+	for (auto count = names.size(); count > 0; count--) {
+		auto type = FindColumn(scope_index, names, count - 1);
+		if (type) {
+			// the names behind the column are fields
+			bool has_fields = any_type || count == names.size() || type->id() == LogicalTypeId::STRUCT ||
+			                  type->id() == LogicalTypeId::GEOMETRY || type->id() == LogicalTypeId::SQLNULL;
+			return has_fields ? static_cast<NameKind>(count) : NameKind::NONE;
+		}
+	}
+	return HasTable(name_scopes[scope_index], names, names.size()) ? NameKind::ROW : NameKind::NONE;
+}
+
+bool PostgresSQLWriter::LosesSchema(const NameScope &scope, idx_t column_index) {
+	// a SEMI or ANTI join has the name of its left side but not the schema
+	return column_index == 2 &&
+	       std::any_of(scope.tables.begin(), scope.tables.end(), PostgresCapabilities::HasSemiJoin);
+}
+
+bool PostgresSQLWriter::HasAlias(const NameScope &scope, const ColumnRefExpression &column) {
+	return ExpressionBinder::IsPotentialAlias(column) && scope.aliases.count(column.GetColumnName()) > 0;
+}
+
+//! Whether the columns of a FROM clause can be those of more than one table
+static bool PostgresHasJoin(const vector<reference<TableRef>> &from_tables) {
+	return from_tables.size() > 1 || from_tables[0].get().type == TableReferenceType::JOIN;
+}
+
+bool PostgresSQLWriter::IsGroup(const NameScope &scope, const ColumnRefExpression &column) {
+	auto &names = column.ColumnNames();
+	return std::any_of(scope.groups.begin(), scope.groups.end(), [&](const_reference<ParsedExpression> group) {
+		if (group.get().Equals(column)) {
+			return true;
+		}
+		// the column of a USING clause is that of only one side
+		if (group.get().GetExpressionClass() != ExpressionClass::COLUMN_REF || PostgresHasJoin(scope.tables)) {
+			return false;
+		}
+		// the name of the table can be in front of both, of one of them or of none
+		auto &key = group.get().Cast<ColumnRefExpression>().ColumnNames();
+		auto count = key.size() - TableNameCount(scope, key);
+		return count == names.size() - TableNameCount(scope, names) &&
+		       std::equal(key.rbegin(), key.rbegin() + NumericCast<int64_t>(count), names.rbegin());
+	});
+}
+
+idx_t PostgresSQLWriter::TableNameCount(const NameScope &scope, const vector<Identifier> &names) {
+	if (names.size() > 2 && HasTable(scope, names, 2)) {
+		return 2;
+	}
+	return names.size() > 1 && HasTable(scope, names, 1) ? 1 : 0;
+}
+
+PostgresSQLWriter::NameMatch PostgresSQLWriter::FindName(const ColumnRefExpression &column) {
+	NameMatch result;
+	for (idx_t i = name_scopes.size(); i > 0; i--) {
+		auto &scope = name_scopes[i - 1];
+		auto kind = MatchName(i - 1, column);
+		if (kind != NameKind::NONE && (!scope.only_groups || IsGroup(scope, column))) {
+			return NameMatch(i, kind);
+		}
+		if (HasAlias(scope, column) && (kind == NameKind::NONE || kind == NameKind::ROW)) {
+			return NameMatch(i, NameKind::ALIAS);
+		}
+		// a column that is no group of a HAVING clause can be one of an outer query
+		if (kind != NameKind::NONE && result.scope_count == 0) {
+			result = NameMatch(i, kind);
+		}
+	}
+	return result;
+}
+
+PostgresSQLWriter::NameMatch PostgresSQLWriter::FindPostgresName(const ColumnRefExpression &column) {
+	auto &names = column.ColumnNames();
+	auto column_index = WrittenColumnIndex(names);
+	bool is_system_column = column_index == 0 && IsSystemColumn(names[0]);
+	// a column that DuckDB has renamed is written with its name in Postgres
+	auto written_names = names;
+	written_names[column_index] = Identifier(GetSpelling(names[column_index].GetIdentifierName()));
+	auto count_columns = [&](idx_t scope_index) -> idx_t {
+		auto &scope = name_scopes[scope_index];
+		bool has_column =
+		    FindColumn(scope_index, names, column_index) || FindColumn(scope_index, written_names, column_index);
+		// a column alias hides the system column of its own table
+		bool has_system_column =
+		    is_system_column && scope.has_system_columns && (!has_column || scope.tables.size() > 1);
+		return (has_column ? 1 : 0) + (has_system_column ? 1 : 0);
+	};
+	for (idx_t i = name_scopes.size(); i > 0; i--) {
+		auto &scope = name_scopes[i - 1];
+		if (scope.is_hidden || !HasTable(scope, names, column_index) || LosesSchema(scope, column_index)) {
+			continue;
+		}
+		auto column_count = count_columns(i - 1);
+		if (column_count > 0) {
+			for (idx_t j = 0; j < i - 1; j++) {
+				bool is_left_side = name_scopes[j].from_clause.scope_count == scope.from_clause.scope_count;
+				column_count += is_left_side && !name_scopes[j].is_hidden ? count_columns(j) : 0;
+			}
+			// a column of two tables or of two left sides is ambiguous
+			return column_count > 1 ? NameMatch() : NameMatch(i, static_cast<NameKind>(column_index + 1));
+		}
+		if (column_index > 0) {
+			// only the nearest table with the name counts
+			return NameMatch();
+		}
+	}
+	for (idx_t i = name_scopes.size(); i > 0; i--) {
+		// the row of a table comes behind the columns of all queries, its columns are fields of the row
+		auto &scope = name_scopes[i - 1];
+		if (!scope.is_hidden && HasTable(scope, names, 1)) {
+			return NameMatch(i, column.IsQualified() ? NameKind::TABLE_COLUMN : NameKind::ROW);
+		}
+	}
+	return NameMatch();
+}
+
+bool PostgresSQLWriter::IsAmbiguous(const ColumnRefExpression &column) {
+	auto &names = column.ColumnNames();
+	auto column_index = WrittenColumnIndex(names);
+	bool is_system_column = column_index == 0 && IsSystemColumn(names[0]);
+	bool result = false;
+	for (auto &scope : name_scopes) {
+		// a schema and a table are the row of the table
+		result = result || HasAlias(scope, column) || LosesSchema(scope, column_index) ||
+		         (is_system_column && scope.has_system_columns) || (names.size() == 2 && HasTable(scope, names, 2));
+	}
+	if (result || name_scopes.size() < 2) {
+		return result;
+	}
+	bool is_qualified = column.IsQualified();
+	auto &name = names[column_index].GetIdentifierName();
+	result = !StringUtil::CIEquals(GetSpelling(name), name);
+	for (idx_t i = 0; i < column_index; i++) {
+		// a column with the name of the table can have a field with the name of the column
+		result = result || result_names.count(names[i]) > 0 || catalog_columns.count(names[i].GetIdentifierName()) > 0;
+	}
+	idx_t table_count = 0;
+	for (idx_t i = 0; i < name_scopes.size(); i++) {
+		auto &scope = name_scopes[i];
+		bool has_table = HasTable(scope, names, MaxValue<idx_t>(column_index, 1));
+		table_count += has_table ? 1 : 0;
+		bool is_left_side = scope.from_clause.scope_count < i;
+		if (is_qualified) {
+			result = result || (has_table && scope.is_hidden);
+		} else {
+			result = result || scope.is_hidden || scope.only_groups || is_left_side;
+		}
+	}
+	return result || table_count != (is_qualified ? 1 : 0);
+}
+
+bool PostgresSQLWriter::DefinesColumns(idx_t scope_index, const ParsedExpression &expr) {
+	auto expr_class = expr.GetExpressionClass();
+	if (expr_class == ExpressionClass::STAR) {
+		auto &table = expr.Cast<StarExpression>().RelationName();
+		return table.empty() || HasTable(name_scopes[scope_index], {table}, 1);
+	}
+	if (expr_class == ExpressionClass::COLUMN_REF) {
+		auto &column = expr.Cast<ColumnRefExpression>();
+		return !WriteValueFunction(column).empty() || MatchName(scope_index, column) != NameKind::NONE;
+	}
+	// the columns of a subquery are not looked up
+	bool result = !expr.HasSubquery();
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result && DefinesColumns(scope_index, child); });
+	return result;
+}
+
+idx_t PostgresSQLWriter::FindGroup(const ParsedExpression &expr) {
+	for (idx_t i = name_scopes.size(); i > 0; i--) {
+		auto &groups = name_scopes[i - 1].groups;
+		if (std::any_of(groups.begin(), groups.end(),
+		                [&](const_reference<ParsedExpression> group) { return group.get().Equals(expr); })) {
+			return i;
+		}
+	}
+	return 0;
+}
+
+idx_t PostgresSQLWriter::FindAggregateScope(const ParsedExpression &aggregate) {
+	// the innermost column decides, which can be a group or an alias, DuckDB ignores those in subqueries
+	idx_t result = 0;
+	std::function<void(const ParsedExpression &)> find_columns = [&](const ParsedExpression &expr) {
+		if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			return;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+			ParsedExpressionIterator::EnumerateChildren(expr, find_columns);
+			return;
+		}
+		auto &column = expr.Cast<ColumnRefExpression>();
+		result = MaxValue(result, FindGroup(column));
+		auto scope_count = name_scopes.size();
+		while (scope_count > result && MatchName(scope_count - 1, column, true) == NameKind::NONE &&
+		       !HasAlias(name_scopes[scope_count - 1], column)) {
+			scope_count--;
+		}
+		result = scope_count;
+	};
+	find_columns(aggregate);
+	return result > 0 ? result : name_scopes.size();
+}
+
+void PostgresSQLWriter::UseColumns(idx_t scope_count, const std::function<void()> &callback) {
+	bool only_groups = name_scopes[scope_count - 1].only_groups;
+	name_scopes[scope_count - 1].only_groups = false;
+	callback();
+	name_scopes[scope_count - 1].only_groups = only_groups;
+}
+
+string PostgresSQLWriter::WriteVerifiedAggregate(const FunctionExpression &func) {
+	std::function<bool(const ParsedExpression &)> is_ambiguous = [&](const ParsedExpression &expr) {
+		auto expr_class = expr.GetExpressionClass();
+		bool result = expr_class == ExpressionClass::STAR ||
+		              (expr_class == ExpressionClass::COLUMN_REF &&
+		               (FindGroup(expr) > 0 || IsAmbiguous(expr.Cast<ColumnRefExpression>())));
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { result = result || is_ambiguous(child); });
+		return result;
+	};
+	auto scope_count = name_scopes.size();
+	if (scope_count < 2 || (!func.HasSubquery() && !is_ambiguous(func))) {
+		return WriteFunctionInternal(func);
+	}
+	string result;
+	aggregate_scopes.emplace_back(scope_count, 0);
+	auto duckdb_scope = FindAggregateScope(func);
+	UseColumns(duckdb_scope, [&]() {
+		VerifyNames(func);
+		result = WriteFunctionInternal(func);
+	});
+	// Postgres computes an aggregate in the query of its innermost column, which can be one of a subquery in it
+	auto postgres_scope = aggregate_scopes.back().second;
+	aggregate_scopes.pop_back();
+	if (duckdb_scope != (postgres_scope == 0 ? scope_count : postgres_scope)) {
+		throw PostgresPushdownNotSupported("the aggregate " + func.ToString() + " with a column of an outer query");
+	}
+	return result;
+}
+
+void PostgresSQLWriter::VerifyGrouping(const OperatorExpression &grouping) {
+	idx_t grouped_scope = 0;
+	for (auto &key : grouping.GetChildren()) {
+		auto scope_count = FindGroup(*key);
+		if (scope_count == 0) {
+			// a key that is written in another way, e.g. without the name of its table
+			continue;
+		}
+		// Postgres looks for the groups in the query of the innermost column and allows no column of another one
+		auto key_scope = name_scopes.size();
+		while (key_scope > 0 && !DefinesColumns(key_scope - 1, *key)) {
+			key_scope--;
+		}
+		if (key_scope != scope_count || (grouped_scope > 0 && grouped_scope != scope_count)) {
+			throw PostgresPushdownNotSupported(grouping.ToString() + " with a column of an outer query");
+		}
+		grouped_scope = scope_count;
+	}
+}
+
+void PostgresSQLWriter::AddAggregateColumn(idx_t scope_count) {
+	for (auto &aggregate : aggregate_scopes) {
+		if (scope_count <= aggregate.first) {
+			// a name that is not found is no column of a known query
+			aggregate.second =
+			    MaxValue<idx_t>(aggregate.second, scope_count == 0 ? DConstants::INVALID_INDEX : scope_count);
+		}
+	}
+}
+
+void PostgresSQLWriter::VerifyStar(const StarExpression &star) {
+	bool is_column = false;
+	auto scope_count = name_scopes.size();
+	for (; scope_count > 0 && !DefinesColumns(scope_count - 1, star); scope_count--) {
+		// DuckDB takes the fields of a column before the columns of an outer table
+		is_column = is_column || FindColumn(scope_count - 1, {star.RelationName()}, 0);
+	}
+	// a HAVING clause has no star of its own tables in DuckDB
+	bool is_other_table =
+	    scope_count > 0 && (name_scopes[scope_count - 1].is_hidden || name_scopes[scope_count - 1].only_groups);
+	if (is_column || is_other_table) {
+		throw PostgresPushdownNotSupported("the columns " + star.ToString() +
+		                                   ", which Postgres does not find in the same place");
+	}
+	AddAggregateColumn(scope_count);
+}
+
+void PostgresSQLWriter::VerifyAlias(const ColumnRefExpression &column, idx_t alias_scope, idx_t column_scope) {
+	auto &name = column.GetColumnName();
+	auto &result = *name_scopes[alias_scope - 1].aliases[name];
+	bool is_column = false;
+	if (column_scope > 0 && result.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		// the result can be the very column that Postgres finds, a join can have two columns with the name
+		auto &names = result.Cast<ColumnRefExpression>().ColumnNames();
+		auto &scope = name_scopes[column_scope - 1];
+		is_column =
+		    names.back() == name && TableNameCount(scope, names) + 1 == names.size() && !PostgresHasJoin(scope.tables);
+	}
+	if (!is_column) {
+		throw PostgresPushdownNotSupported("the alias " + column.ToString() + " in an expression");
+	}
+}
+
+void PostgresSQLWriter::VerifyColumn(const ColumnRefExpression &column) {
+	bool has_outer_key = std::any_of(name_scopes.begin(), name_scopes.end(), [](const NameScope &scope) {
+		return scope.has_outer_key && !scope.groups.empty();
+	});
+	bool is_ambiguous = IsAmbiguous(column);
+	if (!is_ambiguous && !has_outer_key && aggregate_scopes.empty()) {
+		return;
+	}
+	auto match = FindPostgresName(column);
+	auto duckdb_match = is_ambiguous ? FindName(column) : match;
+	if (duckdb_match.kind == NameKind::ALIAS) {
+		VerifyAlias(column, duckdb_match.scope_count, match.scope_count);
+	} else if (duckdb_match.scope_count != match.scope_count || duckdb_match.kind != match.kind) {
+		throw PostgresPushdownNotSupported("the name " + column.ToString() + ", which Postgres finds in another table");
+	}
+	for (idx_t i = name_scopes.size(); i > match.scope_count; i--) {
+		auto &scope = name_scopes[i - 1];
+		if (scope.has_outer_key && !scope.groups.empty()) {
+			// Postgres takes a column of an outer query for a constant, also in the grouping sets without it
+			throw PostgresPushdownNotSupported("the column " + column.ToString() +
+			                                   " of an outer query in GROUPING SETS");
+		}
+	}
+	AddAggregateColumn(match.scope_count);
+}
+
+void PostgresSQLWriter::VerifyNames(const ParsedExpression &expr) {
+	auto expr_class = expr.GetExpressionClass();
+	if (expr_class == ExpressionClass::COLUMN_REF) {
+		auto &column = expr.Cast<ColumnRefExpression>();
+		if (WriteValueFunction(column).empty()) {
+			VerifyColumn(column);
+		}
+		return;
+	}
+	if (expr_class == ExpressionClass::STAR) {
+		VerifyStar(expr.Cast<StarExpression>());
+	}
+	if (expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION && name_scopes.size() > 1) {
+		VerifyGrouping(expr.Cast<OperatorExpression>());
+	}
+	auto verify_children = [&]() {
+		ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) { VerifyNames(child); });
+	};
+	idx_t scope_count = 0;
+	if (std::any_of(name_scopes.begin(), name_scopes.end(), [](const NameScope &scope) { return scope.only_groups; })) {
+		// all columns can be used in an aggregate and in a key of the GROUP BY
+		scope_count = PostgresIsAggregateCall(expr) ? FindAggregateScope(expr) : FindGroup(expr);
+	}
+	if (scope_count > 0) {
+		UseColumns(scope_count, verify_children);
+	} else {
+		verify_children();
+	}
+}
+
+void PostgresSQLWriter::VerifyNames(const SelectNode &node) {
+	auto scope_index = name_scopes.size();
+	PushScope({*node.from_table});
+	auto &scope = name_scopes.back();
+	auto verify_key = [&](const ParsedExpression &key) {
+		if (key.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			auto &column = key.Cast<ColumnRefExpression>();
+			if (ExpressionBinder::IsPotentialAlias(column) &&
+			    PostgresFindAlias(node.select_list, column.GetColumnName()).IsValid()) {
+				if (column.IsQualified()) {
+					// DuckDB takes alias.x for the alias x, also if a table has the name alias
+					throw PostgresPushdownNotSupported("the alias " + column.ToString() + " as a key");
+				}
+				// Postgres finds a bare alias as well
+				return;
+			}
+		}
+		VerifyNames(key);
+	};
+	auto add_group = [&](const ParsedExpression &key) {
+		scope.groups.push_back(key);
+		scope.has_outer_key =
+		    scope.has_outer_key || (node.groups.grouping_sets.size() > 1 && !DefinesColumns(scope_index, key));
+		// a star does not tell its columns
+		if (key.GetExpressionClass() == ExpressionClass::STAR && !DefinesColumns(scope_index, key)) {
+			throw PostgresPushdownNotSupported("the columns " + key.ToString() + " of an outer query in GROUP BY");
+		}
+	};
+	// a key uses neither the groups nor the aliases of its query
+	for (auto &group : node.groups.group_expressions) {
+		verify_key(*group);
+	}
+	bool has_star = PostgresFirstStar(node.select_list) < node.select_list.size();
+	for (auto &group : node.groups.group_expressions) {
+		int64_t position;
+		if (group->GetExpressionClass() == ExpressionClass::CONSTANT &&
+		    group->Cast<ConstantExpression>().GetLiteral().TryGetInt64(position)) {
+			for (idx_t i = 0; i < node.select_list.size(); i++) {
+				// a star has any number of results, it is a key itself
+				if (has_star || position == NumericCast<int64_t>(i + 1)) {
+					add_group(*node.select_list[i]);
+				}
+			}
+			continue;
+		}
+		const_reference<ParsedExpression> key = *group;
+		if (group->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		    ExpressionBinder::IsPotentialAlias(group->Cast<ColumnRefExpression>())) {
+			auto &column = group->Cast<ColumnRefExpression>();
+			auto alias = PostgresFindAlias(node.select_list, column.GetColumnName());
+			auto kind = alias.IsValid() ? MatchName(scope_index, column) : NameKind::NONE;
+			if (alias.IsValid() && (kind == NameKind::NONE || kind == NameKind::ROW)) {
+				if (kind == NameKind::ROW || (IsSystemColumn(column.GetColumnName()) && scope.has_system_columns)) {
+					// Postgres finds a bare alias behind the system columns and before the row of a table
+					throw PostgresPushdownNotSupported("the alias " + column.ToString() + " in GROUP BY");
+				}
+				key = *node.select_list[alias.GetIndex()];
+				// the results before the alias can use it as well
+				scope.aliases[column.GetColumnName()] = key.get();
+			}
+		}
+		add_group(key);
+	}
+	for (auto &expr : node.select_list) {
+		VerifyNames(*expr);
+		if (expr->HasAlias()) {
+			scope.aliases[expr->GetAlias()] = *expr;
+		}
+	}
+	if (node.where_clause) {
+		// the rows are not grouped yet
+		vector<const_reference<ParsedExpression>> groups;
+		std::swap(groups, scope.groups);
+		VerifyNames(*node.where_clause);
+		std::swap(groups, scope.groups);
+	}
+	if (node.having) {
+		scope.only_groups = true;
+		VerifyNames(*node.having);
+		scope.only_groups = false;
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				verify_key(*order.expression);
+			}
+		} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
+				verify_key(*target);
+			}
+		}
+	}
+}
+
 vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 	auto probe = node.Copy();
 	probe->modifiers.clear();
@@ -474,10 +1199,14 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 			}
 		}
 	}
-	QualifyTables(*probe, catalog.GetName());
+	return BindTypes(*probe);
+}
+
+vector<LogicalType> PostgresSQLWriter::BindTypes(QueryNode &probe) {
+	QualifyTables(probe, catalog.GetName());
 	try {
 		auto binder = Binder::CreateBinder(context);
-		return binder->Bind(*probe).types;
+		return binder->Bind(probe).types;
 	} catch (std::exception &) {
 		// e.g. a correlated column reference
 		return vector<LogicalType>();
@@ -486,46 +1215,25 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 
 LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
-	if (names.size() == 2) {
-		auto table = FindBindingTable(names[0]);
-		if (table && table->ColumnExists(names[1])) {
-			return table->GetColumn(names[1]).Type();
+	for (idx_t i = name_scopes.size(); i > 0; i--) {
+		auto type = name_scopes[i - 1].is_hidden ? nullptr : FindColumn(i - 1, names, names.size() - 1);
+		if (!type) {
+			// the column is in an enclosing query
+			continue;
 		}
-		return LogicalType::INVALID;
-	}
-	if (names.size() != 1 || table_scopes.size() < 2) {
-		return LogicalType::INVALID;
-	}
-	// a correlated reference - the innermost enclosing query that has the column decides
-	for (idx_t i = table_scopes.size() - 1; i > 0; i--) {
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes[i - 1]) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
+		for (auto &table : PostgresCollectTables(name_scopes[i - 1].tables)) {
+			if (names.size() > 1 && !PostgresCapabilities::HasTable(table, names[names.size() - 2])) {
 				continue;
 			}
-			if (table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
+			auto &columns = table_columns[&table.get()];
+			auto column = columns.find(names.back());
+			if (column != columns.end() && column->second != *type) {
+				// e.g. the column of a USING clause, only a bind in all scopes finds its type
+				auto query = PostgresSelectFrom(column_ref.Copy(), make_uniq<EmptyTableRef>());
+				return InferNestedType(std::move(query), name_scopes.size());
 			}
 		}
-		if (matches == 1) {
-			// the query was bound by DuckDB - the reference is not ambiguous
-			return found->GetColumn(names[0]).Type();
-		}
-		if (matches > 1 || !only_base_tables) {
-			// the column might be defined by a subquery of this scope
-			return LogicalType::INVALID;
-		}
+		return *type;
 	}
 	return LogicalType::INVALID;
 }
@@ -592,15 +1300,23 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::LookupTable(const QualifiedNa
 }
 
 bool PostgresSQLWriter::IsCTEReference(const BaseTableRef &ref) {
-	if (ref.GetQualifiedName().Path().size() > 1) {
-		return false;
-	}
-	for (auto &scope : cte_scopes) {
-		if (scope.get().map.find(ref.Table()) != scope.get().map.end()) {
+	return ref.GetQualifiedName().Path().size() == 1 && HasCTE(ref.Table(), cte_scopes.size());
+}
+
+bool PostgresSQLWriter::HasCTE(const Identifier &name, idx_t cte_count) {
+	for (idx_t i = 0; i < cte_count; i++) {
+		auto &ctes = cte_scopes[i].get().map;
+		auto entry = ctes.find(name);
+		if (entry != ctes.end() && NumericCast<idx_t>(entry - ctes.begin()) < VisibleCTECount(cte_scopes[i])) {
 			return true;
 		}
 	}
 	return false;
+}
+
+idx_t PostgresSQLWriter::VisibleCTECount(const CommonTableExpressionMap &ctes) {
+	auto entry = visible_ctes.find(&ctes);
+	return entry == visible_ctes.end() ? ctes.map.size() : entry->second;
 }
 
 void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
@@ -610,6 +1326,12 @@ void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 		CollectNames(*subquery.SubqueryMutable()->node);
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { CollectNames(child); });
+	if (expr.HasAlias()) {
+		result_names.insert(expr.GetAlias());
+	} else if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		// a result without an alias has the name of its column
+		result_names.insert(expr.Cast<ColumnRefExpression>().GetColumnName());
+	}
 }
 
 void PostgresSQLWriter::CollectNames(TableRef &ref) {
@@ -628,6 +1350,7 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 	}
 	for (auto &alias : ref.column_name_alias) {
 		AddQueryName(alias);
+		result_names.insert(alias);
 	}
 	if (ref.type == TableReferenceType::TABLE_FUNCTION && !ref.alias.empty() && ref.column_name_alias.empty() &&
 	    ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
@@ -719,6 +1442,7 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 		table_bindings.insert(cte.first.GetIdentifierName());
 		for (auto &alias : cte.second->aliases) {
 			AddQueryName(alias);
+			result_names.insert(alias);
 		}
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
@@ -726,12 +1450,13 @@ void PostgresSQLWriter::CollectNames(QueryNode &node) {
 	    [&](TableRef &ref) { CollectNames(ref); });
 }
 
-string PostgresSQLWriter::WriteIdentifier(const string &identifier) {
+const string &PostgresSQLWriter::GetSpelling(const string &identifier) {
 	auto entry = identifier_spelling.find(identifier);
-	if (entry != identifier_spelling.end()) {
-		return PostgresUtils::WriteIdentifier(entry->second);
-	}
-	return PostgresUtils::WriteIdentifier(identifier);
+	return entry == identifier_spelling.end() ? identifier : entry->second;
+}
+
+string PostgresSQLWriter::WriteIdentifier(const string &identifier) {
+	return PostgresUtils::WriteIdentifier(GetSpelling(identifier));
 }
 
 string PostgresSQLWriter::WriteIdentifier(const Identifier &identifier) {
@@ -1611,19 +2336,26 @@ string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpr
 	return result;
 }
 
+string PostgresSQLWriter::WriteValueFunction(const ColumnRefExpression &column_ref) {
+	auto &name = column_ref.GetColumnName().GetIdentifierName();
+	if (column_ref.IsQualified() || catalog_columns.count(name) > 0) {
+		return string();
+	}
+	// SQL value functions without parentheses are parsed as column references, Postgres evaluates them at the start of
+	// its transaction in the time zone of DuckDB
+	static const case_insensitive_map_t<string> VALUE_FUNCTIONS = {{"current_date", "CURRENT_DATE"},
+	                                                               {"current_timestamp", "CURRENT_TIMESTAMP"},
+	                                                               {"localtimestamp", "LOCALTIMESTAMP"}};
+	auto entry = VALUE_FUNCTIONS.find(name);
+	return entry == VALUE_FUNCTIONS.end() ? string() : entry->second;
+}
+
 string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
-	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
-		// SQL value functions without parentheses are parsed as column references - they are evaluated by Postgres
-		// (at the start of the Postgres transaction, in the DuckDB time zone)
-		static const case_insensitive_map_t<string> VALUE_FUNCTIONS = {{"current_date", "CURRENT_DATE"},
-		                                                               {"current_timestamp", "CURRENT_TIMESTAMP"},
-		                                                               {"localtimestamp", "LOCALTIMESTAMP"}};
-		auto entry = VALUE_FUNCTIONS.find(names[0].GetIdentifierName());
-		if (entry != VALUE_FUNCTIONS.end()) {
-			requires_time_zone = true;
-			return entry->second;
-		}
+	auto value_function = WriteValueFunction(column_ref);
+	if (!value_function.empty()) {
+		requires_time_zone = true;
+		return value_function;
 	}
 	if (names.size() == 2) {
 		auto entry = table_function_aliases.find(names[0].GetIdentifierName());
@@ -1650,12 +2382,7 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 	}
 	// figure out how many leading names qualify the column (schema.table.column / table.column) - any
 	// remaining names are struct (composite type) field accesses
-	idx_t column_index = 0;
-	if (names.size() >= 2 && table_bindings.count(names[0].GetIdentifierName()) > 0) {
-		column_index = 1;
-	} else if (names.size() >= 3 && table_bindings.count(names[1].GetIdentifierName()) > 0) {
-		column_index = 2;
-	}
+	auto column_index = WrittenColumnIndex(names);
 	optional_ptr<TableCatalogEntry> binding_table;
 	if (column_index > 0) {
 		binding_table = FindBindingTable(names[column_index - 1]);
@@ -2020,6 +2747,10 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 }
 
 string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
+	return PostgresIsAggregateCall(func) ? WriteVerifiedAggregate(func) : WriteFunctionInternal(func);
+}
+
+string PostgresSQLWriter::WriteFunctionInternal(const FunctionExpression &func) {
 	auto &children = func.GetArguments();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	if (func.Filter() || (func.OrderBy() && !func.OrderBy()->orders.empty()) || PostgresIsAggregateName(name)) {
@@ -2487,8 +3218,27 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		auto written = WriteComparisonOperands(operands, true);
 		return "(" + written[0] + " BETWEEN " + written[1] + " AND " + written[2] + ")";
 	}
-	case ExpressionClass::SUBQUERY:
-		return WriteSubquery(expr.Cast<SubqueryExpression>());
+	case ExpressionClass::SUBQUERY: {
+		bool is_outermost = name_scopes.empty();
+		if (is_outermost) {
+			// a subquery of an UPDATE, DELETE or MERGE can use its tables
+			for (auto &statement_tables : table_scopes) {
+				vector<reference<TableRef>> tables;
+				for (auto &table : statement_tables) {
+					tables.push_back(*table.get());
+				}
+				// the rows of an INSERT have no tables
+				if (!tables.empty()) {
+					PushScope(std::move(tables));
+				}
+			}
+		}
+		auto result = WriteSubquery(expr.Cast<SubqueryExpression>());
+		if (is_outermost) {
+			name_scopes.clear();
+		}
+		return result;
+	}
 	default:
 		throw InternalException("PostgresSQLWriter: unsupported expression class - should have been blocked by "
 		                        "SupportsPushdown");
@@ -2517,6 +3267,16 @@ string PostgresSQLWriter::WriteTableAlias(const TableRef &ref) {
 }
 
 string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
+	if (!name_scopes.empty() && RefersToSameObject(name_scopes.back().tables[0].get(), ref)) {
+		// a FROM clause can use neither the aliases nor the groups of its query
+		auto scope = std::move(name_scopes.back());
+		name_scopes.pop_back();
+		auto result = WriteFromClause(scope.tables[0], lateral);
+		name_scopes.push_back(std::move(scope));
+		return result;
+	}
+	// without LATERAL only a function finds the left sides of the joins around it
+	HideScopes(!lateral && ref.type != TableReferenceType::TABLE_FUNCTION);
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE: {
 		auto &base = ref.Cast<BaseTableRef>();
@@ -2547,19 +3307,36 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
 			// a SEMI / ANTI join filters the left side - which keeps the name it is bound to
 			auto &left = *join.left;
+			auto scope_count = name_scopes.size();
+			bool has_same_table = PostgresCapabilities::HasSameTable(left, *join.right);
+			if (has_same_table && scope_count > 0) {
+				// DuckDB can find neither of the two behind the join
+				throw PostgresPushdownNotSupported("a SEMI or ANTI join of two tables with the same name");
+			}
 			Identifier binding_name = left.alias.empty() && left.type == TableReferenceType::BASE_TABLE
 			                              ? left.Cast<BaseTableRef>().Table()
 			                              : left.alias;
-			string result = "(SELECT * FROM " + WriteTableRef(left) + " WHERE ";
+			string result = "(SELECT * FROM " + WriteFromClause(left) + " WHERE ";
 			result += join.type == JoinType::SEMI ? "EXISTS" : "NOT EXISTS";
-			result += " (SELECT 1 FROM " + WriteTableRef(*join.right, true) + " WHERE " +
-			          WriteExpression(*join.condition) + ")) AS " + WriteIdentifier(binding_name);
+			PushScope({left});
+			// the right side has a query of its own
+			result += " (SELECT 1 FROM " + WriteFromClause(*join.right, true);
+			if (has_same_table) {
+				// Postgres looks for the table on the right side first
+				PushScope({*join.right});
+			} else {
+				name_scopes.pop_back();
+				PushScope({left, *join.right});
+			}
+			VerifyNames(*join.condition);
+			result += " WHERE " + WriteExpression(*join.condition) + ")) AS " + WriteIdentifier(binding_name);
+			name_scopes.erase(name_scopes.begin() + NumericCast<int64_t>(scope_count), name_scopes.end());
 			if (!left.column_name_alias.empty()) {
 				throw PostgresPushdownNotSupported("SEMI / ANTI join with column aliases");
 			}
-			return result + WriteTableAlias(ref);
+			return (lateral ? "LATERAL " : "") + result + WriteTableAlias(ref);
 		}
-		string result = "(" + WriteTableRef(*join.left) + " ";
+		string result = "(" + WriteTableRef(*join.left, lateral) + " ";
 		bool lateral_right = false;
 		if (join.ref_type == JoinRefType::CROSS) {
 			result += "CROSS JOIN ";
@@ -2592,9 +3369,19 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			                        "SupportsPushdown");
 		}
 		// DuckDB detects lateral references automatically - Postgres requires the LATERAL keyword
+		lateral_right = lateral_right || lateral;
+		PushScope({*join.left});
+		name_scopes.back().from_clause = current_from_clause;
 		result += WriteTableRef(*join.right, lateral_right);
+		name_scopes.pop_back();
 		if (join.condition) {
+			// Postgres does not find the left sides of the joins around this one
+			HideScopes(true);
+			PushScope({*join.left, *join.right});
+			name_scopes.back().from_clause = current_from_clause;
+			VerifyNames(*join.condition);
 			result += " ON " + WriteExpression(*join.condition);
+			name_scopes.pop_back();
 		} else if (!join.using_columns.empty()) {
 			result += " USING (";
 			for (idx_t i = 0; i < join.using_columns.size(); i++) {
@@ -2629,12 +3416,20 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 	case TableReferenceType::EXPRESSION_LIST: {
 		auto &expression_list = ref.Cast<ExpressionListRef>();
 		string result = "(VALUES ";
+		EmptyTableRef no_tables;
+		PushScope({no_tables});
+		for (auto &row : expression_list.values) {
+			for (auto &value : row) {
+				VerifyNames(*value);
+			}
+		}
 		for (idx_t row = 0; row < expression_list.values.size(); row++) {
 			if (row > 0) {
 				result += ", ";
 			}
 			result += "(" + WriteExpressionList(expression_list.values[row]) + ")";
 		}
+		name_scopes.pop_back();
 		result += ")";
 		// name the relation and its columns the way DuckDB does (Postgres names the columns column1, ...)
 		result += " AS " + WriteIdentifier(ref.alias.empty() ? Identifier("valueslist") : ref.alias) + "(";
@@ -2659,7 +3454,11 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 		auto &children = func.GetArguments();
 		vector<LogicalType> types;
+		// DuckDB computes an aggregate in an argument in a query without tables
+		EmptyTableRef no_tables;
+		PushScope({no_tables});
 		for (auto &child : children) {
+			VerifyNames(child.GetExpression());
 			types.push_back(InferType(child.GetExpression()));
 		}
 		bool integers = true;
@@ -2691,6 +3490,7 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		} else {
 			throw PostgresPushdownNotSupported("unsupported table function arguments");
 		}
+		name_scopes.pop_back();
 		if (table_function.with_ordinality == OrdinalityType::WITH_ORDINALITY) {
 			result += " WITH ORDINALITY";
 		}
@@ -2712,6 +3512,14 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		throw InternalException("PostgresSQLWriter: unsupported table ref type - should have been blocked by "
 		                        "SupportsPushdown");
 	}
+}
+
+string PostgresSQLWriter::WriteFromClause(TableRef &ref, bool lateral) {
+	auto outer_from_clause = std::move(current_from_clause);
+	current_from_clause = FromClause({ref}, name_scopes.size());
+	auto result = WriteTableRef(ref, lateral);
+	current_from_clause = std::move(outer_from_clause);
+	return result;
 }
 
 //===--------------------------------------------------------------------===//
@@ -3147,7 +3955,7 @@ string PostgresSQLWriter::WriteUpdateNode(const UpdateQueryNode &node) {
 	result += "UPDATE " + WriteTableRef(*node.table);
 	result += " SET " + WriteSetClause(*node.set_info, table, false);
 	if (node.from_table) {
-		result += " FROM " + WriteTableRef(*node.from_table);
+		result += " FROM " + WriteFromClause(*node.from_table);
 	}
 	if (node.set_info->condition) {
 		result += " WHERE " + WriteExpression(*node.set_info->condition);
@@ -3168,7 +3976,7 @@ string PostgresSQLWriter::WriteDeleteNode(const DeleteQueryNode &node) {
 	result += "DELETE FROM " + WriteTableRef(*node.table);
 	for (idx_t i = 0; i < node.using_clauses.size(); i++) {
 		result += i == 0 ? " USING " : ", ";
-		result += WriteTableRef(*node.using_clauses[i]);
+		result += WriteFromClause(*node.using_clauses[i]);
 	}
 	if (node.condition) {
 		result += " WHERE " + WriteExpression(*node.condition);
@@ -3493,7 +4301,7 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(node.target);
 	table_scopes.back().push_back(node.source);
-	result += "MERGE INTO " + WriteTableRef(*node.target) + " USING " + WriteTableRef(*node.source) + " ON ";
+	result += "MERGE INTO " + WriteTableRef(*node.target) + " USING " + WriteFromClause(*node.source) + " ON ";
 	if (node.join_condition) {
 		result += WriteExpression(*node.join_condition);
 	} else if (!node.using_columns.empty()) {
@@ -3968,6 +4776,7 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 		result += "RECURSIVE ";
 	}
 	bool first_cte = true;
+	idx_t cte_count = 0;
 	for (auto &kv : cte_map.map) {
 		if (!first_cte) {
 			result += ", ";
@@ -3995,9 +4804,12 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 		default:
 			break;
 		}
+		// a CTE finds the ones in front of it
+		visible_ctes[&cte_map] = cte_count++;
 		result += "(" + WriteQueryNode(*cte.query_node) + ")";
 		first_cte = false;
 	}
+	visible_ctes.erase(&cte_map);
 	result += " ";
 	return result;
 }
@@ -4010,6 +4822,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	}
 	result += "SELECT ";
 	bool has_distinct = false;
+	VerifyNames(node);
 	for (auto &modifier : node.modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
 			has_distinct = true;
@@ -4083,9 +4896,15 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
 		result += " FROM " + WriteTableRef(*node.from_table);
 	}
+	// the rows are not grouped yet
+	vector<const_reference<ParsedExpression>> groups;
+	std::swap(groups, name_scopes.back().groups);
 	if (node.where_clause) {
 		result += " WHERE " + WriteExpression(*node.where_clause);
 	}
+	// a subquery in a key does not find the aliases
+	identifier_map_t<optional_ptr<const ParsedExpression>> aliases;
+	std::swap(aliases, name_scopes.back().aliases);
 	if (!node.groups.grouping_sets.empty()) {
 		result += " GROUP BY ";
 		if (node.groups.grouping_sets.size() == 1) {
@@ -4122,14 +4941,19 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += ")";
 		}
 	}
+	std::swap(aliases, name_scopes.back().aliases);
+	std::swap(groups, name_scopes.back().groups);
 	if (node.having) {
+		name_scopes.back().only_groups = true;
 		result += " HAVING " + WriteExpression(*node.having);
+		name_scopes.back().only_groups = false;
 	}
 	if (node.qualify || node.sample) {
 		throw InternalException("PostgresSQLWriter: QUALIFY / SAMPLE should have been blocked by SupportsPushdown");
 	}
 	result += WriteResultModifiers(node, &node.select_list);
 	table_scopes.pop_back();
+	name_scopes.pop_back();
 	return result;
 }
 
@@ -4162,6 +4986,9 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 	string result = WriteCTEMap(node.cte_map);
 	result += "(" + WriteQueryNode(*node.left) + ")";
 	result += node.union_all ? " UNION ALL " : " UNION ";
+	// only the recursive term finds the CTE itself
+	auto &ctes = cte_scopes[cte_scopes.size() - (node.cte_map.map.empty() ? 1 : 2)].get();
+	visible_ctes[&ctes]++;
 	result += "(" + WriteQueryNode(*node.right) + ")";
 	result += WriteResultModifiers(node);
 	return result;

@@ -42,6 +42,7 @@ class PostgresCatalog;
 class RecursiveCTENode;
 class SelectNode;
 class SetOperationNode;
+class StarExpression;
 class SubqueryExpression;
 class TableCatalogEntry;
 class WindowExpression;
@@ -127,6 +128,125 @@ private:
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
 	void AddTableNames(TableCatalogEntry &table);
 	bool IsCTEReference(const BaseTableRef &ref);
+	//! Whether one of the first WITH clauses at the current position has a visible CTE with the name
+	bool HasCTE(const Identifier &name, idx_t cte_count);
+	//! The number of the first CTEs of a WITH clause that the current position can use
+	idx_t VisibleCTECount(const CommonTableExpressionMap &ctes);
+
+	//! The FROM clause of a query in Postgres, or the tables of an UPDATE, DELETE or MERGE
+	struct FromClause {
+		FromClause() : scope_count(0) {
+		}
+		FromClause(vector<reference<TableRef>> tables, idx_t scope_count)
+		    : tables(std::move(tables)), scope_count(scope_count) {
+		}
+
+		vector<reference<TableRef>> tables;
+		//! The number of scopes around the query
+		idx_t scope_count;
+	};
+
+	//! What an expression can use of a SELECT, a join or an UPDATE, DELETE or MERGE around it
+	struct NameScope {
+		NameScope(FromClause from_clause, idx_t cte_count, bool has_system_columns)
+		    : tables(from_clause.tables), from_clause(std::move(from_clause)), cte_count(cte_count),
+		      has_system_columns(has_system_columns) {
+		}
+
+		//! The FROM clause, the sides of a join or the tables of the statement, which DuckDB looks into together
+		vector<reference<TableRef>> tables;
+		//! The FROM clause that the tables are part of
+		FromClause from_clause;
+		//! The number of CTE maps that the tables can use
+		idx_t cte_count;
+		//! Whether Postgres finds its system columns there
+		bool has_system_columns;
+		//! Whether only DuckDB finds the tables at the current position, e.g. in the condition of a nested join
+		bool is_hidden = false;
+		//! Whether DuckDB only finds the groups of the tables, as in a HAVING clause outside of its aggregates
+		bool only_groups = false;
+		//! Whether a key of GROUPING SETS has a column of an outer query
+		bool has_outer_key = false;
+		//! The columns by the name of the table, empty for all tables
+		identifier_map_t<identifier_map_t<LogicalType>> columns;
+		//! The results that the current position can use by their alias
+		identifier_map_t<optional_ptr<const ParsedExpression>> aliases;
+		//! The keys of the GROUP BY that the current position can use
+		vector<const_reference<ParsedExpression>> groups;
+	};
+
+	//! What a name is, the first ones by the number of names up to that of the column
+	enum class NameKind : uint8_t { NONE, COLUMN, TABLE_COLUMN, SCHEMA_COLUMN, ROW, ALIAS };
+	//! Where a name is found
+	struct NameMatch {
+		explicit NameMatch(idx_t scope_count = 0, NameKind kind = NameKind::NONE)
+		    : scope_count(scope_count), kind(kind) {
+		}
+
+		//! The number of scopes up to the one with the name, zero if no scope has it
+		idx_t scope_count;
+		NameKind kind;
+	};
+
+	void PushScope(vector<reference<TableRef>> tables);
+	//! Sets whether Postgres finds the sides of the joins around the current position of a FROM clause
+	void HideScopes(bool is_hidden);
+	//! Refuses a query in which DuckDB and Postgres find a name, an aggregate or GROUPING in different queries
+	void VerifyNames(const SelectNode &node);
+	void VerifyNames(const ParsedExpression &expr);
+	void VerifyColumn(const ColumnRefExpression &column);
+	void VerifyStar(const StarExpression &star);
+	void VerifyAlias(const ColumnRefExpression &column, idx_t alias_scope, idx_t column_scope);
+	void VerifyGrouping(const OperatorExpression &grouping);
+	string WriteVerifiedAggregate(const FunctionExpression &func);
+	string WriteFunctionInternal(const FunctionExpression &func);
+	//! Adds a column of the first scopes to the aggregates that are being written
+	void AddAggregateColumn(idx_t scope_count);
+	//! The number of scopes up to that of the query in which DuckDB computes an aggregate
+	idx_t FindAggregateScope(const ParsedExpression &aggregate);
+	//! Calls a function for an expression that can use all columns of the tables of a scope
+	void UseColumns(idx_t scope_count, const std::function<void()> &callback);
+	//! Whether DuckDB and Postgres can find a column in different scopes, without a look at the columns of the tables
+	bool IsAmbiguous(const ColumnRefExpression &column);
+	//! Finds a column as DuckDB does, in one query after the other
+	NameMatch FindName(const ColumnRefExpression &column);
+	//! Finds a column as Postgres does, which looks for columns in all queries before it looks for a row
+	NameMatch FindPostgresName(const ColumnRefExpression &column);
+	//! What a column is in the tables of a scope, a field can be one of a column without fields if any type counts
+	NameKind MatchName(idx_t scope_index, const ColumnRefExpression &column, bool any_type = false);
+	//! Whether an expression only uses columns and rows of the tables of a scope
+	bool DefinesColumns(idx_t scope_index, const ParsedExpression &expr);
+	//! The type of the column at a position of a name in the tables of a scope, if there is one
+	optional_ptr<const LogicalType> FindColumn(idx_t scope_index, const vector<Identifier> &names, idx_t column_index);
+	//! The number of scopes up to the innermost one with an expression in its groups, or zero
+	idx_t FindGroup(const ParsedExpression &expr);
+	bool IsGroup(const NameScope &scope, const ColumnRefExpression &column);
+	bool HasAlias(const NameScope &scope, const ColumnRefExpression &column);
+	bool LosesSchema(const NameScope &scope, idx_t column_index);
+	//! The Postgres spelling of an identifier
+	const string &GetSpelling(const string &identifier);
+	//! Whether Postgres can take a column for one that it adds to its tables
+	bool IsSystemColumn(const Identifier &name);
+	//! Whether a scope has the table that the first names tell
+	bool HasTable(const NameScope &scope, const vector<Identifier> &names, idx_t count);
+	//! The number of names that tell the table of a column
+	idx_t TableNameCount(const NameScope &scope, const vector<Identifier> &names);
+	//! The position of the column in a name as it is written
+	idx_t WrittenColumnIndex(const vector<Identifier> &names);
+	//! The columns of a scope, or of its table with a name
+	const identifier_map_t<LogicalType> &GetColumns(idx_t scope_index, const Identifier &name);
+	//! Whether the columns of a table are known without a bind
+	bool HasColumns(TableRef &table);
+	//! Determines the columns of a table that uses nothing around it, returns false if it cannot be bound
+	bool InferColumns(TableRef &table);
+	//! Determines the columns of all tables of a FROM clause, returns false if it cannot be bound
+	bool InferColumns(const FromClause &from_clause);
+	//! Sets the columns of a table from the type of its rows
+	void AddColumns(TableRef &table, const LogicalType &row_type);
+	//! The type of the only result of a query inside of the first scopes, INVALID if it cannot be determined
+	LogicalType InferNestedType(unique_ptr<SelectStatement> query, idx_t scope_count);
+	//! A name that the statement does not use, for a query that only determines types
+	Identifier GetUnusedName();
 
 	void CollectResultNodes(const QueryNode &node);
 	string WriteResultCast(const string &expr, idx_t column_index);
@@ -134,11 +254,13 @@ private:
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
-	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
+	//! The type of a column of an enclosing query, or of a FROM clause that uses one, INVALID if unknown
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
+	//! The result types of a query that has all of its CTEs (empty if they cannot be determined)
+	vector<LogicalType> BindTypes(QueryNode &probe);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
 	string WriteOrderingKey(const ParsedExpression &expr);
@@ -188,6 +310,8 @@ private:
 	//! "node" - the query whose result is ordered, nullptr for the ORDER BY of a window / aggregate
 	string WriteOrderList(const vector<OrderByNode> &orders, optional_ptr<const QueryNode> node = nullptr);
 
+	//! Writes a FROM clause, an entry of a USING clause or the source of a MERGE
+	string WriteFromClause(TableRef &ref, bool lateral = false);
 	string WriteTableRef(const TableRef &ref, bool lateral = false);
 	string WriteTableAlias(const TableRef &ref);
 
@@ -209,6 +333,8 @@ private:
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
+	//! A value function without parentheses, empty for a column
+	string WriteValueFunction(const ColumnRefExpression &column_ref);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
 	string WriteConstant(const Value &value);
 	string WriteType(const LogicalType &type);
@@ -222,6 +348,8 @@ private:
 	case_insensitive_map_t<string> identifier_spelling;
 	//! The names of the columns of the tables referenced by the query
 	case_insensitive_set_t catalog_columns;
+	//! The names that the results of the queries can have
+	identifier_set_t result_names;
 	//! The types columns are read as by DuckDB, if they differ from their Postgres type ("?" if ambiguous)
 	case_insensitive_map_t<string> column_read_types;
 	//! The aliases of single-column table functions (without column aliases), and the names of the functions
@@ -232,8 +360,18 @@ private:
 	case_insensitive_set_t table_bindings;
 	//! Identifiers which have multiple spellings in the Postgres catalog - written as specified in the query
 	case_insensitive_set_t ambiguous_identifiers;
+	//! The scopes around the current position that DuckDB looks for names in, the innermost one at the end
+	vector<NameScope> name_scopes;
+	//! The FROM clause that is being written
+	FromClause current_from_clause;
+	//! The number of scopes around each aggregate that is being written, and the number up to its innermost column
+	vector<pair<idx_t, idx_t>> aggregate_scopes;
 	//! The CTE names visible at the current position in the query
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
+	//! The columns of the tables, subqueries and functions of the FROM clauses
+	unordered_map<const TableRef *, identifier_map_t<LogicalType>> table_columns;
+	//! The number of CTEs that the CTE being written can use of its WITH clause
+	unordered_map<const CommonTableExpressionMap *, idx_t> visible_ctes;
 	//! The tables in scope at the current position in the query (e.g. the FROM clause of the enclosing SELECT,
 	//! or the target and FROM clause of an UPDATE)
 	vector<vector<reference<const unique_ptr<TableRef>>>> table_scopes;
