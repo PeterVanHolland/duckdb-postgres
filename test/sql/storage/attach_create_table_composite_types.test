@@ -14,10 +14,10 @@ statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_numeric_t, created_text_t, created_array_t, created_outer_t, created_mixed_t, created_rollback_t, created_domain_t, created_domain_array_t')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_numeric_t, created_text_t, created_array_t, created_outer_t, created_mixed_t, created_rollback_t, created_domain_t, created_domain_array_t, created_changed_t, created_altered_t, created_byte_t')
 
 statement ok
-CALL postgres_execute('s', 'DROP TYPE IF EXISTS created_outer, created_numeric, created_text, created_domain_type, created_domain_numeric')
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS created_outer, created_numeric, created_text, created_domain_type, created_domain_numeric, created_changed, created_altered, created_inner, created_byte')
 
 statement ok
 CALL postgres_execute('s', 'CREATE TYPE created_numeric AS (a INTEGER, n NUMERIC(10,2))')
@@ -32,6 +32,9 @@ statement ok
 CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS created_domain')
 
 statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS created_names CASCADE')
+
+statement ok
 CALL postgres_execute('s', 'CREATE DOMAIN created_domain AS TEXT')
 
 statement ok
@@ -39,6 +42,24 @@ CALL postgres_execute('s', 'CREATE TYPE created_domain_type AS (t created_domain
 
 statement ok
 CALL postgres_execute('s', 'CREATE TYPE created_domain_numeric AS (t created_domain, n NUMERIC(10,2))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_changed AS (a INTEGER, c VARCHAR, jb TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_inner AS (n NUMERIC(10,2))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_altered AS (c CHAR(5), i created_inner, l CHAR(5)[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA created_names')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN created_names.bpchar AS TEXT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE created_byte AS (c "char", l "char"[], t created_names.bpchar)')
 
 statement ok
 CALL postgres_clear_cache()
@@ -180,6 +201,55 @@ SELECT * FROM s.created_rollback_t
 ----
 {'a': 2, 'n': 2.5}
 
+# the column gets another composite type behind the cache
+statement ok
+CREATE TABLE s.created_changed_t (v s.created_text)
+
+statement ok
+INSERT INTO s.created_changed_t VALUES ({'a': 1, 'c': 'ab', 'jb': '{"k": 1}'})
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE created_changed_t ALTER COLUMN v TYPE created_changed USING ROW((v).a, ''xy  '', ''text'')::created_changed', clear_catalog_cache=false)
+
+statement ok
+INSERT INTO s.created_changed_t VALUES ({'a': 2, 'c': 'cd  ', 'jb': 'more'})
+
+query TI
+SELECT v.c || '|', v.jb FROM s.created_changed_t ORDER BY v.a
+----
+xy  |	text
+cd  |	more
+
+# attributes of the composite type are replaced behind the cache
+statement ok
+CREATE TABLE s.created_altered_t (v s.created_altered)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TYPE created_inner DROP ATTRIBUTE n, ADD ATTRIBUTE n DOUBLE PRECISION', clear_catalog_cache=false)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TYPE created_altered DROP ATTRIBUTE l, ADD ATTRIBUTE l VARCHAR[]', clear_catalog_cache=false)
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO created_altered_t VALUES (ROW(''ab'', ROW(1.75), ARRAY[''xy  ''])::created_altered)', clear_catalog_cache=false)
+
+query TRT
+SELECT v.c || '|', v.i.n, v.l[1] || '|' FROM s.created_altered_t
+----
+ab|	1.75	xy  |
+
+# a blank in a "char" or in a domain with the name of a built-in type is no padding
+statement ok
+CREATE TABLE s.created_byte_t (v s.created_byte)
+
+statement ok
+INSERT INTO s.created_byte_t VALUES ({'c': ' ', 'l': [' ', 'x'], 't': 'xy  '})
+
+query IIT
+SELECT length(v.c), length(v.l[1]), v.t || '|' FROM s.created_byte_t
+----
+1	1	xy  |
+
 # rows from a local table
 statement ok
 CREATE TABLE local_rows AS SELECT {'a': 3, 'c': 'ef', 'jb': '{"k": 3}'} AS v
@@ -229,10 +299,13 @@ SELECT * FROM s.created_rollback_t
 {'a': 2, 'n': 2.5}
 
 statement ok
-CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_numeric_t, created_text_t, created_array_t, created_outer_t, created_mixed_t, created_rollback_t, created_domain_t, created_domain_array_t')
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_numeric_t, created_text_t, created_array_t, created_outer_t, created_mixed_t, created_rollback_t, created_domain_t, created_domain_array_t, created_changed_t, created_altered_t, created_byte_t')
 
 statement ok
-CALL postgres_execute('s', 'DROP TYPE IF EXISTS created_outer, created_numeric, created_text, created_domain_type, created_domain_numeric')
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS created_outer, created_numeric, created_text, created_domain_type, created_domain_numeric, created_changed, created_altered, created_inner, created_byte')
 
 statement ok
 CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS created_domain')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS created_names CASCADE')

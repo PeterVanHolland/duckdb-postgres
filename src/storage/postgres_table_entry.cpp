@@ -10,6 +10,7 @@
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_type_oids.hpp"
 #include "duckdb/common/type_visitor.hpp"
 
 namespace duckdb {
@@ -56,6 +57,27 @@ static LogicalType RemoveAliases(const LogicalType &type) {
 	                                 [](const LogicalType &t) { return t.HasAlias() ? t.WithAlias(string()) : t; });
 }
 
+//! The first OID of a type that is not built in
+static constexpr idx_t FIRST_USER_OID = 16384;
+
+//! The composite type can change in Postgres while the table is cached
+static void MatchFieldOids(const LogicalType &type, PostgresType &postgres_type) {
+	auto &oid = postgres_type.oid;
+	postgres_type.match_oid = oid != 0;
+	bool is_composite =
+	    postgres_type.info == PostgresTypeAnnotation::STANDARD && TypeVisitor::Contains(type, LogicalTypeId::STRUCT);
+	if (oid == CHAROID || oid == CHARARRAYOID || (oid >= FIRST_USER_OID && !is_composite)) {
+		// a "char" has no padding, and a user-defined type can have the name of a built-in one
+		oid = 0;
+	}
+	auto &children = postgres_type.children;
+	for (idx_t c = 0; c < children.size(); c++) {
+		auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : StructType::GetChildType(type, c);
+		MatchFieldOids(child_type, children[c]);
+	}
+}
+
 bool PostgresTableEntry::HasCompositeColumn() const {
 	for (auto &col : columns.Logical()) {
 		if (TypeVisitor::Contains(col.GetType(), LogicalTypeId::STRUCT)) {
@@ -82,6 +104,7 @@ void PostgresTableEntry::SetCompositePostgresTypes(PostgresTableInfo &info) {
 			continue;
 		}
 		postgres_types[c] = std::move(info.postgres_types[c]);
+		MatchFieldOids(type, postgres_types[c]);
 	}
 }
 

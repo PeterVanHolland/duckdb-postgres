@@ -499,8 +499,14 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		for (idx_t c = 0; c < entry_count; c++) {
 			auto &child = child_entries[c];
+			auto &field_type = postgres_type.children[c];
 			auto value_oid = ReadInteger<uint32_t>();
-			ReadValue(child.GetType(), postgres_type.children[c], child, output_offset);
+			if (field_type.match_oid && field_type.oid != value_oid) {
+				auto duckdb_type = PostgresUtils::CreateEmptyPostgresType(child.GetType());
+				ReadValue(child.GetType(), duckdb_type, child, output_offset);
+			} else {
+				ReadValue(child.GetType(), field_type, child, output_offset);
+			}
 		}
 		break;
 	}

@@ -83,6 +83,8 @@ struct PostgresType {
 	idx_t oid = 0;
 	PostgresTypeAnnotation info = PostgresTypeAnnotation::STANDARD;
 	vector<PostgresType> children;
+	//! Whether a value with another OID is read as its DuckDB type (for tables created by DuckDB)
+	bool match_oid = false;
 };
 
 //! The type of a table column within Postgres (pg_attribute), as it was when the table was loaded into the catalog
