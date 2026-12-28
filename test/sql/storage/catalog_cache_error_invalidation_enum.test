@@ -415,6 +415,12 @@ CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label (id INTEGER, m ext_enu
 statement ok
 CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (1, ''south'')')
 
+# the check of the column types takes the table out of the cache, its enum type stays there
+statement error
+SELECT * FROM s.ext_enum_label
+----
+The type of the column "m" of the Postgres table "public"."ext_enum_label" was changed
+
 statement error
 SELECT * FROM s.ext_enum_label
 ----
@@ -424,6 +430,38 @@ query II
 SELECT * FROM s.ext_enum_label
 ----
 1	south
+
+# without that check the label is the first error
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE ext_enum_label')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE ext_enum_label_mood')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_enum_label_mood AS ENUM (''east'', ''west'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_label (id INTEGER, m ext_enum_label_mood)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO ext_enum_label VALUES (1, ''west'')')
+
+statement ok
+SET pg_check_column_types = false
+
+statement error
+SELECT * FROM s.ext_enum_label
+----
+Could not map ENUM value west
+
+query II
+SELECT * FROM s.ext_enum_label
+----
+1	west
+
+statement ok
+RESET pg_check_column_types
 
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE ext_enum_label, ext_enum_label_list, ext_enum_label_row, ext_enum_label_other')
