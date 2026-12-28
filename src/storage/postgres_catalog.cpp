@@ -1,4 +1,5 @@
 #include "storage/postgres_catalog.hpp"
+#include "postgres_column_check.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -296,6 +297,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	try {
 		bool has_returning = PostgresIsDML(*node) && !PostgresIsDMLWithoutReturning(*node);
 		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types, has_returning);
+		query.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	} catch (PostgresPushdownNotSupported &ex) {
 		// the query contains a construct that cannot be translated for the types it operates on
 		if (PostgresConnection::DebugPrintQueries()) {
@@ -303,6 +305,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
+	PostgresTransaction::Get(context, *this).SetColumnCheck(query.sql, std::move(query.column_check));
 	auto preliminary_queries = GetRemotePushdownPreliminaryQueries(context, query.requires_time_zone);
 	for (auto &preliminary_query : query.preliminary_queries) {
 		preliminary_queries.push_back(std::move(preliminary_query));
@@ -362,6 +365,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		                              "it without remote pushdown",
 		                              ex.what());
 	}
+	PostgresTransaction::Get(context, *this).SetColumnCheck(query.sql, std::move(query.column_check));
 	auto preliminary_queries = GetRemotePushdownPreliminaryQueries(context, query.requires_time_zone);
 	for (auto &preliminary_query : query.preliminary_queries) {
 		preliminary_queries.push_back(std::move(preliminary_query));
@@ -696,6 +700,18 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	size.block_size = 0;
 	size.bytes = result->GetInt64(0, 0);
 	return size;
+}
+
+bool PostgresCatalog::CheckColumnTypes(ClientContext &context) const {
+	if (version.type_v == PostgresInstanceType::UNKNOWN) {
+		// other compatible databases can describe a column with another type than their catalog has
+		return false;
+	}
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the types are only known by their SQL names, without the modifiers
+		return false;
+	}
+	return PostgresColumnCheck::IsEnabled(context);
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
