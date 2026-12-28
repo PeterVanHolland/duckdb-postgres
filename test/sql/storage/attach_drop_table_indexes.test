@@ -870,6 +870,182 @@ drop_idx_parted_1_i_idx	drop_idx_parted_1	false
 statement ok
 CALL postgres_execute('s', 'DROP TABLE drop_idx_parted')
 
+# CREATE INDEX IF NOT EXISTS after a rolled back transaction that created the index
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_idx_users')
+
+# a unique index refuses a second row of one value
+statement ok
+CREATE TABLE s.drop_idx_users (id INTEGER, email VARCHAR)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement ok
+INSERT INTO s.drop_idx_users VALUES (1, 'ann@example.com')
+
+statement error
+INSERT INTO s.drop_idx_users VALUES (2, 'ann@example.com')
+----
+duplicate key value violates unique constraint "drop_idx_users_email"
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes WHERE schemaname = ''public''
+AND indexname = ''drop_idx_users_email''), (SELECT count(*) FROM drop_idx_users)')
+----
+1	1
+
+statement ok
+DROP TABLE s.drop_idx_users
+
+# a retry after a later statement of the transaction fails
+statement ok
+CREATE TABLE s.drop_idx_users (id INTEGER, email VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement error
+SELECT error('a later statement of the migration fails')
+----
+a later statement of the migration fails
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement ok
+INSERT INTO s.drop_idx_users VALUES (1, 'ann@example.com')
+
+statement error
+INSERT INTO s.drop_idx_users VALUES (2, 'ann@example.com')
+----
+duplicate key value violates unique constraint "drop_idx_users_email"
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes WHERE schemaname = ''public''
+AND indexname = ''drop_idx_users_email''), (SELECT count(*) FROM drop_idx_users)')
+----
+1	1
+
+statement ok
+DROP TABLE s.drop_idx_users
+
+# and when the cache is cleared behind the rollback
+statement ok
+CREATE TABLE s.drop_idx_users (id INTEGER, email VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement error
+SELECT error('a later statement of the migration fails')
+----
+a later statement of the migration fails
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement ok
+INSERT INTO s.drop_idx_users VALUES (1, 'ann@example.com')
+
+statement error
+INSERT INTO s.drop_idx_users VALUES (2, 'ann@example.com')
+----
+duplicate key value violates unique constraint "drop_idx_users_email"
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes WHERE schemaname = ''public''
+AND indexname = ''drop_idx_users_email''), (SELECT count(*) FROM drop_idx_users)')
+----
+1	1
+
+statement ok
+DROP TABLE s.drop_idx_users
+
+# when the transaction is rolled back without a statement that fails
+statement ok
+CREATE TABLE s.drop_idx_users (id INTEGER, email VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement ok
+INSERT INTO s.drop_idx_users VALUES (1, 'ann@example.com')
+
+statement error
+INSERT INTO s.drop_idx_users VALUES (2, 'ann@example.com')
+----
+duplicate key value violates unique constraint "drop_idx_users_email"
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes WHERE schemaname = ''public''
+AND indexname = ''drop_idx_users_email''), (SELECT count(*) FROM drop_idx_users)')
+----
+1	1
+
+statement ok
+DROP TABLE s.drop_idx_users
+
+# an index that is not unique is created as well
+statement ok
+CREATE TABLE s.drop_idx_users (id INTEGER, email VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+statement error
+SELECT error('a later statement of the migration fails')
+----
+a later statement of the migration fails
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE INDEX IF NOT EXISTS drop_idx_users_email ON s.drop_idx_users (email)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE schemaname = ''public''
+AND indexname = ''drop_idx_users_email''')
+----
+1
+
+query TT
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 's'
+AND index_name = 'drop_idx_users_email'
+----
+drop_idx_users_email	false
+
+statement ok
+DROP TABLE s.drop_idx_users
+
 statement ok
 DETACH s
 

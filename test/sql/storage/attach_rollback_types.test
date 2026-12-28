@@ -652,6 +652,257 @@ rb_type_twin	[old]
 statement ok
 CALL postgres_execute('s', 'DROP TYPE rb_type_twin')
 
+# a rolled back DROP of a table and its enum type
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS far_rb_type CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS level_rb_type, levels_rb_type')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rb_type_level')
+
+statement ok
+CREATE TYPE s.rb_type_level AS ENUM ('low', 'medium', 'high')
+
+statement ok
+CREATE TABLE s.level_rb_type (i INTEGER, e s.rb_type_level)
+
+statement ok
+INSERT INTO s.level_rb_type VALUES (1, 'low'), (2, 'medium'), (3, 'high')
+
+# a DELETE by the highest level removes the row of that level
+query TT
+SELECT typeof(e), max(e) FROM s.level_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')	high
+
+statement ok
+DELETE FROM s.level_rb_type WHERE e = (SELECT max(e) FROM s.level_rb_type)
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM level_rb_type ORDER BY i')
+----
+1	low
+2	medium
+
+statement ok
+INSERT INTO s.level_rb_type VALUES (3, 'high')
+
+# also after a transaction that dropped the table and its type was rolled back
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.level_rb_type
+
+statement ok
+DROP TYPE s.rb_type_level
+
+statement ok
+ROLLBACK
+
+query T
+SELECT typeof(e) FROM s.level_rb_type LIMIT 1
+----
+ENUM('low', 'medium', 'high')
+
+query T
+SELECT max(e) FROM s.level_rb_type
+----
+high
+
+query I
+SELECT i FROM s.level_rb_type ORDER BY e
+----
+1
+2
+3
+
+statement ok
+DELETE FROM s.level_rb_type WHERE e = (SELECT max(e) FROM s.level_rb_type)
+
+query IT
+SELECT i, e FROM s.level_rb_type ORDER BY i
+----
+1	low
+2	medium
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM level_rb_type ORDER BY i')
+----
+1	low
+2	medium
+
+statement ok
+INSERT INTO s.level_rb_type VALUES (3, 'high')
+
+# and when the cache is cleared behind the rollback
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.level_rb_type
+
+statement ok
+DROP TYPE s.rb_type_level
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+query TT
+SELECT typeof(e), max(e) FROM s.level_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')	high
+
+# an UPDATE by the highest level changes the row of that level
+statement ok
+UPDATE s.level_rb_type SET i = i + 10 WHERE e = (SELECT max(e) FROM s.level_rb_type)
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM level_rb_type ORDER BY i')
+----
+1	low
+2	medium
+13	high
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.level_rb_type
+
+statement ok
+DROP TYPE s.rb_type_level
+
+statement ok
+ROLLBACK
+
+statement ok
+UPDATE s.level_rb_type SET i = i + 10 WHERE e = (SELECT max(e) FROM s.level_rb_type)
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM level_rb_type ORDER BY i')
+----
+1	low
+2	medium
+23	high
+
+# the same for drops that are not pushed down
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.public.level_rb_type
+
+statement ok
+DROP TYPE s.public.rb_type_level
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT typeof(e), max(e) FROM s.level_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')	high
+
+statement ok
+DROP TABLE s.level_rb_type
+
+# a column with an array of the type
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE levels_rb_type (i INTEGER, e rb_type_level[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO levels_rb_type VALUES (1, ''{low}''), (2, ''{medium}''), (3, ''{high}'')')
+
+query TT
+SELECT typeof(e), max(e) FROM s.levels_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')[]	[high]
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.levels_rb_type
+
+statement ok
+DROP TYPE s.rb_type_level
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT typeof(e), max(e) FROM s.levels_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')[]	[high]
+
+statement ok
+DELETE FROM s.levels_rb_type WHERE e = (SELECT max(e) FROM s.levels_rb_type)
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM levels_rb_type ORDER BY i')
+----
+1	{low}
+2	{medium}
+
+statement ok
+DROP TABLE s.levels_rb_type
+
+# a table in another schema than the type
+statement ok
+CREATE SCHEMA s.far_rb_type
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE far_rb_type.level_rb_type (i INTEGER, e public.rb_type_level)')
+
+statement ok
+INSERT INTO s.far_rb_type.level_rb_type VALUES (1, 'low'), (2, 'medium'), (3, 'high')
+
+query TT
+SELECT typeof(e), max(e) FROM s.far_rb_type.level_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')	high
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.far_rb_type.level_rb_type
+
+statement ok
+DROP TYPE s.rb_type_level
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT typeof(e), max(e) FROM s.far_rb_type.level_rb_type GROUP BY ALL
+----
+ENUM('low', 'medium', 'high')	high
+
+statement ok
+DELETE FROM s.far_rb_type.level_rb_type WHERE e = (SELECT max(e) FROM s.far_rb_type.level_rb_type)
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM far_rb_type.level_rb_type ORDER BY i')
+----
+1	low
+2	medium
+
+statement ok
+DROP TABLE s.far_rb_type.level_rb_type
+
+statement ok
+DROP SCHEMA s.far_rb_type
+
+statement ok
+DROP TYPE s.rb_type_level
+
 statement ok
 DETACH s
 
