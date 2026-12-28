@@ -270,7 +270,7 @@ static unique_ptr<TableRef> PostgresExecuteLocally(unique_ptr<QueryNode> node) {
 }
 
 //! Whether Postgres returns a column as an anonymous record, which arrives as text that DuckDB cannot cast back
-static bool PostgresReturnsRecord(ClientContext &context, PostgresCatalog &catalog, const string &sql,
+static bool PostgresReturnsRecord(ClientContext &context, PostgresCatalog &catalog, const PostgresWriterResult &query,
                                   const vector<LogicalType> &types) {
 	bool has_struct = false;
 	for (auto &type : types) {
@@ -281,16 +281,18 @@ static bool PostgresReturnsRecord(ClientContext &context, PostgresCatalog &catal
 	}
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	auto &connection = transaction.GetConnection(context);
-	vector<PostgresDescribeCommand> commands;
-	commands.emplace_back(string(), sql);
+	// a changed column is reported before an error of the query that it makes invalid
+	auto commands = query.column_check->GetCommands();
+	commands.emplace_back(string(), query.sql);
 	connection.PrepareAndDescribe(context, commands);
+	query.column_check->Verify(connection, commands);
 	auto &command = commands.back();
 	PGresult *prepare_result = nullptr;
 	if (command.prepare_result) {
 		std::swap(prepare_result, command.prepare_result->res);
 	}
 	// raise the error of Postgres here, a second Parse only sees the aborted transaction
-	PostgresPreparedStatement prepared(connection.GetConn(), transaction.GetPoolConnectionId(), string(), sql,
+	PostgresPreparedStatement prepared(connection.GetConn(), transaction.GetPoolConnectionId(), string(), query.sql,
 	                                   prepare_result);
 	PGresult *describe_result = command.describe_result ? command.describe_result->res : nullptr;
 	PostgresPreparedStatement::VerifyDescription(connection.GetConn(), describe_result);
@@ -341,7 +343,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
-	if (PostgresReturnsRecord(context, *this, query.sql, bound.types)) {
+	if (PostgresReturnsRecord(context, *this, query, bound.types)) {
 		if (PostgresConnection::DebugPrintQueries()) {
 			Printer::Print("Remote pushdown: executing locally, the result has a row without a type of its own");
 		}

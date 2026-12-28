@@ -105,6 +105,31 @@ EXPLAIN SELECT rp_record FROM s.rp_record ORDER BY id
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*
 
+# a changed column is reported once, the next run reads the new column
+statement ok
+CREATE OR REPLACE TABLE s.rp_record_changed AS SELECT 1 AS id, 7::BIGINT AS a
+
+query T
+SELECT t FROM s.rp_record_changed t WHERE a % 2 = 1 ORDER BY id
+----
+{'id': 1, 'a': 7}
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE rp_record_changed ALTER COLUMN a TYPE DOUBLE PRECISION')
+
+statement error
+SELECT t FROM s.rp_record_changed t WHERE a % 2 = 1 ORDER BY id
+----
+The type of the column "a" of the Postgres table "public"."rp_record_changed" was changed
+
+query T
+SELECT t FROM s.rp_record_changed t WHERE a % 2 = 1 ORDER BY id
+----
+{'id': 1, 'a': 7.0}
+
+statement ok
+DROP TABLE s.rp_record_changed
+
 # a statement that Postgres does not accept keeps its error
 statement ok
 CREATE OR REPLACE TABLE s.rp_record_gone AS SELECT 1 AS id
