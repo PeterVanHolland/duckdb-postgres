@@ -145,6 +145,9 @@ private:
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
 	                                       bool ordering = false);
+	string WriteFirstOperand(const vector<reference<const ParsedExpression>> &operands, bool ordering);
+	//! Write an expression that is written "copies" times or that Postgres copies, the copies multiply with each level
+	string WriteRepeated(const ParsedExpression &expr, idx_t copies);
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
@@ -264,6 +267,8 @@ private:
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
+	//! How often the expression that is being written is repeated in the statement
+	idx_t copy_count = 1;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
 	optional_ptr<TableCatalogEntry> on_conflict_target;
 	idx_t on_conflict_depth = 0;

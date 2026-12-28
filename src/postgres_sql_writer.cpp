@@ -1167,7 +1167,8 @@ static bool PostgresIsTimestampType(const LogicalType &type) {
 
 string PostgresSQLWriter::WriteDatePart(const string &part, const ParsedExpression &arg) {
 	auto type = InferType(arg);
-	auto arg_str = WriteExpression(arg);
+	bool is_year = part == "year" && type.id() != LogicalTypeId::INTERVAL;
+	auto arg_str = WriteRepeated(arg, is_year ? 3 : 1);
 	bool supported;
 	switch (type.id()) {
 	case LogicalTypeId::DATE:
@@ -1203,7 +1204,7 @@ string PostgresSQLWriter::WriteDatePart(const string &part, const ParsedExpressi
 		// Postgres includes the fractional part
 		extract = "trunc(" + extract + ")";
 	}
-	if (part == "year" && type.id() != LogicalTypeId::INTERVAL) {
+	if (is_year) {
 		// DuckDB uses astronomical year numbering (0 is 1 BC), Postgres uses negative years for BC years
 		extract = "(CASE WHEN " + extract + " < 0 THEN " + extract + " + 1 ELSE " + extract + " END)";
 	}
@@ -1222,8 +1223,9 @@ string PostgresSQLWriter::WriteDateDiff(const string &part, const ParsedExpressi
 		// note: DuckDB computes differences of TIMESTAMP WITH TIME ZONE values with calendar arithmetic
 		throw PostgresPushdownNotSupported("unsupported date_diff argument");
 	}
-	auto start_str = WriteExpression(start);
-	auto end_str = WriteExpression(end);
+	idx_t copies = part == "month" || part == "quarter" ? 2 : 1;
+	auto start_str = WriteRepeated(start, copies);
+	auto end_str = WriteRepeated(end, copies);
 	auto extract = [](const string &field, const string &expr) {
 		return "CAST(EXTRACT(" + field + " FROM " + expr + ") AS BIGINT)";
 	};
@@ -1347,22 +1349,19 @@ string PostgresSQLWriter::WriteDivision(const ParsedExpression &left, const Pars
 	if (!HasDefaultDivisionSemantics()) {
 		throw PostgresPushdownNotSupported("non-default division semantics");
 	}
-	auto x = PostgresFloat8(WriteExpression(left));
-	auto y = WriteExpression(right);
 	Value value;
 	if (PostgresCapabilities::TryGetConstantValue(right, value)) {
 		auto double_value = value.DefaultTryCastAs(LogicalType::DOUBLE);
 		if (double_value && !double_value->IsNull() && DoubleValue::Get(*double_value) != 0) {
 			// division by a non-zero constant
-			return "(" + x + " / " + y + ")";
+			return "(" + PostgresFloat8(WriteExpression(left)) + " / " + WriteExpression(right) + ")";
 		}
 	}
-	y = PostgresFloat8(y);
-	// note: Postgres considers NaN equal to itself and larger than any other value
-	return "(CASE WHEN " + y + " = 0 THEN (CASE WHEN " + x + " = 'NaN' OR " + x +
-	       " = 0 THEN CAST('NaN' AS DOUBLE PRECISION) WHEN " + x +
-	       " > 0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN " + x +
-	       " < 0 THEN CAST('-Infinity' AS DOUBLE PRECISION) END) ELSE " + x + " / " + y + " END)";
+	auto x = PostgresFloat8(WriteRepeated(left, 2));
+	auto y = PostgresFloat8(WriteRepeated(right, 2));
+	// Postgres raises an error for a division by zero
+	return "(CASE WHEN " + y + " = 0 THEN " + x + " * CAST('Infinity' AS DOUBLE PRECISION) ELSE " + x + " / " + y +
+	       " END)";
 }
 
 bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector<FunctionArgument> &children,
@@ -1413,7 +1412,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	if (name == "ends_with" || name == "suffix") {
 		require_types(is_string);
 		auto str = WriteExpression(arg(0));
-		auto suffix = WriteExpression(arg(1));
+		auto suffix = WriteRepeated(arg(1), 2);
 		result = "(right(" + str + ", length(" + suffix + ")) = " + suffix + ")";
 		return true;
 	}
@@ -1430,7 +1429,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	if (name == "unicode") {
 		require_types(is_string);
 		// DuckDB returns -1 for an empty string, Postgres' ascii returns 0
-		auto x = WriteExpression(arg(0));
+		auto x = WriteRepeated(arg(0), 2);
 		result = "(CASE WHEN " + x + " = '' THEN -1 ELSE ascii(" + x + ") END)";
 		return true;
 	}
@@ -1467,14 +1466,14 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	if (name == "sqrt") {
 		require_types(is_number);
 		// Postgres raises an error where DuckDB yields NaN
-		auto x = PostgresFloat8(WriteExpression(arg(0)));
+		auto x = PostgresFloat8(WriteRepeated(arg(0), 2));
 		result = "(CASE WHEN " + x + " < 0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE sqrt(" + x + ") END)";
 		return true;
 	}
 	if (name == "ln" || ((name == "log" || name == "log10") && children.size() == 1)) {
 		require_types(is_number);
 		// Postgres raises an error where DuckDB yields -inf / NaN
-		auto x = PostgresFloat8(WriteExpression(arg(0)));
+		auto x = PostgresFloat8(WriteRepeated(arg(0), 3));
 		result = "(CASE WHEN " + x + " = 0 THEN CAST('-Infinity' AS DOUBLE PRECISION) WHEN " + x +
 		         " < 0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE " + (name == "ln" ? "ln(" : "log(") + x + ") END)";
 		return true;
@@ -1486,15 +1485,15 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	if (name == "exp") {
 		require_types(is_number);
 		// Postgres raises an error on underflow / overflow where DuckDB yields 0 / inf
-		auto x = PostgresFloat8(WriteExpression(arg(0)));
+		auto x = PostgresFloat8(WriteRepeated(arg(0), 4));
 		result = "(CASE WHEN " + x + " < -745.2 THEN CAST(0 AS DOUBLE PRECISION) WHEN " + x + " > 709.79 AND " + x +
 		         " <> 'NaN' THEN CAST('Infinity' AS DOUBLE PRECISION) ELSE exp(" + x + ") END)";
 		return true;
 	}
 	if (name == "pow" || name == "power" || name == "^" || name == "**") {
 		require_types(is_number);
-		auto x = PostgresFloat8(WriteExpression(arg(0)));
-		auto y = PostgresFloat8(WriteExpression(arg(1)));
+		auto x = PostgresFloat8(WriteRepeated(arg(0), 4));
+		auto y = PostgresFloat8(WriteRepeated(arg(1), 7));
 		// Postgres raises an error where DuckDB yields inf / NaN
 		// (C's pow(-inf, y) is inf for a positive and 0 for a negative non-integer y)
 		auto fractional = y + " <> trunc(" + y + ")";
@@ -1507,7 +1506,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "isnan" || name == "isinf" || name == "isfinite") {
 		auto type = InferType(arg(0));
-		auto x = WriteExpression(arg(0));
+		auto x = WriteRepeated(arg(0), name == "isfinite" ? 2 : 1);
 		if (type.id() == LogicalTypeId::FLOAT || type.id() == LogicalTypeId::DOUBLE) {
 			// Postgres considers NaN equal to itself
 			auto is_nan = "(" + x + " = 'NaN')";
@@ -1632,7 +1631,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 			throw PostgresPushdownNotSupported("unsupported make_date");
 		}
 		// DuckDB uses astronomical year numbering (0 is 1 BC), Postgres uses negative years for BC years (-1 is 1 BC)
-		auto year = "CAST(" + WriteExpression(arg(0)) + " AS INTEGER)";
+		auto year = "CAST(" + WriteRepeated(arg(0), 3) + " AS INTEGER)";
 		result = "make_date((CASE WHEN " + year + " <= 0 THEN " + year + " - 1 ELSE " + year + " END), CAST(" +
 		         WriteExpression(arg(1)) + " AS INTEGER), CAST(" + WriteExpression(arg(2)) + " AS INTEGER))";
 		return true;
@@ -2050,8 +2049,8 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 		if (!PostgresSupportsArrayElement(InferType(arg))) {
 			throw PostgresPushdownNotSupported("unsupported arg_min / arg_max argument");
 		}
-		auto arg_str = WriteExpression(arg);
-		auto val_str = WriteExpression(val);
+		auto arg_str = WriteRepeated(arg, 2);
+		auto val_str = WriteRepeated(val, 2);
 		bool is_max = name == "arg_max" || name == "max_by";
 		filters.push_back("(" + arg_str + " IS NOT NULL)");
 		filters.push_back("(" + val_str + " IS NOT NULL)");
@@ -2604,6 +2603,33 @@ static string PostgresComparisonOperator(ExpressionType type) {
 	}
 }
 
+string PostgresSQLWriter::WriteRepeated(const ParsedExpression &expr, idx_t copies) {
+	static constexpr idx_t MAX_COPIES = 1000;
+	auto outer_copies = copy_count;
+	copy_count *= copies;
+	if (copies > 1 && outer_copies > 1 && copy_count > MAX_COPIES) {
+		throw PostgresPushdownNotSupported("nested expressions are repeated too often");
+	}
+	auto result = WriteExpression(expr);
+	copy_count = outer_copies;
+	return result;
+}
+
+//! Write the first operand of a comparison (or of IN / BETWEEN), Postgres copies it to compare it with every other one
+string PostgresSQLWriter::WriteFirstOperand(const vector<reference<const ParsedExpression>> &operands, bool ordering) {
+	idx_t comparisons = 0;
+	bool has_scalar = false;
+	for (idx_t i = 1; i < operands.size(); i++) {
+		if (!ordering && operands[i].get().IsScalar()) {
+			has_scalar = true;
+		} else {
+			comparisons++;
+		}
+	}
+	// the values of an IN without a column are compared together
+	return WriteRepeated(operands[0].get(), comparisons + (has_scalar ? 1 : 0));
+}
+
 //! Write the operands of a comparison (or of IN / BETWEEN) - constants that are compared with an expression of a
 //! different type are cast to the type DuckDB compares them as (with DuckDB's cast semantics)
 vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
@@ -2628,7 +2654,7 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 	vector<string> result;
 	if ((!any_constant || !any_expression) && !pin_collation) {
 		for (auto &operand : operands) {
-			result.push_back(WriteExpression(operand.get()));
+			result.push_back(result.empty() ? WriteFirstOperand(operands, ordering) : WriteExpression(operand.get()));
 		}
 		return result;
 	}
@@ -2674,7 +2700,7 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			}
 			result.push_back(WriteConstant(*cast_value));
 		} else {
-			auto expr_str = WriteExpression(operands[i].get());
+			auto expr_str = i == 0 ? WriteFirstOperand(operands, ordering) : WriteExpression(operands[i].get());
 			if (types[i] != target) {
 				expr_str = WriteCast(expr_str, types[i], target);
 			} else if (has_trailing_blanks) {
@@ -3203,7 +3229,7 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 			// appear in the select list, and a column a star expands to has no expression - none can pin the collation
 			throw PostgresPushdownNotSupported("the string ordering of the database differs from DuckDB's");
 		}
-		return WriteOrderedOperand(WriteExpression(*column.entry), type);
+		return WriteOrderedOperand(WriteRepeated(*column.entry, orders.size() + 1), type);
 	};
 	string result;
 	for (auto &order : orders) {
