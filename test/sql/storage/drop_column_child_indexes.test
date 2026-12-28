@@ -13,6 +13,9 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_col_parent, drop_col_range CASCADE')
 
 statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_col_items CASCADE')
+
+statement ok
 CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS drop_col_schema, drop_col_far CASCADE')
 
 # the setting is read when the database is attached
@@ -170,6 +173,95 @@ query I
 SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'drop_col_range%'
 ----
 0
+
+# a clear of the cache frees the name of a child's unique index that went with the column
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_col_items (id INTEGER, code INTEGER)')
+
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE drop_col_schema.drop_col_items_child (k INTEGER) INHERITS (public.drop_col_items)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE UNIQUE INDEX drop_col_child_code ON s.drop_col_schema.drop_col_items_child (code)
+
+statement ok
+ALTER TABLE s.public.drop_col_items DROP COLUMN code
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_col_child_code ON s.drop_col_schema.drop_col_items_child (k)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_col_child_code''')
+----
+1
+
+statement ok
+INSERT INTO s.drop_col_schema.drop_col_items_child (id, k) VALUES (1, 7)
+
+statement error
+INSERT INTO s.drop_col_schema.drop_col_items_child (id, k) VALUES (2, 7)
+----
+duplicate key value violates unique constraint "drop_col_child_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_col_schema.drop_col_items_child')
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE drop_col_items CASCADE')
+
+# and without the clear
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE drop_col_items (id INTEGER, code INTEGER)')
+
+statement ok
+CALL postgres_execute('ext',
+    'CREATE TABLE drop_col_schema.drop_col_items_child (k INTEGER) INHERITS (public.drop_col_items)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE UNIQUE INDEX drop_col_child_code ON s.drop_col_schema.drop_col_items_child (code)
+
+statement ok
+ALTER TABLE s.public.drop_col_items DROP COLUMN code
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS drop_col_child_code ON s.drop_col_schema.drop_col_items_child (k)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''drop_col_child_code''')
+----
+1
+
+# an INSERT that is not pushed down still names the dropped column
+onlyif pushdown=true
+statement ok
+INSERT INTO s.drop_col_schema.drop_col_items_child (id, k) VALUES (1, 7)
+
+onlyif pushdown=true
+statement error
+INSERT INTO s.drop_col_schema.drop_col_items_child (id, k) VALUES (2, 7)
+----
+duplicate key value violates unique constraint "drop_col_child_code"
+
+onlyif pushdown=true
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_col_schema.drop_col_items_child')
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE drop_col_items CASCADE')
 
 statement ok
 DETACH s
