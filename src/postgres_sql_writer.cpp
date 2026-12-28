@@ -79,11 +79,26 @@ PostgresSQLWriter::PostgresSQLWriter(ClientContext &context, PostgresCatalog &ca
     : context(context), catalog(catalog) {
 }
 
+//! Thrown when it is not known whether a value is a negative zero in DuckDB
+class PostgresUnknownZeroSign : public std::exception {};
+
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
                                                    optional_ptr<const vector<LogicalType>> result_types) {
+	try {
+		return WriteQuery(context, catalog, node, result_types, true);
+	} catch (PostgresUnknownZeroSign &) {
+		// a division would show the sign of a zero that DuckDB does not have
+		return WriteQuery(context, catalog, node, result_types, false);
+	}
+}
+
+PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
+                                                   optional_ptr<const vector<LogicalType>> result_types,
+                                                   bool has_signed_zeros) {
 	PostgresSQLWriter writer(context, catalog);
 	writer.CollectNames(node);
 	writer.CollectResultNodes(node);
+	writer.has_signed_zeros = has_signed_zeros;
 	writer.result_types = result_types;
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
@@ -511,6 +526,19 @@ void PostgresSQLWriter::PushScope(vector<reference<TableRef>> from_tables) {
 	});
 	FromClause from_clause(std::move(from_tables), name_scopes.size());
 	name_scopes.emplace_back(std::move(from_clause), cte_scopes.size(), has_system_columns);
+}
+
+void PostgresSQLWriter::PushStatementScopes() {
+	for (auto &statement_tables : table_scopes) {
+		vector<reference<TableRef>> tables;
+		for (auto &table : statement_tables) {
+			tables.push_back(*table.get());
+		}
+		// the rows of an INSERT have no tables
+		if (!tables.empty()) {
+			PushScope(std::move(tables));
+		}
+	}
 }
 
 void PostgresSQLWriter::HideScopes(bool is_hidden) {
@@ -1198,6 +1226,82 @@ void PostgresSQLWriter::VerifyNames(const SelectNode &node) {
 				verify_key(*target);
 			}
 		}
+	}
+}
+
+static Identifier PostgresSourceName(idx_t index) {
+	return Identifier("source" + to_string(index));
+}
+
+LogicalType PostgresSQLWriter::InferValueType(const ParsedExpression &expr) {
+	auto value = expr.Copy();
+	vector<LogicalType> source_types;
+	bool is_outermost = name_scopes.empty();
+	if (is_outermost) {
+		PushStatementScopes();
+	}
+	ReplaceSources(value, source_types);
+	if (is_outermost) {
+		name_scopes.clear();
+	}
+	if (value->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		return source_types[0];
+	}
+	auto sources = PostgresSelectFrom(ConstantExpression::Null(), make_uniq<EmptyTableRef>());
+	auto probe = make_uniq<SelectNode>();
+	probe->select_list.push_back(std::move(value));
+	for (idx_t i = 0; i < source_types.size(); i++) {
+		if (source_types[i].id() == LogicalTypeId::INVALID) {
+			return source_types[i];
+		}
+		auto source = make_uniq<CastExpression>(source_types[i], ConstantExpression::Null());
+		source->SetAlias(PostgresSourceName(i));
+		sources->node->Cast<SelectNode>().select_list.push_back(std::move(source));
+		// an aggregate can stand beside columns that are keys
+		probe->groups.group_expressions.push_back(make_uniq<ColumnRefExpression>(PostgresSourceName(i)));
+	}
+	probe->from_table = make_uniq<SubqueryRef>(std::move(sources));
+	auto types = BindTypes(*probe);
+	return types.empty() ? LogicalType(LogicalType::INVALID) : types[0];
+}
+
+LogicalType PostgresSQLWriter::InferZeroType(const ParsedExpression &expr) {
+	if (!has_signed_zeros) {
+		return LogicalType::INVALID;
+	}
+	LogicalType type;
+	try {
+		type = InferValueType(expr);
+	} catch (PostgresPushdownNotSupported &) {
+		// e.g. a column of a CTE that nothing uses and that is not valid
+	}
+	if (type.id() == LogicalTypeId::INVALID) {
+		throw PostgresUnknownZeroSign();
+	}
+	return type;
+}
+
+void PostgresSQLWriter::ReplaceSources(unique_ptr<ParsedExpression> &expr, vector<LogicalType> &source_types) {
+	LogicalType type;
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		type = InferOuterColumnType(expr->Cast<ColumnRefExpression>());
+	} else if (expr->GetExpressionClass() == ExpressionClass::STAR) {
+		// the star of count(t.*) can have any type
+		type = LogicalType::BIGINT;
+	} else if (expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
+		ParsedExpressionIterator::EnumerateChildren(
+		    *expr, [&](unique_ptr<ParsedExpression> &child) { ReplaceSources(child, source_types); });
+		return;
+	}
+	if (type.id() == LogicalTypeId::INVALID) {
+		auto query = PostgresSelectFrom(expr->Copy(), make_uniq<EmptyTableRef>());
+		type = InferNestedType(std::move(query), name_scopes.size());
+	}
+	// e.g. DISTINCT and ORDER BY of an aggregate need the same column
+	auto source = std::find(source_types.begin(), source_types.end(), type);
+	expr = make_uniq<ColumnRefExpression>(PostgresSourceName(NumericCast<idx_t>(source - source_types.begin())));
+	if (source == source_types.end()) {
+		source_types.push_back(type);
 	}
 }
 
@@ -2070,23 +2174,59 @@ bool PostgresSQLWriter::HasDefaultDivisionSemantics() {
 	return true;
 }
 
+static bool PostgresTryGetDouble(const ParsedExpression &expr, double &result) {
+	Value value;
+	if (!PostgresCapabilities::TryGetConstantValue(expr, value)) {
+		return false;
+	}
+	auto double_value = value.DefaultTryCastAs(LogicalType::DOUBLE);
+	if (!double_value || double_value->IsNull()) {
+		return false;
+	}
+	result = DoubleValue::Get(*double_value);
+	return true;
+}
+
+//! DuckDB has no negative zero where it sums values or keeps them as sort keys, '0' takes the type of the value
+static string PostgresPositiveZero(const string &expr) {
+	return "(" + expr + " + '0')";
+}
+
+//! The reciprocal of a zero
+static string PostgresInfinity(const string &zero, bool can_be_negative) {
+	return can_be_negative ? "cot(" + zero + ")" : "CAST('Infinity' AS DOUBLE PRECISION)";
+}
+
+bool PostgresSQLWriter::CanBeNegativeZero(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &func = expr.Cast<FunctionExpression>();
+		bool is_sum = func.FunctionName() == "+" || func.FunctionName() == "-";
+		for (auto &child : func.GetArguments()) {
+			double value;
+			if (is_sum && PostgresTryGetDouble(child.GetExpression(), value) && value != 0) {
+				// only the sum of two zeros can be a negative zero
+				return false;
+			}
+		}
+	}
+	return InferZeroType(expr).IsFloating();
+}
+
 string PostgresSQLWriter::WriteDivision(const ParsedExpression &left, const ParsedExpression &right) {
 	if (!HasDefaultDivisionSemantics()) {
 		throw PostgresPushdownNotSupported("non-default division semantics");
 	}
-	Value value;
-	if (PostgresCapabilities::TryGetConstantValue(right, value)) {
-		auto double_value = value.DefaultTryCastAs(LogicalType::DOUBLE);
-		if (double_value && !double_value->IsNull() && DoubleValue::Get(*double_value) != 0) {
-			// division by a non-zero constant
-			return "(" + PostgresFloat8(WriteExpression(left)) + " / " + WriteExpression(right) + ")";
-		}
+	double divisor;
+	if (PostgresTryGetDouble(right, divisor) && divisor != 0) {
+		// division by a non-zero constant
+		return "(" + PostgresFloat8(WriteExpression(left)) + " / " + WriteExpression(right) + ")";
 	}
+	bool can_be_negative = CanBeNegativeZero(right);
 	auto x = PostgresFloat8(WriteRepeated(left, 2));
-	auto y = PostgresFloat8(WriteRepeated(right, 2));
+	auto y = PostgresFloat8(WriteRepeated(right, can_be_negative ? 3 : 2));
 	// Postgres raises an error for a division by zero
-	return "(CASE WHEN " + y + " = 0 THEN " + x + " * CAST('Infinity' AS DOUBLE PRECISION) ELSE " + x + " / " + y +
-	       " END)";
+	return "(CASE WHEN " + y + " = 0 THEN " + x + " * " + PostgresInfinity(y, can_be_negative) + " ELSE " + x + " / " +
+	       y + " END)";
 }
 
 bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector<FunctionArgument> &children,
@@ -2217,12 +2357,16 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "pow" || name == "power" || name == "^" || name == "**") {
 		require_types(is_number);
-		auto x = PostgresFloat8(WriteRepeated(arg(0), 4));
-		auto y = PostgresFloat8(WriteRepeated(arg(1), 7));
+		double exponent;
+		bool is_reciprocal = !PostgresTryGetDouble(arg(1), exponent) || exponent < 0;
+		bool can_be_negative = is_reciprocal && CanBeNegativeZero(arg(0));
+		auto x = PostgresFloat8(WriteRepeated(arg(0), can_be_negative ? 5 : 4));
+		auto y = PostgresFloat8(WriteRepeated(arg(1), can_be_negative ? 8 : 7));
 		// Postgres raises an error where DuckDB yields inf / NaN
 		// (C's pow(-inf, y) is inf for a positive and 0 for a negative non-integer y)
 		auto fractional = y + " <> trunc(" + y + ")";
-		result = "(CASE WHEN " + x + " = 0 AND " + y + " < 0 THEN CAST('Infinity' AS DOUBLE PRECISION) WHEN " + x +
+		result = "(CASE WHEN " + x + " = 0 AND " + y + " < 0 THEN " +
+		         PostgresInfinity("power(" + x + ", -" + y + ")", can_be_negative) + " WHEN " + x +
 		         " = '-Infinity' AND " + fractional + " THEN (CASE WHEN " + y +
 		         " > 0 THEN CAST('Infinity' AS DOUBLE PRECISION) ELSE CAST(0 AS DOUBLE PRECISION) END) WHEN " + x +
 		         " < 0 AND " + fractional + " THEN CAST('NaN' AS DOUBLE PRECISION) ELSE power(" + x + ", " + y +
@@ -2493,7 +2637,7 @@ string PostgresSQLWriter::WriteArgumentList(const vector<FunctionArgument> &argu
 static bool PostgresIsAggregateName(const string &name) {
 	static const case_insensitive_set_t REWRITTEN_AGGREGATES = {"count_if",      "countif",       "median",  "quantile",
 	                                                            "quantile_cont", "quantile_disc", "arg_min", "arg_max",
-	                                                            "min_by",        "max_by"};
+	                                                            "min_by",        "max_by",        "sum"};
 	return REWRITTEN_AGGREGATES.count(name) > 0;
 }
 
@@ -2547,6 +2691,31 @@ static PostgresStringOrdering PostgresGetStringOrdering(const LogicalType &type)
 			return PostgresStringOrdering::NOT_COLLATABLE;
 		}
 		return PostgresStringOrdering::NONE;
+	}
+}
+
+bool PostgresSQLWriter::IsDoubleSum(const string &name, const vector<FunctionArgument> &arguments) {
+	if (!StringUtil::CIEquals(name, "sum")) {
+		return false;
+	}
+	return InferZeroType(arguments[0].GetExpression()).IsFloating();
+}
+
+//! Whether arg_min and arg_max of DuckDB can keep a DOUBLE as it is beside a value of this type, and not as a sort key
+static bool PostgresKeepsDoubleArgument(const LogicalType &val) {
+	switch (val.id()) {
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::BLOB:
+		return true;
+	default:
+		return false;
 	}
 }
 
@@ -2784,14 +2953,18 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 		result = "array_agg(" + arg_str + " ORDER BY " + WriteOrderedOperand(val_str, InferType(val)) +
 		         (is_max ? " DESC" : " ASC") + ")";
 		result += " FILTER (WHERE " + StringUtil::Join(filters, " AND ") + ")";
-		return "(" + result + ")[1]";
+		result = "(" + result + ")[1]";
+		auto arg_type = InferZeroType(arg);
+		bool is_sort_key = arg_type.id() == LogicalTypeId::FLOAT ||
+		                   (arg_type.id() == LogicalTypeId::DOUBLE && !PostgresKeepsDoubleArgument(InferZeroType(val)));
+		return is_sort_key ? PostgresPositiveZero(result) : result;
 	} else {
 		result = WriteFunctionCall(name, children, func.Distinct(), order_by);
 	}
 	if (!filters.empty()) {
 		result += " FILTER (WHERE " + StringUtil::Join(filters, " AND ") + ")";
 	}
-	return result;
+	return IsDoubleSum(name, children) ? PostgresPositiveZero(result) : result;
 }
 
 //! Enumerates the averages that a plan computes, with the column binding of each
@@ -3039,18 +3212,21 @@ bool PostgresSQLWriter::TryWriteDoubleAggregate(const ParsedExpression &expr, st
 	if (!PostgresIsExactNumericType(type) || type.id() == LogicalTypeId::UHUGEINT) {
 		return false;
 	}
-	auto write_as = [&](const char *function_name) {
+	auto rename = [&](const char *function_name) -> const ParsedExpression & {
 		replaced_aggregates.push_back(expr.Copy());
 		auto &aggregate = *replaced_aggregates.back();
 		if (is_window) {
 			aggregate.Cast<WindowExpression>().SetFunctionName(function_name);
-			return WriteWindow(aggregate.Cast<WindowExpression>());
+		} else {
+			aggregate.Cast<FunctionExpression>().SetFunctionName(function_name);
 		}
-		aggregate.Cast<FunctionExpression>().SetFunctionName(function_name);
-		return WriteFunction(aggregate.Cast<FunctionExpression>());
+		return aggregate;
 	};
 	if (variance != VARIANCES.end()) {
-		result = "CAST(" + write_as(variance->second) + " AS DOUBLE PRECISION)";
+		auto &aggregate = rename(variance->second);
+		result = is_window ? WriteWindow(aggregate.Cast<WindowExpression>())
+		                   : WriteFunction(aggregate.Cast<FunctionExpression>());
+		result = "CAST(" + result + " AS DOUBLE PRECISION)";
 		if (StringUtil::StartsWith(StringUtil::Lower(name.GetIdentifierName()), "stddev")) {
 			// the root of a large NUMERIC has no decimals
 			result = "sqrt(" + result + ")";
@@ -3058,8 +3234,8 @@ bool PostgresSQLWriter::TryWriteDoubleAggregate(const ParsedExpression &expr, st
 		return true;
 	}
 	// Postgres rounds the average to a NUMERIC with 16 or more digits, DuckDB to a DOUBLE
-	auto sum = write_as("sum");
-	auto count = write_as("count");
+	auto sum = WriteRepeated(rename("sum"), 2);
+	auto count = WriteRepeated(rename("count"), 2);
 	if (!is_window) {
 		auto &averages = GetPlannedAverages();
 		auto average = averages.find(expr.GetQueryLocation().offset);
@@ -3139,7 +3315,16 @@ string PostgresSQLWriter::WriteFunctionInternal(const FunctionExpression &func) 
 		                        "SupportsPushdown",
 		                        name);
 	}
-	return WriteFunctionCall(func.FunctionName().GetIdentifierName(), children, func.Distinct(), string());
+	bool is_extremum = has_signed_zeros && (name == "greatest" || name == "least") && children.size() > 1;
+	if (is_extremum && children.size() == 2 && children[0].GetExpression().Equals(children[1].GetExpression())) {
+		// the optimizer of DuckDB can replace the call by its operand
+		throw PostgresUnknownZeroSign();
+	}
+	if (!is_extremum || InferZeroType(func).id() != LogicalTypeId::FLOAT) {
+		return WriteFunctionCall(func.FunctionName().GetIdentifierName(), children, func.Distinct(), string());
+	}
+	// WriteFunctionCall would compare a string constant beside the numbers as text
+	return PostgresPositiveZero(name + "(" + WriteArgumentList(children) + ")");
 }
 
 static string PostgresWriteWindowBoundary(WindowBoundary boundary, const string &boundary_expr) {
@@ -3257,7 +3442,8 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 		}
 	}
 	result += ")";
-	return result;
+	bool is_double_sum = IsDoubleSum(window.FunctionName().GetIdentifierName(), window.GetArguments());
+	return is_double_sum ? PostgresPositiveZero(result) : result;
 }
 
 string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
@@ -3582,17 +3768,7 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	case ExpressionClass::SUBQUERY: {
 		bool is_outermost = name_scopes.empty();
 		if (is_outermost) {
-			// a subquery of an UPDATE, DELETE or MERGE can use its tables
-			for (auto &statement_tables : table_scopes) {
-				vector<reference<TableRef>> tables;
-				for (auto &table : statement_tables) {
-					tables.push_back(*table.get());
-				}
-				// the rows of an INSERT have no tables
-				if (!tables.empty()) {
-					PushScope(std::move(tables));
-				}
-			}
+			PushStatementScopes();
 		}
 		auto result = WriteSubquery(expr.Cast<SubqueryExpression>());
 		if (is_outermost) {
@@ -4381,6 +4557,13 @@ static bool PostgresIsNullOrDefault(const ParsedExpression &expr) {
 	return PostgresCapabilities::TryGetConstantValue(expr, value) && value.IsNull();
 }
 
+//! A reference to a table by its schema and name, the scope of expressions that read its columns
+static unique_ptr<TableRef> PostgresTargetTableRef(TableCatalogEntry &table) {
+	auto target_ref = make_uniq<BaseTableRef>();
+	target_ref->SetQualifiedName(QualifiedName(Identifier(), table.ParentSchema().name, table.name));
+	return std::move(target_ref);
+}
+
 string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 	auto table_ptr = LookupTable(node.qualified_name);
 	if (!table_ptr) {
@@ -4514,15 +4697,19 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 			          PostgresUtils::WriteIdentifier("insert_values") + "(" + aliases + ")";
 		}
 	}
+	auto target_binding = node.table_ref ? node.table_ref->alias : Identifier();
 	if (node.on_conflict_info) {
-		auto target_binding = node.table_ref ? node.table_ref->alias : Identifier();
 		result +=
 		    WriteOnConflict(*node.on_conflict_info, table, target_binding, target_columns, values_list.get(), columns);
 	}
+	// node.table_ref is absent without ON CONFLICT, so the scope of the RETURNING list is built from the table
+	auto target_table = PostgresTargetTableRef(table);
+	target_table->alias = target_binding;
 	table_scopes.emplace_back();
-	table_scopes.back().push_back(node.table_ref);
+	table_scopes.back().push_back(target_table);
 	result += WriteReturningList(node.returning_list);
 	table_scopes.pop_back();
+	target_tables.push_back(std::move(target_table));
 	return result;
 }
 
@@ -4634,12 +4821,9 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 		return result + " DO UPDATE SET " + set_clause;
 	}
 	// DO UPDATE - the SET expressions can reference the target table and the excluded values
-	auto target_ref = make_uniq<BaseTableRef>();
-	target_ref->SetQualifiedName(QualifiedName(Identifier(), table.ParentSchema().name, table.name));
-	auto excluded_ref = target_ref->Copy();
-	excluded_ref->alias = Identifier("excluded");
-	unique_ptr<TableRef> excluded_table = std::move(excluded_ref);
-	unique_ptr<TableRef> target_table = std::move(target_ref);
+	auto target_table = PostgresTargetTableRef(table);
+	auto excluded_table = target_table->Copy();
+	excluded_table->alias = Identifier("excluded");
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(target_table);
 	table_scopes.back().push_back(excluded_table);
@@ -4653,6 +4837,8 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 	}
 	on_conflict_target = nullptr;
 	table_scopes.pop_back();
+	target_tables.push_back(std::move(target_table));
+	target_tables.push_back(std::move(excluded_table));
 	return result;
 }
 
@@ -4783,8 +4969,18 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 //===--------------------------------------------------------------------===//
 PostgresWriterResult PostgresSQLWriter::WriteStatement(ClientContext &context, PostgresCatalog &catalog,
                                                        SQLStatement &statement) {
+	try {
+		return WriteStatement(context, catalog, statement, true);
+	} catch (PostgresUnknownZeroSign &) {
+		return WriteStatement(context, catalog, statement, false);
+	}
+}
+
+PostgresWriterResult PostgresSQLWriter::WriteStatement(ClientContext &context, PostgresCatalog &catalog,
+                                                       SQLStatement &statement, bool has_signed_zeros) {
 	PostgresSQLWriter writer(context, catalog);
 	PostgresWriterResult result;
+	writer.has_signed_zeros = has_signed_zeros;
 	switch (statement.type) {
 	case StatementType::CREATE_STATEMENT: {
 		auto &create = statement.Cast<CreateStatement>();

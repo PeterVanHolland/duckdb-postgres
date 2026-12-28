@@ -117,6 +117,11 @@ public:
 	static void QualifyTables(QueryNode &node, const Identifier &catalog_name);
 
 private:
+	static PostgresWriterResult WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
+	                                       optional_ptr<const vector<LogicalType>> result_types, bool has_signed_zeros);
+	static PostgresWriterResult WriteStatement(ClientContext &context, PostgresCatalog &catalog,
+	                                           SQLStatement &statement, bool has_signed_zeros);
+
 	//! Collect the Postgres spelling of all identifiers referenced by the query
 	void CollectNames(QueryNode &node);
 	void CollectNames(TableRef &ref);
@@ -189,6 +194,8 @@ private:
 	};
 
 	void PushScope(vector<reference<TableRef>> tables);
+	//! Adds the tables of a writing statement to the scopes, for an expression outside of all queries
+	void PushStatementScopes();
 	//! Sets whether Postgres finds the sides of the joins around the current position of a FROM clause
 	void HideScopes(bool is_hidden);
 	//! Refuses a query in which DuckDB and Postgres find a name, an aggregate or GROUPING in different queries
@@ -254,7 +261,16 @@ private:
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
-	//! The type of a column of an enclosing query, or of a FROM clause that uses one, INVALID if unknown
+	//! The type of an expression, only with the tables and CTEs that DuckDB finds at its position, INVALID if unknown
+	LogicalType InferValueType(const ParsedExpression &expr);
+	//! The type of a value that can be a negative zero, INVALID if the signs of zeros are not written.
+	//! When it is unknown the statement is written again without them.
+	LogicalType InferZeroType(const ParsedExpression &expr);
+	//! Whether a value is a FLOAT or DOUBLE that DuckDB can compute as a negative zero
+	bool CanBeNegativeZero(const ParsedExpression &expr);
+	//! Replaces the columns and subqueries of an expression by columns of a table that has one of each type
+	void ReplaceSources(unique_ptr<ParsedExpression> &expr, vector<LogicalType> &source_types);
+	//! The type of a column of the current query or of one around it, INVALID if unknown
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);
@@ -270,6 +286,8 @@ private:
 	string WriteFirstOperand(const vector<reference<const ParsedExpression>> &operands, bool ordering);
 	//! Write an expression that is written "copies" times or that Postgres copies, the copies multiply with each level
 	string WriteRepeated(const ParsedExpression &expr, idx_t copies);
+	//! Whether a function is a sum of FLOAT or DOUBLE values
+	bool IsDoubleSum(const string &name, const vector<FunctionArgument> &arguments);
 	//! Write an expression that is ordered (ORDER BY key, operand of <, min, ...) - DuckDB orders strings
 	//! byte-wise, so the C collation is pinned when the database collation orders them differently
 	string WriteOrderedOperand(const string &expr_str, const LogicalType &type);
@@ -390,6 +408,10 @@ private:
 	bool requires_iso_date_style = false;
 	//! Whether the result of the query depends on the session time zone
 	bool requires_time_zone = false;
+	//! Whether the signs of zeros are written as in DuckDB, which needs the types of their values
+	bool has_signed_zeros = true;
+	//! The target tables of the clauses of an INSERT, table_columns refers to them
+	vector<unique_ptr<TableRef>> target_tables;
 	//! The aggregates that are written in place of others, type_cache refers to them
 	vector<unique_ptr<ParsedExpression>> replaced_aggregates;
 	//! The statement that is being written
