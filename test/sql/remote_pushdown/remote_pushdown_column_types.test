@@ -1,0 +1,330 @@
+# name: test/sql/remote_pushdown/remote_pushdown_column_types.test
+# description: types of the columns of a subquery or CTE that uses an outer query
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_types (id INTEGER PRIMARY KEY, i INTEGER, d DOUBLE, t VARCHAR, z INTEGER)
+
+statement ok
+INSERT INTO s.rp_types VALUES (1, 1, 0.5, 'B', 1), (2, 2, 2.5, 'a', 2), (3, 3, -1.5, 'C', 7)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_other (id INTEGER, i DOUBLE, d VARCHAR, t BIGINT, z DOUBLE)
+
+statement ok
+INSERT INTO s.rp_other VALUES (1, 0.5, 'b', 10, 1), (2, 1.5, 'C', 9, 2.5), (4, 2.5, 'a', 2, 7)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_result (id INTEGER, d DOUBLE)
+
+# the column has the name of a column of the outer query and another type
+query II
+SELECT id, (WITH c AS (SELECT o.i / 2 AS i) SELECT CAST(i AS INTEGER) * 10 FROM c) FROM s.rp_types o ORDER BY id
+----
+1	0
+2	10
+3	20
+
+query II
+EXPLAIN SELECT id, (WITH c AS (SELECT o.i / 2 AS i) SELECT CAST(i AS INTEGER) * 10 FROM c) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT id, (SELECT CAST(i AS INTEGER) * 10 FROM (SELECT o.i / 2 AS i) q) FROM s.rp_types o ORDER BY id
+----
+1	0
+2	10
+3	20
+
+query II
+SELECT id, (SELECT CAST(i AS INTEGER) + 1 FROM (SELECT CAST(o.i AS VARCHAR) AS i) q) FROM s.rp_types o ORDER BY id
+----
+1	2
+2	3
+3	4
+
+query I
+SELECT id FROM s.rp_types o WHERE (SELECT t < '10' FROM (SELECT o.i AS t) q) ORDER BY id
+----
+1
+2
+3
+
+query II
+SELECT id, (SELECT max(d) FROM (SELECT p.d FROM s.rp_other p WHERE p.id <> o.id) q) FROM s.rp_types o ORDER BY id
+----
+1	a
+2	b
+3	b
+
+query II
+SELECT id, (SELECT min(i) FROM (SELECT p.d AS i FROM s.rp_other p WHERE p.id <> o.id) q) FROM s.rp_types o ORDER BY id
+----
+1	C
+2	a
+3	C
+
+query II
+EXPLAIN SELECT id, (SELECT min(i) FROM (SELECT p.d AS i FROM s.rp_other p WHERE p.id <> o.id) q) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the table has the alias of a table of the outer query
+query II
+SELECT id, (SELECT CAST(o.i AS INTEGER) * 10 FROM (SELECT o.i / 2 AS i) o) FROM s.rp_types o ORDER BY id
+----
+1	0
+2	10
+3	20
+
+# a subquery does not use the tables beside it
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 AS x WHERE d > 0) q, s.rp_other) FROM s.rp_types ORDER BY id
+----
+1	3
+2	3
+3	0
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 AS x WHERE t > 'B') q, s.rp_other) FROM s.rp_types ORDER BY id
+----
+1	0
+2	3
+3	3
+
+# the column of a USING clause has the type of one side
+query I
+SELECT (SELECT CAST(z AS INTEGER) * 10 FROM (SELECT o.i AS x) q) FROM s.rp_types o RIGHT JOIN s.rp_other p USING (z) ORDER BY 1
+----
+10
+20
+70
+
+query I
+WITH p AS (SELECT * FROM s.rp_other) SELECT (WITH p AS (SELECT 1 AS x) SELECT CAST(z AS INTEGER) * 10 FROM p) FROM s.rp_types o RIGHT JOIN p USING (z) ORDER BY 1
+----
+10
+20
+70
+
+query I
+SELECT (SELECT CAST(v AS DECIMAL(4,1)) * 10) FROM (SELECT 1.0::DECIMAL(4,1) AS v) p RIGHT JOIN (SELECT 1.25::DECIMAL(5,2) AS v FROM s.rp_types WHERE id = 1) q USING (v)
+----
+13.0
+
+query I
+SELECT (SELECT CAST(v AS DECIMAL(4,1)) * 10) FROM (SELECT 1.25::DECIMAL(5,2) AS v FROM s.rp_types WHERE id = 1) p LEFT JOIN (SELECT 1.0::DECIMAL(4,1) AS v) q USING (v)
+----
+13.0
+
+query II
+EXPLAIN SELECT (SELECT CAST(v AS DECIMAL(4,1)) * 10) FROM (SELECT 1.25::DECIMAL(5,2) AS v FROM s.rp_types WHERE id = 1) p LEFT JOIN (SELECT 1.0::DECIMAL(4,1) AS v) q USING (v)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT id, (SELECT CAST(i AS INTEGER) * 10 FROM (SELECT o.i AS i) p RIGHT JOIN (SELECT o.d AS i) q USING (i)) FROM s.rp_types o ORDER BY id
+----
+1	0
+2	20
+3	-20
+
+query II
+EXPLAIN SELECT id, (SELECT CAST(i AS INTEGER) * 10 FROM (SELECT o.i AS i) p RIGHT JOIN (SELECT o.d AS i) q USING (i)) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_result AS SELECT id, (SELECT i = 1) AS x, (SELECT z = 1) AS y FROM s.rp_types JOIN (SELECT 1 AS i, 1::BIGINT AS z) q USING (i, z)
+
+query III
+SELECT * FROM s.rp_result
+----
+1	true	true
+
+# a column list replaces the name of the function
+query II
+SELECT id, (SELECT CAST(range AS BIGINT) * 10 FROM range(1) AS r(r)) FROM (SELECT id, d AS range FROM s.rp_types) o ORDER BY id
+----
+1	0
+2	20
+3	-20
+
+query II
+SELECT id, (SELECT CAST(r.range AS DOUBLE) + 0.5 FROM range(o.i) AS r WHERE r.range = 0) FROM s.rp_types o ORDER BY id
+----
+1	0.5
+2	0.5
+3	0.5
+
+query II
+EXPLAIN SELECT id, (SELECT CAST(r.range AS DOUBLE) + 0.5 FROM range(o.i) AS r WHERE r.range = 0) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the columns of the subquery are unknown
+statement ok
+CREATE OR REPLACE TABLE s.rp_result AS SELECT id, (SELECT o.id = 1 FROM (SELECT o.i + 1 AS x, max(o.d) AS y) q) AS z FROM s.rp_types o GROUP BY id, o.i + 1
+
+query II
+SELECT * FROM s.rp_result ORDER BY id
+----
+1	true
+2	false
+3	false
+
+# tables of two schemas
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rp_types_schema
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_types_schema.rp_types (i DOUBLE)
+
+statement ok
+INSERT INTO s.rp_types_schema.rp_types VALUES (0.5)
+
+query II
+SELECT id, (SELECT CAST(rp_types_schema.rp_types.i AS INTEGER) * 10) FROM s.rp_types, s.rp_types_schema.rp_types ORDER BY id
+----
+1	0
+2	0
+3	0
+
+query II
+EXPLAIN SELECT id, (SELECT CAST(rp_types_schema.rp_types.i AS INTEGER) * 10) FROM s.rp_types, s.rp_types_schema.rp_types ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a row
+query II
+SELECT id, (SELECT CAST(q AS VARCHAR) FROM (SELECT o.i AS x) q) FROM s.rp_types o ORDER BY id
+----
+1	{'x': 1}
+2	{'x': 2}
+3	{'x': 3}
+
+# the alias of an outer column is also the name of a subquery
+query II
+SELECT id, EXISTS (SELECT (SELECT i FROM s.rp_other WHERE id = 1) AS x, o.i AS i FROM (SELECT o.d AS d) i HAVING i = 1) FROM s.rp_types o ORDER BY id
+----
+1	true
+2	false
+3	false
+
+query II
+EXPLAIN SELECT id, EXISTS (SELECT (SELECT i FROM s.rp_other WHERE id = 1) AS x, o.i AS i FROM (SELECT o.d AS d) i HAVING i = 1) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the alias of an outer column is also a column that Postgres does not find in the condition of a nested join
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 AS t) p JOIN ((SELECT 1 AS x) a JOIN (SELECT 1 AS y) b ON EXISTS (SELECT (SELECT t FROM s.rp_other WHERE id = 1) AS x, o.t AS t FROM (SELECT 1 AS x) q HAVING t = 'a')) ON true) FROM s.rp_types o ORDER BY id
+----
+1	0
+2	1
+3	0
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT 1 AS t) p JOIN ((SELECT 1 AS x) a JOIN (SELECT 1 AS y) b ON EXISTS (SELECT (SELECT t FROM s.rp_other WHERE id = 1) AS x, o.t AS t FROM (SELECT 1 AS x) q HAVING t = 'a')) ON true) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the columns of two subqueries
+query II
+SELECT id, (SELECT CAST(p.x AS BIGINT) + CAST(y AS BIGINT) FROM (SELECT 1 AS x) p, (SELECT o.d AS y) q) FROM s.rp_types o ORDER BY id
+----
+1	1
+2	3
+3	-1
+
+query II
+EXPLAIN SELECT id, (SELECT CAST(p.x AS BIGINT) + CAST(y AS BIGINT) FROM (SELECT 1 AS x) p, (SELECT o.d AS y) q) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the subquery has the name of a column of both tables beside it
+query II
+SELECT id, (SELECT x + i.x / 2 FROM (SELECT o.d AS x) i, s.rp_other, s.rp_types WHERE rp_other.id = 1 AND rp_types.id = 1) FROM s.rp_types o ORDER BY id
+----
+1	0.75
+2	3.75
+3	-2.25
+
+query II
+EXPLAIN SELECT id, (SELECT x + i.x / 2 FROM (SELECT o.d AS x) i, s.rp_other, s.rp_types WHERE rp_other.id = 1 AND rp_types.id = 1) FROM s.rp_types o ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a column with another name
+statement ok
+CREATE OR REPLACE TABLE s.rp_result AS SELECT id, (SELECT x FROM (SELECT o.d * 0.5 AS x) q WHERE x < 5) AS d FROM s.rp_types o
+
+query II
+SELECT * FROM s.rp_result ORDER BY id
+----
+1	0.25
+2	1.25
+3	-0.75
+
+# writing statements
+statement ok
+INSERT INTO s.rp_result SELECT id + 3, (SELECT CAST(i AS INTEGER) FROM (SELECT o.d AS i) q) FROM s.rp_types o
+
+query II
+SELECT * FROM s.rp_result WHERE id > 3 ORDER BY id
+----
+4	0.0
+5	2.0
+6	-2.0
+
+query II
+EXPLAIN UPDATE s.rp_result SET d = (SELECT CAST(id AS INTEGER) FROM (SELECT rp_result.d AS id) q) WHERE id < 4
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*UPDATE.*
+
+statement ok
+UPDATE s.rp_result SET d = (SELECT CAST(id AS INTEGER) FROM (SELECT rp_result.d AS id) q) WHERE id < 4
+
+query II
+SELECT * FROM s.rp_result WHERE id < 4 ORDER BY id
+----
+1	0.0
+2	1.0
+3	-1.0
+
+query II
+EXPLAIN MERGE INTO s.rp_result r USING s.rp_types o ON r.id = o.id WHEN MATCHED THEN UPDATE SET d = (SELECT CAST(i AS INTEGER) FROM (SELECT o.i / 2 AS i) q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*MERGE INTO.*
+
+statement ok
+MERGE INTO s.rp_result r USING s.rp_types o ON r.id = o.id WHEN MATCHED THEN UPDATE SET d = (SELECT CAST(i AS INTEGER) FROM (SELECT o.i / 2 AS i) q)
+
+query II
+SELECT * FROM s.rp_result WHERE id < 4 ORDER BY id
+----
+1	0.0
+2	1.0
+3	2.0
+
+query II
+EXPLAIN DELETE FROM s.rp_types WHERE (SELECT CAST(i AS INTEGER) FROM (SELECT d AS i) q) = 0
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DELETE FROM.*
+
+statement ok
+DELETE FROM s.rp_types WHERE (SELECT CAST(i AS INTEGER) FROM (SELECT d AS i) q) = 0
+
+query I
+SELECT id FROM s.rp_types ORDER BY id
+----
+2
+3
