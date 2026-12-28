@@ -254,7 +254,7 @@ private:
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
-	//! The type of a column of a base table of an enclosing query (e.g. a correlated or a LATERAL reference)
+	//! The type of a column of an enclosing query, or of a FROM clause that uses one, INVALID if unknown
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);

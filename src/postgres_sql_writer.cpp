@@ -618,7 +618,7 @@ void PostgresSQLWriter::AddColumns(TableRef &table, const LogicalType &row_type)
 	for (auto &column : StructType::GetChildTypes(row_type)) {
 		columns.emplace(column.first, column.second);
 	}
-	if (table.type == TableReferenceType::TABLE_FUNCTION && !table.alias.empty()) {
+	if (table.type == TableReferenceType::TABLE_FUNCTION && !table.alias.empty() && table.column_name_alias.empty()) {
 		// a column with the alias of its function has the name of the function as well
 		auto entry = columns.find(table.alias);
 		if (entry != columns.end()) {
@@ -1215,46 +1215,25 @@ vector<LogicalType> PostgresSQLWriter::BindTypes(QueryNode &probe) {
 
 LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
-	if (names.size() == 2) {
-		auto table = FindBindingTable(names[0]);
-		if (table && table->ColumnExists(names[1])) {
-			return table->GetColumn(names[1]).Type();
+	for (idx_t i = name_scopes.size(); i > 0; i--) {
+		auto type = name_scopes[i - 1].is_hidden ? nullptr : FindColumn(i - 1, names, names.size() - 1);
+		if (!type) {
+			// the column is in an enclosing query
+			continue;
 		}
-		return LogicalType::INVALID;
-	}
-	if (names.size() != 1 || table_scopes.size() < 2) {
-		return LogicalType::INVALID;
-	}
-	// a correlated reference - the innermost enclosing query that has the column decides
-	for (idx_t i = table_scopes.size() - 1; i > 0; i--) {
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes[i - 1]) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
+		for (auto &table : PostgresCollectTables(name_scopes[i - 1].tables)) {
+			if (names.size() > 1 && !PostgresCapabilities::HasTable(table, names[names.size() - 2])) {
 				continue;
 			}
-			if (table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
+			auto &columns = table_columns[&table.get()];
+			auto column = columns.find(names.back());
+			if (column != columns.end() && column->second != *type) {
+				// e.g. the column of a USING clause, only a bind in all scopes finds its type
+				auto query = PostgresSelectFrom(column_ref.Copy(), make_uniq<EmptyTableRef>());
+				return InferNestedType(std::move(query), name_scopes.size());
 			}
 		}
-		if (matches == 1) {
-			// the query was bound by DuckDB - the reference is not ambiguous
-			return found->GetColumn(names[0]).Type();
-		}
-		if (matches > 1 || !only_base_tables) {
-			// the column might be defined by a subquery of this scope
-			return LogicalType::INVALID;
-		}
+		return *type;
 	}
 	return LogicalType::INVALID;
 }
