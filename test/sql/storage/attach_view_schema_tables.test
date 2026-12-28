@@ -91,7 +91,7 @@ DETACH s
 foreach pushdown true false
 
 statement ok
-SET pg_enable_remote_pushdown = ${pushdown}
+SET pg_enable_remote_pushdown = {pushdown}
 
 statement ok
 ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
