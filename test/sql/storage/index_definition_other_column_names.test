@@ -24,6 +24,18 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_moving, idx_other_alias, idx_other_only')
 
 statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_arg, idx_other_front, idx_other_quoted')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_made, idx_other_spelled')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_late, idx_other_same, idx_other_two')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS idx_other_ttttttttttttttttttttttttttttttttttttttttttttttttttttt')
+
+statement ok
 CALL postgres_execute('ext', 'DROP TYPE IF EXISTS idx_other_enum')
 
 statement ok
@@ -31,6 +43,9 @@ CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_other_schema CASCADE')
 
 statement ok
 CALL postgres_execute('ext', 'DROP FUNCTION IF EXISTS idx_other_first(integer, integer)')
+
+statement ok
+CALL postgres_execute('ext', 'DROP FUNCTION IF EXISTS idx_other_row(integer, anyelement)')
 
 statement ok
 DETACH ext
@@ -212,13 +227,264 @@ idx_other_swap_first	['(idx_other_first(z, c))']
 statement ok
 ALTER TABLE s.idx_other_swap RENAME COLUMN c TO "C"
 
-query T
-SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_swap_ab'
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_swap' ORDER BY 1
 ----
-[z, C]
+idx_other_swap_ab	[z, C]
+idx_other_swap_first	['(idx_other_first(z, C))']
 
 statement ok
 DROP TABLE s.idx_other_swap
+
+# Postgres has cut the names of the columns that the macro does not read
+statement ok
+CREATE TABLE s.idx_other_arg (a INTEGER,
+vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv INTEGER,
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu INTEGER)
+
+statement ok
+CREATE INDEX idx_other_arg_v
+ON s.idx_other_arg (idx_other_first(a, vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv))
+
+statement ok
+CREATE INDEX idx_other_arg_u
+ON s.idx_other_arg (idx_other_first(a, uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu))
+
+# an argument that is not read can have the name that Postgres has kept
+statement ok
+CREATE INDEX idx_other_arg_s
+ON s.idx_other_arg (idx_other_first(a, vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv))
+
+# the name of the table is its row for Postgres
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION idx_other_row(x integer, y anyelement)
+RETURNS integer AS ''SELECT x'' LANGUAGE sql IMMUTABLE')
+
+statement ok
+CREATE OR REPLACE MACRO idx_other_row(x, y) AS x
+
+statement ok
+CREATE INDEX idx_other_arg_r ON s.idx_other_arg (idx_other_row(a, idx_other_arg))
+
+statement ok
+ALTER TABLE s.idx_other_arg RENAME COLUMN vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv TO d
+
+# the other column has the name of Postgres from here on, as a column that an index uses
+query TT
+SELECT index_name, expressions FROM duckdb_indexes() WHERE index_name ~ 'idx_other_arg' ORDER BY 1
+----
+idx_other_arg_r	['(idx_other_row(a, idx_other_arg))']
+idx_other_arg_s	['(idx_other_first(a, d))']
+idx_other_arg_u	['(idx_other_first(a, uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu))']
+idx_other_arg_v	['(idx_other_first(a, d))']
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes
+WHERE indexname = ''idx_other_arg_v'' AND indexdef LIKE ''%(idx_other_first(a, d))''')
+----
+1
+
+# the indexes stay in the cache after a clear
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE index_name ~ 'idx_other_arg'
+----
+4
+
+# an index goes with a column that it only names and that another connection has renamed
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE idx_other_arg RENAME COLUMN d TO e')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT count(*) FILTER (expressions LIKE '%(a, d)%'), count(*) FILTER (index_name ~ 'idx_other_arg_[ru]')
+FROM duckdb_indexes() WHERE index_name ~ 'idx_other_arg'
+----
+0	2
+
+statement ok
+DROP TABLE s.idx_other_arg
+
+# the row of a table whose long name the cache has
+statement ok
+CREATE TABLE s.idx_other_tttttttttttttttttttttttttttttttttttttttttttttttttttttttt (a INTEGER)
+
+statement ok
+CREATE INDEX idx_other_long_row
+ON s.idx_other_tttttttttttttttttttttttttttttttttttttttttttttttttttttttt
+(idx_other_row(a, idx_other_tttttttttttttttttttttttttttttttttttttttttttttttttttttttt))
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'idx_other_long_row'
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE idx_other_ttttttttttttttttttttttttttttttttttttttttttttttttttttt')
+
+statement ok
+CALL postgres_execute('s', 'DROP FUNCTION idx_other_row(integer, anyelement)')
+
+# a name that DuckDB has made for a column stays
+statement ok
+CREATE TABLE s.idx_other_made (a INTEGER, b INTEGER, c INTEGER)
+
+statement ok
+CREATE INDEX idx_other_made_c ON s.idx_other_made (idx_other_first(a, c))
+
+statement ok
+ALTER TABLE s.idx_other_made RENAME COLUMN b TO mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+
+statement ok
+ALTER TABLE s.idx_other_made RENAME COLUMN c TO "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM"
+
+statement ok
+ALTER TABLE s.idx_other_made RENAME COLUMN
+mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm
+TO "Mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_made_c'
+----
+['(idx_other_first(a, MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM_1))']
+
+statement ok
+DROP TABLE s.idx_other_made
+
+# another column differs only in case from the 63 bytes, the definition has the long name in upper case
+statement ok
+CREATE TABLE s.idx_other_front ("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW" INTEGER,
+wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww INTEGER, a INTEGER)
+
+statement ok
+CREATE INDEX idx_other_front_w
+ON s.idx_other_front (idx_other_first(a, WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW))
+
+statement ok
+ALTER TABLE s.idx_other_front RENAME COLUMN "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW" TO q
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_front_w'
+----
+['(idx_other_first(a, wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww))']
+
+statement ok
+DROP TABLE s.idx_other_front
+
+# a long name that needs quotes
+statement ok
+CREATE TABLE s.idx_other_quoted (a INTEGER,
+"X xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" INTEGER)
+
+statement ok
+CREATE INDEX idx_other_quoted_x
+ON s.idx_other_quoted (idx_other_first(a, "X xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+
+statement ok
+ALTER TABLE s.idx_other_quoted RENAME COLUMN a TO z
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_quoted_x'
+----
+['(idx_other_first(z, "X xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))']
+
+statement ok
+DROP TABLE s.idx_other_quoted
+
+# the long name is spelled like the name that DuckDB makes for another column
+statement ok
+CREATE TABLE s.idx_other_spelled (nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn_1 INTEGER,
+"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN" INTEGER, a INTEGER)
+
+statement ok
+CREATE INDEX idx_other_spelled_n
+ON s.idx_other_spelled (idx_other_first(a, nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn_1))
+
+statement ok
+ALTER TABLE s.idx_other_spelled RENAME COLUMN "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN" TO q
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_spelled_n'
+----
+['(idx_other_first(a, nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn))']
+
+statement ok
+DROP TABLE s.idx_other_spelled
+
+# another connection has added the column, the cache does not have it
+statement ok
+CREATE TABLE s.idx_other_late (a INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE idx_other_late ADD COLUMN b INTEGER')
+
+statement ok
+CREATE INDEX idx_other_late_b ON s.idx_other_late (idx_other_first(a, b))
+
+statement ok
+ALTER TABLE s.idx_other_late RENAME COLUMN b TO c
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_late_b'
+----
+['(idx_other_first(a, c))']
+
+statement ok
+DROP TABLE s.idx_other_late
+
+# a column has the name of its table, the cache does not have it either
+statement ok
+CREATE TABLE s.idx_other_same (a INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE idx_other_same ADD COLUMN idx_other_same INTEGER')
+
+statement ok
+CREATE INDEX idx_other_same_q ON s.idx_other_same (idx_other_first(a, idx_other_same))
+
+statement ok
+ALTER TABLE s.idx_other_same RENAME COLUMN idx_other_same TO q
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_same_q'
+----
+['(idx_other_first(a, q))']
+
+statement ok
+DROP TABLE s.idx_other_same
+
+# two columns that need quotes differ only in case
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE idx_other_two ("b b" INTEGER, "B B" INTEGER, a INTEGER, k INTEGER)')
+
+statement ok
+CREATE INDEX idx_other_two_b ON s.idx_other_two (idx_other_first(a, "B B" + "b b"))
+
+statement ok
+ALTER TABLE s.idx_other_two RENAME COLUMN k TO k2
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_two_b'
+----
+['(idx_other_first(a, ("B B_1" + "b b")))']
+
+statement ok
+ALTER TABLE s.idx_other_two RENAME COLUMN "b b" TO c
+
+query T
+SELECT expressions FROM duckdb_indexes() WHERE index_name = 'idx_other_two_b'
+----
+['(idx_other_first(a, ("B B" + c)))']
+
+statement ok
+DROP TABLE s.idx_other_two
 
 statement ok
 CALL postgres_execute('s', 'DROP FUNCTION idx_other_first(integer, integer)')

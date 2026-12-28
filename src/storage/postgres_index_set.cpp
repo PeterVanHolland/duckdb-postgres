@@ -191,36 +191,33 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 		}
 	}
 	// the definition of an index has the names of DuckDB, which depend on the other columns of the table
-	auto names_before = GetDuckDBColumnNames(columns_before);
 	auto names_after = GetDuckDBColumnNames(columns_after);
 	vector<string> definition_names;
-	// the names that changed, for a column that the definition names and the index does not use
-	case_insensitive_map_t<string> changed_names;
-	for (idx_t i = 0; i < names_before.size(); i++) {
-		auto new_name = new_names.find(columns_before[i]);
-		auto column = positions_after.find(new_name == new_names.end() ? columns_before[i] : new_name->second);
+	for (auto &column_before : columns_before) {
+		auto new_name = new_names.find(column_before);
+		auto column = positions_after.find(new_name == new_names.end() ? column_before : new_name->second);
 		definition_names.push_back(column == positions_after.end() ? string() : names_after[column->second]);
-		if (!definition_names[i].empty() && names_before[i] != definition_names[i]) {
-			changed_names[names_before[i]] = definition_names[i];
-		}
 	}
 	ChangeIndexes(context, table_name, table_name, [&](CreateIndexInfo &info, vector<PostgresIndexColumn> &columns) {
 		auto change = PostgresIndexChange::NONE;
-		case_insensitive_map_t<string> index_names;
+		unordered_map<string, string> index_names;
 		for (auto &column : columns) {
 			// a name that Postgres does not have is one that it has cut
 			auto server_name =
 			    positions_before.count(column.name) > 0 ? column.name : PostgresUtils::CutIdentifier(column.name);
 			auto &index_name = index_names[column.definition_name];
+			auto new_name = new_names.find(server_name);
 			auto position = positions_before.find(server_name);
 			if (position != positions_before.end()) {
 				auto &definition_name = definition_names[position->second];
-				if (!definition_name.empty() && column.definition_name != definition_name) {
+				// the definition can spell a column that is not renamed in another case
+				bool spelled =
+				    new_name == new_names.end() && StringUtil::CIEquals(column.definition_name, definition_name);
+				if (!definition_name.empty() && !spelled && column.definition_name != definition_name) {
 					index_name = definition_name;
 					column.definition_name = definition_name;
 				}
 			}
-			auto new_name = new_names.find(server_name);
 			if (new_name == new_names.end()) {
 				continue;
 			}
@@ -235,10 +232,8 @@ void PostgresIndexSet::ColumnsChanged(ClientContext &context, const string &tabl
 			    *expression, [&](ColumnRefExpression &colref) {
 				    // the references have no table in front of the column
 				    auto &name = colref.ColumnNames().back().GetIdentifierName();
-				    auto index_name = index_names.find(name);
-				    auto &names = index_name == index_names.end() ? changed_names : index_names;
-				    auto new_name = names.find(name);
-				    if (new_name != names.end() && !new_name->second.empty()) {
+				    auto new_name = index_names.find(name);
+				    if (new_name != index_names.end() && !new_name->second.empty()) {
 					    colref.ColumnNamesMutable().back() = Identifier(new_name->second);
 					    change = PostgresIndexChange::CHANGED;
 				    }
@@ -332,11 +327,16 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 			auto &index = entry->Cast<PostgresIndexEntry>();
 			auto &table = read_tables.at(index.table_name).get();
 			auto names = GetDuckDBColumnNames(table.columns);
-			bool stays = table.exists && index.column_ids.size() == index.columns.size();
-			for (idx_t i = 0; stays && i < index.columns.size(); i++) {
+			bool stays = table.exists && index.column_ids.size() <= index.columns.size();
+			for (idx_t i = 0; stays && i < index.column_ids.size(); i++) {
 				auto column_id = index.column_ids[i];
 				stays = column_id < names.size() && table.columns[column_id] == index.columns[i].name &&
 				        names[column_id] == index.columns[i].definition_name;
+			}
+			// a column that the index only names has the name that Postgres has read, wherever it stands
+			for (idx_t i = index.column_ids.size(); stays && i < index.columns.size(); i++) {
+				stays =
+				    std::find(table.columns.begin(), table.columns.end(), index.columns[i].name) != table.columns.end();
 			}
 			if (!stays) {
 				gone.insert(*entry);
@@ -499,16 +499,47 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 	return sql;
 }
 
+//! The name of a column as Postgres reads it in a definition, folded without quotes and cut
+static string GetServerColumnName(const string &definition_name) {
+	bool quoted = SQLIdentifier::ToString(definition_name) != definition_name;
+	return PostgresUtils::CutIdentifier(quoted ? definition_name : StringUtil::Lower(definition_name));
+}
+
+bool PostgresIndexSet::ReadsTableRow(ClientContext &context, const string &table_name, const string &server_name) {
+	if (server_name != PostgresUtils::CutIdentifier(table_name)) {
+		return false;
+	}
+	// the cache can lack a column that another connection has added
+	vector<PostgresIndexedColumns> tables;
+	AddIndexedTables(schema.name.GetIdentifierName(), {table_name}, tables);
+	catalog.Cast<PostgresCatalog>().ReadIndexedColumns(context, tables);
+	auto &columns = tables[0].columns;
+	return std::find(columns.begin(), columns.end(), server_name) == columns.end();
+}
+
 optional_ptr<CatalogEntry> PostgresIndexSet::CreateIndex(ClientContext &context, PostgresTransaction &transaction,
                                                          CreateIndexInfo &info, TableCatalogEntry &table) {
 	transaction.ReloadAtEnd(context, *this, info.GetIndexName().GetIdentifierName());
 	transaction.Query(context, PGGetCreateIndexSQL(info, table));
 	vector<PostgresIndexColumn> columns;
+	unordered_set<string> named;
 	for (auto &column_id : info.column_ids) {
 		PostgresIndexColumn column;
 		column.name = table.Cast<PostgresTableEntry>().postgres_names[column_id];
 		column.definition_name = table.GetColumn(LogicalIndex(column_id)).Name().GetIdentifierName();
+		named.insert(column.definition_name);
 		columns.push_back(std::move(column));
+	}
+	// the columns of an argument that a macro of DuckDB does not read
+	for (auto &expression : info.parsed_expressions) {
+		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
+		    *expression, [&](const ColumnRefExpression &colref) {
+			    auto &name = colref.ColumnNames().back().GetIdentifierName();
+			    auto server_name = GetServerColumnName(name);
+			    if (named.insert(name).second && !ReadsTableRow(context, table.name.GetIdentifierName(), server_name)) {
+				    columns.push_back({std::move(server_name), name});
+			    }
+		    });
 	}
 	return CreateIndexEntry(transaction, info, table.name.GetIdentifierName(), columns);
 }
