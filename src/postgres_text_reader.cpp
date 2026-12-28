@@ -91,6 +91,18 @@ struct PostgresStructParser {
 	idx_t row_offset = 0;
 };
 
+//! Postgres writes the bounds of an array in front of it when a lower bound is not 1
+static void SkipArrayBounds(const char *&str, idx_t &size) {
+	if (size == 0 || str[0] != '[') {
+		return;
+	}
+	auto bounds_end = std::find(str, str + size, '=');
+	if (bounds_end != str + size) {
+		size -= NumericCast<idx_t>(bounds_end + 1 - str);
+		str = bounds_end + 1;
+	}
+}
+
 struct PostgresCTIDParser {
 	PostgresCTIDParser() {
 	}
@@ -115,6 +127,7 @@ template <class T>
 void ParsePostgresNested(T &parser, string_t list, char start, char end) {
 	auto str = list.GetData();
 	auto size = list.GetSize();
+	SkipArrayBounds(str, size);
 	if (size == 0 || str[0] != start || str[size - 1] != end) {
 		throw InvalidInputException("Invalid Postgres list - expected %s...%s - got %s", string(1, start),
 		                            string(1, end), list.GetString());
