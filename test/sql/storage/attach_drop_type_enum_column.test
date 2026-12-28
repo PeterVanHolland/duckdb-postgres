@@ -1,0 +1,112 @@
+# name: test/sql/storage/attach_drop_type_enum_column.test
+# description: A DELETE by the highest value of an enum removes its row after a DROP TYPE that left the type in Postgres
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach drop none other_case if_exists rolled_back
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_enum_levels_{drop}')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS "Drop_Enum_Level_{drop}"')
+
+endloop
+
+# each table is read before the next DROP because a rollback loads all types of the schema again
+foreach drop none other_case if_exists rolled_back
+
+statement ok
+CREATE TYPE s."Drop_Enum_Level_{drop}" AS ENUM ('low', 'medium', 'high')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_enum_levels_{drop} (i INTEGER, e "Drop_Enum_Level_{drop}")')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO drop_enum_levels_{drop} VALUES (1, ''low''), (2, ''medium''), (3, ''high'')')
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'Drop_Enum_Level_{drop}'
+----
+1
+
+# the name in another case finds the type, which the table still uses
+onlyif drop=other_case
+statement error
+DROP TYPE s.drop_enum_level_other_case
+----
+other objects depend on it
+
+# IF EXISTS does not skip the name in another case
+onlyif drop=if_exists
+statement error
+DROP TYPE IF EXISTS s.drop_enum_level_if_exists
+----
+other objects depend on it
+
+# the type is already dropped in the transaction, which is then rolled back
+onlyif drop=rolled_back
+statement ok
+BEGIN
+
+onlyif drop=rolled_back
+statement ok
+CALL postgres_execute('s', 'DROP TABLE drop_enum_levels_rolled_back')
+
+onlyif drop=rolled_back
+statement ok
+CALL postgres_execute('s', 'DROP TYPE "Drop_Enum_Level_rolled_back"')
+
+onlyif drop=rolled_back
+statement error
+DROP TYPE s."Drop_Enum_Level_rolled_back"
+----
+type "public.Drop_Enum_Level_rolled_back" does not exist
+
+onlyif drop=rolled_back
+statement ok
+ROLLBACK
+
+query T
+SELECT any_value(typeof(e)) FROM s.drop_enum_levels_{drop}
+----
+ENUM('low', 'medium', 'high')
+
+query T
+SELECT max(e) FROM s.drop_enum_levels_{drop}
+----
+high
+
+query IT
+SELECT i, e FROM s.drop_enum_levels_{drop} ORDER BY e DESC LIMIT 1
+----
+3	high
+
+statement ok
+DELETE FROM s.drop_enum_levels_{drop} WHERE e = (SELECT max(e) FROM s.drop_enum_levels_{drop})
+
+query IT
+SELECT i, e FROM s.drop_enum_levels_{drop} ORDER BY i
+----
+1	low
+2	medium
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM drop_enum_levels_{drop} ORDER BY i')
+----
+1	low
+2	medium
+
+statement ok
+DROP TABLE s.drop_enum_levels_{drop}
+
+statement ok
+DROP TYPE s."Drop_Enum_Level_{drop}"
+
+endloop
