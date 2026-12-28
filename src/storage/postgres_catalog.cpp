@@ -934,6 +934,12 @@ void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheI
 	if (changes_table && !invalidation.renames_column && !invalidation.drops_columns) {
 		invalidation.descendants = GetDescendants(context, invalidation.schema, invalidation.name);
 	}
+	if (invalidation.dropped && invalidation.type == CatalogType::TABLE_ENTRY) {
+		auto schema = GetCachedSchema(context, invalidation.schema);
+		if (schema && schema->TableHasChildren(invalidation.name)) {
+			PostgresTransaction::Get(context, *this).NoteDroppedParent(context);
+		}
+	}
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
@@ -1013,6 +1019,13 @@ vector<reference<PostgresSchemaEntry>> PostgresCatalog::GetSchemaEntries(ClientC
 void PostgresCatalog::InvalidateDependents(ClientContext &context) {
 	for (auto &schema : GetSchemaEntries(context)) {
 		schema.get().InvalidateDependents(context);
+	}
+}
+
+void PostgresCatalog::InvalidateCachedDependents(ClientContext &context) {
+	for (auto &schema : schemas.GetCachedEntries()) {
+		PostgresTransaction::Get(context, *this).ReferenceEntry(schema);
+		schema->Cast<PostgresSchemaEntry>().InvalidateDependents(context);
 	}
 }
 

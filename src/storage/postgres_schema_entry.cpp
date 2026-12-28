@@ -262,6 +262,9 @@ void PostgresSchemaEntry::DropEntry(ClientContext &context, DropInfo &info) {
 	info.SetQualifiedName(QualifiedName(info.GetQualifiedName().Catalog(), name, Identifier(entry_name)));
 	auto &transaction = PostgresTransaction::Get(context, catalog);
 	NoteChange(context, transaction, info.type, entry_name);
+	if (info.type == CatalogType::TABLE_ENTRY && TableHasChildren(entry_name)) {
+		transaction.NoteDroppedParent(context);
+	}
 	DropWithIndexes(context, info, entry_name);
 	if (info.cascade) {
 		ParentCatalog().Cast<PostgresCatalog>().InvalidateDependents(context);
