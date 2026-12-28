@@ -303,7 +303,7 @@ SELECT * FROM s.rp_result WHERE id < 4 ORDER BY id
 query II
 EXPLAIN MERGE INTO s.rp_result r USING s.rp_types o ON r.id = o.id WHEN MATCHED THEN UPDATE SET d = (SELECT CAST(i AS INTEGER) FROM (SELECT o.i / 2 AS i) q)
 ----
-physical_plan	<REGEX>:(?s).*Postgres Query.*MERGE INTO.*
+physical_plan	<REGEX>:(?s).*(Postgres Query.*MERGE INTO|Merge Into).*
 
 statement ok
 MERGE INTO s.rp_result r USING s.rp_types o ON r.id = o.id WHEN MATCHED THEN UPDATE SET d = (SELECT CAST(i AS INTEGER) FROM (SELECT o.i / 2 AS i) q)
