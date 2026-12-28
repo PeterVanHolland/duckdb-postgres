@@ -18,6 +18,9 @@ CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_col_ren, info_col_ext, i
 statement ok
 CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS info_col_schema CASCADE')
 
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_col_items, info_col_kept')
+
 # a table of the same name in another schema that keeps its column
 statement ok
 CALL postgres_execute('ext', 'CREATE SCHEMA info_col_schema')
@@ -448,6 +451,92 @@ query I
 SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
 ----
 0
+
+# a new ATTACH forgets the index that went with a dropped column, its name is free
+statement ok
+CREATE TABLE s.info_col_kept (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX info_col_kept_code ON s.info_col_kept (code)
+
+statement ok
+INSERT INTO s.info_col_kept VALUES (1, 10)
+
+statement ok
+ALTER TABLE s.info_col_kept DROP COLUMN code
+
+statement ok
+ALTER TABLE s.info_col_kept ADD COLUMN code VARCHAR
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_col_kept_code ON s.info_col_kept (code)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_col_kept_code''')
+----
+1
+
+statement ok
+INSERT INTO s.info_col_kept VALUES (2, 'a')
+
+statement error
+INSERT INTO s.info_col_kept VALUES (3, 'a')
+----
+duplicate key value violates unique constraint "info_col_kept_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_col_kept WHERE code = ''a''')
+----
+1
+
+statement ok
+DROP TABLE s.info_col_kept
+
+# without a new ATTACH the name is free as well
+statement ok
+CREATE TABLE s.info_col_items (id INTEGER, code INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX info_col_code ON s.info_col_items (code)
+
+statement ok
+INSERT INTO s.info_col_items VALUES (1, 10)
+
+statement ok
+ALTER TABLE s.info_col_items DROP COLUMN code
+
+statement ok
+ALTER TABLE s.info_col_items ADD COLUMN code VARCHAR
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_col_code ON s.info_col_items (code)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_col_code''')
+----
+1
+
+statement ok
+INSERT INTO s.info_col_items VALUES (2, 'a')
+
+statement error
+INSERT INTO s.info_col_items VALUES (3, 'a')
+----
+duplicate key value violates unique constraint "info_col_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_col_items WHERE code = ''a''')
+----
+1
+
+statement ok
+DROP TABLE s.info_col_items
 
 statement ok
 DETACH s
