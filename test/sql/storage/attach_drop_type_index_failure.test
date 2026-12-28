@@ -1,5 +1,5 @@
 # name: test/sql/storage/attach_drop_type_index_failure.test
-# description: A DROP TYPE or DROP INDEX that fails or is only explained keeps the type or index in the catalog
+# description: A DROP TYPE or DROP INDEX that fails or is only explained keeps the type or index, also for later reads
 # group: [storage]
 
 require postgres_scanner
@@ -20,6 +20,16 @@ foreach leftover drop_type_used drop_type_explained
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE IF EXISTS {leftover}')
+
+endloop
+
+foreach drop none refused explained
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS drop_type_levels_{drop}')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS drop_type_level_{drop}')
 
 endloop
 
@@ -79,6 +89,73 @@ query T
 SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'drop_index_table_pkey'
 ----
 drop_index_table_pkey
+
+# a table that is read for the first time after the DROP has its enum column
+foreach drop none refused explained
+
+statement ok
+CREATE TYPE s.drop_type_level_{drop} AS ENUM ('low', 'medium', 'high')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_type_levels_{drop} (i INTEGER, e drop_type_level_{drop})')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO drop_type_levels_{drop} VALUES (1, ''low''), (2, ''medium''), (3, ''high'')')
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'drop_type_level_{drop}'
+----
+1
+
+endloop
+
+statement error
+DROP TYPE s.drop_type_level_refused
+----
+other objects depend on it
+
+statement ok
+EXPLAIN DROP TYPE s.drop_type_level_explained
+
+foreach drop none refused explained
+
+query T
+SELECT any_value(typeof(e)) FROM s.drop_type_levels_{drop}
+----
+ENUM('low', 'medium', 'high')
+
+query T
+SELECT max(e) FROM s.drop_type_levels_{drop}
+----
+high
+
+query IT
+SELECT i, e FROM s.drop_type_levels_{drop} ORDER BY e DESC LIMIT 1
+----
+3	high
+
+statement ok
+DELETE FROM s.drop_type_levels_{drop} WHERE e = (SELECT max(e) FROM s.drop_type_levels_{drop})
+
+query IT
+SELECT i, e FROM s.drop_type_levels_{drop} ORDER BY i
+----
+1	low
+2	medium
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT i, e::text FROM drop_type_levels_{drop} ORDER BY i')
+----
+1	low
+2	medium
+
+statement ok
+DROP TABLE s.drop_type_levels_{drop}
+
+statement ok
+DROP TYPE s.drop_type_level_{drop}
+
+endloop
 
 # a DROP that succeeds removes the type or the index
 statement ok
