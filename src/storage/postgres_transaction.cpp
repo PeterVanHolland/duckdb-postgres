@@ -505,6 +505,10 @@ void PostgresTransaction::RecordLookup(ClientContext &context, PostgresCatalogSe
 
 idx_t PostgresTransaction::InvalidateStatementLookups(ClientContext &context) {
 	idx_t query_number = GetActiveQuery(context);
+	if (dropped_parent_query == query_number) {
+		// Postgres can no longer name the partitions and children that it has dropped with the table
+		postgres_catalog.InvalidateCachedDependents(context);
+	}
 	vector<pair<reference<PostgresCatalogSet>, string>> lookups;
 	{
 		lock_guard<mutex> l(staleness_lock);

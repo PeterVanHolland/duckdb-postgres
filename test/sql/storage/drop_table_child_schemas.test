@@ -13,6 +13,9 @@ statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_part_parent CASCADE')
 
 statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_part_events, drop_part_events_2024 CASCADE')
+
+statement ok
 CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS drop_part_schema, drop_part_far CASCADE')
 
 # the setting is read when the database is attached
@@ -251,6 +254,263 @@ SELECT schema_name, table_name FROM duckdb_tables()
 WHERE database_name = 's' AND table_name ILIKE 'drop_part_%' ORDER BY 2
 ----
 drop_part_schema	drop_part_other
+
+# a table made from a query under the name of a dropped partition has its rows
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_events (day DATE, v INTEGER) PARTITION BY RANGE (day)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_schema.drop_part_events_2024 PARTITION OF drop_part_events
+    FOR VALUES FROM (''2024-01-01'') TO (''2025-01-01'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.drop_part_events SELECT DATE '2024-01-01' + i::INTEGER, i FROM range(5) r(i)
+
+statement ok
+CREATE TABLE drop_part_kept AS SELECT * FROM s.drop_part_schema.drop_part_events_2024
+
+query I
+SELECT count(DISTINCT v) FROM drop_part_kept
+----
+5
+
+statement ok
+DROP TABLE s.public.drop_part_events
+
+statement ok
+CREATE TABLE s.drop_part_schema.drop_part_events_2024 AS SELECT * FROM drop_part_kept
+
+# Postgres has the rows
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_part_schema.drop_part_events_2024')
+----
+5
+
+statement ok
+DROP TABLE s.drop_part_schema.drop_part_events_2024
+
+statement ok
+DROP TABLE drop_part_kept
+
+# and when the cache is cleared behind the drop
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_events (day DATE, v INTEGER) PARTITION BY RANGE (day)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_schema.drop_part_events_2024 PARTITION OF drop_part_events
+    FOR VALUES FROM (''2024-01-01'') TO (''2025-01-01'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.drop_part_events SELECT DATE '2024-01-01' + i::INTEGER, i FROM range(5) r(i)
+
+statement ok
+CREATE TABLE drop_part_kept AS SELECT * FROM s.drop_part_schema.drop_part_events_2024
+
+query I
+SELECT count(DISTINCT v) FROM drop_part_kept
+----
+5
+
+statement ok
+DROP TABLE s.public.drop_part_events
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE s.drop_part_schema.drop_part_events_2024 AS SELECT * FROM drop_part_kept
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_part_schema.drop_part_events_2024')
+----
+5
+
+statement ok
+DROP TABLE s.drop_part_schema.drop_part_events_2024
+
+statement ok
+DROP TABLE drop_part_kept
+
+# and for a partition in the schema of its table
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_events (day DATE, v INTEGER) PARTITION BY RANGE (day)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.drop_part_events_2024 PARTITION OF drop_part_events
+    FOR VALUES FROM (''2024-01-01'') TO (''2025-01-01'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.drop_part_events SELECT DATE '2024-01-01' + i::INTEGER, i FROM range(5) r(i)
+
+statement ok
+CREATE TABLE drop_part_kept AS SELECT * FROM s.public.drop_part_events_2024
+
+query I
+SELECT count(DISTINCT v) FROM drop_part_kept
+----
+5
+
+statement ok
+DROP TABLE s.public.drop_part_events
+
+statement ok
+CREATE TABLE s.public.drop_part_events_2024 AS SELECT * FROM drop_part_kept
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_part_events_2024')
+----
+5
+
+statement ok
+DROP TABLE s.public.drop_part_events_2024
+
+statement ok
+DROP TABLE drop_part_kept
+
+# and behind a table that replaces the one with the partition
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_events (day DATE, v INTEGER) PARTITION BY RANGE (day)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_schema.drop_part_events_2024 PARTITION OF drop_part_events
+    FOR VALUES FROM (''2024-01-01'') TO (''2025-01-01'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.drop_part_events SELECT DATE '2024-01-01' + i::INTEGER, i FROM range(5) r(i)
+
+statement ok
+CREATE TABLE drop_part_kept AS SELECT * FROM s.drop_part_schema.drop_part_events_2024
+
+query I
+SELECT count(DISTINCT v) FROM drop_part_kept
+----
+5
+
+statement ok
+CREATE OR REPLACE TABLE s.public.drop_part_events AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE s.drop_part_schema.drop_part_events_2024 AS SELECT * FROM drop_part_kept
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_part_schema.drop_part_events_2024')
+----
+5
+
+statement ok
+DROP TABLE s.drop_part_schema.drop_part_events_2024
+
+statement ok
+DROP TABLE s.public.drop_part_events
+
+statement ok
+DROP TABLE drop_part_kept
+
+# and behind a DROP whose name has no schema, only such a DROP is pushed down
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_events (day DATE, v INTEGER) PARTITION BY RANGE (day)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_schema.drop_part_events_2024 PARTITION OF drop_part_events
+    FOR VALUES FROM (''2024-01-01'') TO (''2025-01-01'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.drop_part_events SELECT DATE '2024-01-01' + i::INTEGER, i FROM range(5) r(i)
+
+statement ok
+CREATE TABLE drop_part_kept AS SELECT * FROM s.drop_part_schema.drop_part_events_2024
+
+query I
+SELECT count(DISTINCT v) FROM drop_part_kept
+----
+5
+
+statement ok
+DROP TABLE s.drop_part_events
+
+statement ok
+CREATE TABLE s.drop_part_schema.drop_part_events_2024 AS SELECT * FROM drop_part_kept
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_part_schema.drop_part_events_2024')
+----
+5
+
+statement ok
+DROP TABLE s.drop_part_schema.drop_part_events_2024
+
+statement ok
+DROP TABLE drop_part_kept
+
+# and behind a DROP that fails because another connection has dropped the table
+foreach parent s.drop_part_events s.public.drop_part_events
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_events (day DATE, v INTEGER) PARTITION BY RANGE (day)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE drop_part_schema.drop_part_events_2024 PARTITION OF drop_part_events
+    FOR VALUES FROM (''2024-01-01'') TO (''2025-01-01'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.drop_part_events SELECT DATE '2024-01-01' + i::INTEGER, i FROM range(5) r(i)
+
+statement ok
+CREATE TABLE drop_part_kept AS SELECT * FROM s.drop_part_schema.drop_part_events_2024
+
+query I
+SELECT count(DISTINCT v) FROM drop_part_kept
+----
+5
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE drop_part_events')
+
+statement error
+DROP TABLE {parent}
+----
+does not exist
+
+statement ok
+CREATE TABLE s.drop_part_schema.drop_part_events_2024 AS SELECT * FROM drop_part_kept
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_part_schema.drop_part_events_2024')
+----
+5
+
+query II
+SELECT schema_name, table_name FROM duckdb_tables()
+WHERE database_name = 's' AND schema_name = 'drop_part_schema' ORDER BY 2
+----
+drop_part_schema	drop_part_events_2024
+drop_part_schema	drop_part_other
+
+statement ok
+DROP TABLE s.drop_part_schema.drop_part_events_2024
+
+statement ok
+DROP TABLE drop_part_kept
+
+endloop
 
 statement ok
 DETACH s

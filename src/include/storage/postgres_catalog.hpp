@@ -165,6 +165,8 @@ public:
 	                       const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
 	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
+	//! The same for the cached schemas without a query, after a statement that has failed in Postgres
+	void InvalidateCachedDependents(ClientContext &context);
 	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
 	//! renames. Partitions and children follow their table, a CASCADE reaches columns of other tables. Without the
 	//! information schema only a statement that changes columns needs them, for the definitions of the indexes
