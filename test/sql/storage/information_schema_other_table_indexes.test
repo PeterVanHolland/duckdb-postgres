@@ -32,6 +32,12 @@ statement ok
 CALL postgres_execute('ext', 'DROP TYPE IF EXISTS info_dep_row CASCADE')
 
 statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_items, info_dep_kept CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_events, info_dep_held CASCADE')
+
+statement ok
 CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_dep_long_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
 
 loop i 0 51
@@ -595,6 +601,168 @@ query I
 SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
 ----
 0
+
+# a new ATTACH forgets the index that went with a column of a dropped type, its name is free
+statement ok
+CREATE TYPE s.info_dep_mood AS ENUM ('a', 'b')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_kept (id INTEGER, k INTEGER, m info_dep_mood)')
+
+statement ok
+CREATE UNIQUE INDEX info_dep_kept_m ON s.info_dep_kept (m)
+
+statement ok
+DROP TYPE s.info_dep_mood CASCADE
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_dep_kept_m ON s.info_dep_kept (k)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_dep_kept_m''')
+----
+1
+
+statement ok
+INSERT INTO s.info_dep_kept (id, k) VALUES (1, 7)
+
+statement error
+INSERT INTO s.info_dep_kept (id, k) VALUES (2, 7)
+----
+duplicate key value violates unique constraint "info_dep_kept_m"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_dep_kept')
+----
+1
+
+statement ok
+DROP TABLE s.info_dep_kept
+
+# without a new ATTACH the name is free as well
+statement ok
+CREATE TYPE s.info_dep_mood AS ENUM ('a', 'b')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_items (id INTEGER, k INTEGER, m info_dep_mood)')
+
+statement ok
+CREATE UNIQUE INDEX info_dep_items_m ON s.info_dep_items (m)
+
+statement ok
+DROP TYPE s.info_dep_mood CASCADE
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_dep_items_m ON s.info_dep_items (k)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_dep_items_m''')
+----
+1
+
+statement ok
+INSERT INTO s.info_dep_items (id, k) VALUES (1, 7)
+
+statement error
+INSERT INTO s.info_dep_items (id, k) VALUES (2, 7)
+----
+duplicate key value violates unique constraint "info_dep_items_m"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_dep_items')
+----
+1
+
+statement ok
+DROP TABLE s.info_dep_items
+
+# the same for the index of a partition whose column went with the column of its table
+statement ok
+CALL postgres_execute('s',
+    'CREATE TABLE info_dep_held (id INTEGER, k INTEGER, code INTEGER) PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_held_1 PARTITION OF info_dep_held FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE UNIQUE INDEX info_dep_held_code ON s.info_dep_held_1 (code)
+
+statement ok
+ALTER TABLE s.info_dep_held DROP COLUMN code
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_dep_held_code ON s.info_dep_held_1 (k)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_dep_held_code''')
+----
+1
+
+statement ok
+INSERT INTO s.info_dep_held_1 (id, k) VALUES (1, 7)
+
+statement error
+INSERT INTO s.info_dep_held_1 (id, k) VALUES (2, 7)
+----
+duplicate key value violates unique constraint "info_dep_held_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_dep_held_1')
+----
+1
+
+statement ok
+DROP TABLE s.info_dep_held
+
+# and without a new ATTACH
+statement ok
+CALL postgres_execute('s',
+    'CREATE TABLE info_dep_events (id INTEGER, k INTEGER, code INTEGER) PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_dep_events_1 PARTITION OF info_dep_events FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE UNIQUE INDEX info_dep_events_code ON s.info_dep_events_1 (code)
+
+statement ok
+ALTER TABLE s.info_dep_events DROP COLUMN code
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS info_dep_events_code ON s.info_dep_events_1 (k)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_dep_events_code''')
+----
+1
+
+statement ok
+INSERT INTO s.info_dep_events_1 (id, k) VALUES (1, 7)
+
+statement error
+INSERT INTO s.info_dep_events_1 (id, k) VALUES (2, 7)
+----
+duplicate key value violates unique constraint "info_dep_events_code"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_dep_events_1')
+----
+1
+
+statement ok
+DROP TABLE s.info_dep_events
 
 statement ok
 DETACH s
