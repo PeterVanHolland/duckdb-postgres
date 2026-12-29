@@ -109,8 +109,9 @@ sad
 happy
 NULL
 
+# no type of the database has these labels
 statement error
-CREATE OR REPLACE TABLE enums(e ENUM('sad', 'happy'));
+CREATE OR REPLACE TABLE enums(e ENUM('sad', 'happy', 'unnamed'));
 ----
 Enums in Postgres must be named
 

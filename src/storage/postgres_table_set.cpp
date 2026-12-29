@@ -478,7 +478,8 @@ optional_ptr<CatalogEntry> PostgresTableSet::ReloadEntry(ClientContext &context,
 }
 
 // FIXME - this is almost entirely copied from TableCatalogEntry::ColumnsToSQL - should be unified
-string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<Constraint>> &constraints) {
+string PostgresColumnsToSQL(ClientContext &context, SchemaCatalogEntry &schema, const ColumnList &columns,
+                            const vector<unique_ptr<Constraint>> &constraints) {
 	std::stringstream ss;
 
 	ss << "(";
@@ -538,7 +539,7 @@ string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<C
 			ss << ", ";
 		}
 		ss << PostgresUtils::WriteIdentifier(column.Name().GetIdentifierName()) << " ";
-		ss << PostgresUtils::TypeToString(column.Type());
+		ss << PostgresUtils::TypeToString(PostgresTypeSet::FindUserType(context, schema, column.Type()));
 		bool not_null = not_null_columns.find(column.Logical()) != not_null_columns.end();
 		bool is_single_key_pk = pk_columns.find(column.Logical()) != pk_columns.end();
 		bool is_multi_key_pk = multi_key_pks.find(column.Name().GetIdentifierName()) != multi_key_pks.end();
@@ -571,7 +572,7 @@ string PostgresColumnsToSQL(const ColumnList &columns, const vector<unique_ptr<C
 	return ss.str();
 }
 
-string GetPostgresCreateTable(CreateTableInfo &info) {
+string GetPostgresCreateTable(ClientContext &context, SchemaCatalogEntry &schema, CreateTableInfo &info) {
 	for (idx_t i = 0; i < info.columns.LogicalColumnCount(); i++) {
 		auto &col = info.columns.GetColumnMutable(LogicalIndex(i));
 		col.SetType(PostgresUtils::ToPostgresType(col.GetType()));
@@ -587,14 +588,14 @@ string GetPostgresCreateTable(CreateTableInfo &info) {
 		ss << ".";
 	}
 	ss << PostgresUtils::WriteIdentifier(info.GetTableName().GetIdentifierName());
-	ss << PostgresColumnsToSQL(info.columns, info.constraints);
+	ss << PostgresColumnsToSQL(context, schema, info.columns, info.constraints);
 	ss << ";";
 	return ss.str();
 }
 
 optional_ptr<CatalogEntry> PostgresTableSet::CreateTable(ClientContext &context, PostgresTransaction &transaction,
                                                          BoundCreateTableInfo &info) {
-	auto create_sql = GetPostgresCreateTable(info.Base());
+	auto create_sql = GetPostgresCreateTable(context, schema, info.Base());
 	transaction.Query(context, create_sql);
 	auto tbl_entry = make_shared_ptr<PostgresTableEntry>(catalog, schema, info.Base());
 	auto result = CreateEntry(transaction, std::move(tbl_entry));

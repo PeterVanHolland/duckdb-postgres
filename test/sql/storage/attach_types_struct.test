@@ -84,10 +84,10 @@ fuzzy dice	42	1.99	1000
 # numeric in composite type
 
 
-# we cannot use an unnamed STRUCT as a table
+# we cannot use an unnamed STRUCT that no type of the database has as a table
 statement error
 CREATE TABLE unsupported_tbl_def(
-	c STRUCT(id INT)
+	c STRUCT(unnamed_id INT)
 );
 ----
 Composite types in Postgres must be named

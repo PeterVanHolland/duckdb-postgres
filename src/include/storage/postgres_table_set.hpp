@@ -19,8 +19,8 @@ class PostgresConnection;
 class PostgresResult;
 class PostgresSchemaEntry;
 
-//! The CREATE TABLE statement for a (bound) table definition
-string GetPostgresCreateTable(CreateTableInfo &info);
+//! The CREATE TABLE statement for a (bound) table definition in a schema
+string GetPostgresCreateTable(ClientContext &context, SchemaCatalogEntry &schema, CreateTableInfo &info);
 
 class PostgresTableSet : public PostgresInSchemaSet {
 public:

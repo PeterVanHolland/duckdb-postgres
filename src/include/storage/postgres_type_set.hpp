@@ -27,6 +27,8 @@ public:
 	optional_ptr<CatalogEntry> CreateType(ClientContext &context, PostgresTransaction &transaction,
 	                                      CreateTypeInfo &info);
 
+	//! The one type of the schema, or else of the database, with the definition of a type without a name
+	static LogicalType FindUserType(ClientContext &context, SchemaCatalogEntry &schema, const LogicalType &type);
 	static string GetInitializeEnumsQuery(PostgresVersion version, const vector<string> &schemas);
 	static string GetInitializeCompositesQuery(const vector<string> &schemas);
 
