@@ -1,0 +1,742 @@
+# name: test/sql/remote_pushdown/remote_pushdown_negative_zero.test
+# description: Test the remote pushdown of divisions by a zero with a sign
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_zero (id INTEGER PRIMARY KEY, i INTEGER, d DOUBLE, r REAL, q DOUBLE)
+
+statement ok
+INSERT INTO s.rp_zero VALUES (1, 0, 0, 0, NULL), (2, 0, '-0.0', '-0.0', NULL), (3, -3, -0.4, 2, NULL)
+
+query IRRRRRRRR
+SELECT id, 1 / d, -1 / d, 1 / r, 1 / -d, 1 / round(d), 1 / ceil(d), 1 / trunc(d), id / (d * 0) FROM s.rp_zero ORDER BY id
+----
+1	inf	-inf	inf	-inf	inf	inf	inf	inf
+2	-inf	inf	-inf	inf	-inf	-inf	-inf	-inf
+3	-2.5	2.5	0.5	2.5	-inf	-inf	-inf	-inf
+
+query II
+EXPLAIN SELECT id, 1 / d, -1 / d, 1 / r, 1 / -d, 1 / round(d), 1 / ceil(d), 1 / trunc(d), id / (d * 0) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IRRRRRR
+SELECT id, pow(d, -1), pow(d, -2), pow(d, -3), pow(r, -0.5), pow(d, '-Infinity'::DOUBLE), 1 / pow(d, 3) FROM s.rp_zero ORDER BY id
+----
+1	inf	inf	inf	inf	inf	inf
+2	-inf	inf	-inf	inf	inf	-inf
+3	-2.5	6.25	-15.625	0.7071067811865476	inf	-15.625
+
+query II
+EXPLAIN SELECT id, pow(d, -1), pow(d, -2), pow(d, -3), pow(r, -0.5), pow(d, '-Infinity'::DOUBLE), 1 / pow(d, 3) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IRRRRR
+SELECT id, 1 / (d - 0), 1 / (d * 2), 1 / (2 - r), 1 / (r - 2), pow(r - 2, -1) FROM s.rp_zero ORDER BY id
+----
+1	inf	inf	0.5	-0.5	-0.5
+2	-inf	-inf	0.5	-0.5	-0.5
+3	-2.5	-1.25	inf	inf	inf
+
+query II
+EXPLAIN SELECT id, 1 / (d - 0), 1 / (d * 2), 1 / (2 - r), 1 / (r - 2), pow(r - 2, -1) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+UPDATE s.rp_zero SET q = 1 / d
+
+query IR
+SELECT id, q FROM s.rp_zero ORDER BY id
+----
+1	inf
+2	-inf
+3	-2.5
+
+query IRR
+INSERT INTO s.rp_zero (id, d, r) VALUES (4, '-0.0', 1) RETURNING id, 1 / d, greatest(r, 0.5)
+----
+4	-inf	1
+
+query IRR
+INSERT INTO s.rp_zero AS z (id, d, r) VALUES (2, 1, 1) ON CONFLICT (id) DO UPDATE SET q = 1 RETURNING z.id, 1 / z.d, 1 / greatest(z.r, -0.5)
+----
+2	-inf	inf
+
+query I
+WITH deleted AS (DELETE FROM s.rp_zero WHERE 1 / d < 0 AND id > 2 RETURNING id) SELECT id FROM deleted ORDER BY id
+----
+3
+4
+
+statement ok
+INSERT INTO s.rp_zero VALUES (3, -3, -0.4, 2, NULL)
+
+# integers and decimals have no negative zero, their averages have one
+query IRRRRR
+SELECT id, 1 / -i, 1 / -sign(i), 1 / (sign(d) * -0.5), 1 / -avg(i), 1 / -stddev_pop(i) FROM s.rp_zero GROUP BY id, i, d ORDER BY id
+----
+1	inf	inf	inf	-inf	-inf
+2	inf	inf	inf	-inf	-inf
+3	0.3333333333333333	1	2	0.3333333333333333	-inf
+
+query II
+EXPLAIN SELECT id, 1 / -i, 1 / -sign(i), 1 / (sign(d) * -0.5), 1 / -avg(i), 1 / -stddev_pop(i) FROM s.rp_zero GROUP BY id, i, d
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# Postgres computes a merged column and lag with the type of the other value
+query IRRR
+SELECT z.id, 1 / -i, pow(-i, -1), 1 / -lag(z.i, 1, z.d) OVER (ORDER BY z.id) FROM s.rp_zero z JOIN (SELECT id AS k, i::DOUBLE AS i FROM s.rp_zero) x USING (i) WHERE z.id = k ORDER BY id
+----
+1	inf	inf	inf
+2	inf	inf	inf
+3	0.3333333333333333	0.3333333333333333	inf
+
+query II
+EXPLAIN SELECT z.id, 1 / -i, pow(-i, -1), 1 / -lag(z.i, 1, z.d) OVER (ORDER BY z.id) FROM s.rp_zero z JOIN (SELECT id AS k, i::DOUBLE AS i FROM s.rp_zero) x USING (i) WHERE z.id = k
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# DuckDB has no negative zero in a sum, in an extremum of FLOAT values and behind a sort key
+query RRRRRRRRRRRRRR
+SELECT 1 / sum(d), 1 / sum(r), 1 / sum(DISTINCT d), 1 / sum(DISTINCT d ORDER BY d), 1 / sum(d) FILTER (id > 0), 1 / min(greatest(r, -1)), 1 / min(least(r, id)), 1 / min(greatest(-1, r, -2)), 1 / min(greatest(r, r, -1)), 1 / min(greatest(r)), 1 / min(greatest(d, -1)), 1 / min(least(r, d)), 1 / min(atan2(r, 1)), 1 / max(DISTINCT d ORDER BY d) FROM s.rp_zero WHERE id = 2
+----
+inf	inf	inf	inf	inf	inf	inf	inf	inf	-inf	-inf	-inf	-inf	-inf
+
+query II
+EXPLAIN SELECT 1 / sum(d), 1 / sum(r), 1 / sum(DISTINCT d), 1 / sum(DISTINCT d ORDER BY d), 1 / sum(d) FILTER (id > 0), 1 / min(greatest(r, -1)), 1 / min(least(r, id)), 1 / min(greatest(-1, r, -2)), 1 / min(greatest(r, r, -1)), 1 / min(greatest(r)), 1 / min(greatest(d, -1)), 1 / min(least(r, d)), 1 / min(atan2(r, 1)), 1 / max(DISTINCT d ORDER BY d) FROM s.rp_zero WHERE id = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IRR
+SELECT id, 1 / (sum(-abs(d)) OVER (ORDER BY id)), 1 / (max(d) OVER (PARTITION BY id)) FROM s.rp_zero ORDER BY id
+----
+1	inf	inf
+2	inf	-inf
+3	-2.5	-2.5
+
+query II
+EXPLAIN SELECT id, 1 / (sum(-abs(d)) OVER (ORDER BY id)), 1 / (max(d) OVER (PARTITION BY id)) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query T
+SELECT greatest(r, 0.1::REAL) * 0.1::REAL = 0.1::REAL * 0.1::REAL FROM s.rp_zero WHERE id = 2
+----
+true
+
+query II
+EXPLAIN SELECT greatest(r, 0.1::REAL) * 0.1::REAL = 0.1::REAL * 0.1::REAL FROM s.rp_zero WHERE id = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_zero_keys AS SELECT d, r, id AS i, id::BIGINT AS l, id::SMALLINT AS k, id::DECIMAL(5, 1) AS n, id::VARCHAR AS t, 0 AS q, encode('a') AS b, DATE '2000-01-01' AS a, TIMESTAMP '2000-01-01 00:00:00' AS ts, TIMESTAMPTZ '2000-01-01 00:00:00+00' AS tz, TIME '01:00:00' AS tm, INTERVAL '1 day' AS iv FROM s.rp_zero WHERE id = 2
+
+query RRRRRRRRRRRRRRRRRT
+SELECT 1 / arg_min(d, i), 1 / arg_min(d, l), 1 / arg_min(d, d), 1 / arg_min(d, t), 1 / arg_min(d, b), 1 / arg_min(d, a), 1 / arg_min(d, ts), 1 / arg_min(d, tz), 1 / arg_min(d, h), 1 / arg_min(d, k), 1 / arg_min(d, n), 1 / arg_min(d, r), 1 / arg_min(d, k > 1), 1 / arg_min(d, tm), 1 / arg_min(d, iv), 1 / max_by(r, i), 1 / max_by(r, k), arg_min(t, k) FROM (SELECT *, sum(i) OVER () AS h FROM s.rp_zero_keys) keys
+----
+-inf	-inf	-inf	-inf	-inf	-inf	-inf	-inf	-inf	inf	inf	inf	inf	inf	inf	inf	inf	2
+
+query II
+EXPLAIN SELECT 1 / arg_min(d, i), 1 / arg_min(d, l), 1 / arg_min(d, d), 1 / arg_min(d, t), 1 / arg_min(d, b), 1 / arg_min(d, a), 1 / arg_min(d, ts), 1 / arg_min(d, tz), 1 / arg_min(d, h), 1 / arg_min(d, k), 1 / arg_min(d, n), 1 / arg_min(d, r), 1 / arg_min(d, k > 1), 1 / arg_min(d, tm), 1 / arg_min(d, iv), 1 / max_by(r, i), 1 / max_by(r, k), arg_min(t, k) FROM (SELECT *, sum(i) OVER () AS h FROM s.rp_zero_keys) keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query I
+SELECT arg_min(h, i) FROM (SELECT i, sum(i) AS h FROM s.rp_zero_keys GROUP BY i) sums
+----
+2
+
+query II
+EXPLAIN SELECT arg_min(h, i) FROM (SELECT i, sum(i) AS h FROM s.rp_zero_keys GROUP BY i) sums
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+# the optimizer of DuckDB replaces two equal operands by the operand
+query II
+EXPLAIN SELECT greatest(r, r) AS x, least(r * greatest(id, id), r * id) AS y FROM s.rp_zero WHERE id = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE TABLE zeros AS SELECT greatest(r, r) AS x, least(r * greatest(id, id), r * id) AS y FROM s.rp_zero WHERE id = 2
+
+query RR
+SELECT 1 / x, 1 / y FROM zeros
+----
+-inf	-inf
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_zero_view AS SELECT greatest(r, r) AS x, least(r * greatest(id, id), r * id) AS y FROM s.rp_zero WHERE id = 2
+
+query RR
+SELECT 1 / x, 1 / y FROM s.rp_zero_view
+----
+-inf	-inf
+
+query II
+EXPLAIN SELECT 1 / x, 1 / y FROM s.rp_zero_view
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+DROP VIEW s.rp_zero_view
+
+statement ok
+CREATE VIEW s.rp_zero_view AS SELECT sum(d) AS x, sum(r) AS y FROM s.rp_zero WHERE id = 2
+
+query RR
+SELECT 1 / x, 1 / y FROM s.rp_zero_view
+----
+inf	inf
+
+query II
+EXPLAIN SELECT 1 / x, 1 / y FROM s.rp_zero_view
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+DROP VIEW s.rp_zero_view
+
+query IR
+SELECT id, 1 / r FROM s.rp_zero WHERE atan2(id, id) > 0 ORDER BY id
+----
+1	inf
+2	-inf
+3	0.5
+
+query II
+EXPLAIN SELECT id, 1 / r FROM s.rp_zero WHERE atan2(id, id) > 0
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# without the type of every value no division shows the sign of a zero
+query IR
+SELECT id, 1 / x FROM (SELECT id, greatest((SELECT min(n.r) FROM s.rp_zero n WHERE n.i = z.i * 1 AND n.id >= sum(z.id)), 0) AS x FROM s.rp_zero z GROUP BY id, i * 1) keys ORDER BY id
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT greatest(n.r, (SELECT max(z.r) + n.i + z.id)) FROM s.rp_zero n GROUP BY n.r, greatest(n.r, (SELECT max(z.r) + n.i + z.id))) keys) FROM s.rp_zero z GROUP BY id ORDER BY id
+----
+1	2
+2	2
+3	2
+
+# the conditions of MERGE and ON CONFLICT
+query II
+EXPLAIN MERGE INTO s.rp_zero z USING (SELECT id, r FROM s.rp_zero) n ON z.id = n.id WHEN MATCHED AND 1 / n.r IN (SELECT 1 / r FROM s.rp_zero WHERE id = 2) AND 1 / greatest(n.r, z.r, -1) > 0 THEN UPDATE SET q = 1 / n.r
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query.*MERGE INTO|Merge Into).*
+
+query I
+MERGE INTO s.rp_zero z USING (SELECT id, r FROM s.rp_zero) n ON z.id = n.id WHEN MATCHED AND 1 / n.r IN (SELECT 1 / r FROM s.rp_zero WHERE id = 2) AND 1 / greatest(n.r, z.r, -1) > 0 THEN UPDATE SET q = 1 / n.r
+----
+1
+
+query R
+SELECT q FROM s.rp_zero WHERE id = 2
+----
+-inf
+
+query II
+EXPLAIN INSERT INTO s.rp_zero (id, r) VALUES (2, '-0.0') ON CONFLICT (id) DO UPDATE SET q = 5 WHERE 1 / greatest(rp_zero.r, excluded.r) < 0 OR 1 / rp_zero.r > 0
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO.*
+
+query I
+INSERT INTO s.rp_zero (id, r) VALUES (2, '-0.0') ON CONFLICT (id) DO UPDATE SET q = 5 WHERE 1 / greatest(rp_zero.r, excluded.r) < 0 OR 1 / rp_zero.r > 0
+----
+0
+
+query II
+EXPLAIN INSERT INTO s.rp_zero (id, r) VALUES (2, '-0.0') ON CONFLICT (id) DO UPDATE SET q = greatest(1 / excluded.r, -1)
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO.*
+
+query I
+INSERT INTO s.rp_zero (id, r) VALUES (2, '-0.0') ON CONFLICT (id) DO UPDATE SET q = greatest(1 / excluded.r, -1)
+----
+1
+
+query R
+SELECT q FROM s.rp_zero WHERE id = 2
+----
+-1
+
+# the actions of a MERGE for rows without a match
+query II
+EXPLAIN MERGE INTO s.rp_zero z USING (SELECT id + 7 AS id, d AS r FROM s.rp_zero WHERE id = 2) n ON z.id = n.id WHEN NOT MATCHED AND 1 / n.r < 0 THEN INSERT (id, q) VALUES (n.id, 1 / greatest(n.r, -1)) WHEN NOT MATCHED BY SOURCE AND z.id = 2 AND 1 / z.r < 0 THEN UPDATE SET q = 3 / greatest(z.r, -1)
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query.*MERGE INTO|Merge Into).*
+
+query I
+MERGE INTO s.rp_zero z USING (SELECT id + 7 AS id, d AS r FROM s.rp_zero WHERE id = 2) n ON z.id = n.id WHEN NOT MATCHED AND 1 / n.r < 0 THEN INSERT (id, q) VALUES (n.id, 1 / greatest(n.r, -1)) WHEN NOT MATCHED BY SOURCE AND z.id = 2 AND 1 / z.r < 0 THEN UPDATE SET q = 3 / greatest(z.r, -1)
+----
+2
+
+query IR
+SELECT id, q FROM s.rp_zero WHERE id IN (2, 9) ORDER BY id
+----
+2	inf
+9	-inf
+
+statement ok
+DELETE FROM s.rp_zero WHERE id = 9
+
+# only version 17 and newer of Postgres return the rows of a MERGE
+statement maybe
+MERGE INTO s.rp_zero z USING (SELECT id + 7 AS id, d AS r FROM s.rp_zero WHERE id = 2) n ON z.id = n.id WHEN NOT MATCHED AND 1 / n.r < 0 THEN INSERT (id, q) VALUES (n.id, 1 / greatest(n.r, -1)) WHEN NOT MATCHED BY SOURCE AND z.id = 2 AND 1 / z.r < 0 THEN UPDATE SET q = 3 / greatest(z.r, -1) RETURNING 1 / z.q, 1 / greatest(z.q, -1)
+----
+RETURNING is not implemented for Postgres yet
+
+query I
+SELECT (SELECT count(*) FROM s.rp_zero WHERE id = 9) = (SELECT count(*) FROM postgres_query('s', 'SELECT 1 WHERE current_setting(''server_version_num'')::INTEGER >= 170000'))
+----
+true
+
+statement ok
+DELETE FROM s.rp_zero WHERE id = 9
+
+# operands that mix keys with aggregates or belong to an enclosing query
+query IRR
+SELECT id, 1 / x, 1 / y FROM (SELECT id, greatest(r, max(-id)) AS x, least(r, max(r) + count(*)) AS y FROM s.rp_zero GROUP BY id, r) mixed ORDER BY id
+----
+1	inf	inf
+2	inf	inf
+3	0.5	0.5
+
+query II
+EXPLAIN SELECT id, 1 / x, 1 / y FROM (SELECT id, greatest(r, max(-id)) AS x, least(r, max(r) + count(*)) AS y FROM s.rp_zero GROUP BY id, r) mixed
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query RR
+SELECT 1 / x, 1 / y FROM (SELECT greatest(max(r), r * 2) AS x, r * 2 AS y FROM s.rp_zero WHERE id = 2 GROUP BY r * 2) keys
+----
+inf	-inf
+
+query II
+EXPLAIN SELECT 1 / x, 1 / y FROM (SELECT greatest(max(r), r * 2) AS x, r * 2 AS y FROM s.rp_zero WHERE id = 2 GROUP BY r * 2) keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IRRR
+SELECT id, 1 / (SELECT greatest(z.r, max(n.r) - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT greatest(z.r, n.r - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT greatest(z.d, n.r - 1) FROM s.rp_zero n WHERE n.id = z.id) FROM s.rp_zero z ORDER BY id
+----
+1	inf	inf	inf
+2	inf	inf	-inf
+3	0.5	0.5	1
+
+query II
+EXPLAIN SELECT id, 1 / (SELECT greatest(z.r, max(n.r) - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT greatest(z.r, n.r - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT greatest(z.d, n.r - 1) FROM s.rp_zero n WHERE n.id = z.id) FROM s.rp_zero z
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IR
+SELECT id, 1 / x FROM (SELECT id, least(d, max(i) + id) AS x FROM s.rp_zero GROUP BY id, d) mixed ORDER BY id
+----
+1	inf
+2	-inf
+3	-2.5
+
+query IRRRRRR
+SELECT id, 1 / (SELECT greatest(x, n.r - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT greatest(x, '-1', n.r - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT greatest(y, n.r - 1) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT arg_min(n.d, n.id + z.id) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT arg_min(n.d, n.id + y) FROM s.rp_zero n WHERE n.id = z.id), 1 / (SELECT arg_min(n.d, n.r + x) FROM s.rp_zero n WHERE n.id = z.id) FROM (SELECT id, r AS x, d AS y FROM s.rp_zero) z ORDER BY id
+----
+1	inf	inf	inf	inf	inf	inf
+2	inf	inf	-inf	-inf	-inf	inf
+3	0.5	0.5	1	-2.5	-2.5	-2.5
+
+query IR
+SELECT id, 1 / x FROM (SELECT id, greatest(r, (SELECT max(n.r) FROM s.rp_zero n WHERE n.id = z.id), -count(*)) AS x FROM s.rp_zero z GROUP BY id, r) nested ORDER BY id
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+EXPLAIN SELECT id, 1 / x FROM (SELECT id, greatest(r, (SELECT max(n.r) FROM s.rp_zero n WHERE n.id = z.id), -count(*)) AS x FROM s.rp_zero z GROUP BY id, r) nested
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT id, (SELECT count(greatest(z.r, n.r)) FROM s.rp_zero n WHERE n.id = z.id GROUP BY n.d) AS x FROM s.rp_zero z ORDER BY id
+----
+1	1
+2	1
+3	1
+
+query II
+EXPLAIN SELECT id, (SELECT count(greatest(z.r, n.r)) FROM s.rp_zero n WHERE n.id = z.id GROUP BY n.d) AS x FROM s.rp_zero z
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a column of a query around the enclosing one
+query IR
+SELECT id, 1 / x FROM (SELECT id, (SELECT greatest(n.r, (SELECT max(u.r) FROM s.rp_zero u WHERE u.id = z.id)) FROM s.rp_zero n WHERE n.id = z.id) AS x FROM s.rp_zero z) q ORDER BY id
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+EXPLAIN SELECT id, 1 / x FROM (SELECT id, (SELECT greatest(n.r, (SELECT max(u.r) FROM s.rp_zero u WHERE u.id = z.id)) FROM s.rp_zero n WHERE n.id = z.id) AS x FROM s.rp_zero z) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the rows of a table on the optional side of a join
+query IRRII
+SELECT z.id, 1 / count(n.*), 1 / (count(z.*) * max(z.d)), greatest(count(n.*), 0), sum(count(n.*)) OVER (ORDER BY z.id) FROM s.rp_zero z LEFT JOIN s.rp_zero n ON n.id = z.id AND n.id = 2 GROUP BY z.id ORDER BY id
+----
+1	inf	inf	0	0
+2	1	-inf	1	1
+3	inf	-2.5	0	1
+
+query II
+EXPLAIN SELECT z.id, 1 / count(n.*), 1 / (count(z.*) * max(z.d)), greatest(count(n.*), 0), sum(count(n.*)) OVER (ORDER BY z.id) FROM s.rp_zero z LEFT JOIN s.rp_zero n ON n.id = z.id AND n.id = 2 GROUP BY z.id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# computed keys and the columns of a star as keys
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rp_zero_schema
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_zero_schema.rp_zero AS SELECT id AS k, r FROM s.rp_zero
+
+query IR
+SELECT k, 1 / x FROM (SELECT o.*, 5, count(*) OVER () AS c, GROUPING(z.r * 1) AS g, greatest(z.r * 1, max(z.r)) AS x FROM s.rp_zero z JOIN s.rp_zero_schema.rp_zero o ON k = id GROUP BY 1, 2, 3, z.r * 1) keys ORDER BY k
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+EXPLAIN SELECT k, 1 / x FROM (SELECT o.*, 5, count(*) OVER () AS c, GROUPING(z.r * 1) AS g, greatest(z.r * 1, max(z.r)) AS x FROM s.rp_zero z JOIN s.rp_zero_schema.rp_zero o ON k = id GROUP BY 1, 2, 3, z.r * 1) keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IR
+SELECT id, 1 / x FROM (SELECT *, greatest(public.rp_zero.r, max(k) - 5) AS x FROM s.rp_zero JOIN s.rp_zero_schema.rp_zero ON k = id CROSS JOIN generate_series(1, 1) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8) keys ORDER BY id
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+EXPLAIN SELECT id, 1 / x FROM (SELECT *, greatest(public.rp_zero.r, max(k) - 5) AS x FROM s.rp_zero JOIN s.rp_zero_schema.rp_zero ON k = id CROSS JOIN generate_series(1, 1) GROUP BY 1, 2, 3, 4, 5, 6, 7, 8) keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+DROP SCHEMA s.rp_zero_schema CASCADE
+
+query IR
+WITH rp_zero_keys AS (SELECT id AS k, r FROM s.rp_zero) SELECT k, 1 / x FROM (SELECT *, greatest(r, max(k) - 5) AS x FROM rp_zero_keys GROUP BY 1, 2) keys ORDER BY k
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+EXPLAIN WITH rp_zero_keys AS (SELECT id AS k, r FROM s.rp_zero) SELECT k, 1 / x FROM (SELECT *, greatest(r, max(k) - 5) AS x FROM rp_zero_keys GROUP BY 1, 2) keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# two CTEs with one name, and a CTE with the name of its table
+query IRRRRR
+WITH a AS (SELECT id, d AS v, r AS w FROM s.rp_zero), b AS (SELECT id, v, w FROM a), c AS (WITH a AS (SELECT id, i AS v, d AS w FROM s.rp_zero) SELECT b.id, 1 / b.v AS x, pow(b.v, -1) AS y, 1 / greatest(b.w, -1) AS z, 1 / arg_max(b.w, b.id) AS m, 1 / sum(b.v) AS n FROM b JOIN a USING (id) GROUP BY b.id, b.v, b.w) SELECT * FROM c ORDER BY id
+----
+1	inf	inf	inf	inf	inf
+2	-inf	-inf	inf	inf	inf
+3	-2.5	-2.5	0.5	0.5	-2.5
+
+query II
+EXPLAIN WITH a AS (SELECT id, d AS v, r AS w FROM s.rp_zero), b AS (SELECT id, v, w FROM a), c AS (WITH a AS (SELECT id, i AS v, d AS w FROM s.rp_zero) SELECT b.id, 1 / b.v AS x, pow(b.v, -1) AS y, 1 / greatest(b.w, -1) AS z, 1 / arg_max(b.w, b.id) AS m, 1 / sum(b.v) AS n FROM b JOIN a USING (id) GROUP BY b.id, b.v, b.w) SELECT * FROM c
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+USE s
+
+query IR
+WITH n AS (SELECT 1 AS one), rp_zero AS (SELECT id, r::DOUBLE AS r, greatest(r, -1) AS x FROM rp_zero) SELECT id, 1 / x FROM rp_zero ORDER BY id
+----
+1	inf
+2	inf
+3	0.5
+
+query II
+EXPLAIN WITH n AS (SELECT 1 AS one), rp_zero AS (SELECT id, r::DOUBLE AS r, greatest(r, -1) AS x FROM rp_zero) SELECT id, 1 / x FROM rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IR
+WITH rp_zero AS (UPDATE rp_zero SET q = 1 / greatest(r, -1) WHERE id = 2 RETURNING id, q, d AS r) SELECT id, q FROM rp_zero
+----
+2	inf
+
+query R
+WITH a AS (INSERT INTO rp_zero_keys (q) VALUES (0) RETURNING 1 / -q AS x) INSERT INTO rp_zero (id, q) VALUES (9, '-0.0') RETURNING 1 / q
+----
+-inf
+
+statement ok
+DELETE FROM rp_zero WHERE id = 9
+
+query II
+EXPLAIN WITH rp_zero_keys AS (SELECT i, d AS r FROM rp_zero_keys) INSERT INTO s.rp_zero (id, q) VALUES (9, 1 / greatest((SELECT r FROM rp_zero_keys WHERE i = 2), -1))
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO.*
+
+query I
+WITH rp_zero_keys AS (SELECT i, d AS r FROM rp_zero_keys) INSERT INTO s.rp_zero (id, q) VALUES (9, 1 / greatest((SELECT r FROM rp_zero_keys WHERE i = 2), -1))
+----
+1
+
+statement ok
+USE memory
+
+query R
+SELECT q FROM s.rp_zero WHERE id = 9
+----
+-inf
+
+statement ok
+DELETE FROM s.rp_zero WHERE id = 9
+
+# a list that gives the columns of a table other names
+query IRRRR
+SELECT id, 1 / u.i, 1 / d, pow(i, -1), 1 / sum(i) OVER (ORDER BY id) FROM s.rp_zero AS u(id, d, i) ORDER BY id
+----
+1	inf	inf	inf	inf
+2	-inf	inf	-inf	inf
+3	-2.5	-0.3333333333333333	-2.5	-2.5
+
+query II
+EXPLAIN SELECT id, 1 / u.i, 1 / d, pow(i, -1), 1 / sum(i) OVER (ORDER BY id) FROM s.rp_zero AS u(id, d, i)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query R
+UPDATE s.rp_zero z SET q = 1 / u.i FROM s.rp_zero AS u(id, d, i) WHERE z.id = u.id AND z.id = 2 RETURNING z.q
+----
+-inf
+
+# a table behind a join, which the condition of the join does not find
+query I
+SELECT a.id FROM s.rp_zero a SEMI JOIN (SELECT id, d AS y FROM s.rp_zero) b ON a.id = b.id AND 1 / a.d = 1 / (y * 1) JOIN (SELECT id, i AS y FROM s.rp_zero) c ON a.id = c.id ORDER BY a.id
+----
+1
+2
+3
+
+query II
+EXPLAIN SELECT a.id FROM s.rp_zero a SEMI JOIN (SELECT id, d AS y FROM s.rp_zero) b ON a.id = b.id AND 1 / a.d = 1 / (y * 1) JOIN (SELECT id, i AS y FROM s.rp_zero) c ON a.id = c.id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a column with the name of the outer table
+query I
+UPDATE s.rp_zero z SET q = 1 WHERE id = 2 AND NOT EXISTS (SELECT 1 FROM (SELECT id, i AS z, r FROM s.rp_zero) n WHERE n.id = z.id AND greatest(n.r, z.r) = n.id) RETURNING id
+----
+2
+
+query I
+SELECT id FROM (SELECT id, d AS i FROM s.rp_zero WHERE id > 1) u WHERE EXISTS (SELECT 1 FROM s.rp_zero a JOIN s.rp_zero b ON a.id = b.id AND b.id = 2 AND 1 / b.d = 1 / u.i JOIN s.rp_zero u ON a.id = u.id) ORDER BY id
+----
+2
+
+query II
+EXPLAIN SELECT id FROM (SELECT id, d AS i FROM s.rp_zero WHERE id > 1) u WHERE EXISTS (SELECT 1 FROM s.rp_zero a JOIN s.rp_zero b ON a.id = b.id AND b.id = 2 AND 1 / b.d = 1 / u.i JOIN s.rp_zero u ON a.id = u.id)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# every pair of special values
+statement ok
+CREATE TABLE special (v DOUBLE)
+
+statement ok
+INSERT INTO special VALUES (0), ('-0.0'), (1), (-3), (0.1), ('Infinity'), ('-Infinity'), ('NaN'), (NULL)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_zero AS SELECT a.v AS x, b.v AS y FROM special a, special b
+
+statement ok
+CREATE TABLE quotients AS SELECT x, y, x / y AS q FROM s.rp_zero
+
+query RRR
+SELECT x, y, q FROM quotients WHERE q IS DISTINCT FROM x / y OR (NOT isnan(q) AND signbit(q) <> signbit(x / y))
+----
+
+
+query II
+EXPLAIN SELECT x, y, x / y AS q FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE TABLE powers AS SELECT x, y, pow(x, y) AS q FROM s.rp_zero WHERE x = 0
+
+query RRR
+SELECT x, y, q FROM powers WHERE q IS DISTINCT FROM pow(x, y) OR (NOT isnan(q) AND signbit(q) <> signbit(pow(x, y)))
+----
+
+
+query II
+EXPLAIN SELECT x, y, pow(x, y) AS q FROM s.rp_zero WHERE x = 0
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# an average holds its argument twice
+statement ok
+CREATE OR REPLACE TABLE s.rp_zero AS SELECT 5 AS i
+
+query R
+SELECT (SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST(i AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) FROM s.rp_zero
+----
+5
+
+query II
+EXPLAIN SELECT (SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST(i AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT (SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST(i AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) FROM s.rp_zero
+----
+5
+
+query II
+EXPLAIN SELECT (SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST((SELECT avg(CAST(i AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) AS INTEGER)) FROM s.rp_zero) FROM s.rp_zero
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+# pow holds its base five times and its exponent eight times if a zero base can give a negative infinity, else four and seven times
+query R
+SELECT ln(sqrt(pow(pow(pow(i, -1), -1), -1))) FROM s.rp_zero
+----
+-0.8047189562170503
+
+query II
+EXPLAIN SELECT ln(sqrt(pow(pow(pow(i, -1), -1), -1))) FROM s.rp_zero
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT sqrt(pow(1::DOUBLE, pow(1::DOUBLE, pow(1::DOUBLE, i)))) FROM s.rp_zero
+----
+1
+
+query II
+EXPLAIN SELECT sqrt(pow(1::DOUBLE, pow(1::DOUBLE, pow(1::DOUBLE, i)))) FROM s.rp_zero
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT sqrt(pow(CAST(pow(CAST(pow(CAST(pow(CAST(i - 4 AS INTEGER), -1) AS INTEGER), -1) AS INTEGER), -1) AS INTEGER), -1)) FROM s.rp_zero
+----
+1
+
+query II
+EXPLAIN SELECT sqrt(pow(CAST(pow(CAST(pow(CAST(pow(CAST(i - 4 AS INTEGER), -1) AS INTEGER), -1) AS INTEGER), -1) AS INTEGER), -1)) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT 1 / (1 + pow(pow(pow(pow(i - 2, -1) - 2, -1) - 2, -1) - 2, -1)) FROM s.rp_zero
+----
+1.7222222222222225
+
+query II
+EXPLAIN SELECT 1 / (1 + pow(pow(pow(pow(i - 2, -1) - 2, -1) - 2, -1) - 2, -1)) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT sqrt(pow(pow(pow(pow(i, 1), 1), 1), 1)) FROM s.rp_zero
+----
+2.23606797749979
+
+query II
+EXPLAIN SELECT sqrt(pow(pow(pow(pow(i, 1), 1), 1), 1)) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT pow(pow(pow(pow(pow(i, 1), 1), 1), 1), 1) FROM s.rp_zero
+----
+5
+
+query II
+EXPLAIN SELECT pow(pow(pow(pow(pow(i, 1), 1), 1), 1), 1) FROM s.rp_zero
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query R
+SELECT 1 / pow(pow(1::DOUBLE, pow(1::DOUBLE, -i)), -i) FROM s.rp_zero
+----
+1
+
+query II
+EXPLAIN SELECT 1 / pow(pow(1::DOUBLE, pow(1::DOUBLE, -i)), -i) FROM s.rp_zero
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a field with the name of another column
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_zero_point CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_zero_points')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_zero_point AS (x REAL, t TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_zero_points (id INTEGER PRIMARY KEY, p rp_zero_point, x INTEGER, t REAL, q DOUBLE PRECISION)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_zero_points VALUES (1, ROW(''-0.0'', ''a''), 1, 1, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+EXPLAIN INSERT INTO s.rp_zero_points (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET q = 1 / rp_zero_points.p.x WHERE greatest(rp_zero_points.p.t, 'b') = 'b'
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO.*
+
+query I
+INSERT INTO s.rp_zero_points (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET q = 1 / rp_zero_points.p.x WHERE greatest(rp_zero_points.p.t, 'b') = 'b'
+----
+1
+
+query R
+SELECT q FROM s.rp_zero_points
+----
+-inf
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_zero_points')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_zero_point')
+
+statement ok
+DROP TABLE s.rp_zero_keys
+
+statement ok
+DROP TABLE s.rp_zero

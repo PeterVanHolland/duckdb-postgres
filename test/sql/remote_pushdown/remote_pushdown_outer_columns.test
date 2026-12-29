@@ -1,0 +1,2661 @@
+# name: test/sql/remote_pushdown/remote_pushdown_outer_columns.test
+# description: names and aggregates that Postgres finds in another query than DuckDB
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer (id INTEGER, f INTEGER)
+
+statement ok
+INSERT INTO s.rp_outer VALUES (1, 10), (2, 20), (3, 20)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_inner (k INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO s.rp_inner VALUES (1, 5), (1, 15), (2, 25)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_count (count INTEGER, w INTEGER)
+
+statement ok
+INSERT INTO s.rp_count VALUES (1, 5), (1, 15), (2, 25)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_key (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+INSERT INTO s.rp_key VALUES (1, 0), (2, 25), (3, 0)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_upper (id INTEGER, "XMIN" INTEGER)
+
+statement ok
+INSERT INTO s.rp_upper VALUES (1, 10), (2, 15), (3, 10)
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.rp_outer_schema
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_schema.rp_inner (k INTEGER, w INTEGER)
+
+statement ok
+INSERT INTO s.rp_outer_schema.rp_inner VALUES (1, 7), (4, 8), (4, 9)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_ref (id INTEGER PRIMARY KEY, rp_key INTEGER)
+
+statement ok
+INSERT INTO s.rp_ref VALUES (1, 2), (2, 2), (3, NULL)
+
+# an alias that is a key of the GROUP BY is known in the results before it, also in a subquery
+query II
+SELECT id, (SELECT max(x) FROM (SELECT f + 1 AS x, v AS f FROM s.rp_inner GROUP BY f) q) FROM s.rp_outer ORDER BY id
+----
+1	26
+2	26
+3	26
+
+query II
+SELECT id, (SELECT max(x) FROM (SELECT (SELECT f) AS x, v AS f FROM s.rp_inner GROUP BY f) q) FROM s.rp_outer ORDER BY id
+----
+1	25
+2	25
+3	25
+
+query II
+SELECT f + 1 AS x, v AS f FROM s.rp_inner GROUP BY f ORDER BY f
+----
+6	5
+16	15
+26	25
+
+query II
+SELECT id, (SELECT max(x) FROM (SELECT f + 1 AS x, k AS f, v AS f FROM s.rp_inner GROUP BY k, v, f) q) FROM s.rp_outer ORDER BY id
+----
+1	26
+2	26
+3	26
+
+# a column in a subquery does not show that the FROM clause has a column with the name of an alias
+query II
+SELECT id, (SELECT max(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer ORDER BY id
+----
+1	26
+2	26
+3	26
+
+query I
+SELECT q.k FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, k FROM (SELECT * FROM s.rp_inner WHERE k < o.f) i WHERE f > 12) q WHERE o.id = 1 ORDER BY q.k
+----
+1
+2
+
+query I
+SELECT q.c FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, count(*) AS c FROM (SELECT * FROM s.rp_inner WHERE k < o.f) i GROUP BY v HAVING f > 12) q WHERE o.id = 1
+----
+1
+1
+
+query II
+SELECT id, (SELECT f FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f FROM s.rp_inner ORDER BY k > 0, -f LIMIT 1) q) FROM s.rp_outer ORDER BY id
+----
+1	25
+2	25
+3	25
+
+query II
+SELECT id, (SELECT f FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f FROM s.rp_inner ORDER BY (SELECT -f) LIMIT 1) q) FROM s.rp_outer ORDER BY id
+----
+1	25
+2	25
+3	25
+
+query II
+SELECT id, (SELECT f FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f FROM s.rp_inner GROUP BY v ORDER BY (SELECT -f) LIMIT 1) q) FROM s.rp_outer ORDER BY id
+----
+1	25
+2	25
+3	25
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT DISTINCT ON (k > 0, f + 1) v AS f FROM s.rp_inner) q) FROM s.rp_outer ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, (SELECT max(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM s.rp_inner a JOIN s.rp_inner b ON a.v = b.v AND b.v < f) AS x FROM s.rp_inner) q) FROM s.rp_outer ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM generate_series(1, f)) AS x FROM s.rp_inner) q WHERE o.id = 1 ORDER BY q.x
+----
+5
+15
+25
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM generate_series(1, f), s.rp_inner) AS x FROM s.rp_inner) q WHERE o.id = 1 ORDER BY q.x
+----
+15
+45
+75
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM s.rp_inner, generate_series(1, f)) AS x FROM s.rp_inner) q WHERE o.id = 1 ORDER BY q.x
+----
+15
+45
+75
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT c FROM (VALUES (1, f)) t(b, c)) AS x FROM s.rp_inner) q WHERE o.id = 1 ORDER BY q.x
+----
+5
+15
+25
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM s.rp_inner CROSS JOIN (SELECT 1) b) q WHERE o.id = 1 ORDER BY q.x
+----
+6
+16
+26
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM s.rp_inner a SEMI JOIN (SELECT k AS f FROM s.rp_inner) b ON a.k = b.f) q WHERE o.id = 1 ORDER BY q.x
+----
+6
+16
+26
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM s.rp_inner a ANTI JOIN (SELECT 5 AS f) b ON a.k = b.f) q WHERE o.id = 1 ORDER BY q.x
+----
+6
+16
+26
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM (SELECT k AS f FROM s.rp_inner) a JOIN s.rp_inner b ON a.f = b.k), (SELECT f) AS x FROM s.rp_inner) q WHERE o.id = 1 ORDER BY q.x
+----
+5
+15
+25
+
+query III
+SELECT (SELECT max(v) FROM s.rp_inner) AS e, o.f AS v, (SELECT count(a.k + v) FROM (SELECT o.id AS k) a SEMI JOIN s.rp_inner i ON a.k = i.k) FROM s.rp_outer o ORDER BY o.id
+----
+25	10	1
+25	20	1
+25	20	0
+
+query III
+SELECT (SELECT max(v) FROM s.rp_inner) AS e, o.f AS v, (SELECT count(a.k + v) FROM (SELECT o.id AS k) a ANTI JOIN s.rp_inner i ON a.k = i.k) FROM s.rp_outer o ORDER BY o.id
+----
+25	10	0
+25	20	0
+25	20	1
+
+query I
+WITH c AS (SELECT v FROM s.rp_inner) SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (WITH c AS (SELECT 2 AS f) SELECT f) AS x FROM c) q WHERE o.id = 1 ORDER BY q.x
+----
+5
+15
+25
+
+query II
+SELECT id, (SELECT max(x) FROM (SELECT v AS f, alias.f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer ORDER BY id
+----
+1	26
+2	26
+3	26
+
+query I
+SELECT v AS f FROM s.rp_inner WHERE alias.f IS NOT NULL ORDER BY f
+----
+5
+15
+25
+
+query I
+SELECT v AS f FROM s.rp_inner ORDER BY alias.f
+----
+5
+15
+25
+
+query III
+SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT max(k) FROM s.rp_inner GROUP BY f) FROM s.rp_inner ORDER BY v
+----
+20	5	2
+20	15	2
+20	25	2
+
+query III
+SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT k FROM s.rp_inner ORDER BY f, k LIMIT 1) FROM s.rp_inner ORDER BY v
+----
+20	5	1
+20	15	1
+20	25	1
+
+query II
+SELECT id, (SELECT min(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, sum(v) OVER (ORDER BY f) AS x FROM s.rp_inner) q) FROM s.rp_outer ORDER BY id
+----
+1	5
+2	5
+3	5
+
+query II
+SELECT v AS f, count(*) FROM s.rp_inner GROUP BY alias.f ORDER BY f
+----
+5	1
+15	1
+25	1
+
+query III
+SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.f + 1 AS x, (SELECT count(x + (SELECT 1)) FROM s.rp_key WHERE id = 1) FROM s.rp_outer o GROUP BY o.f ORDER BY o.f
+----
+20	11	1
+20	21	2
+
+# DuckDB takes alias.k for the alias k also when a table has the name alias
+query II
+SELECT -k AS k, v FROM s.rp_inner alias ORDER BY alias.k, v LIMIT 1
+----
+-2	25
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (alias.k) v, 1 AS k FROM s.rp_inner alias) q
+----
+1
+
+query II
+SELECT k * 0 AS k, count(*) FROM s.rp_inner alias GROUP BY alias.k
+----
+0	3
+
+# an alias of a column of an outer query is not another column with that name
+query II
+SELECT id, (SELECT k FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.id AS f, k FROM s.rp_inner ORDER BY abs(f - k), k LIMIT 1) q) FROM s.rp_outer o ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.id AS f FROM s.rp_inner WHERE f = k) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT id, (SELECT (SELECT count(*) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.f AS f FROM s.rp_inner WHERE f = k + 9) q) FROM s.rp_outer m WHERE m.id = 3) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	0
+3	0
+
+query II
+SELECT id, (SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer m) AS e, public.rp_outer.f AS f, f + 1 AS x FROM s.rp_inner) q LIMIT 1) FROM s.rp_outer ORDER BY 1
+----
+1	11
+2	21
+3	21
+
+query II
+SELECT o.id, (SELECT count(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, y.f AS f, f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer o LEFT JOIN (SELECT id AS n, f FROM s.rp_outer WHERE id = 1) y USING (f) ORDER BY o.id
+----
+1	3
+2	0
+3	0
+
+query II
+SELECT o.id, (SELECT count(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, y.f AS f, f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer o NATURAL LEFT JOIN (SELECT id AS n, f FROM s.rp_outer WHERE id = 1) y ORDER BY o.id
+----
+1	3
+2	0
+3	0
+
+query II
+SELECT o.id, (SELECT count(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, y.f AS f, f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer o JOIN s.rp_outer y ON o.id = y.id ORDER BY o.id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT o.id, q.c FROM s.rp_outer o JOIN (s.rp_outer y JOIN LATERAL (SELECT count(x) AS c FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, y.f AS f, f + 1 AS x FROM s.rp_inner) z) q ON true) ON o.id = y.id ORDER BY o.id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT o.id, (SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.c.f AS f, f AS x FROM s.rp_inner) q LIMIT 1) FROM (SELECT id, id AS f, y AS c FROM s.rp_outer y) o ORDER BY o.id
+----
+1	10
+2	20
+3	20
+
+# an aggregate over a key belongs to the query of the key
+query III
+SELECT o.id, q.k, q.c FROM s.rp_outer o, LATERAL (SELECT k, count(o.f) AS c FROM s.rp_inner GROUP BY k, o.f) q WHERE o.id = 1 ORDER BY q.k
+----
+1	1	2
+1	2	1
+
+query II
+SELECT f, (SELECT c FROM (SELECT o.f, count(o.f) AS c FROM s.rp_inner GROUP BY 1) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	3
+20	3
+
+query II
+SELECT f, (SELECT c FROM (SELECT *, o.f, count(o.f) AS c FROM s.rp_inner WHERE k = 2 GROUP BY k, v, 3) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	1
+20	1
+
+query II
+SELECT f, (SELECT c FROM (SELECT o.f AS g, COUNT(O.F) AS c FROM s.rp_inner GROUP BY g) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	3
+20	3
+
+query II
+SELECT f, (SELECT c FROM (SELECT max(v) AS f, count(o.f) AS c FROM s.rp_inner GROUP BY o.f) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	3
+20	3
+
+query II
+SELECT f, (SELECT (SELECT sum(o.f)) FROM s.rp_inner GROUP BY o.f) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	30
+20	60
+
+query I
+SELECT (SELECT max(v) FROM s.rp_inner GROUP BY o.f HAVING count(o.f) IS NOT NULL) FROM s.rp_outer o
+----
+25
+25
+25
+
+query I
+SELECT (SELECT k FROM s.rp_inner GROUP BY k, o.f ORDER BY k > 0, count(o.f) LIMIT 1) FROM s.rp_outer o
+----
+2
+2
+2
+
+query I
+SELECT (SELECT count(*) FROM (SELECT DISTINCT ON (k > 0, count(o.f)) k FROM s.rp_inner GROUP BY k, o.f) q) FROM s.rp_outer o
+----
+2
+2
+2
+
+query II
+SELECT f, (SELECT count(*) FROM (SELECT DISTINCT ON (count(f)) o.f AS f, i.k FROM s.rp_inner i GROUP BY f, i.k) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	2
+20	2
+
+query II
+SELECT f, (SELECT count(*) FROM (SELECT DISTINCT ON (count(f)) o.f AS f, i.k FROM s.rp_inner i GROUP BY o.f, i.k) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	2
+20	2
+
+query II
+SELECT f, (SELECT count(*) FROM (SELECT DISTINCT ON (count(f + i.v)) o.f AS f, i.k FROM s.rp_inner i GROUP BY f, i.k) q) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	2
+20	2
+
+query II
+SELECT f, (SELECT count(o.f) FROM generate_series(1, 2) GROUP BY o.f) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	2
+20	2
+
+query II
+SELECT f, (SELECT count(o.f) FROM (SELECT 1 AS z) GROUP BY o.f) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	1
+20	1
+
+query I
+SELECT (SELECT count((SELECT o)) FROM s.rp_inner) FROM s.rp_outer o
+----
+3
+3
+3
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT max(v) FROM s.rp_inner o GROUP BY k, o.f) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT f, (SELECT count_if(o.f > 5) FROM s.rp_inner GROUP BY o.f) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	3
+20	3
+
+query II
+SELECT f, (SELECT c FROM (SELECT o.*, count(o.f) AS c FROM s.rp_inner GROUP BY 1, 2) q) FROM s.rp_outer o GROUP BY id, f ORDER BY id
+----
+10	3
+20	3
+20	3
+
+query II
+SELECT f, (SELECT c FROM (SELECT o.*, count(o.f) AS c FROM s.rp_inner i SEMI JOIN s.rp_count o ON k = count GROUP BY 1, 2) q) FROM s.rp_outer o GROUP BY id, f ORDER BY id
+----
+10	3
+20	3
+20	3
+
+query II
+SELECT f, (SELECT c FROM (SELECT o.*, count(o.f) AS c FROM s.rp_inner i ANTI JOIN s.rp_count o ON v = count GROUP BY 1, 2) q) FROM s.rp_outer o GROUP BY id, f ORDER BY id
+----
+10	3
+20	3
+20	3
+
+# GROUPING belongs to the query with the keys
+query II
+SELECT f, (SELECT GROUPING(o.f) FROM s.rp_inner GROUP BY o.f) FROM s.rp_outer o GROUP BY ROLLUP (f) ORDER BY f
+----
+10	0
+20	0
+NULL	0
+
+query I
+SELECT q.g FROM s.rp_outer o, LATERAL (SELECT GROUPING(k, o.f) AS g FROM s.rp_inner GROUP BY k, o.f) q WHERE o.id = 1
+----
+0
+0
+
+query II
+SELECT o.f + 1 AS g, (SELECT GROUPING(o.f + 1) FROM s.rp_inner GROUP BY o.f + 1) FROM s.rp_outer o GROUP BY ROLLUP (o.f + 1) ORDER BY g
+----
+11	0
+21	0
+NULL	0
+
+query III
+SELECT v, k, (SELECT count(g) FROM (SELECT (SELECT GROUPING(v, k)) AS g FROM s.rp_inner i(k, x) GROUP BY k) q) FROM s.rp_inner GROUP BY ROLLUP (v, k) HAVING k = 1 ORDER BY v
+----
+5	1	2
+15	1	2
+
+query II
+SELECT o.f, (SELECT count(g) FROM (SELECT GROUPING((SELECT o.f)) AS g FROM s.rp_inner GROUP BY ROLLUP ((SELECT o.f))) q) FROM s.rp_outer o ORDER BY o.f
+----
+10	2
+20	2
+20	2
+
+# Postgres takes a column of an outer query for a constant, also in the grouping sets in which it is NULL
+query I
+SELECT q.c FROM s.rp_outer o, LATERAL (SELECT (SELECT count(o.f + i.v) FROM s.rp_inner i) AS c FROM s.rp_inner GROUP BY ROLLUP (o.f)) q WHERE o.id = 1 ORDER BY q.c
+----
+0
+3
+
+query II
+SELECT id, (SELECT count(x) FROM (SELECT (SELECT o.f) AS x FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o ORDER BY id
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(x) FROM (SELECT max(v) AS x FROM s.rp_inner GROUP BY ROLLUP (o.f) HAVING (SELECT o.f) IS NOT NULL) q) FROM s.rp_outer o ORDER BY id
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT DISTINCT o.f FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT DISTINCT o.f + 1 FROM s.rp_inner GROUP BY ROLLUP (o.f + 1)) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT DISTINCT (SELECT o.f) FROM s.rp_inner GROUP BY ROLLUP ((SELECT o.f))) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT o.f FROM s.rp_inner GROUP BY ROLLUP (o.f) ORDER BY 1 NULLS FIRST LIMIT 1) FROM s.rp_outer o ORDER BY id
+----
+1	NULL
+2	NULL
+3	NULL
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT DISTINCT ON ((SELECT f) IS NULL) o.f AS f FROM s.rp_inner GROUP BY ROLLUP (f)) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT DISTINCT o FROM s.rp_inner GROUP BY ROLLUP (o)) q) FROM s.rp_outer o ORDER BY o.id
+----
+1	2
+2	2
+3	2
+
+# a key with the name of its table is not NULL in DuckDB when it is read without that name
+query II
+SELECT id, (SELECT count(x) FROM (SELECT f AS x FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(x) FROM (SELECT max(v) AS x FROM s.rp_inner GROUP BY ROLLUP (o.f) HAVING f IS NOT NULL) q) FROM s.rp_outer o ORDER BY id
+----
+1	2
+2	2
+3	2
+
+# a column in a subquery of an aggregate does not move the aggregate to its query
+query I
+SELECT (SELECT count((SELECT o.f) + 1) + 1 FROM s.rp_inner) FROM s.rp_outer o
+----
+4
+4
+4
+
+query I
+SELECT count(*) FROM s.rp_outer o WHERE (SELECT count(o.f IN (SELECT v FROM s.rp_inner)) FROM s.rp_inner) = 3
+----
+3
+
+query II
+SELECT f, (SELECT count(o.f + (SELECT f)) FROM s.rp_outer LIMIT 1) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	1
+20	2
+
+query II
+SELECT o.f, (SELECT count(o.f) FILTER (WHERE i.k IN (SELECT 1)) FROM s.rp_inner i LIMIT 1) FROM s.rp_outer o, s.rp_inner i GROUP BY o.f ORDER BY o.f
+----
+10	2
+20	4
+
+query II
+WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 GROUP BY n HAVING (SELECT count((SELECT c.n)) FROM s.rp_inner) > 0) SELECT max(n), count(*) FROM c
+----
+3	3
+
+query II
+SELECT o.f, (SELECT max(i.k + (SELECT count((SELECT i.v)) FROM s.rp_count c)) FROM s.rp_inner i) FROM s.rp_outer o ORDER BY o.f
+----
+10	5
+20	5
+20	5
+
+query II
+SELECT o.id, (WITH c AS (SELECT o.f AS a) SELECT (SELECT count((SELECT a)) FROM s.rp_inner LIMIT 1) FROM c) FROM s.rp_outer o ORDER BY o.id
+----
+1	3
+2	3
+3	3
+
+# a star does not move an aggregate to the query of its table
+query II
+SELECT f, (SELECT count(o.*)) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	1
+20	1
+
+# a column of a HAVING clause that is not a group is one of an outer query
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT v + 1 AS x FROM s.rp_key GROUP BY v + 1, id HAVING (SELECT count(*) FROM s.rp_inner WHERE k = id) > 0) q) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT c.w, p.id FROM s.rp_key p JOIN s.rp_count c ON p.id = c.count GROUP BY p.id, c.w HAVING (SELECT count(*) FROM s.rp_inner WHERE k = id) > 0 ORDER BY 1
+----
+5	1
+15	1
+25	2
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_key GROUP BY id HAVING (SELECT v) > 0 ORDER BY 1 LIMIT 1) FROM (SELECT id, id - 1 AS v FROM s.rp_outer) o ORDER BY o.id
+----
+1	NULL
+2	1
+3	1
+
+query II
+SELECT q.v, (SELECT max(id) FROM s.rp_key q GROUP BY id HAVING max(q.v) >= 0 AND q.v = 25 ORDER BY 1 LIMIT 1) FROM s.rp_inner q ORDER BY q.v
+----
+5	NULL
+15	NULL
+25	1
+
+query II
+SELECT q.v, (SELECT max(id) FROM s.rp_key q GROUP BY id HAVING max((SELECT q.v)) >= 0 AND (SELECT q.v) = 25 ORDER BY 1 LIMIT 1) FROM s.rp_inner q ORDER BY q.v
+----
+5	NULL
+15	NULL
+25	1
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT p.id FROM s.rp_key p GROUP BY p.id, o.v HAVING (SELECT v) > 5) q) FROM (SELECT id, f - 10 AS v FROM s.rp_outer) o ORDER BY o.id
+----
+1	0
+2	3
+3	3
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT id, v, y AS c FROM s.rp_key y) p GROUP BY p.id, p.c.v HAVING (SELECT v) > 5) q) FROM (SELECT id, f - 10 AS v FROM s.rp_outer) o ORDER BY o.id
+----
+1	0
+2	3
+3	3
+
+query II
+SELECT b.id, (SELECT count(*) FROM (SELECT count(*) FROM s.rp_inner a JOIN s.rp_key b USING (v) GROUP BY v HAVING b.v = 25) q) FROM s.rp_key b ORDER BY b.id
+----
+1	0
+2	1
+3	0
+
+# an aggregate in the argument of a table function has one row
+query II
+SELECT f, (SELECT count(*) FROM s.rp_inner i, generate_series(1, count((SELECT i.k)))) FROM s.rp_outer GROUP BY f ORDER BY f
+----
+10	3
+20	3
+
+# a FROM clause that uses a column of an outer query can define the names as well
+query II
+SELECT f, (SELECT count(o.f) FROM (SELECT v AS f FROM s.rp_inner WHERE k < o.f) i GROUP BY o.f) FROM s.rp_outer o GROUP BY f ORDER BY f
+----
+10	3
+20	3
+
+query I
+WITH c AS (SELECT v AS f FROM s.rp_inner) SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM (WITH c AS (SELECT * FROM s.rp_inner) SELECT * FROM c WHERE k < o.f) i) q WHERE o.id = 1 ORDER BY q.x
+----
+6
+16
+26
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM (SELECT k AS f, v FROM s.rp_inner WHERE k < o.f UNION ALL SELECT 3, 35) i(g)) q WHERE o.id = 1 ORDER BY q.x
+----
+6
+16
+26
+36
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f + 1 AS x FROM (SELECT i.*, o.id FROM s.rp_inner i) j) q WHERE o.id = 1 ORDER BY q.x
+----
+6
+16
+26
+
+query I
+SELECT q.x FROM s.rp_outer o, LATERAL (SELECT postgres_row + 1 AS postgres_row, postgres_row + 2 AS x FROM (SELECT k AS postgres_row FROM s.rp_inner WHERE k < o.f) i) q WHERE o.id = 1 ORDER BY q.x
+----
+3
+3
+4
+
+query II
+WITH z AS (SELECT 1 AS one) SELECT id, (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, a + 1 AS f, f + 1 AS x FROM c) q) FROM s.rp_outer o, z ORDER BY id
+----
+1	12
+2	22
+3	22
+
+# a CTE that uses a column of an outer query defines names as well
+query II
+SELECT id, (WITH c AS (SELECT o.id AS f) SELECT count(*) FROM c JOIN (s.rp_inner x JOIN s.rp_count y ON x.k = f) ON true) FROM s.rp_outer o ORDER BY id
+----
+1	6
+2	3
+3	0
+
+query II
+SELECT id, (WITH c AS (SELECT o.id AS z) SELECT count(*) FROM s.rp_key p, c GROUP BY p.id HAVING (SELECT v) IS NOT NULL ORDER BY 1 LIMIT 1) FROM (SELECT id, nullif(id, 1) AS v FROM s.rp_outer) o ORDER BY id
+----
+1	NULL
+2	1
+3	1
+
+query II
+SELECT f, (WITH c AS (SELECT 1 AS z WHERE o.f > 0) SELECT GROUPING(o.f) FROM s.rp_inner, c GROUP BY o.f) FROM s.rp_outer o GROUP BY ROLLUP (f) ORDER BY f
+----
+10	0
+20	0
+NULL	NULL
+
+query I
+SELECT q.x FROM (SELECT id, f AS v_1 FROM s.rp_outer) o, LATERAL (SELECT (SELECT max(v_1) FROM (SELECT f AS v_1 FROM s.rp_outer) m) AS e, a.v AS v_1, (SELECT v_1) AS x FROM (SELECT k, v FROM s.rp_inner) a JOIN (SELECT k, v FROM s.rp_inner) b ON a.k = b.k) q WHERE o.id = 1 ORDER BY q.x
+----
+5
+5
+15
+15
+25
+
+# DuckDB does not look at a CTE that nothing uses
+query II
+SELECT id, (WITH c AS (SELECT n AS n, n + 1 AS x FROM (SELECT o.z AS n) i) SELECT count(*) FROM s.rp_inner) FROM s.rp_outer o ORDER BY id
+----
+1	3
+2	3
+3	3
+
+# the schema in front of a name decides between two tables of one name
+query II
+SELECT k, (SELECT count((SELECT public.rp_inner.k)) FROM s.rp_outer_schema.rp_inner WHERE rp_inner.k = 1) FROM s.rp_inner GROUP BY k ORDER BY k
+----
+1	1
+2	1
+
+query II
+SELECT k, (SELECT count(public.rp_inner.k) FROM s.rp_outer_schema.rp_inner GROUP BY public.rp_inner.k) FROM s.rp_inner GROUP BY k ORDER BY k
+----
+1	3
+2	3
+
+query II
+SELECT k, (SELECT count(x) FROM (SELECT (SELECT public.rp_inner.k) AS x FROM s.rp_outer_schema.rp_inner GROUP BY ROLLUP (public.rp_inner.k)) q) FROM s.rp_inner ORDER BY k
+----
+1	1
+1	1
+2	1
+
+# a CTE has no schema
+query II
+SELECT v, (WITH rp_inner AS (SELECT 15 AS k, 99 AS w) SELECT max(w) FROM rp_inner WHERE rp_inner.k = public.rp_inner.v) FROM s.rp_inner ORDER BY 1
+----
+5	NULL
+15	99
+25	NULL
+
+query II
+SELECT k, (WITH rp_inner AS (SELECT 1 AS k) SELECT count(public.rp_inner.k) FROM rp_inner GROUP BY public.rp_inner.k) FROM s.rp_inner ORDER BY k
+----
+1	1
+1	1
+2	1
+
+query II
+SELECT k, (WITH rp_inner AS (SELECT 1 AS k) SELECT count(*) FROM rp_inner WHERE rp_inner.k = public.rp_inner.k) FROM s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id ORDER BY k
+----
+1	1
+1	1
+2	0
+
+# a SEMI or ANTI join has no schema in Postgres
+query II
+SELECT k, (SELECT count(*) FROM s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id WHERE public.rp_inner.k = 1) FROM s.rp_inner ORDER BY k
+----
+1	2
+1	2
+2	2
+
+query II
+SELECT k, (SELECT count(*) FROM s.rp_inner ANTI JOIN s.rp_count ON rp_inner.v = rp_count.count WHERE public.rp_inner.k = 1) FROM s.rp_inner ORDER BY k
+----
+1	2
+1	2
+2	2
+
+query II
+SELECT k, (SELECT count(*) FROM (s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id) CROSS JOIN s.rp_count WHERE public.rp_inner.k = 1) FROM s.rp_inner ORDER BY k
+----
+1	6
+1	6
+2	6
+
+query II
+SELECT k, (SELECT count(*) FROM s.rp_count CROSS JOIN (s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id) WHERE public.rp_inner.k = 1) FROM s.rp_inner ORDER BY k
+----
+1	6
+1	6
+2	6
+
+# the field of a column is not the column with its name, nor is the column a table
+query II
+SELECT z.id, (SELECT count(*) FROM (SELECT z.id FROM (SELECT id, v, y AS c FROM s.rp_key y) z GROUP BY z.id, z.v HAVING (SELECT z.c.v) > 10) q) FROM (SELECT id, v, y AS c FROM s.rp_key y) z ORDER BY z.id
+----
+1	0
+2	3
+3	0
+
+query II
+SELECT o.id, (SELECT o.c.v FROM (SELECT id, v, y AS c FROM s.rp_key y) o, s.rp_key c WHERE o.id = 2 AND c.id = 1) FROM s.rp_outer o ORDER BY 1
+----
+1	25
+2	25
+3	25
+
+query II
+SELECT z.id, (SELECT count(*) FROM (SELECT c.*) q) FROM (SELECT id, y AS c FROM s.rp_key y) z ORDER BY z.id
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT z.id, (SELECT count(*) FROM (SELECT c.* FROM s.rp_inner) q) FROM (SELECT id, y AS c FROM s.rp_key y) z ORDER BY z.id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT o.id, (SELECT sum(r) FROM (SELECT (SELECT count(*) FROM (SELECT c.* FROM s.rp_inner) q) AS r FROM (SELECT id, y AS c FROM s.rp_key y) z) p) FROM s.rp_outer o ORDER BY o.id
+----
+1	9
+2	9
+3	9
+
+# Postgres only looks for a column in the nearest table with the name, and calls a function when it has none
+query II
+SELECT q.id, (SELECT o.count FROM s.rp_inner o WHERE v = 25) FROM (SELECT o.id, o FROM (SELECT id, id * 4 AS count FROM s.rp_outer) o) q ORDER BY q.id
+----
+1	4
+2	8
+3	12
+
+query II
+SELECT i.k, (SELECT count(*) FROM s.rp_inner i(x) WHERE x = i.k) FROM s.rp_inner i ORDER BY ALL
+----
+1	2
+1	2
+2	1
+
+query II
+SELECT i.w, (SELECT max(id) + i.count FROM s.rp_outer i) FROM s.rp_count i ORDER BY i.w
+----
+5	4
+15	4
+25	5
+
+query II
+SELECT v, (SELECT max(w) + rp_inner.v FROM s.rp_outer_schema.rp_inner) FROM s.rp_inner ORDER BY v
+----
+5	14
+15	24
+25	34
+
+query II
+SELECT i.id, (SELECT count(o.id + i.f) FROM s.rp_inner i JOIN s.rp_outer o ON o.id = i.k) FROM s.rp_outer i ORDER BY i.id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT o.id, q.c FROM s.rp_outer o, LATERAL (SELECT count(*) AS c FROM s.rp_inner o WHERE o.k = o.id) q ORDER BY o.id
+----
+1	2
+2	1
+3	0
+
+query II
+WITH c AS (SELECT * FROM s.rp_inner) SELECT o.id, (SELECT max(o.v) FROM c o WHERE o.k = o.id) FROM s.rp_outer o ORDER BY o.id
+----
+1	15
+2	25
+3	NULL
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_inner o JOIN s.rp_outer w ON w.id = o.k AND w.f = o.f) FROM s.rp_outer o ORDER BY o.id
+----
+1	2
+2	1
+3	1
+
+query II
+SELECT o.id, (SELECT max(o.v) FROM s.rp_inner o SEMI JOIN s.rp_outer w ON w.id = o.k AND w.f = o.f) FROM s.rp_outer o ORDER BY o.id
+----
+1	15
+2	25
+3	25
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_inner o WHERE EXISTS (SELECT 1 FROM s.rp_outer w WHERE w.id = o.k AND w.f = o.f)) FROM s.rp_outer o ORDER BY o.id
+----
+1	2
+2	1
+3	1
+
+query II
+SELECT o.id, (SELECT max(o.g) FROM generate_series(1, 3) o(g) WHERE o.g <= o.id) FROM s.rp_outer o ORDER BY o.id
+----
+1	1
+2	2
+3	3
+
+query II
+SELECT id, (SELECT count(*) FROM s.rp_inner rp_outer WHERE rp_outer.k = rp_outer.id) FROM s.rp_outer ORDER BY id
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT a.k, (SELECT count(*) FROM (SELECT a.k AS x) a CROSS JOIN s.rp_inner b WHERE a.v < b.v) FROM s.rp_inner a ORDER BY a.v
+----
+1	2
+1	1
+2	0
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_inner o CROSS JOIN (SELECT f AS id) b WHERE o.k = o.id) FROM s.rp_outer o ORDER BY o.id
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT generate_series.id, (SELECT count(*) FROM generate_series(1, 2) WHERE generate_series <= generate_series.id) FROM s.rp_outer generate_series ORDER BY id
+----
+1	1
+2	2
+3	2
+
+query II
+SELECT rp_outer.id, (SELECT max(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, rp_inner.v AS f, f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer ORDER BY 1
+----
+1	26
+2	26
+3	26
+
+# Postgres finds a system column before the column of an outer query and before an alias
+query I
+SELECT id FROM s.rp_outer, (SELECT 1 AS xmin) q WHERE EXISTS (SELECT 1 FROM s.rp_inner WHERE xmin = k) ORDER BY id
+----
+1
+2
+3
+
+query II
+SELECT id, (SELECT tableoid FROM s.rp_inner WHERE v = 5) FROM (SELECT id, 4 AS tableoid FROM s.rp_outer) q ORDER BY id
+----
+1	4
+2	4
+3	4
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT k FROM s.rp_inner GROUP BY k HAVING count(v + xmin) IS NOT NULL) h) FROM (SELECT id, id AS xmin FROM s.rp_outer) q ORDER BY id
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT count(*), 1 AS ctid FROM s.rp_outer GROUP BY ctid
+----
+3	1
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_outer t JOIN (SELECT q AS t, q.id FROM (SELECT 5 AS xmin, id FROM s.rp_key) q) z ON t.id = z.id WHERE t.xmin = o.id + 4) FROM s.rp_outer o ORDER BY o.id
+----
+1	3
+2	0
+3	0
+
+# the condition and the right side of a join also have the tables of the join around them
+query II
+SELECT id, (SELECT count(*) FROM s.rp_inner i JOIN (SELECT 7) j ON (SELECT tableoid) = i.k) FROM (SELECT id, id AS tableoid FROM s.rp_outer) q ORDER BY id
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT id, (SELECT count(*) FROM s.rp_inner i SEMI JOIN (SELECT tableoid AS z) j ON j.z = i.k) FROM (SELECT id, id AS tableoid FROM s.rp_outer) q ORDER BY id
+----
+1	2
+2	1
+3	0
+
+query I
+SELECT o.id FROM s.rp_outer o JOIN (SELECT 1 AS xmin) q ON o.id = xmin
+----
+1
+
+query I
+SELECT q.id FROM (SELECT id, id * 10 AS tableoid FROM s.rp_key) q SEMI JOIN s.rp_outer o ON o.f = tableoid ORDER BY 1
+----
+1
+2
+
+query I
+SELECT count(*) FROM (SELECT i AS xmin FROM s.rp_inner i) q SEMI JOIN s.rp_outer o ON o.id = xmin.k
+----
+3
+
+query II
+SELECT x.id, (SELECT count(*) FROM s.rp_outer o JOIN s.rp_key k ON o.id = k.id WHERE o.id = xmin) FROM (SELECT id, id AS xmin FROM s.rp_key) x ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_inner y(xmin) WHERE xmin = o.id) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT i.id, (SELECT count(*) FROM s.rp_inner i JOIN s.rp_count c ON c.count = (SELECT i.id)) FROM s.rp_outer i ORDER BY i.id
+----
+1	6
+2	3
+3	0
+
+query II
+SELECT c.id, (SELECT count(*) FROM s.rp_inner i SEMI JOIN s.rp_count c ON i.k = c.id) FROM s.rp_outer c ORDER BY c.id
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT c.w, (SELECT count(*) FROM s.rp_inner i JOIN ((SELECT i.k AS z) q JOIN s.rp_outer o ON o.id = q.z) ON true) FROM s.rp_count c ORDER BY c.w
+----
+5	3
+15	3
+25	3
+
+query II
+SELECT i.id, (SELECT count(q.z) FROM s.rp_inner i RIGHT JOIN (s.rp_count c CROSS JOIN (SELECT i.f AS z) q) ON true) FROM s.rp_outer i ORDER BY i.id
+----
+1	9
+2	9
+3	9
+
+query II
+SELECT a.v, (SELECT count(*) FROM s.rp_inner a JOIN (s.rp_outer b JOIN s.rp_count c ON b.id < a.k) ON true) FROM s.rp_inner a ORDER BY a.v
+----
+5	3
+15	3
+25	3
+
+query I
+SELECT count(*) FROM s.rp_inner JOIN (s.rp_outer b JOIN s.rp_count c ON b.id < k) ON true
+----
+3
+
+query I
+SELECT count(*) FROM (s.rp_inner a JOIN (SELECT v FROM s.rp_inner WHERE v = 5) q ON true) JOIN (s.rp_outer b JOIN s.rp_count c ON b.id < a.k) ON true
+----
+3
+
+query I
+SELECT count(*) FROM (s.rp_inner a JOIN (s.rp_count x SEMI JOIN s.rp_inner y ON x.w = y.v) ON true) JOIN (s.rp_outer b JOIN s.rp_count c ON b.id < a.k) ON true
+----
+9
+
+# a column of two left sides is that of the nearest one
+query II
+SELECT m.id, q.y FROM s.rp_outer o JOIN (s.rp_outer m CROSS JOIN (SELECT f AS y) q) ON o.id = 1 ORDER BY m.id
+----
+1	10
+2	20
+3	20
+
+# the sides of a nested join can use the left side of the join around it
+query II
+SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN (s.rp_count c RIGHT JOIN (SELECT i.k AS z) q ON q.z = c.count) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	2
+15	2
+25	2
+
+query II
+SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN ((SELECT i.k AS z) q FULL JOIN s.rp_count c ON q.z = c.count) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	2
+15	2
+25	2
+
+query II
+SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN ((VALUES (i.k)) q(z) CROSS JOIN s.rp_count c) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	2
+15	2
+25	2
+
+query II
+SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN (generate_series(1, i.k) q(z) CROSS JOIN s.rp_count c) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	2
+15	2
+25	2
+
+query II
+SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN ((SELECT i.v AS z) q SEMI JOIN s.rp_outer o ON q.z = o.f + 5) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	2
+15	2
+25	2
+
+query II
+SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN ((SELECT i.v AS z) q ANTI JOIN s.rp_outer o ON q.z > o.f) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	1
+15	1
+25	1
+
+query II
+SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN (s.rp_outer o SEMI JOIN s.rp_count c ON o.id < i.k) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	1
+15	1
+25	1
+
+query II
+SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN (s.rp_outer o SEMI JOIN (s.rp_count c JOIN s.rp_key y ON c.count < i.k) ON o.id = y.id) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	3
+15	3
+25	3
+
+query II
+SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN ((s.rp_outer b JOIN s.rp_count c ON b.id = c.count) JOIN (SELECT i.k AS z) q ON q.z = b.id) ON true) FROM s.rp_inner i ORDER BY 1
+----
+5	5
+15	5
+25	5
+
+query II
+SELECT o.id, q.y FROM s.rp_outer o JOIN (s.rp_inner m CROSS JOIN (SELECT f AS y) q) ON o.id = m.k ORDER BY 1
+----
+1	10
+1	10
+2	20
+
+query II
+SELECT o.id, q.y FROM s.rp_outer o JOIN (s.rp_inner m CROSS JOIN (SELECT v AS y) q) ON o.id = m.k ORDER BY 1
+----
+1	5
+1	15
+2	25
+
+query II
+SELECT o.id, q.z FROM s.rp_outer o JOIN ((SELECT 5 AS xmin) d CROSS JOIN (SELECT xmin AS z) q) ON true ORDER BY o.id
+----
+1	5
+2	5
+3	5
+
+# the columns of a function WITH ORDINALITY
+query II
+SELECT o.id, (SELECT max(s1) FROM generate_series(1, 3) WITH ORDINALITY s1(s1, n) WHERE s1 <= o.id) FROM s.rp_outer o ORDER BY 1
+----
+1	1
+2	2
+3	3
+
+query II
+SELECT y.id, r.z FROM s.rp_key y, LATERAL (SELECT y.id AS m) m, generate_series(1, 1) WITH ORDINALITY s2(s2, n), LATERAL (SELECT max(v) AS z FROM s.rp_inner WHERE k = m.m) r ORDER BY 1
+----
+1	15
+2	25
+3	NULL
+
+query II
+SELECT b.id, (SELECT max(s3.n) FROM s.rp_key c, generate_series(0, c.id) WITH ORDINALITY s3(s3, n) WHERE s3.s3 > 0 AND c.id = b.id) FROM s.rp_key b ORDER BY 1
+----
+1	2
+2	3
+3	4
+
+# a column of either side of a join comes before the row of a table and before the fields of a column
+query II
+SELECT rp_ref.id, v FROM s.rp_ref JOIN s.rp_key ON rp_key = rp_key.id ORDER BY 1
+----
+1	25
+2	25
+
+query II
+SELECT id, rp_key FROM s.rp_ref SEMI JOIN s.rp_key ON rp_key = rp_key.id ORDER BY 1
+----
+1	2
+2	2
+
+query II
+SELECT id, rp_key FROM s.rp_ref ANTI JOIN s.rp_key ON rp_key = rp_key.id ORDER BY 1
+----
+3	NULL
+
+query II
+SELECT o.id, v FROM s.rp_outer o JOIN (SELECT k, v, i AS o FROM s.rp_inner i) q ON o.id = k + 1 ORDER BY 1
+----
+2	5
+2	15
+3	25
+
+query II
+SELECT x.id, (SELECT count(*) FROM s.rp_ref JOIN s.rp_key ON rp_key = rp_key.id AND rp_ref.id = x.id) FROM s.rp_outer x ORDER BY 1
+----
+1	1
+2	1
+3	0
+
+# a subquery and a list of values without a name only have their own columns
+query II
+SELECT o.id, (SELECT sum(c.w) FROM (SELECT k, v AS f FROM s.rp_inner) a, ((SELECT k AS z) JOIN s.rp_count c ON c.w > f) HAVING count(w) > 0) FROM s.rp_outer o ORDER BY o.id
+----
+1	65
+2	65
+3	65
+
+query II
+SELECT o.id, (SELECT sum(c.w) FROM (SELECT k, v AS f FROM s.rp_inner) a, ((VALUES (k)) JOIN s.rp_count c ON c.w > f) HAVING count(w) > 0) FROM s.rp_outer o ORDER BY o.id
+----
+1	65
+2	65
+3	65
+
+query II
+SELECT x.id, (SELECT max(col0) FROM (SELECT k, i AS o FROM s.rp_inner i) o JOIN (VALUES (o.o.v)) ON o.o.v < 20 HAVING count(k) > 0) FROM s.rp_outer x ORDER BY 1
+----
+1	15
+2	15
+3	15
+
+query II
+EXPLAIN SELECT x.id, (SELECT max(col0) FROM (SELECT k, i AS o FROM s.rp_inner i) o JOIN (VALUES (o.o.v)) ON o.o.v < 20 HAVING count(k) > 0) FROM s.rp_outer x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the row of a table is found when a column has the name that a query for its type uses
+query II
+SELECT o.id, (SELECT max(v) FROM (SELECT v, k AS postgres_row0 FROM s.rp_inner) q WHERE v > f HAVING count(v) > 0) FROM s.rp_outer o ORDER BY 1
+----
+1	25
+2	25
+3	25
+
+# the right side of a SEMI join is a query of its own
+query II
+SELECT i.v, i.k FROM s.rp_inner i SEMI JOIN (s.rp_inner x CROSS JOIN (SELECT v AS y) q) ON q.y = i.v ORDER BY 1
+----
+5	1
+15	1
+25	2
+
+query II
+SELECT l.id, (SELECT count(*) FROM s.rp_inner l SEMI JOIN (s.rp_outer x JOIN s.rp_key y ON x.id = l.id) ON l.k = x.id) FROM s.rp_outer l ORDER BY l.id
+----
+1	2
+2	1
+3	0
+
+# without LATERAL a subquery on the right side does not find the left side
+query II
+SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((SELECT t.f AS y) b CROSS JOIN s.rp_count c) ON true) FROM s.rp_outer t ORDER BY 1
+----
+1	9
+2	9
+3	9
+
+query II
+SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((VALUES (t.f)) b(y) CROSS JOIN s.rp_count c) ON true) FROM s.rp_outer t ORDER BY 1
+----
+1	9
+2	9
+3	9
+
+query II
+SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((SELECT t.f AS y) b LEFT JOIN s.rp_count c ON true) ON true) FROM s.rp_outer t ORDER BY 1
+----
+1	9
+2	9
+3	9
+
+query II
+SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((SELECT t.f AS y) b SEMI JOIN s.rp_count c ON c.count = 1) ON true) FROM s.rp_outer t ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+# a function finds it without LATERAL
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT k FROM s.rp_inner) o FULL JOIN generate_series(1, o.f) g(n) ON g.n = o.k) FROM s.rp_outer o ORDER BY o.id
+----
+1	11
+2	21
+3	21
+
+# the column of a function also has the name of the function
+query I
+SELECT (SELECT count((SELECT t.generate_series)) FROM s.rp_inner WHERE v = 25) FROM s.rp_outer, generate_series(1, 2) t
+----
+1
+1
+1
+1
+1
+1
+
+query I
+SELECT (SELECT count((SELECT t.generate_series)) FROM s.rp_inner generate_series WHERE v = 25) FROM s.rp_outer, generate_series(1, 2) t
+----
+1
+1
+1
+1
+1
+1
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT (SELECT count(generate_series) FROM generate_series(1, 2) t) AS e, t + 1 AS generate_series, generate_series + 1 AS x FROM (SELECT k AS t FROM s.rp_inner) q) r WHERE x = 4) FROM s.rp_outer o ORDER BY o.id
+----
+1	1
+2	1
+3	1
+
+# a row, a function without parentheses and the alias of a key are not columns
+query II
+SELECT o.id, (SELECT count(*) FILTER (WHERE i.k IN (SELECT id AS x FROM s.rp_key WHERE current_timestamp IS NOT NULL GROUP BY x)) FROM s.rp_inner i) FROM s.rp_outer o ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT o.id, (SELECT count((SELECT i)) FROM s.rp_inner i) FROM s.rp_outer o ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT o.id, (SELECT count(CASE WHEN current_timestamp IS NOT NULL THEN o.f + (SELECT 0) END) FROM s.rp_key WHERE id = 1) FROM s.rp_outer o GROUP BY o.id ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT q.current_timestamp, 1 FROM (SELECT v AS current_timestamp FROM s.rp_inner) q ORDER BY 1
+----
+5	1
+15	1
+25	1
+
+query II
+SELECT o.id, (SELECT count(CASE WHEN o IS NOT NULL THEN (SELECT 1) END) FROM s.rp_key WHERE id = 1) FROM s.rp_outer o GROUP BY o.id ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT o.id, (SELECT count(n) FROM (SELECT count(i) AS n FROM s.rp_inner i GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT o.id, (SELECT count(n) FROM (SELECT count(o.id + i.k) AS n FROM s.rp_inner i GROUP BY ROLLUP (i)) q) FROM s.rp_outer o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+query II
+SELECT o.id, (SELECT count(g) FROM (SELECT GROUPING(current_timestamp) AS g FROM s.rp_inner GROUP BY ROLLUP (current_timestamp)) q) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT o.id, (SELECT count(g) FROM (SELECT GROUPING(i) AS g FROM s.rp_inner i GROUP BY ROLLUP (i)) q) FROM s.rp_outer o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+# an aggregate or GROUPING of an outer query does not hide the columns of a FROM clause
+query II
+SELECT o.f, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT GROUPING(o.f) AS g) i GROUP BY h) q) FROM s.rp_outer o GROUP BY ROLLUP (o.f) ORDER BY 1
+----
+10	1
+20	1
+NULL	1
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT GROUPING(o.id) AS g) i GROUP BY h) q) FROM s.rp_outer o GROUP BY o.f, o.id ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT o.f, (SELECT count(n) FROM (SELECT k.id, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT GROUPING(o.f) AS g) i GROUP BY h) q) AS n FROM s.rp_key k GROUP BY k.id) q) FROM s.rp_outer o GROUP BY ROLLUP (o.f) ORDER BY 1
+----
+10	3
+20	3
+NULL	3
+
+query II
+SELECT f, (SELECT count(x) FROM (SELECT n AS n, n + 1 AS x FROM (SELECT o.f, count(o.f) AS n) i) q) FROM s.rp_outer o GROUP BY f ORDER BY 1
+----
+10	1
+20	1
+
+# a CTE of an inner query does not change the CTEs around it
+query II
+SELECT * FROM (WITH c AS (SELECT id AS x FROM s.rp_outer), d AS (SELECT * FROM c) SELECT q.x, q.z FROM (WITH e AS (SELECT 1), c AS (SELECT 2 AS y) SELECT x + 1 AS x, x * 2 AS z FROM d) q) q ORDER BY 1
+----
+2	2
+3	4
+4	6
+
+query II
+SELECT count(k) AS a, count(v) FROM s.rp_inner GROUP BY GROUPING SETS (((SELECT count(*) FROM s.rp_inner)), (k)) HAVING GROUPING((SELECT count(*) FROM s.rp_inner)) IS NOT NULL ORDER BY 1
+----
+1	1
+2	2
+3	3
+
+# a field of a row that has the name of an outer table, and a column with that name that has no fields
+query II
+SELECT t.id, (SELECT (SELECT t.id) FROM (SELECT x AS t FROM s.rp_key x WHERE id = 1) q) FROM s.rp_key t ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT t.id, (SELECT t.id FROM (SELECT x AS t FROM s.rp_key x WHERE x.id >= t.id ORDER BY x.id DESC LIMIT 1) q) FROM s.rp_key t ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT t.id, (SELECT count(*) FROM (SELECT NULL AS t) q, s.rp_inner WHERE t.id IS NULL) FROM s.rp_key t ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT public.n, (SELECT r.f FROM (SELECT public.rp_outer AS r FROM s.rp_outer WHERE id = 1) q) FROM (SELECT b.id AS n, b AS rp_outer FROM s.rp_outer b) public ORDER BY 1
+----
+1	10
+2	10
+3	10
+
+query II
+SELECT rp_key.id, (SELECT count(*) FROM (SELECT id FROM s.rp_key GROUP BY rp_key.id HAVING EXISTS (SELECT 1 FROM s.rp_ref r WHERE r.rp_key = 2 AND rp_key.v > 10)) q) FROM s.rp_key ORDER BY 1
+----
+1	0
+2	3
+3	0
+
+query II
+SELECT rp_key.id, (SELECT max(r.id) FROM s.rp_ref r GROUP BY r.rp_key HAVING r.rp_key IN (SELECT i.k FROM s.rp_inner i WHERE i.k = rp_key.id)) FROM s.rp_key ORDER BY 1
+----
+1	NULL
+2	2
+3	NULL
+
+query II
+SELECT r.id, (SELECT count(*) FROM s.rp_ref r RIGHT JOIN (SELECT count(*) AS n FROM s.rp_inner WHERE k = rp_key.id) q ON true) FROM s.rp_ref r JOIN s.rp_key ON rp_key.id = r.id ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+# the row of a table, and an alias or a column with the name of the table
+query II
+SELECT 1 AS rp_inner, count(*) FROM s.rp_inner GROUP BY rp_inner
+----
+1	1
+1	1
+1	1
+
+query I
+SELECT id FROM (SELECT id, NULL::INTEGER AS x FROM s.rp_outer) q WHERE EXISTS (SELECT 1 FROM s.rp_inner x WHERE x IS NOT NULL) ORDER BY id
+----
+1
+2
+3
+
+query II
+SELECT c.id, (SELECT count(*) FROM s.rp_key c JOIN (s.rp_inner a JOIN s.rp_inner b ON c = (SELECT z FROM s.rp_key z WHERE z.id = 2)) ON a.v = 5) FROM s.rp_key c ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query III
+SELECT (SELECT max(v) FROM s.rp_key) AS e, o.id + 5 AS v, (SELECT count(*) FROM (SELECT id FROM s.rp_key GROUP BY id HAVING (SELECT v) > 6) q) FROM s.rp_outer o ORDER BY o.id
+----
+25	6	0
+25	7	3
+25	8	3
+
+query II
+SELECT rp_key.id, (SELECT count(*) FROM (SELECT id FROM s.rp_ref GROUP BY id HAVING (SELECT rp_key IS NOT NULL)) q) FROM s.rp_key ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT c.id, (SELECT count(rp_inner) FROM s.rp_inner WHERE rp_inner.k = c.id) AS rp_inner FROM s.rp_key c ORDER BY 1
+----
+1	2
+2	1
+3	0
+
+query II
+SELECT * FROM (SELECT k, count(rp_inner) AS rp_inner FROM s.rp_inner GROUP BY k HAVING count(rp_inner) > 1) q ORDER BY 1
+----
+1	2
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_outer z WHERE unnamed_subquery.id = z.id) FROM s.rp_outer o, (SELECT 1 AS id) ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+EXPLAIN SELECT o.id, (SELECT count(*) FROM s.rp_outer z WHERE unnamed_subquery.id = z.id) FROM s.rp_outer o, (SELECT 1 AS id)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT o.id AS a) CROSS JOIN (SELECT 1 AS one) JOIN (s.rp_inner i JOIN LATERAL (SELECT (SELECT max(v) FROM s.rp_key WHERE id = a) AS c) q ON true) ON k = unnamed_subquery.a WHERE q.c IS NOT NULL) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	1
+3	0
+
+query II
+EXPLAIN SELECT o.id, (SELECT count(*) FROM (SELECT o.id AS a) CROSS JOIN (SELECT 1 AS one) JOIN (s.rp_inner i JOIN LATERAL (SELECT (SELECT max(v) FROM s.rp_key WHERE id = a) AS c) q ON true) ON k = unnamed_subquery.a WHERE q.c IS NOT NULL) FROM s.rp_outer o
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT count(public.rp_outer), 1 FROM s.rp_outer
+----
+3	1
+
+query I
+SELECT id FROM s.rp_outer WHERE id >= CAST(2 AS BIGINT) AND public.rp_outer IS DISTINCT FROM NULL ORDER BY 1
+----
+2
+3
+
+query I
+SELECT id FROM s.rp_outer WHERE id >= CAST(2 AS BIGINT) AND s.public.rp_outer IS DISTINCT FROM NULL ORDER BY 1
+----
+2
+3
+
+# a macro with the name of the function that makes the row of a table
+statement ok
+CREATE MACRO struct_pack(k) AS 1
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT o.id AS k) k WHERE k.k = o.id) FROM s.rp_outer o ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+DROP MACRO struct_pack
+
+# the columns of a CTE with the name of a table
+query II
+WITH rp_key AS (SELECT k FROM s.rp_inner) SELECT id, (SELECT count((SELECT v)) FROM rp_key) FROM (SELECT id, f AS v FROM s.rp_outer) o ORDER BY id
+----
+1	3
+2	3
+3	3
+
+# a CTE that reads another one with the name of a table or with its own name
+query II
+WITH rp_key AS (SELECT k FROM s.rp_inner) SELECT v, (WITH c AS (SELECT * FROM rp_key) SELECT count(v) FROM c GROUP BY v) FROM s.rp_inner GROUP BY v ORDER BY v
+----
+5	3
+15	3
+25	3
+
+query II
+WITH c AS (SELECT k, v FROM s.rp_inner) SELECT o.id, (WITH c AS (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, f AS x FROM c) SELECT count(*) FROM c, s.rp_inner i WHERE i.v = c.x) FROM s.rp_outer o ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT * FROM (WITH rp_key AS (SELECT k AS x FROM s.rp_inner) SELECT * FROM (WITH c AS (SELECT * FROM rp_key) SELECT x AS x, x + 1 AS y FROM c) q) q ORDER BY 1
+----
+1	2
+1	2
+2	3
+
+query II
+SELECT * FROM (WITH c AS (SELECT id, v AS w FROM s.rp_key) SELECT t.id, (WITH c AS (SELECT t.w AS x, o.id + 1 AS id FROM c o JOIN s.rp_outer a ON o.id = a.id) SELECT count(*) FROM c) FROM c t) q ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT a.id, (WITH a AS (SELECT k AS f FROM s.rp_inner), b AS (SELECT a.f + 1 AS g FROM a) SELECT max(g) FROM b) FROM s.rp_outer a ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT * FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 AS n FROM c WHERE n < 3) SELECT n, (SELECT count(*) FROM s.rp_outer) FROM c) q ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+# a CTE does not find itself, so that its table has system columns
+statement ok
+USE s
+
+query II
+SELECT id, (WITH rp_inner AS (SELECT count(*) AS n FROM rp_inner WHERE ctid IS NULL) SELECT n FROM rp_inner) FROM (SELECT id, NULL::INTEGER AS ctid FROM rp_outer) q ORDER BY id
+----
+1	3
+2	3
+3	3
+
+# a CTE with the name of a table in the default schema, only the recursive term of a CTE finds the CTE itself
+statement ok
+ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES, SCHEMA 'rp_outer_schema')
+
+statement ok
+USE other
+
+query I
+WITH rp_inner AS (SELECT k FROM rp_inner) SELECT sum(k) FROM rp_inner
+----
+9
+
+query I
+WITH v AS (SELECT sum(k) AS x FROM rp_inner), rp_inner AS (SELECT 5 AS k) SELECT x FROM v
+----
+9
+
+query I
+WITH RECURSIVE c(n) AS (SELECT k FROM rp_inner UNION ALL SELECT n + 10 FROM c WHERE n < 4), rp_inner AS (SELECT 2 AS k) SELECT n FROM c ORDER BY n
+----
+1
+4
+4
+11
+
+query I
+WITH RECURSIVE rp_inner(k) AS (SELECT k FROM rp_inner UNION ALL SELECT k + 10 FROM rp_inner WHERE k < 14) SELECT k FROM rp_inner ORDER BY k
+----
+1
+4
+4
+11
+14
+14
+21
+
+query I
+WITH RECURSIVE rp_inner(k) AS (WITH b AS (SELECT k FROM rp_inner) SELECT k FROM b UNION ALL SELECT k + 10 FROM rp_inner WHERE k < 14) SELECT k FROM rp_inner ORDER BY k
+----
+1
+4
+4
+11
+14
+14
+21
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM rp_inner WHERE k IN (WITH rp_inner AS (SELECT k FROM rp_inner) SELECT k FROM rp_inner)
+
+query I
+SELECT count(*) FROM rp_inner
+----
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+USE memory
+
+statement ok
+DETACH other
+
+# constants and stars among the keys of an outer query
+query II
+SELECT q.f, q.c + q.r FROM (SELECT 7 AS c, o.f, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q ORDER BY 1
+----
+10	8
+20	8
+
+query II
+SELECT q.id, q.r FROM (SELECT o.*, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT q.id, q.r FROM (SELECT *, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+# a SEMI join of two tables with the same name
+query II
+SELECT o.v, (SELECT count(*) FROM s.rp_inner z SEMI JOIN s.rp_outer z ON z.id = k WHERE v > 10) FROM s.rp_inner o ORDER BY 1
+----
+5	0
+15	3
+25	3
+
+query I
+SELECT rp_inner.id FROM s.rp_outer rp_inner SEMI JOIN s.rp_inner ON rp_inner.f = rp_inner.v * 2 ORDER BY 1
+----
+1
+
+query I
+SELECT rp_inner.id FROM s.rp_outer rp_inner ANTI JOIN s.rp_inner ON rp_inner.f = rp_inner.v * 2 ORDER BY 1
+----
+2
+3
+
+query II
+SELECT k, v FROM s.rp_inner rp_outer SEMI JOIN s.rp_outer ON k = rp_outer.id AND rp_outer.f > 10 ORDER BY 1
+----
+2	25
+
+# the star of a table is the outer one below a HAVING clause, and that of the left side in the condition of a nested join
+query II
+SELECT o.v, (SELECT count(*) FROM (SELECT o.id FROM s.rp_key o GROUP BY o.id HAVING (SELECT count(*) FROM (SELECT o.*) w(y, z), s.rp_count c WHERE c.w = w.z) = 1) q) FROM s.rp_inner o ORDER BY 1
+----
+5	3
+15	3
+25	3
+
+query II
+SELECT o.v, (SELECT count(*) FROM s.rp_key o JOIN (s.rp_key a JOIN s.rp_key b ON a.id = b.id AND (SELECT count(*) FROM (SELECT o.*) w(y, z), s.rp_count c WHERE c.w = w.z) = 1) ON true) FROM s.rp_inner o ORDER BY 1
+----
+5	3
+15	3
+25	3
+
+query II
+SELECT count(*), 1 FROM s.rp_outer a JOIN (s.rp_inner b JOIN s.rp_count c ON b.k = a.id AND c.count = b.k) ON true
+----
+5	1
+
+# the star of a column has its fields, also when an outer table has the name of the column
+query II
+SELECT o.id, (SELECT sum(f) FROM (SELECT o.* FROM (SELECT i AS o FROM s.rp_outer i) q) r) FROM s.rp_outer o ORDER BY o.id
+----
+1	50
+2	50
+3	50
+
+# an alias is found before the row of a table in a HAVING clause, a column with the name of an alias can be a group
+query II
+SELECT o.id, q.x FROM s.rp_outer o, LATERAL (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, count(*) AS x FROM (SELECT * FROM s.rp_inner WHERE k <= o.id) f GROUP BY v HAVING f > 12) q ORDER BY 1
+----
+1	1
+2	1
+2	1
+3	1
+3	1
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT (SELECT max(k) FROM s.rp_inner) AS e, i.k AS k FROM s.rp_inner i JOIN s.rp_key p ON p.id = i.k GROUP BY i.k HAVING k IS NOT NULL) q) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT o.v, (SELECT count(*) FROM (SELECT v.id FROM s.rp_key v GROUP BY v.id, v.v HAVING (SELECT count(*) FROM s.rp_count c WHERE c.w = v) = 1) q) FROM s.rp_inner o ORDER BY 1
+----
+5	1
+15	1
+25	1
+
+query II
+SELECT o.v, (SELECT count(*) FROM (SELECT i.k + 1 AS v FROM s.rp_inner i GROUP BY i.k, o.v) q) FROM s.rp_inner o ORDER BY 1
+----
+5	2
+15	2
+25	2
+
+query II
+SELECT o.v, (SELECT count(*) FROM (SELECT i.v FROM s.rp_inner i JOIN s.rp_key p ON p.id = i.k GROUP BY i.v HAVING (SELECT count(*) FROM (SELECT c.w FROM s.rp_count c JOIN s.rp_key d ON c.count = d.id GROUP BY c.w HAVING (SELECT count(*) FROM s.rp_key e WHERE e.v = w) = 1) z) = 1) q) FROM s.rp_inner o ORDER BY 1
+----
+5	3
+15	3
+25	3
+
+query II
+SELECT o.id, (SELECT count(*) FROM s.rp_inner i JOIN s.rp_key p ON i.k = p.id GROUP BY i.k HAVING (SELECT max(z.v) FROM s.rp_inner y JOIN s.rp_key z ON y.k = z.id GROUP BY y.k HAVING k = 2) = 25 AND k = 1) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+# all columns of the tables of a join are known
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT g + 1 AS g, w + 1 AS w FROM (SELECT k AS f FROM s.rp_inner) i JOIN (SELECT id AS g, v AS w FROM s.rp_key) p ON i.f = p.g WHERE g + w = o.id) q) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	0
+3	0
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT f + 1 AS f FROM (SELECT k AS f FROM s.rp_inner) i SEMI JOIN (SELECT id AS g FROM s.rp_key) p ON i.f = p.g WHERE f = 1) q) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+# an aggregate belongs to the query with a column or an alias of the name, also when the column has no field
+query II
+SELECT 1, (SELECT (SELECT count(rp_outer.f) FROM s.rp_key LIMIT 1) FROM (SELECT k AS rp_outer FROM s.rp_inner) m LIMIT 1) FROM s.rp_outer
+----
+1	3
+1	3
+1	3
+
+query II
+SELECT o.id, (SELECT count(i.rowid + (SELECT o.f)) FROM s.rp_inner i) FROM s.rp_outer o ORDER BY 1
+----
+1	0
+2	0
+3	0
+
+query II
+SELECT o.id, (SELECT count(i.rowid + (SELECT i.k)) FROM s.rp_inner i) FROM s.rp_outer o ORDER BY 1
+----
+1	0
+2	0
+3	0
+
+query II
+SELECT o.id, (SELECT count(t.generate_series + u.generate_series + (SELECT u.generate_series)) FROM generate_series(1, 3) t, generate_series(2, 5) u) FROM s.rp_outer o ORDER BY 1
+----
+1	12
+2	12
+3	12
+
+query II
+EXPLAIN SELECT o.id, (SELECT count(t.generate_series + u.generate_series + (SELECT u.generate_series)) FROM generate_series(1, 3) t, generate_series(2, 5) u) FROM s.rp_outer o
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a name with a schema is a column of a table before it is a field of a row
+query II
+SELECT rp_outer_schema.id, (SELECT count(*) FROM s.rp_outer_schema.rp_inner, (SELECT i AS rp_inner FROM s.rp_inner i WHERE i.v = 25) rp_outer_schema WHERE rp_outer_schema.rp_inner.k = 4) FROM s.rp_key rp_outer_schema ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT k, count(*) FROM s.public.rp_inner SEMI JOIN s.rp_key p ON rp_inner.k = p.id GROUP BY k HAVING max(public.rp_inner.v) > 20
+----
+2	1
+
+query II
+SELECT rp_inner.v, (SELECT count(*) FROM s.rp_key rp_inner WHERE public.rp_inner.k = rp_inner.id) FROM s.rp_inner ORDER BY 1
+----
+5	1
+15	1
+25	1
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT y AS outer_row FROM (SELECT i AS part FROM s.rp_inner i) y) z WHERE outer_row.part.k = o.id) FROM s.rp_outer o ORDER BY 1
+----
+1	2
+2	1
+3	0
+
+# a SEMI join forgets the name of its left side when a table of a join on its right side has it as well
+query II
+SELECT z.id, (SELECT count(*) FROM s.rp_inner z SEMI JOIN (s.rp_outer z JOIN s.rp_count y ON y.count = z.id) ON count = k WHERE z.v > 10) FROM s.rp_key z ORDER BY 1
+----
+1	0
+2	3
+3	0
+
+query II
+SELECT z.id, (SELECT count(*) FROM s.rp_inner z SEMI JOIN (s.rp_count y JOIN s.rp_outer z ON y.count = z.id) ON count = k WHERE z.v > 10) FROM s.rp_key z ORDER BY 1
+----
+1	0
+2	3
+3	0
+
+# every key of a star is known
+query II
+SELECT q.id, q.r FROM (SELECT o.*, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f + o.id AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+# both systems agree on columns of a FROM clause and on other expressions with a column of an outer query
+query II
+EXPLAIN SELECT id, (SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer m) AS e, public.rp_outer.f AS f, f + 1 AS x FROM s.rp_inner) q LIMIT 1) FROM s.rp_outer UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT v + 1 AS x FROM s.rp_key GROUP BY v + 1, id HAVING (SELECT count(*) FROM s.rp_inner WHERE k = id) > 0) q) FROM s.rp_outer o UNION ALL SELECT c.w, p.id FROM s.rp_key p JOIN s.rp_count c ON p.id = c.count GROUP BY p.id, c.w HAVING (SELECT count(*) FROM s.rp_inner WHERE k = id) > 0 UNION ALL SELECT v, (WITH rp_inner AS (SELECT 15 AS k, 99 AS w) SELECT max(w) FROM rp_inner WHERE rp_inner.k = public.rp_inner.v) FROM s.rp_inner UNION ALL SELECT o.id, (SELECT o.c.v FROM (SELECT id, v, y AS c FROM s.rp_key y) o, s.rp_key c WHERE o.id = 2 AND c.id = 1) FROM s.rp_outer o UNION ALL SELECT x.id, (SELECT count(*) FROM s.rp_outer o JOIN s.rp_key k ON o.id = k.id WHERE o.id = xmin) FROM (SELECT id, id AS xmin FROM s.rp_key) x UNION ALL SELECT o.id, (SELECT count(*) FROM s.rp_inner y(xmin) WHERE xmin = o.id) FROM s.rp_outer o UNION ALL SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN (s.rp_count c RIGHT JOIN (SELECT i.k AS z) q ON q.z = c.count) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN ((SELECT i.k AS z) q FULL JOIN s.rp_count c ON q.z = c.count) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN ((VALUES (i.k)) q(z) CROSS JOIN s.rp_count c) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT max(q.z) FROM s.rp_inner i JOIN (generate_series(1, i.k) q(z) CROSS JOIN s.rp_count c) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN ((SELECT i.v AS z) q SEMI JOIN s.rp_outer o ON q.z = o.f + 5) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN ((SELECT i.v AS z) q ANTI JOIN s.rp_outer o ON q.z > o.f) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN (s.rp_outer o SEMI JOIN s.rp_count c ON o.id < i.k) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN (s.rp_outer o SEMI JOIN (s.rp_count c JOIN s.rp_key y ON c.count < i.k) ON o.id = y.id) ON true) FROM s.rp_inner i UNION ALL SELECT i.v, (SELECT count(*) FROM s.rp_inner i JOIN ((s.rp_outer b JOIN s.rp_count c ON b.id = c.count) JOIN (SELECT i.k AS z) q ON q.z = b.id) ON true) FROM s.rp_inner i UNION ALL SELECT o.id, q.y FROM s.rp_outer o JOIN (s.rp_inner m CROSS JOIN (SELECT f AS y) q) ON o.id = m.k UNION ALL SELECT o.id, q.y FROM s.rp_outer o JOIN (s.rp_inner m CROSS JOIN (SELECT v AS y) q) ON o.id = m.k UNION ALL SELECT o.id, (SELECT max(s1) FROM generate_series(1, 3) WITH ORDINALITY s1(s1, n) WHERE s1 <= o.id) FROM s.rp_outer o UNION ALL SELECT y.id, r.z FROM s.rp_key y, LATERAL (SELECT y.id AS m) m, generate_series(1, 1) WITH ORDINALITY s2(s2, n), LATERAL (SELECT max(v) AS z FROM s.rp_inner WHERE k = m.m) r UNION ALL SELECT b.id, (SELECT max(s3.n) FROM s.rp_key c, generate_series(0, c.id) WITH ORDINALITY s3(s3, n) WHERE s3.s3 > 0 AND c.id = b.id) FROM s.rp_key b UNION ALL SELECT rp_ref.id, v FROM s.rp_ref JOIN s.rp_key ON rp_key = rp_key.id UNION ALL SELECT id, rp_key FROM s.rp_ref SEMI JOIN s.rp_key ON rp_key = rp_key.id UNION ALL SELECT id, rp_key FROM s.rp_ref ANTI JOIN s.rp_key ON rp_key = rp_key.id UNION ALL SELECT o.id, v FROM s.rp_outer o JOIN (SELECT k, v, i AS o FROM s.rp_inner i) q ON o.id = k + 1 UNION ALL SELECT x.id, (SELECT count(*) FROM s.rp_ref JOIN s.rp_key ON rp_key = rp_key.id AND rp_ref.id = x.id) FROM s.rp_outer x UNION ALL SELECT o.id, (SELECT max(v) FROM (SELECT v, k AS postgres_row0 FROM s.rp_inner) q WHERE v > f HAVING count(v) > 0) FROM s.rp_outer o UNION ALL SELECT i.v, i.k FROM s.rp_inner i SEMI JOIN (s.rp_inner x CROSS JOIN (SELECT v AS y) q) ON q.y = i.v UNION ALL SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((SELECT t.f AS y) b CROSS JOIN s.rp_count c) ON true) FROM s.rp_outer t UNION ALL SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((VALUES (t.f)) b(y) CROSS JOIN s.rp_count c) ON true) FROM s.rp_outer t UNION ALL SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((SELECT t.f AS y) b LEFT JOIN s.rp_count c ON true) ON true) FROM s.rp_outer t UNION ALL SELECT t.id, (SELECT count(b.y) FROM s.rp_inner t RIGHT JOIN ((SELECT t.f AS y) b SEMI JOIN s.rp_count c ON c.count = 1) ON true) FROM s.rp_outer t UNION ALL SELECT o.id, (SELECT count(*) FILTER (WHERE i.k IN (SELECT id AS x FROM s.rp_key WHERE current_timestamp IS NOT NULL GROUP BY x)) FROM s.rp_inner i) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count((SELECT i)) FROM s.rp_inner i) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(CASE WHEN current_timestamp IS NOT NULL THEN o.f + (SELECT 0) END) FROM s.rp_key WHERE id = 1) FROM s.rp_outer o GROUP BY o.id UNION ALL SELECT q.current_timestamp, 1 FROM (SELECT v AS current_timestamp FROM s.rp_inner) q UNION ALL SELECT o.id, (SELECT count(CASE WHEN o IS NOT NULL THEN (SELECT 1) END) FROM s.rp_key WHERE id = 1) FROM s.rp_outer o GROUP BY o.id UNION ALL SELECT o.id, (SELECT count(n) FROM (SELECT count(i) AS n FROM s.rp_inner i GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(n) FROM (SELECT count(o.id + i.k) AS n FROM s.rp_inner i GROUP BY ROLLUP (i)) q) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(g) FROM (SELECT GROUPING(current_timestamp) AS g FROM s.rp_inner GROUP BY ROLLUP (current_timestamp)) q) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(g) FROM (SELECT GROUPING(i) AS g FROM s.rp_inner i GROUP BY ROLLUP (i)) q) FROM s.rp_outer o UNION ALL SELECT o.f, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT GROUPING(o.f) AS g) i GROUP BY h) q) FROM s.rp_outer o GROUP BY ROLLUP (o.f) UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT GROUPING(o.id) AS g) i GROUP BY h) q) FROM s.rp_outer o GROUP BY o.f, o.id UNION ALL SELECT o.f, (SELECT count(n) FROM (SELECT k.id, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT GROUPING(o.f) AS g) i GROUP BY h) q) AS n FROM s.rp_key k GROUP BY k.id) q) FROM s.rp_outer o GROUP BY ROLLUP (o.f) UNION ALL SELECT f, (SELECT count(x) FROM (SELECT n AS n, n + 1 AS x FROM (SELECT o.f, count(o.f) AS n) i) q) FROM s.rp_outer o GROUP BY f UNION ALL SELECT * FROM (WITH c AS (SELECT id AS x FROM s.rp_outer), d AS (SELECT * FROM c) SELECT q.x, q.z FROM (WITH e AS (SELECT 1), c AS (SELECT 2 AS y) SELECT x + 1 AS x, x * 2 AS z FROM d) q) q UNION ALL SELECT count(k) AS a, count(v) FROM s.rp_inner GROUP BY GROUPING SETS (((SELECT count(*) FROM s.rp_inner)), (k)) HAVING GROUPING((SELECT count(*) FROM s.rp_inner)) IS NOT NULL UNION ALL SELECT rp_key.id, (SELECT max(r.id) FROM s.rp_ref r GROUP BY r.rp_key HAVING r.rp_key IN (SELECT i.k FROM s.rp_inner i WHERE i.k = rp_key.id)) FROM s.rp_key UNION ALL SELECT r.id, (SELECT count(*) FROM s.rp_ref r RIGHT JOIN (SELECT count(*) AS n FROM s.rp_inner WHERE k = rp_key.id) q ON true) FROM s.rp_ref r JOIN s.rp_key ON rp_key.id = r.id UNION ALL SELECT c.id, (SELECT count(rp_inner) FROM s.rp_inner WHERE rp_inner.k = c.id) AS rp_inner FROM s.rp_key c UNION ALL SELECT * FROM (SELECT k, count(rp_inner) AS rp_inner FROM s.rp_inner GROUP BY k HAVING count(rp_inner) > 1) q UNION ALL SELECT * FROM (WITH rp_key AS (SELECT k AS x FROM s.rp_inner) SELECT * FROM (WITH c AS (SELECT * FROM rp_key) SELECT x AS x, x + 1 AS y FROM c) q) q UNION ALL SELECT * FROM (WITH c AS (SELECT id, v AS w FROM s.rp_key) SELECT t.id, (WITH c AS (SELECT t.w AS x, o.id + 1 AS id FROM c o JOIN s.rp_outer a ON o.id = a.id) SELECT count(*) FROM c) FROM c t) q UNION ALL SELECT a.id, (WITH a AS (SELECT k AS f FROM s.rp_inner), b AS (SELECT a.f + 1 AS g FROM a) SELECT max(g) FROM b) FROM s.rp_outer a UNION ALL SELECT * FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 AS n FROM c WHERE n < 3) SELECT n, (SELECT count(*) FROM s.rp_outer) FROM c) q UNION ALL SELECT q.f, q.c + q.r FROM (SELECT 7 AS c, o.f, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q UNION ALL SELECT q.id, q.r FROM (SELECT o.*, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q UNION ALL SELECT q.id, q.r FROM (SELECT *, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q UNION ALL SELECT k, v FROM s.rp_inner rp_outer SEMI JOIN s.rp_outer ON k = rp_outer.id AND rp_outer.f > 10 UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT (SELECT max(k) FROM s.rp_inner) AS e, i.k AS k FROM s.rp_inner i JOIN s.rp_key p ON p.id = i.k GROUP BY i.k HAVING k IS NOT NULL) q) FROM s.rp_outer o UNION ALL SELECT o.v, (SELECT count(*) FROM (SELECT v.id FROM s.rp_key v GROUP BY v.id, v.v HAVING (SELECT count(*) FROM s.rp_count c WHERE c.w = v) = 1) q) FROM s.rp_inner o UNION ALL SELECT o.v, (SELECT count(*) FROM (SELECT i.k + 1 AS v FROM s.rp_inner i GROUP BY i.k, o.v) q) FROM s.rp_inner o UNION ALL SELECT o.v, (SELECT count(*) FROM (SELECT i.v FROM s.rp_inner i JOIN s.rp_key p ON p.id = i.k GROUP BY i.v HAVING (SELECT count(*) FROM (SELECT c.w FROM s.rp_count c JOIN s.rp_key d ON c.count = d.id GROUP BY c.w HAVING (SELECT count(*) FROM s.rp_key e WHERE e.v = w) = 1) z) = 1) q) FROM s.rp_inner o UNION ALL SELECT o.id, (SELECT count(*) FROM s.rp_inner i JOIN s.rp_key p ON i.k = p.id GROUP BY i.k HAVING (SELECT max(z.v) FROM s.rp_inner y JOIN s.rp_key z ON y.k = z.id GROUP BY y.k HAVING k = 2) = 25 AND k = 1) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT g + 1 AS g, w + 1 AS w FROM (SELECT k AS f FROM s.rp_inner) i JOIN (SELECT id AS g, v AS w FROM s.rp_key) p ON i.f = p.g WHERE g + w = o.id) q) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT f + 1 AS f FROM (SELECT k AS f FROM s.rp_inner) i SEMI JOIN (SELECT id AS g FROM s.rp_key) p ON i.f = p.g WHERE f = 1) q) FROM s.rp_outer o UNION ALL SELECT rp_inner.v, (SELECT count(*) FROM s.rp_key rp_inner WHERE public.rp_inner.k = rp_inner.id) FROM s.rp_inner UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT y AS outer_row FROM (SELECT i AS part FROM s.rp_inner i) y) z WHERE outer_row.part.k = o.id) FROM s.rp_outer o UNION ALL SELECT q.id, q.r FROM (SELECT o.*, (SELECT count(*) FROM (SELECT g AS h FROM (SELECT count(o.id) + o.f + o.id AS g) i GROUP BY h) q) AS r FROM s.rp_outer o GROUP BY 1, 2) q UNION ALL SELECT * FROM (SELECT k + 1 AS x, max(v) AS k FROM s.rp_inner GROUP BY k) q UNION ALL SELECT * FROM (SELECT k, count(k) FROM (SELECT k FROM s.rp_inner) i GROUP BY k) q UNION ALL SELECT * FROM (SELECT k, count((SELECT max(o.id) FROM s.rp_outer o WHERE o.id < i.v)) FROM s.rp_inner i GROUP BY k) q UNION ALL SELECT max(f), (SELECT count(o.f) FROM s.rp_inner WHERE k = 2) FROM s.rp_outer o UNION ALL SELECT f, (SELECT max(v) + f FROM s.rp_inner GROUP BY f) FROM s.rp_outer GROUP BY f UNION ALL SELECT f, (SELECT count(o.f + 1) FROM s.rp_inner GROUP BY o.f + 1) FROM s.rp_outer o GROUP BY f UNION ALL SELECT f, (SELECT count(o.f) FILTER (WHERE v > 0) + count(o.f ORDER BY v) FROM s.rp_inner GROUP BY o.f) FROM s.rp_outer o GROUP BY f UNION ALL SELECT * FROM (SELECT * FROM s.rp_inner GROUP BY 1, 2) q UNION ALL SELECT f, (SELECT count(c) FROM (SELECT k, o.f, count(o.f) AS c FROM s.rp_inner GROUP BY 1) q) FROM s.rp_outer o GROUP BY f UNION ALL SELECT f, (SELECT count(c) FROM (SELECT count(*) AS c FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(x) FROM (SELECT count(*) AS x FROM s.rp_inner WHERE (SELECT o.f) IS NOT NULL GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(x) FROM (SELECT count(*) AS x FROM s.rp_inner GROUP BY ROLLUP (o.f, (SELECT o.f))) q) FROM s.rp_outer o UNION ALL SELECT id, (SELECT k FROM (SELECT * FROM s.rp_inner GROUP BY 1, 2 HAVING count(*) > 0 ORDER BY (SELECT count(*) FROM s.rp_count c WHERE c.w = v), k, v LIMIT 1) q) FROM (SELECT id, id AS v FROM s.rp_outer) o UNION ALL SELECT id, (SELECT count(y) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.f AS f, f + 2 AS y FROM s.rp_inner) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(*) FROM (SELECT DISTINCT ON (count(i.k)) o.f AS f, i.k FROM s.rp_inner i GROUP BY f, i.k) q) FROM s.rp_outer o GROUP BY f UNION ALL SELECT id, (SELECT count(*) FROM (SELECT DISTINCT k FROM s.rp_inner GROUP BY GROUPING SETS ((o.f, k), (k))) q) FROM s.rp_outer o UNION ALL SELECT id, (SELECT count(x) FROM (SELECT o.f AS x, k FROM s.rp_inner GROUP BY ROLLUP (k)) q) FROM s.rp_outer o UNION ALL SELECT id, (SELECT count(x) FROM (SELECT count(*) + o.f AS x FROM s.rp_inner GROUP BY ROLLUP (k + 1)) q) FROM s.rp_outer o UNION ALL SELECT id, (SELECT count(x) FROM (SELECT (SELECT count(c.w + o.f) FROM s.rp_count c) AS x FROM s.rp_inner GROUP BY ROLLUP (k)) q) FROM s.rp_outer o UNION ALL SELECT id, (SELECT count(k) FROM (SELECT k + 1 AS k FROM s.rp_inner WHERE k < o.id GROUP BY ROLLUP (k + 1)) q) FROM s.rp_outer o UNION ALL SELECT id, (SELECT count(c) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, max(id) AS f, count(*) AS c FROM s.rp_outer i GROUP BY f HAVING f IS NOT NULL) q) FROM s.rp_outer o UNION ALL SELECT i.id, (SELECT count(*) FROM s.rp_inner i JOIN (s.rp_key a JOIN s.rp_key b ON a.id = i.id AND b.id = a.id) ON true) FROM s.rp_outer i UNION ALL SELECT rp_outer.id, (SELECT count(*) FROM s.rp_inner WHERE rp_inner.k = rp_outer.id) FROM s.rp_outer UNION ALL SELECT rp_outer.id, (SELECT count(k) FROM (SELECT rp_inner.k FROM s.rp_inner GROUP BY rp_inner.k HAVING rp_inner.k IS NOT NULL) q) FROM s.rp_outer UNION ALL SELECT id, (SELECT count(o.f + generate_series) FROM generate_series(1, 2)) FROM s.rp_outer o UNION ALL SELECT k, (SELECT count(*) FROM s.rp_inner JOIN s.rp_outer ON rp_inner.k = rp_outer.id WHERE public.rp_inner.k = 1) FROM s.rp_inner UNION ALL SELECT k, (SELECT count(*) FROM s.rp_outer_schema.rp_inner AS rp_inner WHERE public.rp_inner.k = rp_inner.k) FROM s.rp_inner UNION ALL SELECT id, (SELECT count(*) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f FROM s.rp_inner GROUP BY v, (SELECT count(*) FROM s.rp_count c WHERE c.w = f)) q) FROM s.rp_outer o UNION ALL SELECT id, (WITH c AS (SELECT o.id AS g) SELECT count(*) FROM c JOIN (s.rp_inner x JOIN s.rp_count y ON x.k = o.id) ON c.g = y.count) FROM s.rp_outer o UNION ALL SELECT id, (WITH c AS (SELECT o.id AS z) SELECT count(*) FROM s.rp_key p, c GROUP BY p.id, v HAVING (SELECT v) IS NOT NULL LIMIT 1) FROM (SELECT id, id - 1 AS v FROM s.rp_outer) o UNION ALL SELECT id, (WITH c AS (SELECT o.id AS z) SELECT count(x) FROM (SELECT GROUPING(z) AS x FROM s.rp_inner, c GROUP BY ROLLUP (z)) q) FROM s.rp_outer o UNION ALL SELECT id, (WITH a AS (SELECT o.f AS x) SELECT count(z) FROM (WITH b AS (SELECT x + 1 AS y FROM a) SELECT y + 1 AS y, y + 2 AS z FROM b) q) FROM s.rp_outer o UNION ALL SELECT o.k, (SELECT count(*) FROM s.rp_inner i GROUP BY i.k HAVING k = 2) FROM s.rp_inner o UNION ALL SELECT k, (SELECT count(*) FROM s.rp_inner GROUP BY public.rp_inner.k HAVING rp_inner.k = 2) FROM s.rp_inner UNION ALL SELECT k, (SELECT count(*) FROM s.rp_inner GROUP BY rp_inner.k HAVING public.rp_inner.k = 2) FROM s.rp_inner UNION ALL SELECT k, (SELECT count(*) FROM s.rp_outer_schema.rp_inner JOIN (s.rp_outer o JOIN (SELECT 1 AS z) q ON o.id = public.rp_inner.k) ON rp_inner.k = o.id) FROM s.rp_inner UNION ALL SELECT f, (SELECT count(v + (SELECT o.f)) FROM s.rp_inner) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(v IN (SELECT o.f)) FROM s.rp_inner) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(k IN (SELECT 1)) FROM (SELECT * FROM s.rp_inner WHERE k < o.f) i) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(v + (SELECT o.f)) FROM (SELECT k, v FROM s.rp_inner WHERE k < o.f) i(x)) FROM s.rp_outer o UNION ALL SELECT f, (SELECT abs((SELECT o.f)) FROM s.rp_inner WHERE k = 2) FROM s.rp_outer o UNION ALL SELECT * FROM (SELECT k, GROUPING(k) FROM s.rp_inner GROUP BY ROLLUP (k)) q UNION ALL SELECT f, (SELECT count(x) FROM (SELECT v AS v, v + 1 AS x FROM (SELECT v FROM s.rp_inner WHERE k < o.f) i) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(x) FROM (SELECT v AS v, v + 1 AS x FROM (SELECT * FROM s.rp_inner WHERE k < o.f UNION ALL SELECT 1, 2) i) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(x) FROM (SELECT w AS w, w + 1 AS x FROM (SELECT * FROM s.rp_inner WHERE k < o.f) i(k, w)) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(x) FROM (SELECT count(i.k) + count(j.k) AS x FROM (SELECT * FROM s.rp_inner WHERE k < o.f) i JOIN s.rp_inner j ON i.v = j.v GROUP BY i.k, j.k) q) FROM s.rp_outer o UNION ALL SELECT f, c FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(z) FROM (SELECT k AS f FROM s.rp_inner) i JOIN s.rp_inner j ON i.f = j.k AND f > 1, LATERAL (SELECT f + 1 AS z) l) AS c FROM s.rp_inner) q UNION ALL SELECT f, c FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM s.rp_inner a JOIN (SELECT k AS f FROM s.rp_inner) b ON f > 1) AS c FROM s.rp_inner) q UNION ALL SELECT f, c FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM s.rp_inner a SEMI JOIN (SELECT k AS f FROM s.rp_inner) b ON f = a.k) AS c FROM s.rp_inner) q UNION ALL SELECT f, c FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(*) FROM (SELECT k AS f FROM s.rp_inner) a, generate_series(1, f)) AS c FROM s.rp_inner) q UNION ALL SELECT f, c FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, (SELECT count(y) FROM (SELECT f + 1 AS y FROM (SELECT k AS f FROM s.rp_inner) j) z) AS c FROM s.rp_inner) q UNION ALL SELECT f, (SELECT count(x) FROM (SELECT v AS f, o.f + 1 AS x FROM s.rp_inner) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(x) FROM (SELECT v AS f, x FROM (SELECT f + v AS x, v FROM s.rp_inner) i) q) FROM s.rp_outer UNION ALL SELECT f, (SELECT count(c) FROM (SELECT count(o.f) AS c FROM s.rp_inner) i GROUP BY o.f) FROM s.rp_outer o GROUP BY f UNION ALL SELECT * FROM (SELECT v AS g, max(k) FROM s.rp_inner GROUP BY g ORDER BY g LIMIT 1) q UNION ALL SELECT f, (SELECT count(x) FROM (SELECT k + 1 AS x FROM (SELECT * FROM s.rp_inner WHERE k < o.f) i GROUP BY ROLLUP (k + 1)) q) FROM s.rp_outer o UNION ALL SELECT f, (WITH d AS (SELECT k AS g FROM s.rp_inner) SELECT sum(d.g) + count(d.g + f) FROM d) FROM s.rp_outer GROUP BY f UNION ALL SELECT f, (SELECT count(x) FROM (SELECT v AS v, v + 1 AS x FROM (SELECT i.*, o.id FROM s.rp_inner i) j) q) FROM s.rp_outer o UNION ALL SELECT o.f, (SELECT max(i.v) + o.f FROM s.rp_inner i SEMI JOIN s.rp_outer o ON i.k = o.id) FROM s.rp_outer o UNION ALL SELECT o.f, (SELECT max(i.v) + o.f FROM s.rp_inner i ANTI JOIN s.rp_outer o ON i.k = o.id) FROM s.rp_outer o UNION ALL SELECT i.k, (SELECT max(i.v) FROM s.rp_inner i WHERE i.k = 1) FROM s.rp_inner i UNION ALL SELECT i.k, (SELECT count(*) FROM generate_series(1, 2) WHERE generate_series = i.k) FROM s.rp_inner i UNION ALL SELECT rp_outer.id, (SELECT count(*) FROM s.rp_inner rp_outer WHERE rp_outer.k = public.rp_outer.id) FROM s.rp_outer UNION ALL SELECT f, (SELECT count(public.rp_inner.v + (SELECT o.f)) FROM s.rp_inner) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT i.* FROM s.rp_inner i GROUP BY 1, 2) q) FROM s.rp_outer o UNION ALL SELECT xmin.id, (SELECT max(v) + xmin.f FROM s.rp_inner) FROM s.rp_outer xmin UNION ALL SELECT i.id, (SELECT max((SELECT o.f + i.v FROM s.rp_outer o WHERE o.id = 1)) FROM s.rp_inner i) FROM s.rp_outer i UNION ALL SELECT o.f, (SELECT max(i.v) FROM s.rp_inner i JOIN s.rp_count c ON i.k = c.count WHERE c.w > o.id) FROM s.rp_outer o UNION ALL SELECT id, f FROM s.rp_outer WHERE id > (SELECT xmin FROM (SELECT min(id) AS xmin FROM s.rp_outer) q) UNION ALL SELECT * FROM (SELECT v * 10 AS xmin, count(*) FROM (SELECT v FROM s.rp_inner) i GROUP BY xmin) q UNION ALL SELECT * FROM (SELECT unnamed_subquery.c + count(unnamed_subquery.c), (SELECT unnamed_subquery.c + 1) FROM (SELECT k AS c FROM s.rp_inner) GROUP BY unnamed_subquery.c) q UNION ALL SELECT id, (SELECT count(o.f + k) FROM (SELECT k FROM s.rp_inner)) FROM s.rp_outer o UNION ALL SELECT o.id, q.x FROM s.rp_outer o, LATERAL (SELECT col0 + 1 AS col0, col0 + 2 AS x FROM (VALUES (o.f), (3)) t) q UNION ALL SELECT o.id, q.m FROM s.rp_outer o, LATERAL (SELECT i.k AS m FROM (WITH c AS (SELECT * FROM s.rp_inner) SELECT * FROM c WHERE k < o.f) i) q, s.rp_inner i WHERE i.k = 2 UNION ALL SELECT i.id, (SELECT count(i.k) FROM s.rp_inner i RIGHT JOIN (SELECT i.id AS z) c ON c.z = i.k) FROM s.rp_outer i UNION ALL SELECT * FROM (WITH c AS (SELECT id FROM s.rp_outer) SELECT xmin + 1, (SELECT count(*) FROM c WHERE id = xmin) FROM (SELECT k AS xmin FROM s.rp_inner) i) q UNION ALL SELECT o.id, q.x FROM s.rp_outer o, LATERAL (SELECT col1 AS tableoid, count(*) AS x FROM (VALUES (o.f, 1)) t(c) GROUP BY tableoid) q UNION ALL SELECT * FROM (WITH c AS (SELECT k, v FROM s.rp_inner) SELECT v + 1 AS v, v * 2 AS w FROM c) q UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT * FROM s.rp_inner GROUP BY 1, 2) q) FROM s.rp_outer o UNION ALL SELECT f, (SELECT count(o.f + (SELECT 1)) FROM s.rp_inner LIMIT 1) FROM s.rp_outer o GROUP BY f UNION ALL SELECT f, (SELECT max(v) FROM s.rp_inner WHERE k = count(o.id + (SELECT 1))) FROM s.rp_outer o GROUP BY f UNION ALL SELECT f, (SELECT c FROM (VALUES (count(o.f + (SELECT 1)))) t(c)) FROM s.rp_outer o GROUP BY f UNION ALL SELECT f, (SELECT c FROM (VALUES (GROUPING(o.f))) t(c)) FROM s.rp_outer o GROUP BY ROLLUP (f) UNION ALL SELECT q.v, (SELECT max(id) FROM s.rp_key q GROUP BY id HAVING max(q.v) = 25 LIMIT 1) FROM s.rp_inner q UNION ALL SELECT q.v, (SELECT max(id) FROM s.rp_key q GROUP BY id, v HAVING q.v = 25 LIMIT 1) FROM s.rp_inner q UNION ALL SELECT q.v, (SELECT max(id) FROM s.rp_key q GROUP BY id, q.v + 1 HAVING (SELECT q.v + 1) = 26 LIMIT 1) FROM s.rp_inner q UNION ALL SELECT q.v, (SELECT max(id) FROM s.rp_key q WHERE EXISTS (SELECT 1 FROM s.rp_count c WHERE c.w = q.v) GROUP BY id HAVING count(*) > 0 LIMIT 1) FROM s.rp_inner q UNION ALL SELECT i.k, (SELECT max(i.v + (SELECT 1)) FROM s.rp_inner i WHERE i.k IN (SELECT i.k)) FROM s.rp_inner i UNION ALL SELECT o.f, (SELECT max(i.k + (SELECT count(c.w + (SELECT i.v)) FROM s.rp_count c)) FROM s.rp_inner i) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count((SELECT 1)) FROM s.rp_inner i) FROM s.rp_outer o UNION ALL SELECT i.k, (SELECT count(*) + i.k FROM generate_series(1, 2)) FROM s.rp_inner i UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT GROUPING(i.k, i.v) FROM s.rp_inner i GROUP BY ROLLUP (i.k, i.v)) q) FROM s.rp_outer o UNION ALL SELECT o.f, (SELECT max(i.v) FROM s.rp_inner i JOIN s.rp_count c ON i.k = c.count AND c.w > o.id) FROM s.rp_outer o UNION ALL SELECT v, x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, v, (SELECT max(f + 0) FROM s.rp_inner i JOIN s.rp_outer o ON o.id = i.k) AS x FROM s.rp_inner) q UNION ALL SELECT v, x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, v AS f, v, (SELECT count(f + 1) FROM s.rp_inner i(a, f)) AS x FROM s.rp_inner) q UNION ALL SELECT i.id, (SELECT max(q.v) FROM (SELECT * FROM s.rp_inner i SEMI JOIN s.rp_inner j ON i.k = j.k) q WHERE EXISTS (SELECT 1 FROM s.rp_count c WHERE c.w > i.f)) FROM s.rp_outer i UNION ALL SELECT o.id, (SELECT (SELECT xmin FROM (SELECT 2 AS z) q) FROM (SELECT o.id + 1 AS xmin) m) FROM s.rp_outer o UNION ALL SELECT o.id, y.v FROM s.rp_outer o JOIN (s.rp_inner i JOIN s.rp_key y ON i.k = id) ON o.id = y.id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_outer_view AS SELECT id, (SELECT (SELECT count(o.f) FROM s.rp_outer o) FROM s.rp_inner GROUP BY o.f) AS c FROM s.rp_outer o
+
+query II
+SELECT * FROM s.rp_outer_view ORDER BY id
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT q.xmin, (SELECT max(c) FROM s.rp_outer_view WHERE id = xmin) FROM (SELECT id AS xmin FROM s.rp_outer) q ORDER BY q.xmin
+----
+1	3
+2	3
+3	3
+
+statement ok
+DROP VIEW s.rp_outer_view
+
+statement error
+CREATE VIEW s.rp_outer_view AS SELECT (SELECT count((SELECT o.f)) FROM s.rp_inner) FROM s.rp_outer o
+----
+with a column of an outer query
+
+statement error
+CREATE VIEW s.rp_outer_view AS SELECT (SELECT count(x) FROM (SELECT (SELECT f) AS x, v AS f FROM s.rp_inner GROUP BY f) q) FROM s.rp_outer
+----
+the alias f in an expression
+
+statement error
+CREATE VIEW s.rp_outer_view AS SELECT (SELECT count(*) FROM s.rp_inner i(x) WHERE x = i.k) FROM s.rp_inner i
+----
+the name i.k, which Postgres finds in another table
+
+statement error
+CREATE VIEW s.rp_outer_view AS SELECT (SELECT count(c) FROM (SELECT (SELECT o.f) AS c FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) FROM s.rp_outer o
+----
+the column o.f of an outer query in GROUPING SETS
+
+statement error
+CREATE VIEW s.rp_outer_view AS SELECT (SELECT count(*) FROM (SELECT o.* FROM s.rp_inner GROUP BY 1, 2) q) FROM s.rp_outer o
+----
+the columns o.* of an outer query in GROUP BY
+
+statement error
+CREATE VIEW s.rp_outer_view AS SELECT (WITH c AS (SELECT n AS n, n + 1 AS x FROM (SELECT o.z AS n) i) SELECT count(*) FROM s.rp_inner) FROM s.rp_outer o
+----
+cannot determine the columns of a table
+
+statement error
+SELECT k FROM s.rp_inner i GROUP BY k HAVING (SELECT count(i.*) FROM s.rp_key) > 0
+----
+Referenced table "i" not found
+
+statement ok
+CREATE VIEW s.rp_outer_view AS SELECT id, (SELECT count(*) FROM s.rp_inner WHERE v = xmin) AS c FROM s.rp_upper
+
+query II
+SELECT * FROM s.rp_outer_view ORDER BY id
+----
+1	0
+2	1
+3	0
+
+statement ok
+DROP VIEW s.rp_outer_view
+
+statement ok
+CREATE VIEW s.rp_outer_view AS SELECT o.id, q.x FROM s.rp_outer o, LATERAL (WITH c AS (SELECT k FROM s.rp_inner WHERE k = o.id - 1) SELECT k + 1 AS k, k + 2 AS x FROM c) q
+
+query II
+SELECT * FROM s.rp_outer_view ORDER BY ALL
+----
+2	3
+2	3
+3	4
+
+statement ok
+DROP VIEW s.rp_outer_view
+
+# only the query of a CREATE TABLE AS is pushed down when a name can be one of an outer query
+query II
+EXPLAIN CREATE TABLE s.rp_outer_table AS SELECT a.id, 1 AS n FROM (SELECT a.id FROM s.rp_outer a) a UNION ALL SELECT part.k, 1 AS n FROM (SELECT i AS part FROM s.rp_inner i) q UNION ALL SELECT rp_ref.id, v AS n FROM s.rp_ref JOIN s.rp_key ON rp_key = rp_key.id UNION ALL SELECT t.k, t.n FROM (SELECT o.k, count(o.k) AS n FROM s.rp_inner o GROUP BY ROLLUP (o.k)) t JOIN s.rp_outer o ON o.id = t.k UNION ALL SELECT k + 1 AS k, k + 2 AS n FROM s.rp_inner WHERE k = 2 UNION ALL SELECT id, (SELECT count(n) FROM (SELECT k + 1 AS k, k + 2 AS n FROM s.rp_inner) q) FROM s.rp_outer UNION ALL SELECT k, GROUPING(k) FROM s.rp_inner GROUP BY ROLLUP (k) UNION ALL SELECT o.f, (SELECT count(o.f) FROM s.rp_inner WHERE k = 2) FROM s.rp_outer o GROUP BY o.f UNION ALL SELECT o.id, (SELECT count(n) FROM (SELECT abs(i.k) AS n FROM s.rp_inner i GROUP BY i.k) q) FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(n) FROM (SELECT i.k, (SELECT count(c.w + i.k) FROM s.rp_count c) AS n FROM s.rp_inner i) q) FROM s.rp_outer o UNION ALL SELECT k * 2 AS x, count(*) FROM s.rp_inner GROUP BY x UNION ALL SELECT n, n FROM (WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n <> 3) SELECT n FROM c) q UNION ALL SELECT count((SELECT count(v) FROM s.rp_inner)), 1 FROM s.rp_outer UNION ALL SELECT o.id, (SELECT count(i.v + o.f) FROM s.rp_inner i JOIN s.rp_count c ON i.k = c.count) AS n FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM s.rp_inner i GROUP BY i.k HAVING count(i.v) = 1) AS n FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT * FROM s.rp_inner) q) AS n FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM (SELECT i.* FROM s.rp_inner i) q) AS n FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM s.rp_inner WHERE public.rp_inner.v = 5) AS n FROM s.rp_outer o UNION ALL SELECT o.id, (SELECT count(*) FROM s.rp_inner GROUP BY k HAVING k = 2) AS n FROM s.rp_outer o UNION ALL SELECT f.k, f.f FROM (SELECT k, v AS f FROM s.rp_inner) f UNION ALL SELECT count(i), 1 FROM s.rp_inner i UNION ALL SELECT count(*), 1 FROM s.rp_inner z SEMI JOIN s.rp_outer z ON id = k UNION ALL SELECT o.id, (SELECT count(*) FROM s.rp_inner i SEMI JOIN s.rp_count c ON i.k = c.count) AS n FROM s.rp_outer o
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*CREATE TABLE.*
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT DISTINCT ON (f + 1) v AS f FROM s.rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT q.id, (SELECT o.count FROM s.rp_inner o WHERE v = 25) AS r FROM (SELECT o.id, o FROM (SELECT id, id * 4 AS count FROM s.rp_outer) o) q
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT k, v AS f, count(*) AS n FROM s.rp_inner GROUP BY k, alias.f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT t.n, o.id FROM (SELECT v AS f, count(*) AS n FROM s.rp_inner GROUP BY alias.f) t JOIN s.rp_outer o ON o.id = t.n
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(v) FROM s.rp_inner) AS v, id FROM s.rp_outer WHERE v > f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(v) FROM s.rp_inner) AS e, o.f AS v, (SELECT count(*) FROM s.rp_count GROUP BY v) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT v AS f FROM s.rp_inner ORDER BY alias.f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT id, (SELECT max(x) FROM (SELECT f + 1 AS x, v AS f FROM s.rp_inner GROUP BY f) q) AS r FROM s.rp_outer
+
+query II
+SELECT * FROM s.rp_outer_table ORDER BY id
+----
+1	26
+2	26
+3	26
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(v) FROM s.rp_inner WHERE k = 2 GROUP BY k, o.f HAVING count(o.f) IS NOT NULL) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(v) FROM s.rp_inner GROUP BY o.f HAVING count(o.f) IS NOT NULL) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT f, (SELECT c FROM (SELECT o.f AS g, count(o.f) AS c FROM s.rp_inner GROUP BY g) q) AS r FROM s.rp_outer o GROUP BY f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT f, (SELECT c FROM (SELECT o.*, count(o.f) AS c FROM s.rp_inner GROUP BY 1, 2) q) AS r FROM s.rp_outer o GROUP BY id, f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(c) FROM (SELECT (SELECT count(o.f + i.v) FROM s.rp_inner i) AS c FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(c) FROM (SELECT (SELECT o.f) AS c FROM s.rp_inner GROUP BY ROLLUP (o.f)) q) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT f, (SELECT GROUPING(o.f) FROM s.rp_inner GROUP BY o.f) AS r FROM s.rp_outer o GROUP BY ROLLUP (f)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count((SELECT o.f)) FROM s.rp_inner) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT id FROM s.rp_outer, (SELECT 1 AS xmin) q WHERE EXISTS (SELECT 1 FROM s.rp_inner WHERE xmin = k)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT q.n FROM s.rp_outer o, LATERAL (SELECT count(*) AS n FROM s.rp_inner o WHERE o.k = o.id) q
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner o JOIN s.rp_outer w ON w.id = o.k AND w.f = o.f) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_outer w JOIN s.rp_inner o ON w.id = o.k AND w.f = o.f) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(c) FROM s.rp_inner o, (VALUES (0), (o.f)) t(c)) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner o WHERE o.f IN (SELECT 10)) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (WITH b AS (SELECT 1 AS n), c AS (SELECT count(*) AS n FROM s.rp_inner o WHERE o.k = o.id) SELECT b.n + c.n FROM b, c) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(n) FROM (SELECT 0 AS n UNION ALL SELECT count(*) FROM s.rp_inner o WHERE o.k = o.id) u) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (WITH RECURSIVE c(n) AS (SELECT count(*) FROM s.rp_inner o WHERE o.k = o.id UNION SELECT 7 FROM c) SELECT max(n) FROM c) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (WITH RECURSIVE c(n) AS (WITH b AS (SELECT count(*) AS n FROM s.rp_inner o WHERE o.k = o.id) SELECT n FROM b UNION SELECT 7 FROM c) SELECT max(n) FROM c) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT f, (SELECT c FROM (VALUES (count(o.f + (SELECT 1)))) t(c)) AS r FROM s.rp_outer o GROUP BY f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT f, (SELECT count(o.*)) AS r FROM s.rp_outer o GROUP BY f
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner a JOIN (s.rp_outer b JOIN s.rp_count c ON b.id < a.k) ON true) AS r FROM s.rp_inner a
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(id) FROM s.rp_key q GROUP BY id HAVING q.v = 25 ORDER BY 1 LIMIT 1) AS r FROM s.rp_inner q
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(id) FROM s.rp_key GROUP BY id HAVING v = 25 ORDER BY 1 LIMIT 1) AS r FROM s.rp_key
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner i JOIN s.rp_count c ON i.k = c.count GROUP BY i.k HAVING k = 2) AS r FROM s.rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id WHERE public.rp_inner.k = 1) AS r FROM s.rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id WHERE public.rp_inner.k = 1) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT max(w) + s.rp_inner.v FROM s.rp_outer_schema.rp_inner) AS r FROM s.rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(public.rp_inner.k) FROM s.rp_outer_schema.rp_inner GROUP BY public.rp_inner.k) AS r FROM s.rp_inner GROUP BY k
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count((SELECT public.rp_inner.k)) FROM s.rp_outer_schema.rp_inner WHERE rp_inner.k = 1) AS r FROM s.rp_inner GROUP BY k
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM (s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id) CROSS JOIN s.rp_count WHERE public.rp_inner.k = 1) AS r FROM s.rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_count CROSS JOIN (s.rp_inner SEMI JOIN s.rp_outer ON rp_inner.k = rp_outer.id) WHERE public.rp_inner.k = 1) AS r FROM s.rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT id, (SELECT count(*) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, o.id AS f FROM s.rp_inner WHERE f = k) q) AS r FROM s.rp_outer o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_key GROUP BY id HAVING (SELECT v) > 0 LIMIT 1) AS r FROM (SELECT id, id - 1 AS v FROM s.rp_outer) o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT o.id, (SELECT count(*) FROM (SELECT p.id FROM s.rp_key p GROUP BY p.id HAVING (SELECT count(a.w + v) FROM s.rp_count a) > 1) q) AS r FROM (SELECT id, f - 10 AS v FROM s.rp_outer) o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT o.id, (SELECT count(*) FROM (SELECT o.v FROM s.rp_key p GROUP BY p.id HAVING (SELECT v) >= 0) q) AS r FROM (SELECT id, f - 10 AS v FROM s.rp_outer) o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT o.id, (SELECT count(*) FROM (SELECT p.id FROM s.rp_key p GROUP BY p.id, o.v HAVING (SELECT v) > 5) q) AS r FROM (SELECT id, f - 10 AS v FROM s.rp_outer) o
+
+query II
+SELECT * FROM s.rp_outer_table ORDER BY id
+----
+1	0
+2	3
+3	3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT 1 AS rp_inner, count(*) AS n FROM s.rp_inner GROUP BY rp_inner
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT count(*) AS n FROM (SELECT id, NULL::INTEGER AS x FROM s.rp_outer) q WHERE EXISTS (SELECT 1 FROM s.rp_inner x WHERE x IS NOT NULL)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT (SELECT t.id) FROM (SELECT x AS t FROM s.rp_key x WHERE id = 1) q) AS r FROM s.rp_key t
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner z SEMI JOIN s.rp_outer z ON id = k WHERE v > 10) AS n FROM s.rp_inner o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner z ANTI JOIN s.rp_outer z ON id = k WHERE v > 10) AS n FROM s.rp_inner o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT count(*) AS n FROM s.rp_outer a JOIN (s.rp_inner b JOIN s.rp_count c ON b.k = a.id AND c.count = b.k) ON true
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS WITH c AS (SELECT x AS t FROM s.rp_key x WHERE id = 1) SELECT (SELECT t.id FROM c) AS r FROM s.rp_key t
+
+query I
+SELECT sum(r) FROM s.rp_outer_table
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS WITH c AS (SELECT t FROM s.rp_key t WHERE id = 1) SELECT (SELECT t.id FROM c) AS r FROM s.rp_key t
+
+query I
+SELECT sum(r) FROM s.rp_outer_table
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS WITH c(n, t) AS (SELECT 1, x FROM s.rp_key x WHERE id = 1) SELECT (SELECT t.id FROM c) AS r FROM s.rp_key t
+
+query I
+SELECT sum(r) FROM s.rp_outer_table
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS WITH c AS (SELECT * FROM (SELECT 1, x FROM s.rp_key x WHERE id = 1) q(n, t)) SELECT (SELECT t.id FROM c) AS r FROM s.rp_key t
+
+query I
+SELECT sum(r) FROM s.rp_outer_table
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (SELECT count(*) FROM s.rp_inner z SEMI JOIN s.rp_outer z ON z.id = k WHERE v > 10) AS n FROM s.rp_inner o
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT rp_inner.id FROM s.rp_outer rp_inner SEMI JOIN s.rp_inner ON rp_inner.f = rp_inner.v * 2
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT count(public.rp_outer) AS n FROM s.rp_outer
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_outer_table AS SELECT (WITH RECURSIVE c(n) AS (SELECT 7 UNION SELECT o.k FROM c JOIN s.rp_inner o ON o.k = o.id) SELECT min(n) FROM c) AS r FROM s.rp_outer o
+
+statement ok
+BEGIN
+
+# a column of another table of the statement comes before the row of its target as well
+query II
+UPDATE s.rp_count o SET w = (SELECT max(v) FROM s.rp_inner WHERE v = o) FROM (SELECT id, id * 5 + 5 AS o FROM s.rp_outer) a WHERE o.count = a.id AND a.id = 2 RETURNING o.count, o.w
+----
+2	15
+
+query I
+DELETE FROM s.rp_ref WHERE id IN (SELECT rp_ref.id - 1 FROM s.rp_ref JOIN s.rp_key ON rp_key = rp_key.id) RETURNING id
+----
+1
+
+query I
+DELETE FROM s.rp_outer WHERE id = (SELECT max(n) FROM (SELECT count(unnamed_subquery.k) AS n FROM (SELECT k FROM s.rp_inner) GROUP BY unnamed_subquery.k) q) RETURNING id
+----
+2
+
+statement ok
+MERGE INTO s.rp_count c USING (SELECT id, (SELECT max(x) FROM (SELECT f + 1 AS x, v AS f FROM s.rp_inner GROUP BY f) q) AS m FROM s.rp_outer) o ON c.count = o.id WHEN MATCHED THEN UPDATE SET w = o.m WHEN NOT MATCHED THEN INSERT VALUES (o.id, o.m)
+
+query II
+SELECT * FROM s.rp_count ORDER BY ALL
+----
+1	26
+1	26
+2	15
+3	26
+
+statement ok
+MERGE INTO s.rp_count c USING s.rp_outer o ON c.count = o.id AND EXISTS (SELECT 1 FROM s.rp_inner o WHERE o.k = o.id) WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (o.id, 7)
+
+query II
+SELECT * FROM s.rp_count ORDER BY ALL
+----
+2	15
+3	7
+3	26
+
+statement ok
+MERGE INTO s.rp_count c USING s.rp_outer o ON c.count = o.id WHEN MATCHED THEN UPDATE SET w = (SELECT max(x) FROM (SELECT f + 1 AS x, v AS f FROM s.rp_inner GROUP BY f) q) WHEN NOT MATCHED THEN INSERT VALUES (o.id, 8)
+
+query II
+SELECT * FROM s.rp_count ORDER BY ALL
+----
+1	8
+2	15
+3	26
+3	26
+
+query I
+DELETE FROM s.rp_upper WHERE EXISTS (SELECT 1 FROM s.rp_inner WHERE v = xmin) RETURNING id
+----
+2
+
+statement ok
+DELETE FROM s.rp_inner a WHERE (SELECT count(*) FROM s.rp_inner a JOIN (s.rp_outer b JOIN s.rp_count c ON b.id < a.k) ON true) = 0
+
+query I
+SELECT count(*) FROM s.rp_inner
+----
+3
+
+statement ok
+DELETE FROM s.rp_outer o WHERE (SELECT sum(c.v) FROM (SELECT k, v AS f FROM s.rp_inner) a, ((SELECT k AS z) JOIN s.rp_key c ON c.v > f) HAVING count(z) > 0) = 50
+
+query I
+SELECT count(*) FROM s.rp_outer
+----
+0
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM s.rp_outer o USING (SELECT 3 AS n, 10 AS f) y WHERE o.id = y.n AND (SELECT count(x) FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, y.f AS f, f + 1 AS x FROM s.rp_inner) q) = 3
+
+query I
+SELECT count(*) FROM s.rp_outer
+----
+2
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.rp_outer o WHERE (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) = 12 RETURNING id
+----
+1
+
+statement ok
+DELETE FROM s.rp_outer o WHERE (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, a + 1 AS f, f + 1 AS x FROM c) q) = 22 AND id = 3
+
+query I
+SELECT id FROM s.rp_outer
+----
+2
+
+query II
+WITH d AS (DELETE FROM s.rp_count WHERE w = 5 RETURNING count) SELECT d.count, (WITH c AS (SELECT d.count AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) FROM d
+----
+1	3
+
+query II
+WITH z AS (SELECT 1 AS one), d AS (DELETE FROM s.rp_count WHERE w = 15 RETURNING count) SELECT d.count, (WITH c AS (SELECT d.count AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) FROM d, z
+----
+1	3
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+# parts of a FROM clause, of a USING clause and of the source of a MERGE that use the ones in front of them
+query II
+UPDATE s.rp_outer o SET f = r.z FROM s.rp_key y, LATERAL (SELECT y.id AS m) m, LATERAL (SELECT max(v) AS z FROM s.rp_inner WHERE k = m.m) r WHERE o.id = y.id AND r.z > 15 RETURNING o.id, o.f
+----
+2	25
+
+query I
+DELETE FROM s.rp_outer o USING s.rp_count c, s.rp_key y CROSS JOIN LATERAL (SELECT y.id AS m) m CROSS JOIN LATERAL (SELECT max(v) AS z FROM s.rp_inner WHERE k = m.m) r WHERE o.id = y.id AND c.w = r.z AND r.z = 15 RETURNING o.id
+----
+1
+
+statement ok
+MERGE INTO s.rp_count c USING (s.rp_key y CROSS JOIN LATERAL (SELECT y.id AS m) m CROSS JOIN LATERAL (SELECT max(v) AS z FROM s.rp_inner WHERE k = m.m) r) ON c.count = y.id WHEN MATCHED THEN UPDATE SET w = r.z + 1
+
+query II
+SELECT * FROM s.rp_count ORDER BY ALL
+----
+1	16
+1	16
+2	26
+
+query I
+DELETE FROM s.rp_outer WHERE id = (SELECT max(g) - 3 FROM generate_series(4, 6) WITH ORDINALITY g) RETURNING id
+----
+3
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+# DuckDB cannot always execute a MERGE that only has an action for matched rows
+query II
+EXPLAIN MERGE INTO s.rp_count c USING (SELECT o.id, (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) AS m FROM s.rp_outer o) o ON c.count = o.id WHEN MATCHED THEN UPDATE SET w = o.m
+----
+physical_plan	<REGEX>:(?s).*(Postgres Query.*MERGE INTO|Merge Into).*
+
+statement ok
+MERGE INTO s.rp_count c USING (SELECT o.id, (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) AS m FROM s.rp_outer o) o ON c.count = o.id WHEN MATCHED THEN UPDATE SET w = o.m
+
+statement ok
+MERGE INTO s.rp_count c USING (SELECT o.id, (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, a + 1 AS f, f + 1 AS x FROM c) q) AS m FROM s.rp_outer o) o ON c.count = o.id WHEN MATCHED THEN UPDATE SET w = w + o.m WHEN NOT MATCHED THEN DO NOTHING
+
+statement ok
+MERGE INTO s.rp_count c USING (SELECT o.id, (WITH c AS (SELECT o.f AS a) SELECT x FROM (SELECT (SELECT max(f) FROM s.rp_outer) AS e, a + 1 AS f, f + 1 AS x FROM c) q) AS m FROM s.rp_outer o) o ON c.count = o.id WHEN NOT MATCHED THEN INSERT VALUES (o.id, o.m)
+
+statement ok
+INSERT INTO s.rp_count VALUES ((SELECT max(k) + 2 FROM s.rp_inner), 1)
+
+statement ok
+UPDATE s.rp_count i SET w = w + 1 FROM (VALUES (1)) v(x) WHERE (SELECT max(id) + i.count FROM s.rp_outer i) = 5
+
+statement ok
+UPDATE s.rp_count i SET w = w + 1 FROM generate_series(1, 1) g(x) WHERE (SELECT max(id) + i.count FROM s.rp_outer i) = 5
+
+query II
+SELECT * FROM s.rp_count ORDER BY ALL
+----
+1	24
+1	24
+2	46
+3	22
+4	1
+
+statement ok
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_native')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_native (id INTEGER, doc JSONB, d INTEGER DEFAULT 7)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_native SELECT i, ''[1]'', 1 FROM generate_series(1, 3) t(i)')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_shape')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_outer_schema.geometry')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_outer_schema.geometry AS (x INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_shape (shape rp_outer_schema.geometry)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_shape VALUES (NULL)')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_case')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_case (id INTEGER, "F" INTEGER, f INTEGER, "POSTGRES_ROW" INTEGER, postgres_row INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_case VALUES (1, 10, 5), (2, 20, 15)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the coordinate of a geometry is a field
+query I
+SELECT count(*) FROM (SELECT f AS x FROM s.rp_outer) shape WHERE EXISTS (SELECT 1 FROM s.rp_shape WHERE shape.x IS NOT NULL)
+----
+0
+
+# DuckDB reads the column "f" as f_1
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT v, k AS f FROM s.rp_inner) i WHERE v > f_1) FROM s.rp_case o ORDER BY o.id
+----
+1	2
+2	1
+
+query II
+EXPLAIN SELECT o.id, (SELECT count(*) FROM (SELECT id, postgres_row FROM s.rp_case) f WHERE f.id = o.id) FROM s.rp_outer o
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# DuckDB cannot execute an UPDATE that assigns a DEFAULT or a value of another type
+statement ok
+UPDATE s.rp_native n SET doc = '[2]' WHERE (WITH c AS (SELECT n.id AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) = 3
+
+statement ok
+UPDATE s.rp_native n SET d = DEFAULT WHERE id = 1 AND (SELECT count(*) FILTER (WHERE k IN (SELECT id AS x FROM s.rp_key WHERE current_timestamp IS NOT NULL GROUP BY x)) FROM s.rp_inner) = 3
+
+statement ok
+UPDATE s.rp_native n SET d = DEFAULT WHERE id = 2 AND (SELECT count(*) FROM s.rp_inner GROUP BY GROUPING SETS ((n.d, k), (n.d)) ORDER BY 1 DESC LIMIT 1) = 3
+
+# before version 15 of Postgres DuckDB runs a MERGE
+statement maybe
+MERGE INTO s.rp_native n USING (SELECT o.id, (WITH c AS (SELECT o.id AS a) SELECT x FROM (SELECT a + 1 AS a, a + 2 AS x FROM c) q) AS m FROM s.rp_native o) o ON n.id = o.id AND o.m = 5 WHEN MATCHED THEN UPDATE SET doc = '[3]', d = DEFAULT WHEN NOT MATCHED THEN DO NOTHING
+----
+but expression is of type
+
+query III
+SELECT * FROM s.rp_native WHERE id < 3 ORDER BY id
+----
+1	[2]	7
+2	[1]	7
+
+query I
+SELECT (SELECT count(*) FROM s.rp_native WHERE doc = '[3]' AND d = 7) = (SELECT count(*) FROM postgres_query('s', 'SELECT 1 WHERE current_setting(''server_version_num'')::INTEGER >= 150000'))
+----
+true
+
+# nor a DELETE with a RETURNING clause
+query I
+DELETE FROM s.rp_native n WHERE (SELECT count(*) FROM s.rp_inner GROUP BY GROUPING SETS ((n.d, k), (n.d)) ORDER BY 1 DESC LIMIT 1) = 3 AND id = 3 RETURNING id
+----
+3
+
+statement error
+DELETE FROM s.rp_outer i WHERE EXISTS (SELECT 1 FROM s.rp_inner i WHERE i.k = i.id) RETURNING id
+----
+RETURNING clause not yet supported
+
+statement error
+WITH d AS (DELETE FROM s.rp_count c WHERE c.w IN (SELECT 5) RETURNING count) UPDATE s.rp_count i SET w = w + 1 WHERE (SELECT max(id) + i.count FROM s.rp_outer i) = 5
+----
+must be at the top level
+
+statement ok
+DELETE FROM s.rp_count i WHERE (SELECT max(id) + i.count FROM s.rp_outer i) = 6
+
+query I
+SELECT count(*) FROM s.rp_count
+----
+3
+
+statement ok
+UPDATE s.rp_count t SET w = w + 1 FROM s.rp_inner i WHERE i.k = t.count AND EXISTS (SELECT 1 FROM s.rp_count i WHERE i.k = i.count)
+
+query I
+SELECT sum(w) FROM s.rp_count
+----
+48
+
+statement ok
+DELETE FROM s.rp_outer USING (SELECT 1 AS xmin) q WHERE NOT EXISTS (SELECT 1 FROM s.rp_inner WHERE xmin = k)
+
+statement ok
+DELETE FROM s.rp_outer USING (SELECT 9 AS xmin) q WHERE id = (SELECT xmin)
+
+statement ok
+DELETE FROM s.rp_outer WHERE 26 > (SELECT max(x) FROM (SELECT f + 1 AS x, v AS f FROM s.rp_inner GROUP BY f) q)
+
+query I
+SELECT count(*) FROM s.rp_outer
+----
+3
+
+statement ok
+UPDATE s.rp_inner SET v = v + 1 WHERE k IN (SELECT (SELECT count((SELECT o.f)) FROM s.rp_inner WHERE k = 2) FROM s.rp_outer o)
+
+statement ok
+INSERT INTO s.rp_inner SELECT id + 2, (SELECT count((SELECT o.f)) FROM s.rp_inner) FROM s.rp_outer o
+
+query II
+SELECT * FROM s.rp_inner ORDER BY ALL
+----
+1	6
+1	16
+2	25
+3	3
+4	3
+5	3
+
+statement ok
+DELETE FROM s.rp_inner WHERE k IN (SELECT (SELECT count((SELECT o.f)) FROM s.rp_inner WHERE k = 2) FROM s.rp_outer o)
+
+query II
+SELECT * FROM s.rp_inner ORDER BY ALL
+----
+2	25
+3	3
+4	3
+5	3
+
+statement ok
+UPDATE s.rp_inner SET v = (SELECT count(*) FROM generate_series(1, count((SELECT v))), s.rp_outer)
+
+query II
+SELECT * FROM s.rp_inner ORDER BY ALL
+----
+2	3
+3	3
+4	3
+5	3

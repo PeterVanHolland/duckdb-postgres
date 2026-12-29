@@ -1,0 +1,124 @@
+# name: test/sql/remote_pushdown/remote_pushdown_sign.test
+# description: Test that sign returns an integer in a query that is pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_sign AS SELECT * FROM (VALUES (1, 9007199254740993, 0.5::DECIMAL(10,3)), (2, -9007199254740993, -2.5), (3, -7, 0), (4, NULL, NULL)) t(id, b, n)
+
+query IIIIII
+SELECT id, sign(b) * b, b + sign(b), sign(n) * b, sign(b * sign(n)), -sign(b) - b FROM s.rp_sign ORDER BY id
+----
+1	9007199254740993	9007199254740994	9007199254740993	1	-9007199254740994
+2	9007199254740993	-9007199254740994	9007199254740993	1	9007199254740994
+3	7	-8	0	0	8
+4	NULL	NULL	NULL	NULL	NULL
+
+query IIII
+SELECT id, CASE WHEN id = 3 THEN sign(b) ELSE b END, greatest(sign(b), b), lag(b, 1, sign(b)) OVER (ORDER BY id) FROM s.rp_sign ORDER BY id
+----
+1	9007199254740993	9007199254740993	1
+2	-9007199254740993	-1	9007199254740993
+3	-1	-1	-9007199254740993
+4	NULL	NULL	-7
+
+query IIII
+SELECT sum(sign(b) * b), sum(sign(b)) * max(b), max(sign(b)) * max(b), count(sign(b)) FROM s.rp_sign
+----
+18014398509481993	-9007199254740993	9007199254740993	3
+
+query II
+SELECT max(x), min(x) FROM (SELECT sign(n) AS x FROM s.rp_sign UNION ALL SELECT b FROM s.rp_sign) q
+----
+9007199254740993	-9007199254740993
+
+query II
+SELECT id, v.x FROM s.rp_sign, LATERAL (VALUES (sign(n)), (b)) v(x) WHERE id < 3 ORDER BY ALL
+----
+1	1
+1	9007199254740993
+2	-9007199254740993
+2	-1
+
+query II
+SELECT id, x * b FROM (SELECT id, sign(n) AS x, b FROM s.rp_sign) q ORDER BY id
+----
+1	9007199254740993
+2	9007199254740993
+3	0
+4	NULL
+
+query II
+SELECT sign(b), count(*) FROM s.rp_sign GROUP BY 1 HAVING sign(b) < 0
+----
+-1	2
+
+query I
+SELECT id FROM s.rp_sign WHERE b + sign(b) = b
+----
+
+query II
+SELECT id, DATE '2020-01-01' + sign(b) FROM s.rp_sign ORDER BY id
+----
+1	2020-01-02
+2	2019-12-31
+3	2019-12-31
+4	NULL
+
+query II
+EXPLAIN SELECT id, sign(b) * b, greatest(sign(n), b), max(sign(b)) OVER () FROM s.rp_sign WHERE b + sign(b) <> b
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_sign_view AS SELECT sign(b) AS x, sign(b) * b AS y FROM s.rp_sign
+
+query IIII
+SELECT typeof(x), typeof(y), min(x), max(y) FROM s.rp_sign_view GROUP BY ALL
+----
+INTEGER	BIGINT	-1	9007199254740993
+
+statement ok
+DROP VIEW s.rp_sign_view
+
+# the sign of NaN is zero
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_sign_nan AS SELECT ''NaN''::NUMERIC AS n, ''NaN''::REAL AS f, ''NaN''::FLOAT8 AS d')
+
+query III
+SELECT sign(n), sign(f), sign(d) FROM s.rp_sign_nan
+----
+0	0	0
+
+query III
+SELECT sign(q.n), sign(q.f), sign(q.d) FROM (SELECT * FROM s.rp_sign_nan) q
+----
+0	0	0
+
+statement ok
+DROP TABLE s.rp_sign_nan
+
+statement ok
+UPDATE s.rp_sign SET b = sign(b) * b
+
+statement ok
+DELETE FROM s.rp_sign WHERE sign(b) * b = 9007199254740992
+
+query II
+SELECT id, b FROM s.rp_sign ORDER BY id
+----
+1	9007199254740993
+2	9007199254740993
+3	7
+4	NULL
+
+query III
+INSERT INTO s.rp_sign VALUES (5, 9007199254740993, -2) RETURNING id, sign(b) * b, sign(n) * b
+----
+5	9007199254740993	-9007199254740993
