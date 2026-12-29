@@ -82,8 +82,7 @@ void PostgresIndexEntry::SetDuckDBIndex(CreateIndexInfo &info) const {
 		// DuckDB gives the second of two columns that differ only in case another name
 		auto &colref = info.parsed_expressions[i]->Cast<ColumnRefExpression>();
 		colref.ColumnNamesMutable().back() = table.GetColumn(key_columns[i]).Name();
-		auto &type = table.postgres_types[key_columns[i].index];
-		exact_values = exact_values && type.info != PostgresTypeAnnotation::NUMERIC_AS_DOUBLE;
+		exact_values = exact_values && table.ReadsExactValues(key_columns[i]);
 	}
 	info.index_type = ART::TYPE_NAME;
 	if (!predicate.empty() || !exact_values || !covers_table) {

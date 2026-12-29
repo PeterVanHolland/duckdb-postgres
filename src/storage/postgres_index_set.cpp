@@ -27,7 +27,7 @@ SELECT pg_namespace.oid, pg_class.relname, index_class.relname, indisunique, ind
        table_column.attname,
        CASE WHEN table_column.attname IS NULL THEN pg_get_indexdef(indexrelid, key_column.attnum, true) END,
        pg_get_expr(indpred, indrelid, true),
-       indisvalid AND (pg_class.relkind = 'p' OR NOT pg_class.relhassubclass)
+       ${COVERS_TABLE}
 FROM pg_index
 JOIN pg_class AS index_class ON index_class.oid = indexrelid
 JOIN pg_class ON pg_class.oid = indrelid
@@ -42,10 +42,15 @@ ORDER BY pg_namespace.oid, index_class.relname, key_column.attnum;
 )";
 	base_query = StringUtil::Replace(base_query, "${TABLES}", table_condition);
 	string condition;
+	base_query = StringUtil::Replace(base_query, "${COVERS_TABLE}", GetCoversTableCondition("indisvalid"));
 	if (schemas.size() > 0) {
 		condition += "AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
 	}
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
+}
+
+string PostgresIndexSet::GetCoversTableCondition(const string &is_valid) {
+	return is_valid + " AND (pg_class.relkind = 'p' OR NOT pg_class.relhassubclass)";
 }
 
 struct PostgresIndexRows {

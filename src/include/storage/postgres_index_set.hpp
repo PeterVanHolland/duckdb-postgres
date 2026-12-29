@@ -32,6 +32,8 @@ public:
 
 	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
 	                                       CreateIndexInfo &info, TableCatalogEntry &table);
+	//! SQL condition on the pg_class row of a table, an index with the validity is_valid has every row of a scan
+	static string GetCoversTableCondition(const string &is_valid);
 	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
 	                 string &only_name) override;
 	//! Updates the cached indexes after a statement that changed a table
