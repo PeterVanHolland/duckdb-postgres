@@ -92,6 +92,10 @@ CALL postgres_execute('s', 'UPDATE nan_text_protocol SET n = ''Infinity'' WHERE 
 statement ok
 CALL postgres_execute('s', 'UPDATE nan_text_protocol SET n = ''-Infinity'' WHERE id = 4')
 
+# the check of the column types refuses to read the column with its old type
+statement ok
+SET pg_check_column_types = false
+
 query II
 SELECT id, n FROM s.nan_text_protocol ORDER BY id
 ----
@@ -99,6 +103,9 @@ SELECT id, n FROM s.nan_text_protocol ORDER BY id
 2	NULL
 3	NULL
 4	NULL
+
+statement ok
+RESET pg_check_column_types
 
 statement ok
 RESET pg_numeric_nan_as_null
