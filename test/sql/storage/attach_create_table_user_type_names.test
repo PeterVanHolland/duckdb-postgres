@@ -1,0 +1,215 @@
+# name: test/sql/storage/attach_create_table_user_type_names.test
+# description: A new table or type gets the composite and enum types of the database for types without a name
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach schema_name user_type_names user_type_names_2 user_type_names_3
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS {schema_name} CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA {schema_name}')
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE user_type_names.pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE user_type_names.mood AS ENUM (''sad'', ''happy'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE user_type_names.pair_mood AS (p user_type_names.pair, m user_type_names.mood)')
+
+# no other test has a type with this definition
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE user_type_names.lone AS (user_type_names_a INTEGER, user_type_names_b INTEGER)')
+
+# the row type of this table has the definition of pair
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE user_type_names.points (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE user_type_names.source_t (p user_type_names.pair, m user_type_names.mood,
+ps user_type_names.pair[], ms user_type_names.mood[], b user_type_names.pair_mood)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO user_type_names.source_t VALUES (ROW(1, 2), ''happy'',
+ARRAY[ROW(3, 4)::user_type_names.pair], ARRAY[''sad''::user_type_names.mood], ROW(ROW(5, 6), ''sad''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE user_type_names_2.mood AS ENUM (''sad'', ''happy'')')
+
+# a table has the name of this type in another case
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE user_type_names_3."Trio" AS (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE user_type_names_3.trio (t INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# DuckDB has the columns without the names of their types
+query II
+SELECT column_name, data_type FROM duckdb_columns()
+WHERE database_name = 's' AND schema_name = 'user_type_names' AND table_name = 'source_t' AND column_name IN ('p', 'm')
+ORDER BY 1
+----
+m	ENUM('sad', 'happy')
+p	STRUCT(x INTEGER, y INTEGER)
+
+# the row type of a table is no type of its own
+query II
+SELECT type_name, internal FROM duckdb_types()
+WHERE database_name = 's' AND schema_name = 'user_type_names' AND type_name IN ('pair', 'points') ORDER BY 1
+----
+pair	false
+points	true
+
+statement ok
+CREATE TABLE s.user_type_names.pushed_t AS SELECT * FROM s.user_type_names.source_t
+
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+CREATE TABLE s.user_type_names.local_t AS SELECT * FROM s.user_type_names.source_t
+
+statement ok
+SET disabled_optimizers = ''
+
+query IIIII
+SELECT * FROM s.user_type_names.pushed_t
+----
+{'x': 1, 'y': 2}	happy	[{'x': 3, 'y': 4}]	[sad]	{'p': {'x': 5, 'y': 6}, 'm': sad}
+
+query IIIII
+SELECT * FROM s.user_type_names.local_t
+----
+{'x': 1, 'y': 2}	happy	[{'x': 3, 'y': 4}]	[sad]	{'p': {'x': 5, 'y': 6}, 'm': sad}
+
+# a definition without type names, of a table and of a type
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+statement ok
+CREATE TABLE s.user_type_names.defined_t (p STRUCT(x INTEGER, y INTEGER), m ENUM('sad', 'happy'))
+
+# the types are found in the catalog that is loaded, Postgres is not asked about them
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_class%pair%'
+----
+0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+INSERT INTO s.user_type_names.defined_t VALUES ({'x': 7, 'y': 8}, 'sad')
+
+# the names of field types do not count, in a definition and in a type that this session created
+statement ok
+CREATE TABLE s.user_type_names.named_fields_t (b STRUCT(p s.user_type_names.pair, m s.user_type_names.mood))
+
+statement ok
+CREATE TYPE s.user_type_names.named_fields AS STRUCT(q s.user_type_names.pair, m s.user_type_names.mood)
+
+statement ok
+CREATE TABLE s.user_type_names.session_type_t (a STRUCT(q STRUCT(x INTEGER, y INTEGER), m ENUM('sad', 'happy')))
+
+# a type with a name keeps it, also where the schema of the table has a type with its definition
+statement ok
+CREATE TABLE s.user_type_names.named_mood_t (m s.user_type_names_2.mood)
+
+statement ok
+CREATE TYPE s.user_type_names.defined AS STRUCT(p STRUCT(x INTEGER, y INTEGER), m ENUM('sad', 'happy'))
+
+# a schema without a type of this definition takes the one type of the database
+statement ok
+CREATE TABLE s.user_type_names_3.lone_t (c STRUCT(user_type_names_a INTEGER, user_type_names_b INTEGER))
+
+# a table with the name of a type in another case is not the table of that type
+statement ok
+CREATE TABLE s.user_type_names_3.trio_t (c STRUCT(a INTEGER, b INTEGER, c INTEGER))
+
+# two schemas have an enum with these labels, a third schema cannot tell which one is meant
+statement error
+CREATE TABLE s.user_type_names_3.mood_t AS SELECT m FROM s.user_type_names.source_t
+----
+Enums in Postgres must be named
+
+# a schema with such an enum of its own takes it, Postgres then refuses the values of the other enum
+statement error
+CREATE TABLE s.user_type_names_2.mood_t AS SELECT m FROM s.user_type_names.source_t
+----
+is of type user_type_names_2.mood but expression is of type user_type_names.mood
+
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+CREATE TABLE s.user_type_names_2.mood_t AS SELECT m FROM s.user_type_names.source_t
+
+statement ok
+SET disabled_optimizers = ''
+
+# a type without a name that the database does not have
+statement error
+CREATE TABLE s.user_type_names.unknown_t AS SELECT {'user_type_names_q': 1} AS c
+----
+Composite types in Postgres must be named
+
+query IIII
+SELECT * FROM postgres_query('s', 'SELECT n.nspname::TEXT, c.relname::TEXT, a.attname::TEXT,
+format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname LIKE ''user_type_names%'' AND a.attnum > 0
+AND c.relname IN (''pushed_t'', ''local_t'', ''defined_t'', ''defined'', ''lone_t'', ''mood_t'', ''named_fields_t'',
+''named_fields'', ''named_mood_t'', ''session_type_t'', ''trio_t'') ORDER BY 1, 2, a.attnum')
+----
+user_type_names	defined	p	user_type_names.pair
+user_type_names	defined	m	user_type_names.mood
+user_type_names	defined_t	p	user_type_names.pair
+user_type_names	defined_t	m	user_type_names.mood
+user_type_names	local_t	p	user_type_names.pair
+user_type_names	local_t	m	user_type_names.mood
+user_type_names	local_t	ps	user_type_names.pair[]
+user_type_names	local_t	ms	user_type_names.mood[]
+user_type_names	local_t	b	user_type_names.pair_mood
+user_type_names	named_fields	q	user_type_names.pair
+user_type_names	named_fields	m	user_type_names.mood
+user_type_names	named_fields_t	b	user_type_names.pair_mood
+user_type_names	named_mood_t	m	user_type_names_2.mood
+user_type_names	pushed_t	p	user_type_names.pair
+user_type_names	pushed_t	m	user_type_names.mood
+user_type_names	pushed_t	ps	user_type_names.pair[]
+user_type_names	pushed_t	ms	user_type_names.mood[]
+user_type_names	pushed_t	b	user_type_names.pair_mood
+user_type_names	session_type_t	a	user_type_names.named_fields
+user_type_names_2	mood_t	m	user_type_names_2.mood
+user_type_names_3	lone_t	c	user_type_names.lone
+user_type_names_3	trio_t	c	user_type_names_3."Trio"
+
+query II
+SELECT * FROM s.user_type_names.defined_t
+----
+{'x': 7, 'y': 8}	sad
+
+query I
+SELECT * FROM s.user_type_names_2.mood_t
+----
+happy
+
+foreach schema_name user_type_names user_type_names_2 user_type_names_3
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA {schema_name} CASCADE')
+
+endloop

@@ -1,0 +1,72 @@
+# name: test/sql/storage/attach_copy_from_database_user_types.test
+# description: COPY FROM DATABASE between two Postgres databases with columns of composite and enum types
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE IF EXISTS copy_user_types_target WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('s', 'CREATE DATABASE copy_user_types_target', use_transaction = false)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS copy_user_types CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA copy_user_types')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE copy_user_types.pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE copy_user_types.mood AS ENUM (''sad'', ''happy'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE copy_user_types.rows_t (id INTEGER, p copy_user_types.pair,
+m copy_user_types.mood, ps copy_user_types.pair[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO copy_user_types.rows_t VALUES (1, ROW(1, 2), ''happy'',
+ARRAY[ROW(3, 4)::copy_user_types.pair])')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS source (TYPE POSTGRES, SCHEMA 'copy_user_types')
+
+statement ok
+ATTACH 'dbname=copy_user_types_target' AS target (TYPE POSTGRES)
+
+# the row type of the table is no type to copy, and the columns get the types that were copied
+statement ok
+COPY FROM DATABASE source TO target
+
+query IIII
+SELECT * FROM target.copy_user_types.rows_t
+----
+1	{'x': 1, 'y': 2}	happy	[{'x': 3, 'y': 4}]
+
+query II
+SELECT * FROM postgres_query('target', 'SELECT a.attname::TEXT, format_type(a.atttypid, a.atttypmod)
+FROM pg_attribute a WHERE a.attrelid = ''copy_user_types.rows_t''::regclass AND a.attnum > 0 ORDER BY a.attnum')
+----
+id	integer
+p	copy_user_types.pair
+m	copy_user_types.mood
+ps	copy_user_types.pair[]
+
+statement ok
+DETACH target
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE copy_user_types_target WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA copy_user_types CASCADE')

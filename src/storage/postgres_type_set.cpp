@@ -1,6 +1,7 @@
 #include "storage/postgres_type_set.hpp"
 #include "duckdb/main/client_context.hpp"
 
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/parser/parsed_data/create_type_info.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -89,7 +90,7 @@ void PostgresTypeSet::InitializeEnums(PostgresTransaction &transaction, Postgres
 string PostgresTypeSet::GetInitializeCompositesQuery(const vector<string> &schemas) {
 	string base_query = R"(
 SELECT n.oid, t.typrelid AS id, t.typname as type, pg_attribute.attname, sub_type.typname,
-       sub_type_ns.nspname AS sub_type_schema
+       sub_type_ns.nspname AS sub_type_schema, pg_class.relkind
 FROM pg_type t
 JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
 JOIN pg_class ON pg_class.oid = t.typrelid
@@ -133,7 +134,11 @@ void PostgresTypeSet::CreateCompositeType(ClientContext &context, PostgresTransa
 	info.type = PostgresUtils::UserType(LogicalType::STRUCT(std::move(child_types)), schema.name.GetIdentifierName(),
 	                                    info.GetTypeName().GetIdentifierName());
 	auto type_entry = make_shared_ptr<PostgresTypeEntry>(catalog, schema, info, postgres_type);
-	CreateEntry(transaction, std::move(type_entry));
+	auto entry = CreateEntry(transaction, std::move(type_entry));
+	if (result.GetString(start_row, 6) != "c") {
+		// the row type of a table cannot be created or dropped on its own
+		entry->internal = true;
+	}
 }
 
 void PostgresTypeSet::InitializeCompositeTypes(ClientContext &context, PostgresTransaction &transaction,
@@ -167,9 +172,47 @@ void PostgresTypeSet::LoadEntries(ClientContext &context, PostgresTransaction &t
 	composite_type_result.reset();
 }
 
-string GetCreateTypeSQL(CreateTypeInfo &info, const string &schema_name) {
+static LogicalType RemoveAliases(const LogicalType &type) {
+	return TypeVisitor::VisitReplace(type, [](const LogicalType &child) {
+		bool is_user_type = child.id() == LogicalTypeId::STRUCT || child.id() == LogicalTypeId::ENUM;
+		return is_user_type ? PostgresUtils::RemoveAlias(child) : child;
+	});
+}
+
+static void FindTypes(ClientContext &context, SchemaCatalogEntry &schema, const LogicalType &definition,
+                      vector<LogicalType> &types) {
+	schema.Scan(context, CatalogType::TYPE_ENTRY, [&](CatalogEntry &entry) {
+		auto &user_type = entry.Cast<TypeCatalogEntry>().user_type;
+		if (!entry.internal && RemoveAliases(user_type) == definition) {
+			types.push_back(user_type);
+		}
+	});
+}
+
+LogicalType PostgresTypeSet::FindUserType(ClientContext &context, SchemaCatalogEntry &schema, const LogicalType &type) {
+	if (type.HasAlias()) {
+		return type;
+	}
+	if (type.id() == LogicalTypeId::LIST) {
+		return LogicalType::LIST(FindUserType(context, schema, ListType::GetChildType(type)));
+	}
+	if (type.id() != LogicalTypeId::STRUCT && type.id() != LogicalTypeId::ENUM) {
+		return type;
+	}
+	auto definition = RemoveAliases(type);
+	vector<LogicalType> types;
+	FindTypes(context, schema, definition, types);
+	if (types.empty()) {
+		for (auto &other : schema.ParentCatalog().GetSchemas(context)) {
+			FindTypes(context, other, definition, types);
+		}
+	}
+	return types.size() == 1 ? types[0] : type;
+}
+
+string GetCreateTypeSQL(ClientContext &context, SchemaCatalogEntry &schema, CreateTypeInfo &info) {
 	string sql = "CREATE TYPE ";
-	sql += PostgresUtils::WriteIdentifier(schema_name) + ".";
+	sql += PostgresUtils::WriteIdentifier(schema.name.GetIdentifierName()) + ".";
 	sql += PostgresUtils::WriteIdentifier(info.GetTypeName().GetIdentifierName());
 	sql += " AS ";
 	switch (info.type.id()) {
@@ -195,7 +238,8 @@ string GetCreateTypeSQL(CreateTypeInfo &info, const string &schema_name) {
 			}
 			sql += PostgresUtils::WriteIdentifier(StructType::GetChildName(info.type, c).GetIdentifierName());
 			sql += " ";
-			sql += PostgresUtils::TypeToString(StructType::GetChildType(info.type, c));
+			auto &field_type = StructType::GetChildType(info.type, c);
+			sql += PostgresUtils::TypeToString(PostgresTypeSet::FindUserType(context, schema, field_type));
 		}
 		sql += ")";
 		break;
@@ -210,7 +254,7 @@ optional_ptr<CatalogEntry> PostgresTypeSet::CreateType(ClientContext &context, P
                                                        CreateTypeInfo &info) {
 	auto &conn = transaction.GetConnection(context);
 
-	auto create_sql = GetCreateTypeSQL(info, schema.name.GetIdentifierName());
+	auto create_sql = GetCreateTypeSQL(context, schema, info);
 	conn.Execute(context, create_sql);
 	info.type =
 	    PostgresUtils::UserType(info.type, schema.name.GetIdentifierName(), info.GetTypeName().GetIdentifierName());

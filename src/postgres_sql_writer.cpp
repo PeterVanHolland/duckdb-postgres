@@ -3704,7 +3704,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	bound_info.on_conflict = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT
 	                             ? OnCreateConflict::IGNORE_ON_CONFLICT
 	                             : OnCreateConflict::ERROR_ON_CONFLICT;
-	auto create_sql = GetPostgresCreateTable(bound_info);
+	auto create_sql = GetPostgresCreateTable(context, create_table->schema, bound_info);
 	if (StringUtil::EndsWith(create_sql, ";")) {
 		create_sql = create_sql.substr(0, create_sql.size() - 1);
 	}
