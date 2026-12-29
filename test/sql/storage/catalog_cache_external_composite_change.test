@@ -204,6 +204,73 @@ SELECT * FROM s.composite_change
 ----
 1	{'a': 1}
 
+# two columns change at once: the error names the first one, each of them can have the new type
+foreach builtin,composite one,two two,one
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS composite_change_two; DROP TYPE IF EXISTS composite_change_next;
+    CREATE TABLE composite_change_two AS SELECT one, two
+    FROM (SELECT 7::BIGINT AS {builtin}, ROW(7)::composite_change_type AS {composite}) AS v', prepare = FALSE)
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT {builtin}, {composite} FROM s.composite_change_two
+----
+7	{'a': 7}
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE composite_change_next AS (x INTEGER);
+    ALTER TABLE composite_change_two ALTER COLUMN {builtin} TYPE DOUBLE PRECISION, ALTER COLUMN {composite}
+    TYPE composite_change_next USING ROW(({composite}).a)::composite_change_next', prepare = FALSE)
+
+statement error
+SELECT * FROM s.composite_change_two
+----
+The type of the column "one" of the Postgres table "public"."composite_change_two" was changed
+
+query II
+SELECT {builtin}, {composite} FROM s.composite_change_two
+----
+7.0	{'x': 7}
+
+# the type is created again under its name
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change_two ALTER COLUMN {builtin} TYPE BIGINT, ALTER COLUMN {composite} TYPE TEXT;
+    DROP TYPE composite_change_next; CREATE TYPE composite_change_next AS (y INTEGER); ALTER TABLE composite_change_two
+    ALTER COLUMN {composite} TYPE composite_change_next USING {composite}::composite_change_next', prepare = FALSE)
+
+statement error
+SELECT * FROM s.composite_change_two
+----
+The type of the column "one" of the Postgres table "public"."composite_change_two" was changed
+
+statement ok
+INSERT INTO s.composite_change_two ({builtin}, {composite}) VALUES (8, {'y': 8})
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change_two ALTER COLUMN {builtin} TYPE DOUBLE PRECISION, ALTER COLUMN {composite} TYPE TEXT;
+    DROP TYPE composite_change_next; CREATE TYPE composite_change_next AS (z INTEGER); ALTER TABLE composite_change_two
+    ALTER COLUMN {composite} TYPE composite_change_next USING {composite}::composite_change_next', prepare = FALSE)
+
+statement error
+SELECT * FROM s.composite_change_two
+----
+The type of the column "one" of the Postgres table "public"."composite_change_two" was changed
+
+query I
+DELETE FROM s.composite_change_two WHERE {composite}.z = 8
+----
+1
+
+query II
+SELECT {builtin}, {composite} FROM s.composite_change_two
+----
+7.0	{'z': 7}
+
+endloop
+
 endloop
 
 # an attachment with the default settings: a SELECT of the columns of a table is a scan there too
@@ -292,8 +359,52 @@ SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%p
 ----
 0
 
+# the same for a column that has a builtin type now, the composite type beside it is not new
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change ALTER COLUMN id TYPE BIGINT')
+
+statement error
+SELECT * FROM s.composite_change
+----
+The type of the column "id" of the Postgres table "public"."composite_change" was changed
+
+query IT
+SELECT * FROM s.composite_change
+----
+1	{'a': 1, 'b': NULL}
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_enum%'
+----
+0
+
 statement ok
 CALL disable_logging()
+
+# a statement that is pushed down reads two changed tables, the second one has the new type
+statement ok
+CALL postgres_clear_cache()
+
+query IT
+SELECT t.id, n.one FROM other.public.composite_change AS t, other.public.composite_change_two AS n
+----
+1	{'z': 7}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change ALTER COLUMN id TYPE DOUBLE PRECISION;
+    ALTER TABLE composite_change_two ALTER COLUMN one TYPE TEXT; DROP TYPE composite_change_next;
+    CREATE TYPE composite_change_next AS (w INTEGER); ALTER TABLE composite_change_two
+    ALTER COLUMN one TYPE composite_change_next USING one::composite_change_next', prepare = FALSE)
+
+statement error
+SELECT t.id, n.one FROM other.public.composite_change AS t, other.public.composite_change_two AS n
+----
+The type of the column "id" of the Postgres table "public"."composite_change" was changed
+
+query IT
+SELECT t.id, n.one FROM other.public.composite_change AS t, other.public.composite_change_two AS n
+----
+1.0	{'w': 7}
 
 statement ok
 DETACH other
