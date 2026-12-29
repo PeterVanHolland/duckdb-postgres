@@ -20,6 +20,7 @@
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
+#include "duckdb/parser/expression_map.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/expression/default_expression.hpp"
@@ -65,6 +66,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
@@ -97,6 +99,7 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
                                                    bool has_signed_zeros) {
 	PostgresSQLWriter writer(context, catalog);
 	writer.CollectNames(node);
+	writer.CollectTypes(node);
 	writer.CollectResultNodes(node);
 	writer.has_signed_zeros = has_signed_zeros;
 	writer.result_types = result_types;
@@ -538,6 +541,17 @@ void PostgresSQLWriter::PushStatementScopes() {
 		if (!tables.empty()) {
 			PushScope(std::move(tables));
 		}
+	}
+}
+
+void PostgresSQLWriter::UseStatementScopes(const std::function<void()> &callback) {
+	bool is_outermost = name_scopes.empty();
+	if (is_outermost) {
+		PushStatementScopes();
+	}
+	callback();
+	if (is_outermost) {
+		name_scopes.clear();
 	}
 }
 
@@ -1234,16 +1248,14 @@ static Identifier PostgresSourceName(idx_t index) {
 }
 
 LogicalType PostgresSQLWriter::InferValueType(const ParsedExpression &expr) {
-	auto value = expr.Copy();
+	auto known_type = FindType(expr);
+	if (known_type) {
+		return *known_type;
+	}
+	vector<const_reference<ParsedExpression>> parts;
+	auto value = CopyMarked(expr, parts);
 	vector<LogicalType> source_types;
-	bool is_outermost = name_scopes.empty();
-	if (is_outermost) {
-		PushStatementScopes();
-	}
-	ReplaceSources(value, source_types);
-	if (is_outermost) {
-		name_scopes.clear();
-	}
+	UseStatementScopes([&]() { ReplaceSources(value, source_types); });
 	if (value->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		return source_types[0];
 	}
@@ -1261,7 +1273,7 @@ LogicalType PostgresSQLWriter::InferValueType(const ParsedExpression &expr) {
 		probe->groups.group_expressions.push_back(make_uniq<ColumnRefExpression>(PostgresSourceName(i)));
 	}
 	probe->from_table = make_uniq<SubqueryRef>(std::move(sources));
-	auto types = BindTypes(*probe);
+	auto types = BindTypes(*probe, parts);
 	return types.empty() ? LogicalType(LogicalType::INVALID) : types[0];
 }
 
@@ -1285,7 +1297,8 @@ void PostgresSQLWriter::ReplaceSources(unique_ptr<ParsedExpression> &expr, vecto
 	LogicalType type;
 	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
 		type = InferOuterColumnType(expr->Cast<ColumnRefExpression>());
-	} else if (expr->GetExpressionClass() == ExpressionClass::STAR) {
+	} else if (expr->GetExpressionClass() == ExpressionClass::STAR ||
+	           expr->GetExpressionType() == ExpressionType::GROUPING_FUNCTION) {
 		// the star of count(t.*) can have any type
 		type = LogicalType::BIGINT;
 	} else if (expr->GetExpressionClass() != ExpressionClass::SUBQUERY) {
@@ -1318,11 +1331,14 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 	return BindTypes(*probe);
 }
 
-vector<LogicalType> PostgresSQLWriter::BindTypes(QueryNode &probe) {
+vector<LogicalType> PostgresSQLWriter::BindTypes(QueryNode &probe,
+                                                 const vector<const_reference<ParsedExpression>> &parts) {
 	QualifyTables(probe, catalog.GetName());
 	try {
 		auto binder = Binder::CreateBinder(context);
-		return binder->Bind(probe).types;
+		auto bound = binder->Bind(probe);
+		ReadTypes(*bound.plan, parts);
+		return bound.types;
 	} catch (std::exception &) {
 		// e.g. a correlated column reference
 		return vector<LogicalType>();
@@ -1509,7 +1525,19 @@ static string PostgresColumnReadType(TableCatalogEntry &table, const ColumnDefin
 	return string();
 }
 
+//! Whether a Postgres type has a NUMERIC that DuckDB reads as a DOUBLE
+static bool PostgresReadsNumeric(const PostgresType &type) {
+	return type.info == PostgresTypeAnnotation::NUMERIC_AS_DOUBLE ||
+	       std::any_of(type.children.begin(), type.children.end(), PostgresReadsNumeric);
+}
+
+void PostgresSQLWriter::FindNumerics(TableCatalogEntry &table) {
+	auto &types = table.Cast<PostgresTableEntry>().postgres_types;
+	has_numerics = has_numerics || std::any_of(types.begin(), types.end(), PostgresReadsNumeric);
+}
+
 void PostgresSQLWriter::AddTableNames(TableCatalogEntry &table) {
+	FindNumerics(table);
 	AddCatalogName(table.ParentSchema().name.GetIdentifierName());
 	AddCatalogName(table.name.GetIdentifierName());
 	auto &pg_table = table.Cast<PostgresTableEntry>();
@@ -2212,18 +2240,18 @@ bool PostgresSQLWriter::CanBeNegativeZero(const ParsedExpression &expr) {
 	return InferZeroType(expr).IsFloating();
 }
 
-string PostgresSQLWriter::WriteDivision(const ParsedExpression &left, const ParsedExpression &right) {
+string PostgresSQLWriter::WriteDivision(const ParsedExpression &left, const ParsedExpression &right, bool is_float) {
 	if (!HasDefaultDivisionSemantics()) {
 		throw PostgresPushdownNotSupported("non-default division semantics");
 	}
 	double divisor;
 	if (PostgresTryGetDouble(right, divisor) && divisor != 0) {
 		// division by a non-zero constant
-		return "(" + PostgresFloat8(WriteExpression(left)) + " / " + WriteExpression(right) + ")";
+		return "(" + PostgresFloat8(WriteOperand(left, is_float)) + " / " + WriteOperand(right, is_float) + ")";
 	}
 	bool can_be_negative = CanBeNegativeZero(right);
-	auto x = PostgresFloat8(WriteRepeated(left, 2));
-	auto y = PostgresFloat8(WriteRepeated(right, can_be_negative ? 3 : 2));
+	auto x = PostgresFloat8(WriteRepeated(left, 2, is_float));
+	auto y = PostgresFloat8(WriteRepeated(right, can_be_negative ? 3 : 2, is_float));
 	// Postgres raises an error for a division by zero
 	return "(CASE WHEN " + y + " = 0 THEN " + x + " * " + PostgresInfinity(y, can_be_negative) + " ELSE " + x + " / " +
 	       y + " END)";
@@ -2592,6 +2620,9 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		}
 		if (i == column_index && binding_table) {
 			result += WriteColumnName(*binding_table, binding_table->GetColumn(names[i]));
+		} else if (on_conflict_target && names[i] == "excluded") {
+			// the name of the inserted row has one spelling in Postgres
+			result += PostgresUtils::WriteIdentifier("excluded");
 		} else {
 			result += WriteIdentifier(names[i]);
 		}
@@ -2829,8 +2860,7 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 				throw PostgresPushdownNotSupported("unsupported argument type for " + name);
 			}
 		}
-		if (name == "sum" && children.size() == 1 &&
-		    InferType(children[0].GetExpression()).id() == LogicalTypeId::FLOAT) {
+		if (IsFloatSum(name, children)) {
 			// Postgres sums REAL values in single precision, DuckDB in double precision
 			return "sum(" + string(distinct ? "DISTINCT " : "") + "CAST(" +
 			       WriteExpression(children[0].GetExpression()) + " AS DOUBLE PRECISION)" + order_by + ")";
@@ -2899,6 +2929,14 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 	return result;
 }
 
+bool PostgresSQLWriter::IsFloatSum(const string &name, const vector<FunctionArgument> &children) {
+	if (name != "sum" || children.size() != 1) {
+		return false;
+	}
+	auto &value = children[0].GetExpression();
+	return (widens_floats ? InferFloatType(value) : InferType(value)).id() == LogicalTypeId::FLOAT;
+}
+
 string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const string &name) {
 	auto &children = func.GetArguments();
 	vector<string> filters;
@@ -2917,6 +2955,18 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 			}
 		}
 		order_by = " ORDER BY " + WriteOrderList(func.OrderBy()->orders);
+	}
+	if (!order_by.empty() && func.Distinct() && IsFloatSum(name, children)) {
+		// the ORDER BY expressions of a DISTINCT aggregate must appear in its arguments, where the sum has a cast
+		vector<OrderByNode> orders;
+		for (auto &order : func.OrderBy()->orders) {
+			auto key = make_uniq<CastExpression>(LogicalType::DOUBLE, order.expression->Copy());
+			orders.emplace_back(order.type, order.null_order, std::move(key));
+		}
+		order_by = " ORDER BY " + WriteOrderList(orders);
+		for (auto &order : orders) {
+			built_expressions.push_back(std::move(order.expression));
+		}
 	}
 	string result;
 	if (name == "count_if" || name == "countif") {
@@ -3250,8 +3300,126 @@ bool PostgresSQLWriter::TryWriteDoubleAggregate(const ParsedExpression &expr, st
 	return true;
 }
 
+static string PostgresReal(const string &value) {
+	return "CAST(" + value + " AS REAL)";
+}
+
+//! Whether Postgres returns a DOUBLE PRECISION for a FLOAT
+static bool PostgresReturnsDouble(const FunctionExpression &func) {
+	static const case_insensitive_set_t FUNCTIONS = {"floor", "ceil", "ceiling", "trunc", "median", "quantile_cont"};
+	return FUNCTIONS.count(func.FunctionName().GetIdentifierName()) > 0;
+}
+
 string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
-	return PostgresIsAggregateCall(func) ? WriteVerifiedAggregate(func) : WriteFunctionInternal(func);
+	auto result = PostgresIsAggregateCall(func) ? WriteVerifiedAggregate(func) : WriteFunctionInternal(func);
+	bool is_float = PostgresReturnsDouble(func) && InferFloatType(func).id() == LogicalTypeId::FLOAT;
+	return is_float ? PostgresReal(result) : result;
+}
+
+optional_ptr<const LogicalType> PostgresSQLWriter::FindType(const ParsedExpression &expr) const {
+	auto entry = bound_types.find(&expr);
+	if (entry == bound_types.end() || entry->second.id() == LogicalTypeId::INVALID) {
+		return nullptr;
+	}
+	return entry->second;
+}
+
+LogicalType PostgresSQLWriter::InferFloatType(const ParsedExpression &expr) {
+	if (!widens_floats) {
+		return LogicalType();
+	}
+	auto type = InferValueType(expr);
+	if (type.id() == LogicalTypeId::INVALID) {
+		throw PostgresPushdownNotSupported("cannot determine the type of an expression with a FLOAT");
+	}
+	return type;
+}
+
+LogicalType PostgresSQLWriter::InferCommonType(const LogicalType &type, const ParsedExpression &value) {
+	// a string constant is converted to the type of the other values
+	bool is_string = value.GetExpressionClass() == ExpressionClass::CONSTANT &&
+	                 value.Cast<ConstantExpression>().GetLiteral().ToValue().type().id() == LogicalTypeId::VARCHAR;
+	return is_string ? type : LogicalType::ForceMaxLogicalType(context, type, InferFloatType(value));
+}
+
+string PostgresSQLWriter::WriteConstantAs(const Value &value, const LogicalType &type) {
+	auto cast_value = value.TryCastAs(context, type);
+	if (!cast_value || !PostgresCapabilities::SupportsValue(*cast_value)) {
+		// DuckDB raises an error
+		throw PostgresPushdownNotSupported("constant cannot be converted to the compared type");
+	}
+	return WriteConstant(*cast_value);
+}
+
+string PostgresSQLWriter::WriteCommonValue(const ParsedExpression &value, const LogicalType &type) {
+	if (!widens_floats) {
+		return WriteExpression(value);
+	}
+	Value constant;
+	if (type.id() == LogicalTypeId::FLOAT && PostgresCapabilities::TryGetConstantValue(value, constant)) {
+		return WriteConstantAs(constant, type);
+	}
+	auto result = WriteExpression(value);
+	auto converted = ConvertFloat(result, InferFloatType(value), type);
+	return converted.empty() ? result : converted;
+}
+
+string PostgresSQLWriter::WriteOperand(const ParsedExpression &operand, bool is_float) {
+	return is_float ? WriteCommonValue(operand, LogicalType::FLOAT) : WriteExpression(operand);
+}
+
+vector<LogicalType> PostgresSQLWriter::InferBranchTypes(const SetOperationNode &node) {
+	auto result = InferResultTypes(*node.children[0]);
+	for (auto &child : node.children) {
+		auto types = InferResultTypes(*child);
+		if (types.size() != result.size()) {
+			throw PostgresPushdownNotSupported("queries with different numbers of columns");
+		}
+		for (idx_t i = 0; i < types.size(); i++) {
+			result[i] = LogicalType::ForceMaxLogicalType(context, result[i], types[i]);
+		}
+	}
+	return result;
+}
+
+vector<LogicalType> PostgresSQLWriter::InferResultTypes(const QueryNode &node) {
+	vector<LogicalType> result;
+	if (!widens_floats) {
+		return result;
+	}
+	auto entry = result_cache.find(&node);
+	if (entry != result_cache.end()) {
+		return entry->second;
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		cte_scopes.push_back(node.cte_map);
+		result = InferBranchTypes(node.Cast<SetOperationNode>());
+		cte_scopes.pop_back();
+	} else {
+		for (auto &expr : node.Cast<SelectNode>().select_list) {
+			auto type = FindType(*expr);
+			if (type) {
+				result.push_back(*type);
+				continue;
+			}
+			// e.g. a star or a subquery
+			result.clear();
+			auto query = make_uniq<SelectStatement>();
+			query->node = node.Copy();
+			auto row = InferNestedType(PostgresSelectRows(std::move(query), GetUnusedName()), name_scopes.size());
+			if (row.id() == LogicalTypeId::STRUCT) {
+				for (auto &column : StructType::GetChildTypes(row)) {
+					result.push_back(column.second);
+				}
+			}
+			break;
+		}
+	}
+	if (result.empty()) {
+		throw PostgresPushdownNotSupported("cannot determine the columns of a query with a FLOAT");
+	}
+	result_cache[&node] = result;
+	return result;
 }
 
 string PostgresSQLWriter::WriteFunctionInternal(const FunctionExpression &func) {
@@ -3279,6 +3447,7 @@ string PostgresSQLWriter::WriteFunctionInternal(const FunctionExpression &func) 
 		if (children.size() == 2) {
 			auto &left_expr = children[0].GetExpression();
 			auto &right_expr = children[1].GetExpression();
+			bool is_float = InferFloatType(func).id() == LogicalTypeId::FLOAT;
 			if (name == "/" || name == "%" || name == "||") {
 				auto left_type = InferType(left_expr);
 				auto right_type = InferType(right_expr);
@@ -3286,7 +3455,8 @@ string PostgresSQLWriter::WriteFunctionInternal(const FunctionExpression &func) 
 					if (!PostgresIsNumericType(left_type) || !PostgresIsNumericType(right_type)) {
 						throw PostgresPushdownNotSupported("unsupported division");
 					}
-					return WriteDivision(left_expr, right_expr);
+					auto division = WriteDivision(left_expr, right_expr, is_float);
+					return is_float ? PostgresReal(division) : division;
 				}
 				if (name == "%") {
 					if (!HasDefaultDivisionSemantics()) {
@@ -3309,22 +3479,38 @@ string PostgresSQLWriter::WriteFunctionInternal(const FunctionExpression &func) 
 					}
 				}
 			}
-			return "(" + WriteExpression(left_expr) + " " + name + " " + WriteExpression(right_expr) + ")";
+			return "(" + WriteOperand(left_expr, is_float) + " " + name + " " + WriteOperand(right_expr, is_float) +
+			       ")";
 		}
 		throw InternalException("PostgresSQLWriter: unsupported operator %s - should have been blocked by "
 		                        "SupportsPushdown",
 		                        name);
 	}
-	bool is_extremum = has_signed_zeros && (name == "greatest" || name == "least") && children.size() > 1;
-	if (is_extremum && children.size() == 2 && children[0].GetExpression().Equals(children[1].GetExpression())) {
+	bool is_extremum = (name == "greatest" || name == "least") && children.size() > 1;
+	if (is_extremum && has_signed_zeros && children.size() == 2 &&
+	    children[0].GetExpression().Equals(children[1].GetExpression())) {
 		// the optimizer of DuckDB can replace the call by its operand
 		throw PostgresUnknownZeroSign();
 	}
-	if (!is_extremum || InferZeroType(func).id() != LogicalTypeId::FLOAT) {
+	LogicalType type;
+	bool has_float = false;
+	if (is_extremum) {
+		type = widens_floats ? InferFloatType(func) : InferZeroType(func);
+		has_float = type.id() == LogicalTypeId::FLOAT;
+		for (auto &child : children) {
+			has_float = has_float || InferFloatType(child.GetExpression()).id() == LogicalTypeId::FLOAT;
+		}
+	}
+	if (!has_float) {
 		return WriteFunctionCall(func.FunctionName().GetIdentifierName(), children, func.Distinct(), string());
 	}
 	// WriteFunctionCall would compare a string constant beside the numbers as text
-	return PostgresPositiveZero(name + "(" + WriteArgumentList(children) + ")");
+	vector<string> values;
+	for (auto &child : children) {
+		values.push_back(WriteCommonValue(child.GetExpression(), type));
+	}
+	auto result = name + "(" + StringUtil::Join(values, ", ") + ")";
+	return has_signed_zeros && type.id() == LogicalTypeId::FLOAT ? PostgresPositiveZero(result) : result;
 }
 
 static string PostgresWriteWindowBoundary(WindowBoundary boundary, const string &boundary_expr) {
@@ -3396,8 +3582,17 @@ string PostgresSQLWriter::WriteFrameOffset(const WindowExpression &window, const
 }
 
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
-	string result = WriteFunctionCall(window.FunctionName().GetIdentifierName(), window.GetArguments(),
-	                                  window.Distinct(), string());
+	auto name = StringUtil::Lower(window.FunctionName().GetIdentifierName());
+	auto &arguments = window.GetArguments();
+	string result;
+	if (arguments.size() == 3) {
+		// DuckDB converts a default with a FLOAT to the type of the values, Postgres finds a common type
+		auto &value = arguments[0].GetExpression();
+		result = name + "(" + WriteExpression(value) + ", " + WriteExpression(arguments[1].GetExpression()) + ", " +
+		         WriteCommonValue(arguments[2].GetExpression(), InferFloatType(value)) + ")";
+	} else {
+		result = WriteFunctionCall(name, arguments, window.Distinct(), string());
+	}
 	if (window.Filter()) {
 		result += " FILTER (WHERE " + WriteExpression(*window.Filter()) + ")";
 	}
@@ -3455,8 +3650,14 @@ string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 		return "(" + WriteExpression(*children[0]) + " IS NOT NULL)";
 	case ExpressionType::OPERATOR_NOT:
 		return "(NOT " + WriteExpressionList(children) + ")";
-	case ExpressionType::OPERATOR_COALESCE:
-		return "COALESCE(" + WriteExpressionList(children) + ")";
+	case ExpressionType::OPERATOR_COALESCE: {
+		auto type = InferFloatType(op);
+		vector<string> values;
+		for (auto &child : children) {
+			values.push_back(WriteCommonValue(*child, type));
+		}
+		return "COALESCE(" + StringUtil::Join(values, ", ") + ")";
+	}
 	case ExpressionType::OPERATOR_NULLIF:
 		return "NULLIF(" + WriteExpressionList(children) + ")";
 	case ExpressionType::GROUPING_FUNCTION:
@@ -3487,11 +3688,12 @@ string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 
 string PostgresSQLWriter::WriteCase(const CaseExpression &case_expr) {
 	string result = "CASE";
+	auto type = InferFloatType(case_expr);
 	for (auto &check : case_expr.CaseChecks()) {
 		result += " WHEN " + WriteExpression(*check.when_expr);
-		result += " THEN " + WriteExpression(*check.then_expr);
+		result += " THEN " + WriteCommonValue(*check.then_expr, type);
 	}
-	result += " ELSE " + WriteExpression(case_expr.Else());
+	result += " ELSE " + WriteCommonValue(case_expr.Else(), type);
 	result += " END";
 	return result;
 }
@@ -3520,14 +3722,14 @@ static string PostgresComparisonOperator(ExpressionType type) {
 	}
 }
 
-string PostgresSQLWriter::WriteRepeated(const ParsedExpression &expr, idx_t copies) {
+string PostgresSQLWriter::WriteRepeated(const ParsedExpression &expr, idx_t copies, bool is_float) {
 	static constexpr idx_t MAX_COPIES = 1000;
 	auto outer_copies = copy_count;
 	copy_count *= copies;
 	if (copies > 1 && outer_copies > 1 && copy_count > MAX_COPIES) {
 		throw PostgresPushdownNotSupported("nested expressions are repeated too often");
 	}
-	auto result = WriteExpression(expr);
+	auto result = WriteOperand(expr, is_float);
 	copy_count = outer_copies;
 	return result;
 }
@@ -3568,8 +3770,14 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 		any_constant = any_constant || is_constant[i];
 		any_expression = any_expression || !is_constant[i];
 	}
+	// Postgres compares a REAL with a number of another type as DOUBLE PRECISION, arrays and rows need equal types
+	bool has_float = false;
+	for (auto &operand : operands) {
+		has_float = has_float || TypeVisitor::Contains(InferFloatType(operand.get()), LogicalTypeId::FLOAT);
+	}
 	vector<string> result;
-	if ((!any_constant || !any_expression) && !pin_collation) {
+	bool needs_types = (any_constant && any_expression) || pin_collation;
+	if (!needs_types && !has_float) {
 		for (auto &operand : operands) {
 			result.push_back(result.empty() ? WriteFirstOperand(operands, ordering) : WriteExpression(operand.get()));
 		}
@@ -3577,7 +3785,8 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 	}
 	vector<LogicalType> types;
 	for (idx_t i = 0; i < operands.size(); i++) {
-		types.push_back(is_constant[i] ? values[i].type() : InferType(operands[i].get()));
+		auto &operand = operands[i].get();
+		types.push_back(is_constant[i] ? values[i].type() : needs_types ? InferType(operand) : InferFloatType(operand));
 		if (types.back().id() == LogicalTypeId::INVALID) {
 			throw PostgresPushdownNotSupported("cannot determine the type of a comparison operand");
 		}
@@ -3610,15 +3819,14 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 				result.push_back(WriteExpression(operands[i].get()));
 				continue;
 			}
-			auto cast_value = values[i].TryCastAs(context, target);
-			if (!cast_value || !PostgresCapabilities::SupportsValue(*cast_value)) {
-				// DuckDB raises an error
-				throw PostgresPushdownNotSupported("constant cannot be converted to the compared type");
-			}
-			result.push_back(WriteConstant(*cast_value));
+			result.push_back(WriteConstantAs(values[i], target));
 		} else {
 			auto expr_str = i == 0 ? WriteFirstOperand(operands, ordering) : WriteExpression(operands[i].get());
-			if (types[i] != target) {
+			bool is_nested = has_float && target.IsNested();
+			auto nested_str = is_nested ? ConvertFloat(expr_str, types[i], target) : string();
+			if (!nested_str.empty()) {
+				expr_str = nested_str;
+			} else if (types[i] != target) {
 				expr_str = WriteCast(expr_str, types[i], target);
 			} else if (has_trailing_blanks) {
 				expr_str = "CAST(" + expr_str + " AS TEXT)";
@@ -3686,8 +3894,27 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 		auto comparison_type = subquery.GetComparisonType();
 		bool ordering =
 		    comparison_type != ExpressionType::COMPARE_EQUAL && comparison_type != ExpressionType::COMPARE_NOTEQUAL;
-		auto child = ordering ? WriteOrderedExpression(*subquery.GetChild()) : WriteExpression(*subquery.GetChild());
-		return "(" + child + " " + PostgresComparisonOperator(comparison_type) + " ANY(" + WriteQueryNode(node) + "))";
+		auto &child_expr = *subquery.GetChild();
+		auto types = InferResultTypes(node);
+		auto type = types.empty() ? LogicalType() : InferCommonType(types[0], child_expr);
+		string child;
+		if (type.id() == LogicalTypeId::FLOAT) {
+			// DuckDB compares a FLOAT with the results of the query as a FLOAT
+			child = WriteCommonValue(child_expr, type);
+		} else {
+			child = ordering ? WriteOrderedExpression(child_expr) : WriteExpression(child_expr);
+		}
+		if (type.IsNested()) {
+			// Postgres compares two arrays or rows only when their values have the same types
+			auto nested_str = ConvertFloat(child, InferFloatType(child_expr), type);
+			child = nested_str.empty() ? child : nested_str;
+		}
+		auto query = WriteQueryNode(node);
+		auto value = types.empty() ? string() : ConvertFloat("value", types[0], type);
+		if (!value.empty()) {
+			query = "SELECT " + value + " FROM (" + query + ") AS branch(value)";
+		}
+		return "(" + child + " " + PostgresComparisonOperator(comparison_type) + " ANY(" + query + "))";
 	}
 	default:
 		throw InternalException("PostgresSQLWriter: unsupported subquery type - should have been blocked by "
@@ -3766,14 +3993,8 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		return "(" + written[0] + " BETWEEN " + written[1] + " AND " + written[2] + ")";
 	}
 	case ExpressionClass::SUBQUERY: {
-		bool is_outermost = name_scopes.empty();
-		if (is_outermost) {
-			PushStatementScopes();
-		}
-		auto result = WriteSubquery(expr.Cast<SubqueryExpression>());
-		if (is_outermost) {
-			name_scopes.clear();
-		}
+		string result;
+		UseStatementScopes([&]() { result = WriteSubquery(expr.Cast<SubqueryExpression>()); });
 		return result;
 	}
 	default:
@@ -3873,6 +4094,9 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			}
 			return (lateral ? "LATERAL " : "") + result + WriteTableAlias(ref);
 		}
+		if (join.ref_type == JoinRefType::NATURAL || !join.using_columns.empty()) {
+			VerifyMergedColumns(*join.left, *join.right, join.using_columns);
+		}
 		string result = "(" + WriteTableRef(*join.left, lateral) + " ";
 		bool lateral_right = false;
 		if (join.ref_type == JoinRefType::CROSS) {
@@ -3955,16 +4179,21 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		string result = "(VALUES ";
 		EmptyTableRef no_tables;
 		PushScope({no_tables});
+		vector<LogicalType> types(expression_list.values[0].size(), LogicalType::SQLNULL);
 		for (auto &row : expression_list.values) {
+			for (idx_t i = 0; i < row.size() && widens_floats; i++) {
+				types[i] = InferCommonType(types[i], *row[i]);
+			}
 			for (auto &value : row) {
 				VerifyNames(*value);
 			}
 		}
 		for (idx_t row = 0; row < expression_list.values.size(); row++) {
-			if (row > 0) {
-				result += ", ";
+			vector<string> values;
+			for (auto &value : expression_list.values[row]) {
+				values.push_back(WriteCommonValue(*value, types[values.size()]));
 			}
-			result += "(" + WriteExpressionList(expression_list.values[row]) + ")";
+			result += (row > 0 ? ", (" : "(") + StringUtil::Join(values, ", ") + ")";
 		}
 		name_scopes.pop_back();
 		result += ")";
@@ -4093,6 +4322,15 @@ static idx_t PostgresFirstStar(const vector<unique_ptr<ParsedExpression>> &selec
 	return select_list.size();
 }
 
+//! The index of the last star of a select list, its size if there is none
+static idx_t PostgresLastStar(const vector<unique_ptr<ParsedExpression>> &select_list) {
+	auto last_star = PostgresFirstStar(select_list);
+	for (idx_t i = last_star; i < select_list.size(); i++) {
+		last_star = select_list[i]->GetExpressionClass() == ExpressionClass::STAR ? i : last_star;
+	}
+	return last_star;
+}
+
 //! The result column an ORDER BY key refers to - false if the key is not a position or an alias but an expression
 static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
                                         const vector<unique_ptr<ParsedExpression>> &select_list,
@@ -4140,6 +4378,63 @@ static bool PostgresTryGetOrderedColumn(const ParsedExpression &key,
 		column.position = index.GetIndex() + 1;
 	}
 	return true;
+}
+
+//! The indexes of the results that can be converted where they are selected, none for a key, a star and an entry
+//! between two stars
+static vector<optional_idx> PostgresFindResults(const SelectNode &node, idx_t result_count) {
+	auto &entries = node.select_list;
+	vector<const_reference<ParsedExpression>> subqueries;
+	unordered_set<idx_t> positions;
+	identifier_set_t names;
+	bool has_only_keys = false;
+	auto add_key = [&](const ParsedExpression &key) {
+		PostgresOrderedColumn column;
+		if (!PostgresTryGetOrderedColumn(key, entries, column)) {
+			return;
+		}
+		if (column.position.IsValid()) {
+			positions.insert(column.position.GetIndex());
+		}
+		// Postgres finds all results with the name of a key
+		names.insert(key.GetName());
+	};
+	for (auto &group : node.groups.group_expressions) {
+		if (group->HasSubquery()) {
+			// Postgres finds a key with a subquery only as a whole result
+			subqueries.push_back(*group);
+		}
+		add_key(*group);
+	}
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				has_only_keys = has_only_keys || order.expression->GetExpressionClass() == ExpressionClass::STAR;
+				add_key(*order.expression);
+			}
+		} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			auto &targets = modifier->Cast<DistinctModifier>().distinct_on_targets;
+			has_only_keys = has_only_keys || targets.empty();
+			for (auto &target : targets) {
+				add_key(*target);
+			}
+		}
+	}
+	vector<optional_idx> result(entries.size());
+	auto first_star = PostgresFirstStar(entries);
+	auto last_star = PostgresLastStar(entries);
+	for (idx_t i = 0; i < entries.size() && !has_only_keys; i++) {
+		if (i >= first_star && i <= last_star) {
+			continue;
+		}
+		auto index = i < first_star ? i : result_count - entries.size() + i;
+		bool is_key = positions.count(index + 1) > 0 || names.count(entries[i]->GetName()) > 0;
+		for (auto &subquery : subqueries) {
+			is_key = is_key || subquery.get().Equals(*entries[i]);
+		}
+		result[i] = is_key ? optional_idx() : optional_idx(index);
+	}
+	return result;
 }
 
 //! The leftmost SELECT of a set operation, which determines the names and types of its result columns
@@ -4543,6 +4838,188 @@ static BoundStatement PostgresBindQuery(ClientContext &context, const Identifier
 	}
 }
 
+//! The length of the location that marks an expression, no text is that long
+static constexpr idx_t EXPRESSION_MARK = QueryLocation::INVALID_OFFSET - 1;
+
+using PostgresExpressionCallback = std::function<void(ParsedExpression &expr)>;
+
+static void PostgresEnumerateExpressions(QueryNode &node, const PostgresExpressionCallback &callback);
+
+static void PostgresEnumerateExpressions(ParsedExpression &expr, const PostgresExpressionCallback &callback) {
+	callback(expr);
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		PostgresEnumerateExpressions(*expr.Cast<SubqueryExpression>().SubqueryMutable()->node, callback);
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](ParsedExpression &child) { PostgresEnumerateExpressions(child, callback); });
+}
+
+static void PostgresEnumerateExpressions(QueryNode &node, const PostgresExpressionCallback &callback) {
+	ParsedExpressionIterator::EnumerateQueryNodeChildren(
+	    node, [&](unique_ptr<ParsedExpression> &child) { PostgresEnumerateExpressions(*child, callback); },
+	    [](TableRef &) {});
+}
+
+//! Marks a copy of an expression or of a statement with the positions of the expressions, DuckDB keeps the location
+template <class T>
+static void PostgresMarkExpressions(T &copy) {
+	idx_t position = 0;
+	PostgresEnumerateExpressions(
+	    copy, [&](ParsedExpression &expr) { expr.SetQueryLocation(QueryLocation(position++, EXPRESSION_MARK)); });
+}
+
+//! Lists an expression and its parts by these positions
+static void PostgresListExpressions(const ParsedExpression &expr,
+                                    vector<const_reference<ParsedExpression>> &expressions) {
+	expressions.push_back(expr);
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		PostgresEnumerateExpressions(*expr.Cast<SubqueryExpression>().Subquery()->node,
+		                             [&](ParsedExpression &part) { expressions.push_back(part); });
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { PostgresListExpressions(child, expressions); });
+}
+
+//! Whether DuckDB can leave out an expression and use its value, which gets the location of the expression then
+static bool PostgresIsWrapper(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CAST ||
+	       (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+	        expr.Cast<OperatorExpression>().GetChildren().size() == 1);
+}
+
+//! Reads the types of the marked expressions in a plan
+class PostgresTypeReader : public LogicalOperatorVisitor {
+public:
+	PostgresTypeReader(const vector<const_reference<ParsedExpression>> &expressions,
+	                   unordered_map<const ParsedExpression *, LogicalType> &types)
+	    : expressions(expressions), types(types) {
+	}
+
+	void VisitExpression(unique_ptr<Expression> *expression) override {
+		LogicalOperatorVisitor::VisitExpression(expression);
+		auto location = (*expression)->GetQueryLocation();
+		if (location.length != EXPRESSION_MARK) {
+			return;
+		}
+		// a cast that DuckDB adds has the location of its value
+		reference<const Expression> value = **expression;
+		while (BoundCastExpression::IsCast(value.get())) {
+			value = BoundCastExpression::Child(value.get().Cast<BoundFunctionExpression>());
+		}
+		auto position = location.offset;
+		SetType(position, value);
+		// a column can stand for a key, whose parts have other types
+		bool is_left_out = value.get().GetQueryLocation() == location &&
+		                   value.get().GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF;
+		while (is_left_out && PostgresIsWrapper(expressions[position])) {
+			SetType(++position, value);
+		}
+	}
+
+private:
+	void SetType(idx_t position, const Expression &value) {
+		auto &type = types[&expressions[position].get()];
+		if (type.id() == LogicalTypeId::INVALID) {
+			type = value.GetReturnType();
+		}
+	}
+
+private:
+	const vector<const_reference<ParsedExpression>> &expressions;
+	unordered_map<const ParsedExpression *, LogicalType> &types;
+};
+
+bool PostgresSQLWriter::ReturnsNumeric(const ParsedExpression &expr) const {
+	auto type = FindType(expr);
+	if (!type || type->id() != LogicalTypeId::DOUBLE || expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto &func = expr.Cast<FunctionExpression>();
+	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
+	if (name != "floor" && name != "ceil" && name != "ceiling") {
+		return name == "%";
+	}
+	auto argument = FindType(func.GetArguments()[0].GetExpression());
+	return argument && argument->id() == LogicalTypeId::HUGEINT;
+}
+
+void PostgresSQLWriter::ReadTypes(LogicalOperator &plan, const vector<const_reference<ParsedExpression>> &expressions) {
+	if (expressions.empty()) {
+		// the plan can have the marks of another list
+		return;
+	}
+	// a cast has its type also when DuckDB leaves it out, and so has a COALESCE of only the cast
+	for (idx_t i = expressions.size(); i > 0; i--) {
+		auto &expr = expressions[i - 1].get();
+		if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+			bound_types[&expr] = PostgresCapabilities::ResolveType(expr.Cast<CastExpression>().TargetType());
+		} else if (PostgresIsWrapper(expr)) {
+			bound_types[&expr] = bound_types[&expressions[i].get()];
+		}
+	}
+	PostgresTypeReader(expressions, bound_types).VisitOperator(plan);
+	// DuckDB replaces a scalar subquery by a column without a location
+	for (idx_t i = expressions.size(); i > 0; i--) {
+		auto &expr = expressions[i - 1].get();
+		if (expr.GetExpressionClass() != ExpressionClass::SUBQUERY ||
+		    expr.Cast<SubqueryExpression>().GetSubqueryType() != SubqueryType::SCALAR) {
+			continue;
+		}
+		auto &node = *expr.Cast<SubqueryExpression>().Subquery()->node;
+		auto type =
+		    node.type == QueryNodeType::SELECT_NODE ? FindType(*node.Cast<SelectNode>().select_list[0]) : nullptr;
+		if (type) {
+			bound_types[&expr] = *type;
+		}
+	}
+	for (auto &expr : expressions) {
+		auto type = FindType(expr);
+		// DuckDB computes with a UHUGEINT and other numbers as DOUBLE, Postgres with a NUMERIC
+		has_numerics = has_numerics || (type && type->id() == LogicalTypeId::UHUGEINT) || ReturnsNumeric(expr);
+	}
+}
+
+unique_ptr<ParsedExpression> PostgresSQLWriter::CopyMarked(const ParsedExpression &expr,
+                                                           vector<const_reference<ParsedExpression>> &parts) const {
+	auto result = expr.Copy();
+	if (widens_floats) {
+		PostgresListExpressions(expr, parts);
+		PostgresMarkExpressions(*result);
+	}
+	return result;
+}
+
+void PostgresSQLWriter::CollectTypes(QueryNode &node) {
+	static const case_insensitive_set_t FUNCTIONS = {"floor", "ceil", "ceiling", "trunc"};
+	vector<const_reference<ParsedExpression>> expressions;
+	vector<const_reference<ParsedExpression>> calls;
+	PostgresEnumerateExpressions(node, [&](ParsedExpression &expr) {
+		expressions.push_back(expr);
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		    FUNCTIONS.count(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()) > 0) {
+			calls.push_back(expr);
+		}
+	});
+	if (!calls.empty()) {
+		auto marked = node.Copy();
+		PostgresMarkExpressions(*marked);
+		auto bound = PostgresBindQuery(context, catalog.GetName(), *marked, CommonTableExpressionMap(),
+		                               "cannot determine the types of the expressions");
+		ReadTypes(*bound.plan, expressions);
+	}
+	parsed_expression_set_t bound_calls;
+	for (auto &call : calls) {
+		if (FindType(call)) {
+			bound_calls.insert(call);
+		}
+	}
+	widens_floats = std::any_of(calls.begin(), calls.end(), [&](const_reference<ParsedExpression> call) {
+		auto type = FindType(call);
+		// DuckDB does not bind every call, e.g. not that of floor(f) * NULL
+		return type ? type->id() == LogicalTypeId::FLOAT : bound_calls.count(call) == 0;
+	});
+}
+
 static PostgresColumnDefault PostgresGetColumnDefault(TableCatalogEntry &table, const ColumnDefinition &column) {
 	auto &pg_table = table.Cast<PostgresTableEntry>();
 	auto index = column.Logical().index;
@@ -4570,6 +5047,7 @@ string PostgresSQLWriter::WriteInsertNode(const InsertQueryNode &node) {
 		throw PostgresPushdownNotSupported("INSERT target table not found");
 	}
 	auto &table = *table_ptr;
+	FindNumerics(table);
 	// the columns that are inserted into - like the regular INSERT into a Postgres table, values for generated
 	// columns must be NULL (and are not sent), and NULL values for columns with a Postgres-side default are
 	// replaced with the default
@@ -4823,6 +5301,10 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 	// DO UPDATE - the SET expressions can reference the target table and the excluded values
 	auto target_table = PostgresTargetTableRef(table);
 	auto excluded_table = target_table->Copy();
+	if (widens_floats) {
+		// expressions with a FLOAT need the types of its columns, which are found by the alias that they use
+		target_table->alias = target_binding;
+	}
 	excluded_table->alias = Identifier("excluded");
 	table_scopes.emplace_back();
 	table_scopes.back().push_back(target_table);
@@ -4858,6 +5340,7 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 		if (node.source->alias.empty()) {
 			throw PostgresPushdownNotSupported("MERGE USING with an unnamed source");
 		}
+		VerifyMergedColumns(*node.target, *node.source, node.using_columns);
 		for (idx_t i = 0; i < node.using_columns.size(); i++) {
 			auto &column = node.using_columns[i];
 			result += (i > 0 ? " AND " : "") + WriteIdentifier(target_binding) + "." + WriteIdentifier(column) + " = " +
@@ -5082,6 +5565,7 @@ void PostgresSQLWriter::WriteCreateTable(CreateStatement &statement, PostgresWri
 	result.preliminary_queries.push_back(std::move(create_sql));
 	auto &query = *info.query->node;
 	CollectNames(query);
+	CollectTypes(query);
 	auto query_str = WriteQueryNode(query);
 	string columns;
 	string select_list;
@@ -5124,6 +5608,7 @@ void PostgresSQLWriter::WriteCreateView(CreateViewInfo &info, PostgresWriterResu
 	auto &result_types = bound.types;
 	result.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	CollectNames(query);
+	CollectTypes(query);
 	// all tables must be tables of this database
 	auto query_copy = query.Copy();
 	EnumerateTables(*query_copy, [&](BaseTableRef &base) {
@@ -5371,8 +5856,35 @@ string PostgresSQLWriter::WriteCTEMap(const CommonTableExpressionMap &cte_map) {
 	return result;
 }
 
+//! Whether an expression outside of an aggregate holds a constant, Postgres can replace the whole one by it then
+static bool PostgresHasConstant(const ParsedExpression &expr) {
+	if (PostgresIsAggregateCall(expr)) {
+		return false;
+	}
+	bool result = expr.GetExpressionClass() == ExpressionClass::CONSTANT;
+	bool is_call = expr.GetExpressionClass() == ExpressionClass::FUNCTION;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		is_call = false;
+		result = result || PostgresHasConstant(child);
+	});
+	// a call without arguments is a constant as well
+	return result || is_call;
+}
+
+//! Whether an expression is or holds a key that Postgres can replace by a constant
+static bool PostgresHasConstantKey(const ParsedExpression &expr,
+                                   const vector<const_reference<ParsedExpression>> &keys) {
+	bool result = std::any_of(keys.begin(), keys.end(), [&](const ParsedExpression &key) {
+		return PostgresHasConstant(key) && key.Equals(expr);
+	});
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || PostgresHasConstantKey(child, keys); });
+	return result;
+}
+
 string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	string result = WriteCTEMap(node.cte_map);
+	auto needed = std::move(needed_types[&node]);
 	table_scopes.emplace_back();
 	if (node.from_table) {
 		table_scopes.back().push_back(node.from_table);
@@ -5381,6 +5893,14 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	PlanRepeatedAverages(node);
 	bool has_distinct = false;
 	VerifyNames(node);
+	bool has_constant_key = false;
+	if (node.groups.grouping_sets.size() > 1) {
+		auto &keys = name_scopes.back().groups;
+		has_constant_key = std::any_of(keys.begin(), keys.end(), PostgresHasConstant);
+	}
+	if (has_constant_key) {
+		constant_keys.insert(&node);
+	}
 	for (auto &modifier : node.modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
 			has_distinct = true;
@@ -5427,6 +5947,9 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			use_result_types = false;
 		}
 	}
+	auto types = needed.empty() ? needed : GetPostgresTypes(InferResultTypes(node));
+	auto results =
+	    needed.empty() ? vector<optional_idx>(node.select_list.size()) : PostgresFindResults(node, types.size());
 	for (idx_t i = 0; i < node.select_list.size(); i++) {
 		if (i > 0) {
 			result += ", ";
@@ -5434,7 +5957,19 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		auto &select_expr = *node.select_list[i];
 		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
-		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
+		string converted_str;
+		bool is_constant_key = has_constant_key && PostgresHasConstantKey(select_expr, name_scopes.back().groups);
+		if (results[i].IsValid() && !is_constant_key) {
+			auto &type = types[results[i].GetIndex()];
+			auto &needed_type = needed[results[i].GetIndex()];
+			converted_str = ConvertResult(expr_str, type, needed_type);
+			// Postgres gives a NULL literal the type of the other queries, unless it is a key
+			bool is_null = type.id() == LogicalTypeId::SQLNULL && expr_class == ExpressionClass::CONSTANT;
+			type = converted_str.empty() && !is_null ? type : needed_type;
+		}
+		if (!converted_str.empty()) {
+			result += converted_str;
+		} else if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
 		} else if (use_result_types) {
 			result += WriteResultCast(expr_str, i);
@@ -5451,6 +5986,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += " AS " + PostgresUtils::WriteIdentifier(PostgresColumnAlias(select_expr.ToString(), i));
 		}
 	}
+	written_types[&node] = std::move(types);
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
 		result += " FROM " + WriteTableRef(*node.from_table);
 	}
@@ -5517,6 +6053,16 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 
 string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 	string result = WriteCTEMap(node.cte_map);
+	auto types = InferBranchTypes(node);
+	vector<LogicalType> needed(types.size());
+	vector<const_reference<QueryNode>> queries;
+	for (auto &child : node.children) {
+		queries.push_back(*child);
+		auto child_types = InferResultTypes(*child);
+		for (idx_t i = 0; i < types.size(); i++) {
+			needed[i] = TypeVisitor::Contains(child_types[i], LogicalTypeId::FLOAT) ? types[i] : needed[i];
+		}
+	}
 	for (idx_t i = 0; i < node.children.size(); i++) {
 		if (i > 0) {
 			switch (node.setop_type) {
@@ -5534,20 +6080,173 @@ string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
 				                        "SupportsPushdown");
 			}
 		}
+		needed_types[node.children[i].get()] = needed;
 		result += "(" + WriteQueryNode(*node.children[i]) + ")";
+		if (constant_keys.count(node.children[i].get()) > 0) {
+			constant_keys.insert(&node);
+		}
 	}
+	VerifyResults(queries, needed);
+	written_types[&node] = GetPostgresTypes(std::move(types));
 	result += WriteResultModifiers(node);
 	return result;
 }
 
+void PostgresSQLWriter::VerifyMergedColumns(TableRef &left, TableRef &right, const vector<Identifier> &names) {
+	if (!widens_floats) {
+		return;
+	}
+	auto get_columns = [&](TableRef &table) {
+		PushScope({table});
+		name_scopes.back().from_clause = current_from_clause;
+		auto columns = GetColumns(name_scopes.size() - 1, Identifier());
+		name_scopes.pop_back();
+		return columns;
+	};
+	auto left_columns = get_columns(left);
+	auto right_columns = get_columns(right);
+	for (auto &name : names) {
+		if (left_columns.count(name) == 0 || right_columns.count(name) == 0) {
+			throw PostgresPushdownNotSupported("cannot determine the type of the column " + name.GetIdentifierName());
+		}
+	}
+	for (auto &column : left_columns) {
+		auto entry = right_columns.find(column.first);
+		// a NATURAL join has no names and merges the columns that both sides have
+		bool is_merged = names.empty() || std::find(names.begin(), names.end(), column.first) != names.end();
+		if (!is_merged || entry == right_columns.end() || column.second == entry->second) {
+			continue;
+		}
+		if (TypeVisitor::Contains(column.second, LogicalTypeId::FLOAT) ||
+		    TypeVisitor::Contains(entry->second, LogicalTypeId::FLOAT)) {
+			// Postgres compares and returns the common type, DuckDB returns one of the two columns
+			throw PostgresPushdownNotSupported("a join that merges a FLOAT with another type");
+		}
+	}
+}
+
+string PostgresSQLWriter::ConvertFloat(const string &expr, const LogicalType &type, const LogicalType &target_type) {
+	bool is_list = type.id() == LogicalTypeId::LIST && target_type.id() == LogicalTypeId::LIST;
+	auto &source = is_list ? ListType::GetChildType(type) : type;
+	auto &target = is_list ? ListType::GetChildType(target_type) : target_type;
+	if (source == target) {
+		return string();
+	}
+	if (source.id() != LogicalTypeId::FLOAT && target.id() != LogicalTypeId::FLOAT) {
+		if (source.id() != LogicalTypeId::SQLNULL && (TypeVisitor::Contains(source, LogicalTypeId::FLOAT) ||
+		                                              TypeVisitor::Contains(target, LogicalTypeId::FLOAT))) {
+			throw PostgresPushdownNotSupported("a row with a FLOAT is converted to another type");
+		}
+		return string();
+	}
+	if (!is_list) {
+		return WriteCast(expr, type, target_type);
+	}
+	if (target.id() == LogicalTypeId::DECIMAL || !PostgresIsNumericType(source) || !PostgresIsNumericType(target)) {
+		// Postgres converts the elements in another way than DuckDB
+		throw PostgresPushdownNotSupported("a list with a FLOAT is converted to another type");
+	}
+	return "CAST(" + expr + " AS " + WriteType(target) + "[])";
+}
+
+string PostgresSQLWriter::ConvertResult(const string &expr, const LogicalType &type, const LogicalType &target_type) {
+	// Postgres combines the types one after the other, so an integer beside a FLOAT and a DOUBLE would be rounded
+	bool is_double = type != target_type && target_type.id() == LogicalTypeId::DOUBLE;
+	return is_double ? WriteCast(expr, type, target_type) : ConvertFloat(expr, type, target_type);
+}
+
+//! The type of the values of an array, the type itself when it is none
+static const LogicalType &PostgresElementType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::LIST ? PostgresElementType(ListType::GetChildType(type)) : type;
+}
+
+//! Refuse a result that Postgres converts in another way than DuckDB
+static void PostgresVerifyConversion(const LogicalType &type, const LogicalType &target_type) {
+	if (type.id() == LogicalTypeId::LIST && target_type.id() == LogicalTypeId::LIST) {
+		return PostgresVerifyConversion(ListType::GetChildType(type), ListType::GetChildType(target_type));
+	}
+	// the common type of a REAL and a DOUBLE PRECISION is a DOUBLE PRECISION
+	bool is_common = target_type.id() == LogicalTypeId::DOUBLE ||
+	                 (target_type.id() == LogicalTypeId::FLOAT && type.id() != LogicalTypeId::DOUBLE);
+	if (!is_common || !PostgresIsNumericType(type)) {
+		throw PostgresPushdownNotSupported("a result that Postgres converts in another way than DuckDB");
+	}
+}
+
+//! The type of a result in Postgres, the alias marks a DOUBLE that can be a NUMERIC there
+static LogicalType PostgresResultType(const LogicalType &type) {
+	if (type.id() == LogicalTypeId::LIST) {
+		return LogicalType::LIST(PostgresResultType(ListType::GetChildType(type)));
+	}
+	return type.id() == LogicalTypeId::DOUBLE ? type.WithAlias("numeric") : type;
+}
+
+vector<LogicalType> PostgresSQLWriter::GetPostgresTypes(vector<LogicalType> types) {
+	for (idx_t i = 0; has_numerics && i < types.size(); i++) {
+		types[i] = PostgresResultType(types[i]);
+	}
+	return types;
+}
+
+void PostgresSQLWriter::VerifyResults(const vector<const_reference<QueryNode>> &queries,
+                                      const vector<LogicalType> &needed) {
+	bool has_constant_key = std::any_of(queries.begin(), queries.end(),
+	                                    [&](const QueryNode &query) { return constant_keys.count(&query) > 0; });
+	for (idx_t i = 0; i < needed.size(); i++) {
+		if (needed[i].id() == LogicalTypeId::INVALID) {
+			continue;
+		}
+		bool has_float = false;
+		bool has_exact_number = false;
+		for (const QueryNode &query : queries) {
+			auto &type = written_types[&query][i];
+			if (type == needed[i]) {
+				continue;
+			}
+			if (has_constant_key) {
+				// Postgres returns the constant in place of its NULL when it converts a result
+				throw PostgresPushdownNotSupported("a constant is a key of a grouping set beside a FLOAT");
+			}
+			PostgresVerifyConversion(type, needed[i]);
+			auto &element = PostgresElementType(type);
+			has_float = has_float || TypeVisitor::Contains(type, LogicalTypeId::FLOAT);
+			has_exact_number = has_exact_number || element.HasAlias() || PostgresIsExactNumericType(element);
+		}
+		if (has_float && has_exact_number) {
+			// beside a REAL an exact number becomes a REAL in Postgres, also when a DOUBLE PRECISION follows
+			throw PostgresPushdownNotSupported("an exact number beside a FLOAT and a DOUBLE");
+		}
+	}
+}
+
 string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 	string result = WriteCTEMap(node.cte_map);
+	auto types = InferResultTypes(*node.left);
+	needed_types[node.left.get()] = types;
 	result += "(" + WriteQueryNode(*node.left) + ")";
 	result += node.union_all ? " UNION ALL " : " UNION ";
 	// only the recursive term finds the CTE itself
 	auto &ctes = cte_scopes[cte_scopes.size() - (node.cte_map.map.empty() ? 1 : 2)].get();
 	visible_ctes[&ctes]++;
+	auto right_types = InferResultTypes(*node.right);
+	if (types.size() != right_types.size()) {
+		throw PostgresPushdownNotSupported("queries with different numbers of columns");
+	}
+	for (idx_t i = 0; i < types.size(); i++) {
+		bool has_float = TypeVisitor::Contains(types[i], LogicalTypeId::FLOAT) ||
+		                 TypeVisitor::Contains(right_types[i], LogicalTypeId::FLOAT);
+		types[i] = has_float ? types[i] : LogicalType();
+	}
+	// Postgres needs the types of the first query
+	needed_types[node.right.get()] = types;
 	result += "(" + WriteQueryNode(*node.right) + ")";
+	for (idx_t i = 0; i < types.size(); i++) {
+		if (types[i].id() != LogicalTypeId::INVALID && written_types[node.left.get()][i] != types[i]) {
+			throw PostgresPushdownNotSupported(
+			    "the first query of a recursive CTE has a result of another type in Postgres");
+		}
+	}
+	VerifyResults({*node.left, *node.right}, types);
 	result += WriteResultModifiers(node);
 	return result;
 }

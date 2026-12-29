@@ -161,6 +161,28 @@ EXPLAIN WITH unused AS (SELECT greatest(y, 1) AS x FROM (SELECT o.r AS y FROM c.
 ----
 physical_plan	<!REGEX>:(?s).*Postgres Scan.*
 
+# a string constant that orders the rows of its query has the type TEXT, not that of the other query
+statement ok
+CALL postgres_execute('c', 'CREATE TABLE ch AS SELECT 1.5::REAL AS f, ''a''::CHAR(4) AS v')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach keys x 1 ALL v,x
+
+query I
+SELECT count(*) FROM ((SELECT 'a ' AS x, id AS v FROM c.t ORDER BY {keys} LIMIT 1) UNION ALL SELECT v, floor(f) FROM c.ch) q WHERE x = 'a '
+----
+1
+
+endloop
+
+# an ordered expression with GROUPING occurs twice
+query II
+EXPLAIN SELECT floor(max(f)), f IS NULL AS k, GROUPING(f IS NULL) * 2 FROM c.ch GROUP BY ROLLUP (f IS NULL) ORDER BY GROUPING(f IS NULL) * 2, k
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
 statement ok
 DETACH c
 

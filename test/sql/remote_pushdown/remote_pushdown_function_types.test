@@ -1,0 +1,1906 @@
+# name: test/sql/remote_pushdown/remote_pushdown_function_types.test
+# description: Functions that return a FLOAT in DuckDB and a DOUBLE PRECISION in Postgres
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_types (id INTEGER PRIMARY KEY, f FLOAT, g FLOAT, d DOUBLE, b BIGINT, day DATE)
+
+statement ok
+INSERT INTO s.rp_types VALUES (1, 3.5, 0.1, 0.5, 16777217, '2024-01-01'), (2, -1.5, 7, 2, 3, NULL), (3, NULL, NULL, NULL, NULL, NULL)
+
+# operands
+foreach expr floor(f)*g floor(f)::FLOAT*g COALESCE(floor(f))*g COALESCE(floor(f)*g,1e0) ceil(f-1)*g ceiling(f-1)*g trunc(f)*g g*floor(f) floor(f)*g*ceil(g) max(floor(f))*min(g) max(floor(f))OVER()*g avg(floor(f)*g)OVER() avg(floor(f)*g)FILTER(WHERE(id=1)) (SELECT(floor(t.f)*t.g)) (SELECT(max(floor(f))*min(t.g))FROM"s"."rp_types") floor(f)*0.1 (floor(f)+27)/100 (SELECT(floor(max(f)))FROM"s"."rp_types")*g
+
+query I
+SELECT {expr} = CAST(0.3 AS FLOAT) FROM s.rp_types t WHERE id = 1 GROUP BY id, f, g
+----
+true
+
+endloop
+
+query I
+SELECT -((SELECT 1) + CASE WHEN floor(f) + 16777213 = b THEN 1 ELSE 0 END) FROM s.rp_types GROUP BY -((SELECT 1) + CASE WHEN floor(f) + 16777213 = b THEN 1 ELSE 0 END) ORDER BY ALL
+----
+-2
+-1
+
+query IIIIII
+SELECT floor(d), floor(f) + g = CAST(3.1 AS FLOAT), floor(f) - g = CAST(2.9 AS FLOAT), floor(f) / g = 30, CAST(floor(f) * b AS BIGINT), floor(b) FROM s.rp_types WHERE id = 1
+----
+0.0	true	true	true	50331648	16777217.0
+
+query IIIII
+SELECT CAST((b + 4) / floor(f) AS BIGINT), floor(f) / b * 16777216 = 3, floor(f) * '1_000', floor(f) / 0.9 = CAST(3.3333335 AS FLOAT), b / CAST(9 AS FLOAT) = CAST(1864135.125 AS FLOAT) FROM s.rp_types WHERE id = 1
+----
+5592406	true	3000.0	true	true
+
+query III
+SELECT sum(DISTINCT floor(f)), sum(g) = 14.200000002980232e0, sum(b * 1000000000 + 1) = 33554440000000004 FROM s.rp_types, generate_series(1, 2)
+----
+1.0	true	true
+
+query II
+SELECT median(floor(f) * g) * CAST(0.1 AS FLOAT) = CAST(-0.685 AS FLOAT), quantile_cont(g, 0.5) * CAST(0.1 AS FLOAT) = CAST(0.355 AS FLOAT) FROM s.rp_types
+----
+true	true
+
+query III
+SELECT var_pop(floor(f) * g) > 51.12250006, covar_pop(floor(f) * g, id) < -3.575000002, regr_slope(floor(f) * g, id) < -14.300000008 FROM s.rp_types
+----
+true	true	true
+
+query II
+SELECT id, floor(f) * g = CAST(0.3 AS FLOAT) AS v FROM s.rp_types WHERE b > 5 GROUP BY CUBE (id, floor(f) * g) ORDER BY 1, 2
+----
+1	true
+1	NULL
+NULL	true
+NULL	NULL
+
+query I
+SELECT v * g = CAST(0.3 AS FLOAT) FROM (SELECT id, g, floor(f) AS v FROM s.rp_types) q WHERE id = 1
+----
+true
+
+query I
+WITH c AS (SELECT id, g, floor(f) AS v FROM s.rp_types) SELECT (SELECT c.v * t.g FROM c WHERE c.id = t.id) = CAST(0.3 AS FLOAT) FROM s.rp_types t WHERE id = 1
+----
+true
+
+query I
+SELECT id FROM s.rp_types WHERE floor(f) * g >= CAST(0.3 AS FLOAT)
+----
+1
+
+# the other table has a column with the name of the table
+query I
+SELECT t.id FROM s.rp_types t JOIN (SELECT id AS t FROM s.rp_types) w ON w.t = t.id AND floor(t.f) * t.g = CAST(0.3 AS FLOAT)
+----
+1
+
+# only a WHERE clause finds the table when the subquery has a column with its name
+query II
+SELECT EXISTS (SELECT 1 FROM s.rp_types i WHERE i.id = b.id + 1) AS e, floor(max(b.f)) * min(b.g) = CAST(0.3 AS FLOAT) FROM s.rp_types b GROUP BY EXISTS (SELECT 1 FROM s.rp_types i WHERE i.id = b.id + 1) ORDER BY e
+----
+false	NULL
+true	true
+
+query II
+EXPLAIN SELECT EXISTS (SELECT 1 FROM s.rp_types i WHERE i.id = b.id + 1) AS e, floor(max(b.f)) * min(b.g) = CAST(0.3 AS FLOAT) FROM s.rp_types b GROUP BY EXISTS (SELECT 1 FROM s.rp_types i WHERE i.id = b.id + 1)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT EXISTS (SELECT 1 FROM s.rp_types i WHERE greatest(b.f, i.f) IS NULL) AS e, floor(max(b.f)) FROM s.rp_types b GROUP BY EXISTS (SELECT 1 FROM s.rp_types i WHERE greatest(b.f, i.f) IS NULL)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# an equal expression is a key or a result
+query I
+SELECT id FROM s.rp_types GROUP BY id, g HAVING COALESCE(floor(max(f)), g) * g = max(g) + max(g) + max(g)
+----
+1
+
+query III
+SELECT CAST(t.f AS INTEGER) * 10, (SELECT CAST(t.f AS INTEGER) * 10), floor(max(t.f)) FROM s.rp_types t GROUP BY f, CAST(f AS INTEGER) HAVING CAST(t.f AS INTEGER) = 4 ORDER BY CAST(t.f AS INTEGER)
+----
+40	40	3.0
+
+query III
+SELECT CAST(q.v AS INTEGER) * 10 AS x, CAST(CAST(q.v AS FLOAT) AS INTEGER), sum(CAST(q.v AS INTEGER)) OVER (ORDER BY CAST(q.v AS INTEGER)) FROM (SELECT floor(f) + CAST(0.5 AS FLOAT) AS v FROM s.rp_types) q GROUP BY CAST(v AS INTEGER), CAST(CAST(v AS FLOAT) AS INTEGER) ORDER BY x
+----
+-20	-2	-2
+40	4	2
+NULL	NULL	2
+
+# the type of a key is not that of its parts
+query RI
+SELECT CAST(floor(f) AS DOUBLE) AS v, count(*) FROM s.rp_types GROUP BY CAST(floor(f) AS DOUBLE) ORDER BY v
+----
+-2.0	1
+3.0	1
+NULL	1
+
+query II
+SELECT v * g = CAST(0.3 AS FLOAT), count(*) FROM (SELECT id, floor(f) AS v, g FROM s.rp_types) q WHERE id = 1 GROUP BY v * g
+----
+true	1
+
+query II
+SELECT floor(v.f) * v.g, v.k FROM s.rp_types, LATERAL (VALUES (2, f, g), (1, CAST(1.5 AS FLOAT), CAST(0.3 AS FLOAT))) v(k, f, g) WHERE id = 1 ORDER BY floor(v.f) * v.g, v.k
+----
+0.3	1
+0.3	2
+
+query II
+SELECT CAST(COALESCE(b, floor(f)) AS BIGINT), (SELECT max(COALESCE(b, floor(i.f))) FROM (SELECT f, d AS b FROM s.rp_types) i) FROM s.rp_types GROUP BY COALESCE(b, floor(f)) ORDER BY 1 LIMIT 2
+----
+3	2.0
+16777216	2.0
+
+# two queries have a CTE with the same name
+query I
+WITH c AS (SELECT floor(f) AS v, g, id FROM s.rp_types) SELECT x FROM (WITH c AS (SELECT v * g AS x, id FROM c) SELECT * FROM c) q WHERE id = 1 AND x = CAST(0.3 AS FLOAT)
+----
+0.3
+
+query I
+WITH c AS (SELECT b AS v FROM s.rp_types) SELECT id FROM s.rp_types WHERE floor(CAST(b AS FLOAT)) = ANY (WITH c AS (SELECT floor(CAST(b AS FLOAT)) AS v FROM s.rp_types) SELECT * FROM c UNION ALL SELECT 1) AND floor(CAST(b AS FLOAT)) = ANY (SELECT * FROM c) AND id = 1
+----
+1
+
+query I
+WITH c AS (SELECT floor(f) AS v FROM s.rp_types WHERE id = 1) SELECT CAST(v AS BIGINT) AS x FROM ((WITH c AS (SELECT b AS v FROM s.rp_types WHERE id = 1) SELECT v FROM c UNION ALL SELECT id FROM s.rp_types WHERE id = 1) UNION ALL SELECT * FROM c) q ORDER BY x
+----
+1
+3
+16777216
+
+query I
+WITH c AS (SELECT CAST(CASE WHEN id = 1 THEN 16777216 ELSE 1 END AS FLOAT) AS f FROM s.rp_types), e AS (SELECT * FROM c) SELECT CAST((WITH c AS (SELECT CAST(1 AS DOUBLE) AS f) SELECT sum(floor(f)) FROM e) AS BIGINT) FROM s.rp_types WHERE id = 1
+----
+16777218
+
+query II
+EXPLAIN WITH c AS (SELECT CAST(CASE WHEN id = 1 THEN 16777216 ELSE 1 END AS FLOAT) AS f FROM s.rp_types), e AS (SELECT * FROM c) SELECT CAST((WITH c AS (SELECT CAST(1 AS DOUBLE) AS f) SELECT sum(floor(f)) FROM e) AS BIGINT) FROM s.rp_types WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the arguments of a table function
+query I
+SELECT count(*) FROM s.rp_types, generate_series(1, CAST(floor(f) * b AS BIGINT) - 50331647) WHERE id = 1
+----
+1
+
+# comparisons
+foreach condition floor(f)+16777213=b b=floor(f)+16777213 (b)IN(id,floor(f)+16777213) b<=floor(f)+16777213 (b)BETWEEN(floor(f)+16777213)AND(floor(f)+16777213) (floor(f)+16777213)IN(SELECT(b)FROM"s"."rp_types") b=ANY(SELECT(floor(f)+16777213)FROM"s"."rp_types") b<=ANY(SELECT(floor(f)+16777213)FROM"s"."rp_types")
+
+query I
+SELECT id FROM (SELECT * FROM s.rp_types) t WHERE {condition} AND id = 1
+----
+1
+
+endloop
+
+query IIII
+SELECT CAST(d * 33554432 AS FLOAT) = b, COALESCE(CAST(b AS FLOAT)) = b, CAST(CAST(b AS FLOAT) AS DOUBLE) = b, floor(f) FROM s.rp_types WHERE id = 1
+----
+true	true	false	3.0
+
+query I
+SELECT id FROM (SELECT * FROM s.rp_types) t WHERE b IS NOT DISTINCT FROM floor(f) + 16777213 AND id = 1
+----
+1
+
+query I
+SELECT id FROM (SELECT id, floor(f) * g AS v FROM s.rp_types) a NATURAL JOIN (SELECT id, g + g + g AS v FROM s.rp_types) b
+----
+1
+
+# Postgres only compares arrays when their elements have one type
+query IIIIII
+SELECT id, array_agg(floor(f)) = array_agg(floor(f) * CAST(1 AS FLOAT)), array_agg(floor(f) * CAST(1 AS FLOAT)) <= array_agg(CAST(floor(f) AS DOUBLE)), array_agg(CAST(floor(f) AS DOUBLE)) IN (SELECT array_agg(floor(f)) FROM s.rp_types GROUP BY id), array_agg(floor(f) * CAST(1 AS FLOAT)) IN (SELECT array_agg(CAST(floor(f) AS DOUBLE)) FROM s.rp_types GROUP BY id), array_agg(floor(f)) > ANY (SELECT array_agg(f) FROM s.rp_types GROUP BY id) FROM s.rp_types WHERE id < 3 GROUP BY id ORDER BY id
+----
+1	true	true	true	true	true
+2	true	true	true	true	false
+
+query II
+EXPLAIN SELECT id, array_agg(floor(f)) = array_agg(floor(f) * CAST(1 AS FLOAT)), array_agg(floor(f) * CAST(1 AS FLOAT)) <= array_agg(CAST(floor(f) AS DOUBLE)), array_agg(CAST(floor(f) AS DOUBLE)) IN (SELECT array_agg(floor(f)) FROM s.rp_types GROUP BY id), array_agg(floor(f) * CAST(1 AS FLOAT)) IN (SELECT array_agg(CAST(floor(f) AS DOUBLE)) FROM s.rp_types GROUP BY id), array_agg(floor(f)) > ANY (SELECT array_agg(f) FROM s.rp_types GROUP BY id) FROM s.rp_types WHERE id < 3 GROUP BY id ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# DuckDB runs a join that merges a FLOAT with a value which it converts to a FLOAT
+query I
+SELECT count(*) FROM (SELECT floor(f) + 16777213 AS b FROM s.rp_types) q JOIN s.rp_types t USING (b)
+----
+1
+
+query I
+SELECT count(*) FROM s.rp_types t JOIN (SELECT floor(f) + 16777213 AS b FROM s.rp_types) q USING (b)
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT b FROM s.rp_types UNION ALL SELECT floor(f) FROM s.rp_types) q NATURAL JOIN (SELECT b FROM s.rp_types) p
+----
+3
+
+query I
+SELECT count(*) FROM (SELECT array_agg(floor(f)) AS v FROM s.rp_types GROUP BY id UNION ALL SELECT array_agg(f) FROM s.rp_types GROUP BY id) q JOIN (SELECT array_agg(CAST(f AS DOUBLE)) AS v FROM s.rp_types GROUP BY id) p USING (v)
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT array_agg(floor(f)) AS v FROM s.rp_types GROUP BY id) q JOIN (SELECT array_agg(floor(f) * CAST(1 AS FLOAT)) AS v FROM s.rp_types GROUP BY id) p USING (v)
+----
+3
+
+# the first join returns the FLOAT and not the DOUBLE
+query I
+SELECT count(*) FROM (SELECT CAST(16777216 AS DOUBLE) AS b) q RIGHT JOIN (SELECT floor(f) + 16777213 AS b FROM s.rp_types WHERE id = 1) p USING (b) JOIN s.rp_types t USING (b)
+----
+1
+
+# DuckDB does not look at an unused CTE, so nothing tells the type of a column that one side lacks
+foreach names d,id id,v
+
+query I
+WITH unused AS (SELECT count(*) FROM s.rp_types a JOIN (SELECT id, f AS v FROM s.rp_types) b USING ({names})) SELECT floor(f) * 0.1::FLOAT = 0.3::FLOAT FROM s.rp_types WHERE id = 1
+----
+true
+
+endloop
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT floor(f) AS v FROM s.rp_types) q JOIN (SELECT CAST(3 AS FLOAT) AS v FROM s.rp_types) p USING (v)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT q.v * p.v FROM (SELECT id, floor(f) AS v FROM s.rp_types) q JOIN (SELECT id, d AS v FROM s.rp_types) p USING (id)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# Postgres would return the common type
+foreach type SMALLINT DOUBLE
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT floor(f) AS v FROM s.rp_types) q JOIN (SELECT CAST(3 AS {type}) AS v FROM s.rp_types) p USING (v)
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT id FROM s.rp_types WHERE EXISTS (SELECT 1 FROM (SELECT id, CAST(3 AS {type}) AS v FROM s.rp_types) p NATURAL JOIN (SELECT id, floor(f) AS v FROM s.rp_types) q)
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query I
+WITH RECURSIVE r(n, v) AS (SELECT 1, floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT DISTINCT n + 1, v FROM r JOIN (SELECT CAST(3 AS {type}) AS v) b USING (v) WHERE n < 3) SELECT v FROM r
+----
+3.0
+3.0
+3.0
+
+endloop
+
+# every merged column counts
+query I
+SELECT count(*) FROM (SELECT id, floor(f) + 16777213 AS b FROM s.rp_types) q JOIN s.rp_types t USING (id, b)
+----
+1
+
+foreach name a z
+
+query I
+SELECT count(*) FROM (SELECT id, floor(f) + 16777213 AS {name} FROM s.rp_types) q NATURAL JOIN (SELECT id, b AS {name} FROM s.rp_types) p
+----
+1
+
+endloop
+
+# other columns with one name do not
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id, floor(f) AS b FROM s.rp_types) q JOIN s.rp_types t ON q.id = t.id
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id, floor(f) AS v FROM s.rp_types) q NATURAL JOIN s.rp_types t
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT sum(floor(f) * g) FROM s.rp_types t JOIN (SELECT CAST(id AS BIGINT) AS id, f FROM s.rp_types) q USING (id, f)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the type of a merged column can depend on another table of the FROM clause
+query I
+SELECT count(*) FROM s.rp_types t JOIN LATERAL (SELECT floor(t.f) + CAST(0.5 AS FLOAT) AS f) q USING (f)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_types t JOIN LATERAL (SELECT floor(t.f) + CAST(0.5 AS FLOAT) AS f) q USING (f)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_types t NATURAL JOIN LATERAL (SELECT floor(t.f) + CAST(0.5 AS FLOAT) AS f) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a nested query returns the types of DuckDB, Postgres compares two rows only when their columns have the same types
+query I
+SELECT q.id FROM (SELECT id, floor(f) AS v FROM s.rp_types) q JOIN (SELECT id, floor(f) * CAST(1 AS FLOAT) AS v FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p ORDER BY q.id
+----
+1
+2
+3
+
+query II
+EXPLAIN SELECT q.id FROM (SELECT id, floor(f) AS v FROM s.rp_types) q JOIN (SELECT id, floor(f) AS v FROM s.rp_types) p USING (id) WHERE q = p
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT q = p, t = u, v FROM (SELECT id, b FROM s.rp_types) q, (SELECT id, b FROM s.rp_types) p, s.rp_types t, s.rp_types u, (SELECT floor(f) AS v FROM s.rp_types) v
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_types_pair (id INTEGER PRIMARY KEY, v FLOAT)
+
+statement ok
+INSERT INTO s.rp_types_pair VALUES (1, 0.3), (2, -14), (3, NULL)
+
+query I
+SELECT rp_types_pair.id FROM s.rp_types_pair JOIN (SELECT id, floor(f) * g AS v FROM s.rp_types) rp_types ON rp_types.id = rp_types_pair.id WHERE rp_types IS NOT DISTINCT FROM rp_types_pair ORDER BY ALL
+----
+1
+2
+3
+
+query II
+EXPLAIN SELECT rp_types_pair.id FROM s.rp_types_pair JOIN (SELECT id, floor(f) * g AS v FROM s.rp_types) rp_types ON rp_types.id = rp_types_pair.id WHERE rp_types IS NOT DISTINCT FROM rp_types_pair
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query I
+WITH q AS (SELECT q.id, floor(q.f) AS v FROM s.rp_types q), p AS (SELECT p.id, floor(p.f) * p.g AS v FROM s.rp_types p) SELECT q.id FROM q JOIN p ON q.id = p.id WHERE q IS DISTINCT FROM p ORDER BY ALL
+----
+1
+2
+
+query I
+SELECT p.id FROM s.rp_types_pair p, (SELECT id, floor(f) * g AS v FROM s.rp_types) WHERE p IS NOT DISTINCT FROM unnamed_subquery ORDER BY ALL
+----
+1
+2
+3
+
+# the row of the first table counts as well, also behind the row of a table
+query I
+SELECT q.id FROM (SELECT id, floor(f) / CAST(10 AS FLOAT) AS v FROM s.rp_types) q JOIN s.rp_types_pair p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p AND p = p ORDER BY ALL
+----
+1
+3
+
+query I
+SELECT q.id FROM (SELECT DISTINCT id, floor(f) / CAST(10 AS FLOAT) AS v FROM s.rp_types ORDER BY id, floor(f) / CAST(10 AS FLOAT) LIMIT 2) q JOIN s.rp_types_pair p ON q.id = p.id WHERE q = p
+----
+1
+
+query I
+SELECT q.id FROM s.rp_types_pair p, LATERAL (VALUES (p.id, floor(p.v)), (1, NULL)) q(id, v) WHERE q = p ORDER BY ALL
+----
+2
+3
+
+query I
+WITH x AS (UPDATE s.rp_types_pair SET v = v WHERE id < 9 RETURNING id, floor(v) AS v) SELECT x.id FROM x, (SELECT id, floor(v) AS v FROM s.rp_types_pair) p WHERE x = p ORDER BY ALL
+----
+1
+2
+3
+
+# a subquery in the condition of an outer join
+query I
+SELECT t.id FROM s.rp_types t LEFT JOIN s.rp_types_pair p ON t.id = p.id AND p.v = (SELECT max(floor(i.f) * i.g) FROM s.rp_types i WHERE i.id = t.id) WHERE p.id IS NOT NULL ORDER BY ALL
+----
+1
+2
+
+query I
+SELECT count(*) FROM (SELECT floor(f) AS v, id FROM s.rp_types UNION ALL SELECT f, id FROM s.rp_types) q, (SELECT floor(f) AS v, id FROM s.rp_types) p WHERE q = p
+----
+4
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_types_view AS SELECT p.id, q = p AS v FROM (SELECT id, floor(f) * g AS v FROM s.rp_types) q JOIN s.rp_types_pair p ON q.id = p.id
+
+query II
+FROM s.rp_types_view ORDER BY id
+----
+1	true
+2	true
+3	true
+
+statement ok
+DROP VIEW s.rp_types_view
+
+query I
+WITH x AS (UPDATE s.rp_types_pair p SET v = 3 FROM (SELECT id, floor(f) * g AS v FROM s.rp_types) q WHERE p = q AND p.id < 3 RETURNING p.id) SELECT id FROM x ORDER BY id
+----
+1
+2
+
+query II
+EXPLAIN SELECT p.id FROM s.rp_types_pair p JOIN (SELECT id, floor(f) AS v FROM s.rp_types) q ON p.id = q.id WHERE q IS DISTINCT FROM p
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN DELETE FROM s.rp_types_pair p USING (SELECT id, floor(f) AS v FROM s.rp_types) q WHERE q = p
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query I
+DELETE FROM s.rp_types_pair p USING (SELECT id, floor(f) AS v FROM s.rp_types) q WHERE q = p AND p.id < 3
+----
+1
+
+query I
+SELECT p.id FROM s.rp_types_pair p WHERE p IN (SELECT q FROM (SELECT id, floor(f) + 5 AS v FROM s.rp_types) q) ORDER BY ALL
+----
+2
+3
+
+query I
+SELECT count(*) FROM (SELECT v.* FROM (VALUES (2, (SELECT floor(max(f)) FROM s.rp_types)), (3, NULL), (4, 5), (5, '6')) v(id, v)) q JOIN (SELECT p.id, p.v FROM s.rp_types_pair p UNION ALL SELECT id + 3, id + 4 FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+4
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT v.* FROM (VALUES (2, (SELECT floor(max(f)) FROM s.rp_types)), (3, NULL), (4, 5), (5, '6')) v(id, v)) q JOIN (SELECT p.id, p.v FROM s.rp_types_pair p UNION ALL SELECT id + 3, id + 4 FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# with another type the comparison runs in DuckDB
+query II
+EXPLAIN SELECT q.id FROM (SELECT id, floor(f) AS v FROM s.rp_types) q JOIN (SELECT id, d * 6 AS v FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query I
+SELECT q.id FROM (SELECT id, floor(f) AS v FROM s.rp_types) q JOIN (SELECT id, d * 6 AS v FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p ORDER BY ALL
+----
+1
+3
+
+query I
+SELECT p.v FROM (SELECT id AS v FROM s.rp_types) p WHERE p IN (SELECT q FROM (SELECT floor(f) AS v FROM s.rp_types) q WHERE v > 0)
+----
+3
+
+statement error
+CREATE VIEW s.rp_types_view AS SELECT q.id FROM (SELECT id, floor(f) AS v FROM s.rp_types) q JOIN (SELECT id, d * 6 AS v FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+a row with a FLOAT is converted to another type
+
+statement ok
+DROP TABLE s.rp_types_pair
+
+query II
+EXPLAIN SELECT count(q) FROM (SELECT id, floor(f) AS v FROM s.rp_types) q, (SELECT id FROM s.rp_types UNION ALL SELECT id FROM s.rp_types) u
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+foreach expr f*g COALESCE(f,id)*g d::FLOAT*g greatest(f,id)*g floor(f)*g COALESCE(f,floor(g)) f*id f*'2' f*NULL f/g greatest(f,trunc(g)) max(ceil(f))OVER() -ceiling(f)-g lag(f,1,d)OVER() lag(f,1,0.1)OVER()*g
+
+query I
+SELECT count(*) FROM (SELECT id, {expr} AS v, floor(f) AS w FROM s.rp_types) q JOIN (SELECT id, CAST(CAST({expr} AS DOUBLE) AS FLOAT) AS v, CAST(CAST(floor(f) AS DOUBLE) AS FLOAT) AS w FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id, {expr} AS v, floor(f) AS w FROM s.rp_types) q JOIN (SELECT id, CAST(CAST({expr} AS DOUBLE) AS FLOAT) AS v, CAST(CAST(floor(f) AS DOUBLE) AS FLOAT) AS w FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+endloop
+
+foreach expr abs(f)*g max(abs(f))*max(abs(f)) arg_max(f,d) max((SELECT(f)))*max(g)
+
+query I
+SELECT count(*) FROM (SELECT id, {expr} AS v, max(floor(f)) AS w FROM s.rp_types GROUP BY id, abs(f), g) q JOIN (SELECT id, CAST(CAST({expr} AS DOUBLE) AS FLOAT) AS v, CAST(CAST(max(floor(f)) AS DOUBLE) AS FLOAT) AS w FROM s.rp_types GROUP BY id, abs(f), g) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT id, {expr} AS v, max(floor(f)) AS w FROM s.rp_types GROUP BY id, abs(f), g) q JOIN (SELECT id, CAST(CAST({expr} AS DOUBLE) AS FLOAT) AS v, CAST(CAST(max(floor(f)) AS DOUBLE) AS FLOAT) AS w FROM s.rp_types GROUP BY id, abs(f), g) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+endloop
+
+foreach value f floor(f)
+
+query I
+WITH RECURSIVE c(id, v) AS (SELECT id, {value} FROM s.rp_types), r(id, v) AS (SELECT * FROM c UNION ALL SELECT id + 3, v FROM r WHERE id < 1), q AS (SELECT t.id, floor(t.f) AS w, a.v * t.g AS a, c.v * t.g AS c, r.v * t.g AS r, u.v * t.g AS u, v.v * t.g AS v, m.v AS m, (SELECT max({value}) FROM s.rp_types) * t.g AS s FROM s.rp_types t JOIN (SELECT * FROM (SELECT id, {value} AS v FROM s.rp_types) i) a ON a.id = t.id JOIN c ON c.id = t.id JOIN r ON r.id = t.id JOIN (SELECT id, f AS v FROM s.rp_types UNION ALL SELECT 0, {value} FROM s.rp_types) u ON u.id = t.id JOIN (SELECT id, v * g AS v FROM s.rp_types JOIN (SELECT id, f AS v FROM s.rp_types) i USING (id) LEFT JOIN (SELECT id, {value} AS v FROM s.rp_types) o USING (id, v)) m ON m.id = t.id, LATERAL (VALUES (1, t.f), (2, {value})) v(n, v) WHERE n = 1) SELECT count(*) FROM q JOIN (SELECT id, CAST(CAST(w AS DOUBLE) AS FLOAT) AS w, CAST(CAST(a AS DOUBLE) AS FLOAT) AS a, CAST(CAST(c AS DOUBLE) AS FLOAT) AS c, CAST(CAST(r AS DOUBLE) AS FLOAT) AS r, CAST(CAST(u AS DOUBLE) AS FLOAT) AS u, CAST(CAST(v AS DOUBLE) AS FLOAT) AS v, CAST(CAST(m AS DOUBLE) AS FLOAT) AS m, CAST(CAST(s AS DOUBLE) AS FLOAT) AS s FROM q) p ON q.id = p.id WHERE q.w IS NOT DISTINCT FROM p.w AND q.a IS NOT DISTINCT FROM p.a AND q.c IS NOT DISTINCT FROM p.c AND q.r IS NOT DISTINCT FROM p.r AND q.u IS NOT DISTINCT FROM p.u AND q.v IS NOT DISTINCT FROM p.v AND q.m IS NOT DISTINCT FROM p.m AND q.s IS NOT DISTINCT FROM p.s
+----
+3
+
+query II
+EXPLAIN WITH RECURSIVE c(id, v) AS (SELECT id, {value} FROM s.rp_types), r(id, v) AS (SELECT * FROM c UNION ALL SELECT id + 3, v FROM r WHERE id < 1), q AS (SELECT t.id, floor(t.f) AS w, a.v * t.g AS a, c.v * t.g AS c, r.v * t.g AS r, u.v * t.g AS u, v.v * t.g AS v, m.v AS m, (SELECT max({value}) FROM s.rp_types) * t.g AS s FROM s.rp_types t JOIN (SELECT * FROM (SELECT id, {value} AS v FROM s.rp_types) i) a ON a.id = t.id JOIN c ON c.id = t.id JOIN r ON r.id = t.id JOIN (SELECT id, f AS v FROM s.rp_types UNION ALL SELECT 0, {value} FROM s.rp_types) u ON u.id = t.id JOIN (SELECT id, v * g AS v FROM s.rp_types JOIN (SELECT id, f AS v FROM s.rp_types) i USING (id) LEFT JOIN (SELECT id, {value} AS v FROM s.rp_types) o USING (id, v)) m ON m.id = t.id, LATERAL (VALUES (1, t.f), (2, {value})) v(n, v) WHERE n = 1) SELECT count(*) FROM q JOIN (SELECT id, CAST(CAST(w AS DOUBLE) AS FLOAT) AS w, CAST(CAST(a AS DOUBLE) AS FLOAT) AS a, CAST(CAST(c AS DOUBLE) AS FLOAT) AS c, CAST(CAST(r AS DOUBLE) AS FLOAT) AS r, CAST(CAST(u AS DOUBLE) AS FLOAT) AS u, CAST(CAST(v AS DOUBLE) AS FLOAT) AS v, CAST(CAST(m AS DOUBLE) AS FLOAT) AS m, CAST(CAST(s AS DOUBLE) AS FLOAT) AS s FROM q) p ON q.id = p.id WHERE q.w IS NOT DISTINCT FROM p.w AND q.a IS NOT DISTINCT FROM p.a AND q.c IS NOT DISTINCT FROM p.c AND q.r IS NOT DISTINCT FROM p.r AND q.u IS NOT DISTINCT FROM p.u AND q.v IS NOT DISTINCT FROM p.v AND q.m IS NOT DISTINCT FROM p.m AND q.s IS NOT DISTINCT FROM p.s
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+endloop
+
+# the types come from the place of the query, where a name can belong to another table
+query II
+SELECT CAST(x.v AS BIGINT), x.w * o.f FROM (SELECT o.id, y.v, y.w FROM (SELECT id, b AS f FROM s.rp_types) o, LATERAL (SELECT o.f AS v, g AS w, e.* FROM s.rp_types e WHERE e.id = o.id UNION ALL SELECT b, g, e.* FROM s.rp_types e WHERE e.id = o.id) y) x JOIN s.rp_types o ON o.id = x.id WHERE floor(o.f) > 0
+----
+16777217	0.35
+16777217	0.35
+
+query I
+SELECT max(x.w * CAST(2 AS FLOAT)) FROM (WITH c AS (SELECT id, g AS w FROM s.rp_types), d AS (SELECT * FROM c) SELECT z.w FROM (WITH c AS (SELECT id FROM s.rp_types) SELECT d.w FROM d, c WHERE c.id = d.id) z) x, s.rp_types m WHERE floor(m.f) > 0
+----
+14.0
+
+query II
+SELECT i, v * v FROM (SELECT o.id AS i, l.f AS v FROM s.rp_types o LEFT JOIN LATERAL (SELECT * FROM s.rp_types x WHERE x.id = o.id ORDER BY x.f DESC LIMIT 1) l ON true) q WHERE floor(v) > 1
+----
+1	12.25
+
+query II
+EXPLAIN SELECT i, v * v FROM (SELECT o.id AS i, l.f AS v FROM s.rp_types o LEFT JOIN LATERAL (SELECT * FROM s.rp_types x WHERE x.id = o.id ORDER BY x.f DESC LIMIT 1) l ON true) q WHERE floor(v) > 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# an expression is the same text in the keys
+query I
+SELECT v FROM (SELECT (CASE WHEN id IN (SELECT id FROM s.rp_types) THEN f ELSE g END) * g AS v, count(*) FROM s.rp_types WHERE floor(f) > 0 GROUP BY (CASE WHEN id IN (SELECT id FROM s.rp_types) THEN f ELSE g END) * g) q
+----
+0.35
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT id, floor(f) AS v FROM s.rp_types ORDER BY id + 1 LIMIT 2) q JOIN (SELECT id, CAST(CAST(floor(f) AS DOUBLE) AS FLOAT) AS v FROM s.rp_types) p ON q.id = p.id WHERE q IS NOT DISTINCT FROM p
+----
+2
+
+query I
+SELECT v * CAST(0.1 AS FLOAT) = CAST(0.3 AS FLOAT) FROM (SELECT DISTINCT floor(f) AS v FROM s.rp_types ORDER BY floor(f) DESC LIMIT 1) q
+----
+true
+
+# the rows of a table and rows without a FLOAT have the same types in Postgres
+query II
+EXPLAIN SELECT count(t), count(u), sum(floor(q.f) * q.g) FROM s.rp_types t, (SELECT 1 AS n) u, (SELECT f, g FROM s.rp_types) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the alias of a result is no row, a column with the name of its query neither
+query II
+EXPLAIN SELECT max(q), max(q) FROM (SELECT floor(f) * g AS q FROM s.rp_types) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN WITH q AS (SELECT id, floor(f) * g AS v FROM s.rp_types) SELECT id, sum(v) AS q FROM q GROUP BY id ORDER BY q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT id AS q, count(*) FROM s.rp_types WHERE EXISTS (SELECT 1 FROM (SELECT floor(f) * g AS v FROM s.rp_types) q WHERE v < 0) GROUP BY q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# two arrays have to have the same type as well
+query II
+EXPLAIN SELECT max(floor(q.g)) FROM (SELECT id, max(g) AS g, list(f) AS x FROM s.rp_types GROUP BY id) q JOIN (SELECT id, list(f) AS x FROM s.rp_types GROUP BY id) p USING (id, x)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query I
+SELECT count(*) FROM (SELECT id, list(floor(f) * CAST(1 AS FLOAT)) AS x FROM s.rp_types GROUP BY id) q JOIN (SELECT id, list(floor(f)) AS x FROM s.rp_types GROUP BY id) p USING (id, x)
+----
+3
+
+# DuckDB does not bind this call
+query I
+SELECT id FROM s.rp_types WHERE COALESCE(floor(f) * NULL, b) = 16777216
+----
+1
+
+# a string constant is converted to a FLOAT
+query I
+SELECT id FROM s.rp_types WHERE '16777217' IN (SELECT floor(CAST(b AS FLOAT)) FROM s.rp_types) AND id = 1
+----
+1
+
+query II
+SELECT max(v.x), CAST(max(v.y) AS BIGINT) FROM s.rp_types t JOIN (VALUES (1, CAST(10 AS FLOAT), 16777217e0), (2, '9', CAST(1 AS FLOAT))) v(id, x, y) ON t.id = v.id WHERE floor(t.f) < 4
+----
+10.0	16777217
+
+# values with a common type
+query IIIIII
+SELECT CAST(CASE WHEN id = 1 THEN b WHEN id = 2 THEN floor(f) ELSE g END AS BIGINT), CAST(CASE WHEN id > 1 THEN floor(f) ELSE b END AS BIGINT), CAST(COALESCE(b, floor(f)) AS BIGINT), CAST(IFNULL(b, floor(f)) AS BIGINT), CAST(greatest(floor(f), 1, b) AS BIGINT), CAST(least(b, floor(f * CAST(1e10 AS FLOAT))) AS BIGINT) FROM s.rp_types WHERE id = 1
+----
+16777216	16777216	16777216	16777216	16777216	16777216
+
+query IIIII
+SELECT CAST(lag(floor(f), 1, b) OVER (ORDER BY id) AS BIGINT), CAST(lag(floor(f), 1, CAST(b AS DOUBLE)) OVER (ORDER BY id) AS BIGINT), lag(floor(f), 1, 7) OVER (ORDER BY id), lag(b, 0, floor(f) * 2) OVER (ORDER BY id), lag(b, 1, floor(f) * g) OVER (ORDER BY id) * 2 FROM s.rp_types ORDER BY id LIMIT 1
+----
+16777216	16777216	7.0	16777217	0
+
+query I
+SELECT lead(array_agg(CAST(id AS DECIMAL(9, 1))), 1, array_agg(floor(f) * 1234567 ORDER BY id)) OVER () FROM s.rp_types
+----
+[3703701.0, -2469134.0, NULL]
+
+query I
+SELECT lag(array_agg(CAST(b AS VARCHAR)), 1, array_agg(floor(f) ORDER BY id)) OVER () FROM s.rp_types
+----
+[3.0, -2.0, NULL]
+
+# a constant has the value of the cast in DuckDB
+query I
+SELECT COALESCE(floor(f), '1_000') FROM s.rp_types ORDER BY id
+----
+3.0
+-2.0
+1000.0
+
+statement error
+SELECT COALESCE(floor(f), 'x') FROM s.rp_types
+----
+Could not convert string 'x' to FLOAT
+
+# the common type is a DOUBLE
+query IIIII
+SELECT floor(max(f)) * min(g) = CAST(0.3 AS FLOAT), CAST(COALESCE(avg(b), floor(max(f)) * 2) AS BIGINT), CAST(CASE WHEN count(*) > 5 THEN floor(max(f)) * 2 ELSE avg(b) END AS BIGINT), CAST(greatest(avg(b), floor(max(f)) * 2) AS BIGINT), CAST(lag(avg(b), 0, floor(max(f)) * 2) OVER () AS BIGINT) FROM s.rp_types WHERE id = 1
+----
+true	16777217	16777217	16777217	16777217
+
+query II
+SELECT CASE WHEN count(*) > 2 THEN array_agg(d ORDER BY id) ELSE array_agg(floor(f)) END, CASE WHEN count(*) > 2 THEN array_agg(floor(f) ORDER BY id) ELSE array_agg(d) END FROM s.rp_types
+----
+[0.5, 2.0, NULL]	[3.0, -2.0, NULL]
+
+query I
+SELECT x FROM (VALUES ((SELECT array_agg(floor(f) ORDER BY id) FROM s.rp_types)), ((SELECT array_agg(d ORDER BY id) FROM s.rp_types))) v(x)
+----
+[3.0, -2.0, NULL]
+[0.5, 2.0, NULL]
+
+query III
+SELECT CAST(v.x AS BIGINT), y, CAST(v.z AS BIGINT) FROM s.rp_types t, LATERAL (VALUES (floor(t.f), t.b, t.b), (t.b, t.b, floor(t.f))) v(x, y, z) WHERE t.id = 1 ORDER BY x
+----
+3	16777217	16777216
+16777216	16777217	3
+
+query II
+SELECT CAST(v.x AS BIGINT), y = CAST(0.3 AS FLOAT) FROM (SELECT avg(b) AS a, max(f) AS f, min(g) AS g FROM s.rp_types WHERE id = 1) t, LATERAL (VALUES (floor(t.f) * 2, floor(t.f) * t.g), (t.a, 0.3)) v(x, y) ORDER BY 1
+----
+6	true
+16777217	true
+
+query II
+SELECT floor(f), 1 / greatest(-d * 0, f) FROM s.rp_types WHERE id = 2
+----
+-2.0	-inf
+
+# two equal operands keep the sign of a zero
+query II
+EXPLAIN SELECT greatest(-f * 0, -f * 0) AS x, least(floor(f) * g, 0.1) = CAST(0.1 AS FLOAT) AS y FROM s.rp_types WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+CREATE TABLE equal_operands AS SELECT greatest(-f * 0, -f * 0) AS x, least(floor(f) * g, 0.1) = CAST(0.1 AS FLOAT) AS y FROM s.rp_types WHERE id = 1
+
+query RI
+SELECT 1 / x, y FROM equal_operands
+----
+-inf	true
+
+# values without a FLOAT have no cast, Postgres has no HUGEINT
+query II
+EXPLAIN SELECT floor(max(f)), COALESCE(sum(id), max(b)) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# set operations
+query I
+SELECT CAST(v AS BIGINT) AS x FROM (SELECT floor(f) AS v FROM s.rp_types UNION SELECT b FROM s.rp_types) q ORDER BY x
+----
+-2
+3
+16777216
+NULL
+
+query I
+SELECT CAST(b AS BIGINT) FROM (SELECT b FROM s.rp_types EXCEPT SELECT ceil(f * 2) - 4 FROM s.rp_types) q
+----
+16777216
+
+query I
+SELECT CAST(b AS BIGINT) AS x FROM (SELECT b FROM s.rp_types INTERSECT SELECT floor(f) + 16777213 FROM s.rp_types) q ORDER BY x
+----
+16777216
+NULL
+
+query I
+SELECT v FROM (SELECT COALESCE(CAST((SELECT floor(max(f)) FROM s.rp_types) AS BIGINT)) AS v FROM s.rp_types UNION ALL SELECT b FROM s.rp_types) q WHERE v > 5
+----
+16777217
+
+query II
+SELECT CAST(v AS BIGINT) AS x, w = CAST(0.3 AS FLOAT) FROM (SELECT avg(b) AS v, 0.3 AS w FROM s.rp_types WHERE id = 1 UNION ALL SELECT floor(f) * 2, floor(f) * g FROM s.rp_types WHERE id = 1) q ORDER BY x
+----
+6	true
+16777217	true
+
+query I
+SELECT CAST(v AS BIGINT) AS x FROM ((SELECT floor(f) AS v FROM s.rp_types WHERE id = 1 UNION ALL SELECT g FROM s.rp_types WHERE id = 2) UNION ALL SELECT b FROM s.rp_types WHERE id = 1) q ORDER BY x
+----
+3
+7
+16777216
+
+query I
+SELECT (SELECT (SELECT count(*) FROM (SELECT floor(o.f) AS v UNION ALL SELECT i.b) q WHERE q.v = i.b - 1) FROM s.rp_types i WHERE i.id = o.id) FROM s.rp_types o WHERE id = 1
+----
+1
+
+query I
+SELECT id FROM s.rp_types WHERE floor(f) + 16777213 IN (WITH c AS (SELECT b FROM s.rp_types) SELECT 5 UNION ALL SELECT * FROM c)
+----
+1
+
+query I
+SELECT CAST(max(x) AS BIGINT) FROM (SELECT DISTINCT b AS x FROM s.rp_types UNION ALL SELECT DISTINCT floor(f) FROM s.rp_types UNION ALL SELECT d FROM s.rp_types) q
+----
+16777217
+
+query I
+SELECT CAST(max(x) AS BIGINT) FROM ((SELECT b AS x FROM s.rp_types EXCEPT SELECT id FROM s.rp_types) UNION ALL SELECT DISTINCT floor(f) FROM s.rp_types UNION ALL SELECT d FROM s.rp_types) q
+----
+16777217
+
+# a branch has its names, its order and its limit
+query I
+(SELECT DISTINCT f AS x FROM s.rp_types ORDER BY f LIMIT 2) UNION ALL SELECT floor(f) * d FROM s.rp_types ORDER BY x
+----
+-4.0
+-1.5
+1.5
+3.5
+NULL
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT ON (x, y) x, y FROM (SELECT b - n AS x, b - m AS y FROM s.rp_types, (VALUES (0), (1)) v(n), (VALUES (0), (1)) w(m) WHERE id = 1) p UNION ALL SELECT floor(f), floor(g) FROM s.rp_types) q
+----
+7
+
+query II
+SELECT CAST("(b + 0)" AS BIGINT) AS x, "id" FROM ((SELECT DISTINCT b + 0, id FROM s.rp_types ORDER BY id LIMIT 2) UNION ALL SELECT floor(f), 0 FROM s.rp_types WHERE id = 1) q ORDER BY id
+----
+3	0
+16777216	1
+3	2
+
+query IIII
+WITH c AS (SELECT floor(f) AS v, id FROM s.rp_types WHERE id = 1), e AS (SELECT b AS v, id, id AS w, day FROM s.rp_types WHERE id = 1) SELECT CAST(v AS BIGINT) AS x, id, w, CAST(day AS VARCHAR) FROM (SELECT b AS v, id, NULL AS w, NULL AS day FROM s.rp_types WHERE id = 1 UNION ALL SELECT * FROM e UNION ALL SELECT *, 5, NULL FROM c) q ORDER BY ALL
+----
+3	1	5	NULL
+16777216	1	1	2024-01-01
+16777216	1	NULL	NULL
+
+# the type of a string constant is that of the other branch
+query I rowsort
+SELECT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT 'a'
+----
+3.0
+a
+
+# a key cannot be converted, and Postgres finds no common type
+query I rowsort
+SELECT DISTINCT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT 'a'
+----
+3.0
+a
+
+query I rowsort
+SELECT DISTINCT id = 1 FROM s.rp_types UNION ALL SELECT floor(f) FROM s.rp_types WHERE id = 1
+----
+0.0
+1.0
+3.0
+
+query I rowsort
+SELECT DISTINCT '[1]' FROM s.rp_types UNION ALL SELECT array_agg(floor(f) ORDER BY id) FROM s.rp_types
+----
+[1.0]
+[3.0, -2.0, NULL]
+
+query I rowsort
+WITH RECURSIVE r(x) AS (SELECT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT DISTINCT x + CAST(0.5 AS DOUBLE) FROM r WHERE x < 4) SELECT x FROM r
+----
+3.0
+3.5
+4.0
+
+query II
+EXPLAIN SELECT t FROM s.rp_types t WHERE floor(f) > 2 UNION ALL SELECT t FROM s.rp_types t
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# Postgres has no cast of a BOOLEAN to a REAL
+query I rowsort
+SELECT array_agg(id = 1 ORDER BY id) FROM s.rp_types UNION ALL SELECT array_agg(floor(f) ORDER BY id) FROM s.rp_types
+----
+[1.0, 0.0, 0.0]
+[3.0, -2.0, NULL]
+
+query I
+SELECT id = 1 AS x FROM s.rp_types WHERE id = 1 UNION ALL SELECT floor(f) FROM s.rp_types WHERE id = 1 ORDER BY x
+----
+1.0
+3.0
+
+query IIII
+SELECT CAST(v AS BIGINT) AS x, CAST(a AS VARCHAR), CAST(z AS VARCHAR), id FROM (SELECT '2023-01-01' AS a, *, '2023-01-02' AS z FROM (SELECT b AS v, id FROM s.rp_types WHERE id = 1) p UNION ALL SELECT day, floor(f), id, day FROM s.rp_types WHERE id = 1) q ORDER BY x
+----
+3	2024-01-01	2024-01-01	1
+16777216	2023-01-01	2023-01-02	1
+
+query III
+SELECT CAST(v AS BIGINT) AS x, CAST(a AS VARCHAR), id FROM (SELECT p.*, '2023-01-01' AS a, r.* FROM (SELECT b AS v FROM s.rp_types WHERE id = 1) p, (SELECT id, b FROM s.rp_types WHERE id = 1) r UNION ALL SELECT floor(f), day, id, b FROM s.rp_types WHERE id = 1) q ORDER BY x
+----
+3	2024-01-01	1
+16777216	2023-01-01	1
+
+query II
+SELECT CAST(v AS BIGINT) AS x, CAST(a AS VARCHAR) FROM (SELECT '2023-01-01' AS a, b AS v FROM s.rp_types WHERE id = 1 GROUP BY v UNION ALL SELECT day, floor(f) FROM s.rp_types WHERE id = 1) q ORDER BY x
+----
+3	2024-01-01
+16777216	2023-01-01
+
+# it is NULL when it is no key of the grouping set
+foreach sets (2),(3) (a),(id) (3),(a)
+
+query III
+SELECT CAST(v AS BIGINT) AS x, a, id FROM (SELECT max(b) AS v, 'a' AS a, id FROM s.rp_types WHERE id = 1 GROUP BY GROUPING SETS ({sets}) UNION ALL SELECT floor(f), 'b', id FROM s.rp_types WHERE id = 1) q ORDER BY ALL
+----
+3	b	1
+16777216	a	NULL
+16777216	NULL	1
+
+endloop
+
+query II
+EXPLAIN SELECT * FROM (SELECT floor(f) AS v, id FROM s.rp_types) q GROUP BY ROLLUP (1, 2) UNION ALL SELECT d, id FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# Postgres returns the constant in place of its NULL when it converts a result
+foreach key 1+1 COALESCE(COALESCE(2,id),id) COALESCE(id+(id+NULL),2)
+
+query II
+SELECT CAST(v AS BIGINT) AS x, k FROM (SELECT floor(f) AS v, {key} AS k FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (1, 2) UNION ALL SELECT d, 3 FROM s.rp_types WHERE id = 2) q ORDER BY ALL
+----
+2	3
+3	2
+3	NULL
+NULL	NULL
+
+endloop
+
+# also when the key is only a part of the result
+query II
+SELECT k, id FROM (SELECT COALESCE(2, floor(f)) AS k, id FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (COALESCE(2, floor(f)), id) UNION ALL SELECT d, id FROM s.rp_types WHERE id = 2) q ORDER BY ALL
+----
+2.0	1
+2.0	2
+2.0	NULL
+NULL	NULL
+
+query II
+SELECT k, id FROM (SELECT abs(COALESCE(2, id)) AS k, id FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (COALESCE(2, id), id) UNION ALL SELECT floor(g), id FROM s.rp_types WHERE id = 2) q ORDER BY ALL
+----
+2.0	1
+2.0	NULL
+7.0	2
+NULL	NULL
+
+# a key beside it is converted, and so is every key of a query with one grouping set
+query II
+SELECT CAST(v AS BIGINT) AS x, k FROM (SELECT floor(f) AS v, id + 1 AS k FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (floor(f), id + 1) UNION ALL SELECT b + 1, id FROM s.rp_types WHERE id = 1 GROUP BY b + 1, id UNION ALL SELECT d, id FROM s.rp_types WHERE id = 2) q ORDER BY ALL
+----
+2	2
+3	2
+3	NULL
+16777218	1
+NULL	NULL
+
+query II
+EXPLAIN SELECT floor(f) AS v, id + 1 AS k FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (floor(f), id + 1) UNION ALL SELECT b + 1, id FROM s.rp_types WHERE id = 1 GROUP BY b + 1, id UNION ALL SELECT d, id FROM s.rp_types WHERE id = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a result with nested queries is no part of the key
+query II
+SELECT k, CAST(v AS BIGINT) AS x FROM (SELECT id + 1 AS k, floor(max(f)) + (SELECT count(*) FROM s.rp_types WHERE id > (SELECT max(id) FROM s.rp_types WHERE id < (SELECT 2))) AS v FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (id + 1) UNION ALL SELECT 5, d FROM s.rp_types WHERE id = 2) q ORDER BY ALL
+----
+2	5
+5	2
+NULL	5
+
+query II
+SELECT CAST(v AS BIGINT) AS x, k > 3 AS k FROM (SELECT floor(f) AS v, pi() AS k FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (1, 2) UNION ALL SELECT d, 0 FROM s.rp_types WHERE id = 2) q ORDER BY ALL
+----
+2	false
+3	true
+3	NULL
+NULL	NULL
+
+statement error
+CREATE VIEW s.rp_types_view AS SELECT floor(f) AS v, pi() AS k FROM s.rp_types GROUP BY ROLLUP (1, 2) UNION ALL SELECT d, 0 FROM s.rp_types
+----
+a constant is a key of a grouping set beside a FLOAT
+
+query II
+SELECT CAST(v AS BIGINT) AS x, k FROM ((SELECT b AS v, 1 AS k FROM s.rp_types WHERE id = 2 GROUP BY ROLLUP (1, 2) UNION ALL SELECT id, 2 FROM s.rp_types WHERE id = 1) UNION ALL SELECT floor(f), 3 FROM s.rp_types WHERE id = 1) q ORDER BY ALL
+----
+1	2
+3	1
+3	3
+3	NULL
+NULL	NULL
+
+query I
+WITH RECURSIVE r(n, x) AS (SELECT 1, 1 UNION ALL SELECT DISTINCT n + 1, floor(f) FROM r, s.rp_types WHERE id = n AND n < 3) SELECT x FROM r ORDER BY n
+----
+1
+3
+-2
+
+# it does not when the queries of a UNION ALL have the same types
+query III
+SELECT id, CAST(v AS BIGINT) AS x, a FROM (SELECT id, floor(sum(b)) AS v, 'a' AS a FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (id, a) UNION ALL SELECT id, sum(b), 'b' FROM s.rp_types WHERE floor(f) = 3 GROUP BY id) q ORDER BY ALL
+----
+1	16777217	a
+1	16777217	b
+1	16777217	NULL
+NULL	16777217	NULL
+
+query II
+EXPLAIN SELECT floor(f), 'b', id FROM s.rp_types WHERE id = 1 UNION ALL SELECT max(b) AS v, 'a' AS a, id FROM s.rp_types WHERE id = 1 GROUP BY GROUPING SETS ((2), (3))
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT 0 AS a, id, floor(f) AS v FROM s.rp_types GROUP BY ROLLUP (a, id, f) UNION ALL SELECT 1, b, g FROM s.rp_types UNION ALL SELECT 2, 3, NULL
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# neither an aggregate, a window nor an alias with the name of a column is a constant key
+query II
+EXPLAIN SELECT *, sum(id * 2), count(*), count(*) OVER () FROM (SELECT id, floor(f) FROM s.rp_types) q GROUP BY ROLLUP (1, 2) UNION ALL SELECT b, d, 1, 1, 1 FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT 5 AS b, floor(max(f)) FROM s.rp_types GROUP BY ROLLUP (b) UNION ALL SELECT id, d FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT floor(f), abs(id), id > b FROM s.rp_types GROUP BY ROLLUP (1, 2, 3) UNION ALL SELECT d, id, true FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT floor(f) FROM s.rp_types UNION ALL (SELECT g FROM s.rp_types UNION ALL SELECT ceil(f) FROM s.rp_types)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query III
+SELECT CAST(v AS BIGINT) AS x, a, id FROM (SELECT *, 'a' AS a FROM (SELECT b AS v, id FROM s.rp_types WHERE id = 1) p GROUP BY GROUPING SETS ((1, 2, 3), (1, 2)) UNION ALL SELECT floor(f), id, 'b' FROM s.rp_types WHERE id = 1) q ORDER BY ALL
+----
+3	b	1
+16777216	a	1
+16777216	NULL	1
+
+# DuckDB adds a UHUGEINT and an INTEGER as DOUBLE
+query I
+SELECT CAST(x AS BIGINT) FROM (SELECT DISTINCT floor(f) AS x FROM s.rp_types WHERE id = 1 UNION ALL SELECT id + CAST(16777216 AS UHUGEINT) FROM s.rp_types WHERE id = 1) q ORDER BY 1
+----
+3
+16777217
+
+# a column of a table can be a key as well, the three queries together have DOUBLE values
+query I
+SELECT CAST(x AS BIGINT) FROM (SELECT b AS x FROM s.rp_types WHERE id = 1 GROUP BY b UNION ALL SELECT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT d FROM s.rp_types WHERE id = 2) q ORDER BY 1
+----
+2
+3
+16777217
+
+query II
+EXPLAIN SELECT b AS x FROM s.rp_types WHERE id = 1 GROUP BY b UNION ALL SELECT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT d FROM s.rp_types WHERE id = 2
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT DISTINCT id, b AS x FROM s.rp_types UNION ALL SELECT DISTINCT ON (id) id, floor(f) FROM s.rp_types UNION ALL SELECT q.*, floor(f) FROM (SELECT 1 AS id) q, s.rp_types UNION ALL SELECT max(id), floor(f) FROM s.rp_types GROUP BY floor(f) UNION ALL SELECT id, d FROM s.rp_types UNION ALL VALUES (1, 0.5), (2, 9.5)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN (SELECT q.*, b, id AS k FROM (SELECT 1 AS x, 2 AS y) q, s.rp_types ORDER BY k LIMIT 3) UNION ALL SELECT DISTINCT 1, 2, floor(f), id FROM s.rp_types UNION ALL SELECT 1, 2, d, id FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a FLOAT that is a key stays a REAL
+query I
+SELECT CAST(x AS BIGINT) FROM (SELECT DISTINCT b AS x FROM s.rp_types WHERE id = 1 UNION ALL SELECT DISTINCT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT d FROM s.rp_types WHERE id = 2) q ORDER BY 1
+----
+2
+3
+16777217
+
+# a key that refers to a result has the value before the conversion
+query III
+SELECT CAST(v AS BIGINT) AS x, CAST(w AS BIGINT) AS y, n FROM (SELECT CASE WHEN id = 1 THEN 16777217 ELSE 16777216 END AS v, CASE WHEN id = 2 THEN 16777217 ELSE 16777216 END AS w, count(*) AS n FROM s.rp_types GROUP BY v, 2 UNION ALL SELECT floor(f), floor(g), 0 FROM s.rp_types WHERE id = 1) q ORDER BY ALL
+----
+3	0	0
+16777216	16777216	1
+16777216	16777216	1
+16777216	16777216	1
+
+query II
+EXPLAIN SELECT CASE WHEN id = 1 THEN 16777217 ELSE 16777216 END AS v, CASE WHEN id = 2 THEN 16777217 ELSE 16777216 END AS w, count(*) AS n FROM s.rp_types GROUP BY v, 2 UNION ALL SELECT floor(f), floor(g), 0 FROM s.rp_types WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT CAST(v AS BIGINT) AS x, id FROM ((SELECT CASE WHEN id = 1 THEN 16777217 ELSE 16777216 END AS v, CASE WHEN id = 2 THEN 16777217 ELSE 16777216 END AS w, id FROM s.rp_types ORDER BY v, 2 LIMIT 1) UNION ALL SELECT floor(f), floor(g), 0 FROM s.rp_types WHERE id = 1) q ORDER BY ALL
+----
+3	0
+16777216	3
+
+query II
+EXPLAIN (SELECT CASE WHEN id = 1 THEN 16777217 ELSE 16777216 END AS v, CASE WHEN id = 2 THEN 16777217 ELSE 16777216 END AS w, id FROM s.rp_types ORDER BY v, 2 LIMIT 1) UNION ALL SELECT floor(f), floor(g), 0 FROM s.rp_types WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT CAST(v AS BIGINT) AS x, id FROM ((SELECT 16777218 - id AS v, id FROM s.rp_types ORDER BY ALL LIMIT 2) UNION ALL SELECT floor(f), 0 FROM s.rp_types WHERE id = 1) q ORDER BY id
+----
+3	0
+16777216	2
+16777215	3
+
+query II
+(SELECT b, b FROM s.rp_types ORDER BY b LIMIT 1) UNION ALL SELECT floor(f), floor(g) FROM s.rp_types WHERE id = 2 ORDER BY 1
+----
+-2.0	7.0
+3.0	3.0
+
+query II
+SELECT CAST(k AS BIGINT) AS x, CAST(n AS BIGINT) AS y FROM (SELECT b + (SELECT 0) AS k, id + (SELECT 0) AS n FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (b + (SELECT 0), id + (SELECT 0)) UNION ALL SELECT floor(f), floor(f) FROM s.rp_types WHERE id = 1) q ORDER BY ALL
+----
+3	3
+16777216	1
+16777216	NULL
+NULL	NULL
+
+query II
+SELECT count(*), sum(CAST(floor(f) IN (SELECT 5.5 FROM s.rp_types GROUP BY ROLLUP (5.5)) IS NULL AS INTEGER)) FROM s.rp_types WHERE floor(f) NOT IN (SELECT b + (SELECT 0) FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (b + (SELECT 0))) IS NULL
+----
+3	3
+
+query II
+EXPLAIN SELECT id FROM s.rp_types WHERE floor(f) NOT IN (SELECT b + (SELECT 0) FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (b + (SELECT 0)))
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# an ordered expression with GROUPING occurs twice
+query III
+SELECT floor(max(f)), id % 2 AS k, GROUPING(id % 2) * 2 FROM s.rp_types GROUP BY ROLLUP (id % 2) ORDER BY GROUPING(id % 2) * 2, k
+----
+-2.0	0	0
+3.0	1	0
+3.0	NULL	2
+
+query III
+SELECT * FROM (SELECT 0 AS k, max(floor(f)) AS x, max(CAST(f AS DOUBLE)) AS y FROM s.rp_types GROUP BY ROLLUP (1) UNION ALL SELECT * FROM (SELECT id, floor(f) AS v, ceil(f) AS w FROM s.rp_types WHERE id = 1) q UNION ALL SELECT DISTINCT 2, floor(f), floor(g) FROM s.rp_types WHERE id = 1 UNION ALL SELECT max(id) + 1, floor(f) * g, floor(g) FROM s.rp_types WHERE id = 2 GROUP BY 2, 3 UNION ALL SELECT 4, NULL, d FROM s.rp_types WHERE id = 2) q ORDER BY k, x, y
+----
+0	3.0	3.5
+1	3.0	4.0
+2	3.0	0.0
+3	-14.0	7.0
+4	NULL	2.0
+NULL	3.0	3.5
+
+query II
+EXPLAIN SELECT 0 AS k, max(floor(f)) AS x, max(CAST(f AS DOUBLE)) AS y FROM s.rp_types GROUP BY ROLLUP (1) UNION ALL SELECT * FROM (SELECT id, floor(f) AS v, ceil(f) AS w FROM s.rp_types WHERE id = 1) q UNION ALL SELECT DISTINCT 2, floor(f), floor(g) FROM s.rp_types WHERE id = 1 UNION ALL SELECT max(id) + 1, floor(f) * g, floor(g) FROM s.rp_types WHERE id = 2 GROUP BY 2, 3 UNION ALL SELECT 4, NULL, d FROM s.rp_types WHERE id = 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT * FROM (SELECT 0 AS k, array_agg(floor(f)) AS x FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (1) UNION ALL SELECT 1, array_agg(floor(f) * 2) FROM s.rp_types WHERE id = 1 UNION ALL SELECT 2, NULL) q ORDER BY k
+----
+0	[3.0]
+1	[6.0]
+2	NULL
+NULL	[3.0]
+
+query II
+SELECT * FROM (SELECT 0 AS k, array_agg(floor(f) * 2) AS x FROM s.rp_types WHERE id = 1 GROUP BY ROLLUP (1) UNION ALL SELECT 1, array_agg(d) FROM s.rp_types WHERE id = 1) q ORDER BY k
+----
+0	[6.0]
+1	[0.5]
+NULL	[6.0]
+
+query I rowsort
+SELECT array_agg(b) FROM s.rp_types WHERE id = 1 UNION ALL SELECT array_agg(floor(f)) FROM s.rp_types WHERE id = 1
+----
+[16777216.0]
+[3.0]
+
+query I rowsort
+SELECT array_agg(b) FROM s.rp_types WHERE id = 1 UNION ALL SELECT DISTINCT array_agg(floor(f)) FROM s.rp_types WHERE id = 1 UNION ALL SELECT array_agg(d) FROM s.rp_types WHERE id = 1
+----
+[0.5]
+[16777217.0]
+[3.0]
+
+query I rowsort
+SELECT DISTINCT array_agg(b) FROM s.rp_types WHERE id = 1 UNION ALL SELECT DISTINCT array_agg(floor(f)) FROM s.rp_types WHERE id = 1 UNION ALL SELECT array_agg(d) FROM s.rp_types WHERE id = 1
+----
+[0.5]
+[16777217.0]
+[3.0]
+
+# a NULL keeps the precision of the other queries
+foreach quantifier ALL DISTINCT
+
+query II
+SELECT {quantifier} NULL AS x, 0 AS v UNION ALL SELECT NULL, 1 UNION ALL SELECT CAST(123456789012345678.9 AS DECIMAL(19, 1)) + id, floor(f) FROM s.rp_types WHERE id = 1 ORDER BY v
+----
+NULL	0.0
+NULL	1.0
+123456789012345679.9	3.0
+
+query II
+SELECT {quantifier} NULL AS x, 0 AS v UNION ALL SELECT CAST(id AS DECIMAL(4, 1)) + 1, g FROM s.rp_types WHERE id = 2 UNION SELECT b * 1000000000.1, floor(f) FROM s.rp_types WHERE id = 1 ORDER BY v
+----
+NULL	0.0
+16777217001677721.7	3.0
+3.0	7.0
+
+endloop
+
+query II
+SELECT max(id) + NULL AS x, b AS v FROM s.rp_types WHERE id = 2 GROUP BY 2 UNION ALL SELECT id, floor(f) FROM s.rp_types WHERE id = 1 ORDER BY x
+----
+1	3.0
+NULL	3.0
+
+# a NUMERIC without a width is a DOUBLE
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_types_number (id INTEGER, num NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_types_number VALUES (1, 16777217)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_types_numbers AS SELECT ARRAY[num] AS nums FROM rp_types_number')
+
+statement ok
+CALL postgres_clear_cache()
+
+query III
+SELECT CAST(greatest(num, floor(CAST(id AS FLOAT))) AS BIGINT), CAST(COALESCE(num, floor(CAST(id AS FLOAT))) AS BIGINT), CAST(CASE WHEN id = 1 THEN num ELSE floor(CAST(id AS FLOAT)) END AS BIGINT) FROM s.rp_types_number
+----
+16777217	16777217	16777217
+
+query II
+SELECT CAST(greatest(floor(q.f), q.num) AS BIGINT), CAST(least(q.num, ceil(q.f) + 16777220) AS BIGINT) FROM (SELECT *, CAST(id AS FLOAT) AS f FROM s.rp_types_number) q
+----
+16777217	16777217
+
+query III
+SELECT CAST(CASE WHEN q.id = 1 THEN q.num ELSE floor(t.f) END AS BIGINT), CAST(CASE WHEN q.id > 1 THEN floor(t.f) ELSE q.num END AS BIGINT), CAST(v.x AS BIGINT) FROM (SELECT * FROM s.rp_types_number) q JOIN s.rp_types t ON q.id = t.id, LATERAL (VALUES (q.num), (floor(t.f))) v(x) ORDER BY v.x DESC LIMIT 1
+----
+16777217	16777217	16777217
+
+# without a cast it stays a NUMERIC in Postgres, which rounds it to a REAL beside one
+query I
+SELECT CAST(x AS BIGINT) FROM (SELECT * FROM (SELECT floor(f) AS x FROM s.rp_types WHERE id = 1) q UNION ALL SELECT v FROM (SELECT * FROM s.rp_types_number) p(i, v)) r ORDER BY 1
+----
+3
+16777217
+
+query II
+EXPLAIN SELECT * FROM (SELECT floor(f) AS x FROM s.rp_types) q UNION ALL SELECT v FROM (SELECT * FROM s.rp_types_number) p(i, v)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query I
+SELECT CAST(x AS BIGINT) FROM (SELECT * FROM (SELECT floor(f) AS x FROM s.rp_types WHERE id = 1) q UNION ALL SELECT * FROM (SELECT v FROM (SELECT * FROM s.rp_types_number) p(i, v)) o) r ORDER BY 1
+----
+3
+16777217
+
+query I
+SELECT CAST(x AS BIGINT) FROM (SELECT DISTINCT floor(f) AS x FROM s.rp_types WHERE id = 1 UNION ALL (SELECT v FROM (SELECT * FROM s.rp_types_number) p(i, v) UNION ALL SELECT v + 1 FROM (SELECT * FROM s.rp_types_number) p(i, v))) r ORDER BY 1
+----
+3
+16777217
+16777218
+
+query I rowsort
+SELECT * FROM (SELECT array_agg(floor(f)) FROM s.rp_types WHERE id = 1) q UNION ALL SELECT nums FROM s.rp_types_numbers
+----
+[16777217.0]
+[3.0]
+
+# DuckDB cannot insert in a CTE itself
+statement ok
+USE s
+
+statement error
+WITH x AS (INSERT INTO rp_types_number (id) VALUES (2) RETURNING num) SELECT * FROM x UNION ALL SELECT * FROM (SELECT floor(f) FROM rp_types) q
+----
+must be at the top level
+
+statement ok
+USE memory
+
+# Postgres returns a NUMERIC for a HUGEINT, DuckDB a DOUBLE
+statement ok
+INSERT INTO s.rp_types_number SELECT 3, floor(sum(b * 500000001)) FROM s.rp_types WHERE floor(f) = 3
+
+query I
+SELECT num = 8388608516777217 FROM s.rp_types_number WHERE id = 3
+----
+true
+
+statement ok
+DROP TABLE s.rp_types_number
+
+statement ok
+DROP TABLE s.rp_types_numbers
+
+query I
+SELECT count(*) FROM (SELECT id, floor(sum(b)) AS v FROM s.rp_types WHERE floor(f) > 0 GROUP BY id) q, (SELECT id, sum(b) AS v FROM s.rp_types GROUP BY id) p WHERE q = p
+----
+1
+
+foreach expr floor(sum(b)) ceil(sum(b)) ceiling(sum(b)) floor(sum(b))::DOUBLE COALESCE(COALESCE(ceil(sum(b)))::DOUBLE)
+
+query II
+SELECT y, CAST(x AS BIGINT) FROM (SELECT DISTINCT 1 AS y, floor(f) AS x FROM s.rp_types WHERE id = 1 UNION ALL SELECT max(b), {expr} FROM s.rp_types WHERE id = 1) q ORDER BY y
+----
+1	3
+16777217	16777217
+
+query II
+SELECT CAST(y AS BIGINT), CAST(x AS BIGINT) FROM (SELECT DISTINCT 1 AS y, floor(f) AS x FROM s.rp_types WHERE id = 1 UNION ALL SELECT sum(b), {expr} FROM s.rp_types WHERE id = 1) q ORDER BY y
+----
+1	3
+16777217	16777217
+
+query II
+EXPLAIN SELECT DISTINCT floor(f) FROM s.rp_types UNION ALL SELECT {expr} FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+endloop
+
+# this remainder is a DOUBLE where DuckDB has no DECIMAL type for it
+statement ok
+SET VARIABLE remainder = (SELECT CAST(max(x) AS BIGINT) FROM (SELECT CAST(1 AS FLOAT) AS x UNION ALL SELECT 16777217.0 % CAST(16777218 AS HUGEINT)))
+
+query II
+SELECT y, CAST(x AS BIGINT) = getvariable('remainder') FROM (SELECT DISTINCT 1 AS y, floor(f) AS x FROM s.rp_types WHERE id = 1 UNION ALL SELECT max(b), (max(b) + 0.0) % (sum(b) + 1) FROM s.rp_types WHERE id = 1) q ORDER BY y
+----
+1	false
+16777217	true
+
+query II
+EXPLAIN SELECT DISTINCT floor(f) FROM s.rp_types UNION ALL SELECT (max(b) + 0.0) % (sum(b) + 1) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT DISTINCT floor(f), floor(g) FROM s.rp_types UNION ALL SELECT DISTINCT floor(b), abs(d) FROM s.rp_types WHERE id % 2 = 1 UNION ALL SELECT floor(id), 1 FROM s.rp_types GROUP BY floor(id)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a recursive query has the type of its first query
+query I
+WITH RECURSIVE r(n, v) AS (SELECT 1, f FROM s.rp_types WHERE id = 1 UNION ALL SELECT n + 1, floor(v) FROM r WHERE n < 3) SELECT v FROM r ORDER BY n
+----
+3.5
+3.0
+3.0
+
+query I
+WITH RECURSIVE r(n, v) AS (SELECT 1, floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT n + 1, v * CAST(0.1 AS FLOAT) FROM r WHERE n < 2) SELECT v = CAST(0.3 AS FLOAT) FROM r ORDER BY n
+----
+false
+true
+
+query I
+WITH RECURSIVE r(n, v) AS (SELECT 1, floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT n + 1, t.b FROM r, s.rp_types t WHERE n < 2 AND t.id = 1) SELECT CAST(v AS BIGINT) FROM r ORDER BY n
+----
+3
+16777216
+
+query I
+WITH RECURSIVE r(n, v) AS (SELECT 1, floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT n + 1, v * 0.1::DOUBLE FROM r WHERE n < 2) SELECT v = CAST(0.3 AS FLOAT) FROM r ORDER BY n
+----
+false
+true
+
+query II
+WITH RECURSIVE r(n, v) AS (SELECT * FROM (VALUES (1, 0.1)) q UNION ALL SELECT n + 1, floor(f) * v FROM r, s.rp_types WHERE n < 3 AND id = 1) SELECT n, v FROM r ORDER BY n
+----
+1	0.1
+2	0.3
+3	0.9
+
+query II
+WITH RECURSIVE r(n, v) AS (SELECT 1, 2 UNION ALL SELECT DISTINCT n + 1, floor(f) FROM r, s.rp_types WHERE n < 2 AND id = 1) SELECT n, v FROM r ORDER BY n
+----
+1	2
+2	3
+
+# Postgres does not convert the result of the first query
+query II
+WITH RECURSIVE r(n, v) AS (SELECT DISTINCT 1, floor(sum(b)) FROM s.rp_types UNION ALL SELECT n + 1, floor(f) FROM r, s.rp_types WHERE n < 2 AND id = 1) SELECT n, CAST(v AS BIGINT) FROM r ORDER BY n
+----
+1	16777220
+2	3
+
+query II
+EXPLAIN WITH RECURSIVE r(n, v) AS (SELECT b, floor(f) FROM s.rp_types WHERE id = 2 UNION ALL SELECT 4, v * g FROM r, s.rp_types WHERE n < 4) SELECT n, v FROM r
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the first query reads the table when the CTE has the name of the table
+statement ok
+USE s
+
+query II
+WITH RECURSIVE rp_types AS (SELECT * FROM (SELECT id, floor(f) AS v FROM rp_types) q UNION ALL SELECT id + 3, v * CAST(0.1 AS FLOAT) FROM rp_types WHERE id = 1) SELECT id, v = CAST(0.3 AS FLOAT) FROM rp_types ORDER BY id
+----
+1	false
+2	false
+3	NULL
+4	true
+
+query II
+EXPLAIN WITH RECURSIVE rp_types AS (SELECT * FROM (SELECT id, floor(f) AS v FROM rp_types) q UNION ALL SELECT id + 3, v * CAST(0.1 AS FLOAT) FROM rp_types WHERE id = 1) SELECT id, v = CAST(0.3 AS FLOAT) FROM rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# Postgres knows the inserted row only in lower case
+query R
+WITH x AS (INSERT INTO rp_types AS t VALUES (1, 3.5, 0, 0, NULL, NULL) ON CONFLICT (id) DO UPDATE SET d = floor(EXCLUDED.f) - 3 + t.d RETURNING d) SELECT d FROM x
+----
+0.5
+
+statement ok
+USE memory
+
+# DuckDB does not bind a query that nothing uses
+query I
+WITH c AS (SELECT missing * f FROM s.rp_types) SELECT floor(f) * g = CAST(0.3 AS FLOAT) FROM s.rp_types WHERE id = 1
+----
+true
+
+query I
+WITH c AS (SELECT *, missing FROM s.rp_types UNION ALL SELECT missing) SELECT floor(f) * g = CAST(0.3 AS FLOAT) FROM s.rp_types WHERE id = 1
+----
+true
+
+query I
+WITH c AS (SELECT 1 UNION ALL SELECT 1, 2) SELECT floor(f) FROM s.rp_types WHERE id = 1
+----
+3.0
+
+query I
+WITH RECURSIVE r(v) AS (SELECT floor(f) FROM s.rp_types UNION ALL SELECT 1, 2) SELECT id FROM s.rp_types WHERE id = 1
+----
+1
+
+query II
+EXPLAIN WITH c AS (SELECT *, GROUPING(q.id), max(q.id) * g * w.id, rank() OVER (ORDER BY q.id) * g, row_number() OVER () FROM (SELECT id, g FROM s.rp_types) q JOIN (SELECT id FROM s.rp_types) w ON q.id = w.id GROUP BY 1, 2, 3), e AS (SELECT q.*, 0 AS k, max(q.id) * g FROM (SELECT id, g FROM s.rp_types) q, (SELECT id FROM s.rp_types), (SELECT id FROM s.rp_types) GROUP BY 1, 2, k) SELECT floor(f) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN WITH c AS (SELECT count(t.*) * GROUPING(id + 1) * floor(max(f)) FROM s.rp_types t GROUP BY ROLLUP (id + 1)) SELECT floor(f) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT floor(f), (WITH c AS (SELECT max(i.g) * i.f * t.g FROM s.rp_types i GROUP BY i.f) SELECT count(*) FROM s.rp_types) FROM s.rp_types t
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query I
+WITH a AS (SELECT *, (SELECT count(q.id)) AS m, max(floor(f)) * id AS r FROM (SELECT id, f FROM s.rp_types) q GROUP BY 1, 2), b AS (SELECT *, max(floor(f)) * g AS r FROM (SELECT id, f FROM s.rp_types), (SELECT id, g FROM s.rp_types) GROUP BY 1, 2, 3, 4), c AS (SELECT *, max(floor(t.f)) * t.g AS r FROM s.public.rp_types t, generate_series(1, 2) GROUP BY 1, 2, 3, 4, 5, 6, 7), e AS (SELECT q.*, w.g * 2 AS k, w.g * 2 * max(q.id) AS r, GROUPING(q.id), count(*) OVER () FROM (SELECT id, f FROM s.rp_types) q, (SELECT id AS i, g FROM s.rp_types) w GROUP BY 1, 2, k) SELECT id FROM s.rp_types WHERE floor(f) = 3
+----
+1
+
+query II
+EXPLAIN WITH a AS (SELECT *, (SELECT count(q.id)) AS m, max(floor(f)) * id AS r FROM (SELECT id, f FROM s.rp_types) q GROUP BY 1, 2), b AS (SELECT *, max(floor(f)) * g AS r FROM (SELECT id, f FROM s.rp_types), (SELECT id, g FROM s.rp_types) GROUP BY 1, 2, 3, 4), c AS (SELECT *, max(floor(t.f)) * t.g AS r FROM s.public.rp_types t, generate_series(1, 2) GROUP BY 1, 2, 3, 4, 5, 6, 7), e AS (SELECT q.*, w.g * 2 AS k, w.g * 2 * max(q.id) AS r, GROUPING(q.id), count(*) OVER () FROM (SELECT id, f FROM s.rp_types) q, (SELECT id AS i, g FROM s.rp_types) w GROUP BY 1, 2, k) SELECT id FROM s.rp_types WHERE floor(f) = 3
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the statements are pushed down
+query II
+EXPLAIN SELECT floor(f) * g + COALESCE(ceil(f), b), CASE WHEN id > 1 THEN trunc(f) ELSE b END FROM s.rp_types UNION ALL SELECT x, y FROM s.rp_types, LATERAL (VALUES (floor(f), b), (b, id)) v(x, y)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT floor(f) * g, floor(floor(f) * g + max(f)) FROM s.rp_types GROUP BY floor(f) * g HAVING COALESCE(floor(f) * g, 1) <> 2 ORDER BY floor(max(f)) * max(g)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT DISTINCT ON (floor(max(f)) * max(g)) floor(f) * g + max(f) FROM s.rp_types GROUP BY floor(f) * g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT COALESCE(min(id) IN (SELECT floor(i.f) FROM s.rp_types i), false), (SELECT floor(i.f) * t.g FROM s.rp_types i WHERE i.id = t.id) * t.g AS x FROM s.rp_types t GROUP BY (SELECT floor(i.f) * t.g FROM s.rp_types i WHERE i.id = t.id) * t.g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT t.id FROM s.rp_types t LEFT JOIN s.rp_types o ON t.id = o.id AND (SELECT sum(i.g) * t.f + count(t.f * i.g) + count(t.f * i.g) FROM s.rp_types i) > floor(o.f)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT 'a' AS a, *, 'b' AS b FROM (SELECT b AS v, id FROM s.rp_types) q UNION ALL SELECT DISTINCT 'c', max(b), id, 'd' FROM s.rp_types GROUP BY id UNION ALL SELECT DISTINCT 'e', max(b), sum(b), 'f' FROM s.rp_types GROUP BY 1, 4 UNION ALL SELECT 'g', floor(f), id, 'h' FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT min(id) + b IN (SELECT id FROM s.rp_types) AS v, b FROM s.rp_types GROUP BY b UNION ALL SELECT true, floor(f) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT q.*, 5, q.* FROM (SELECT b FROM s.rp_types) q UNION ALL SELECT floor(f), 6, b FROM s.rp_types UNION ALL SELECT b, 7, g FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT q.*, b FROM (SELECT id, g FROM s.rp_types) q, s.rp_types t WHERE q.id = t.id UNION ALL SELECT id, g, floor(f) FROM s.rp_types UNION ALL SELECT id, g, d FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT (SELECT max(g) FROM s.rp_types) AS k, max(b) FROM s.rp_types GROUP BY (SELECT max(g) FROM s.rp_types) UNION ALL SELECT DISTINCT g, floor(f) FROM s.rp_types UNION ALL SELECT g, d FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT DISTINCT array_agg(floor(f)) FROM s.rp_types UNION ALL SELECT array_agg(g) FROM s.rp_types UNION ALL SELECT array_agg(d) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a NULL that is a key or comes from a star is a TEXT in Postgres
+query I
+SELECT DISTINCT NULL AS v UNION ALL SELECT floor(f) FROM s.rp_types WHERE id = 1 UNION ALL SELECT * FROM (SELECT NULL AS v) q
+----
+NULL
+3.0
+NULL
+
+query I rowsort
+SELECT v FROM (SELECT NULL AS v) q UNION ALL SELECT array_agg(floor(f) ORDER BY id) FROM s.rp_types
+----
+NULL
+[3.0, -2.0, NULL]
+
+query II
+EXPLAIN SELECT NULL AS v UNION ALL SELECT array_agg(floor(f)) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT DISTINCT CASE WHEN floor(f) IN (SELECT floor(i.f) * i.g FROM s.rp_types i) THEN f ELSE 1 END AS x FROM s.rp_types ORDER BY CASE WHEN floor(f) IN (SELECT floor(i.f) * i.g FROM s.rp_types i) THEN f ELSE 1 END
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN WITH c AS (SELECT f AS v FROM s.rp_types) SELECT * FROM (WITH c AS (SELECT v AS w FROM c) SELECT *, floor(w) AS x FROM c) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN WITH c AS (SELECT f, d FROM s.rp_types) (WITH c(d, f) AS (SELECT f, d FROM c) SELECT *, abs(f) AS x FROM c) UNION ALL (SELECT f, d, floor(f) FROM c)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN (WITH q AS (SELECT 1 AS v) SELECT v FROM q UNION ALL SELECT floor(f) FROM s.rp_types) UNION ALL (WITH q AS (SELECT f AS v FROM s.rp_types) SELECT * FROM (SELECT v FROM q) p) UNION ALL SELECT d FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT max(id) + NULL AS x, b AS v FROM s.rp_types WHERE id = 2 GROUP BY 2 UNION ALL SELECT id, floor(f) FROM s.rp_types WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT q.*, 'a', q.* FROM (SELECT f FROM s.rp_types) q UNION ALL SELECT floor(f), 'b', d FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query ITII
+(SELECT p.*, '2024-01-01' AS a, r.* FROM (SELECT b AS v FROM s.rp_types WHERE id = 2) p, (SELECT id, b FROM s.rp_types WHERE id = 2) r ORDER BY 3 LIMIT 1) UNION ALL SELECT floor(f), day, id, b FROM s.rp_types WHERE id = 1 ORDER BY id
+----
+3.0	2024-01-01	1	16777217
+3.0	2024-01-01	2	3
+
+query II
+EXPLAIN SELECT id FROM s.rp_types t WHERE EXISTS (SELECT 1 FROM s.rp_types i WHERE floor(i.f) * t.g = ANY (SELECT * FROM (SELECT t.g * i.g AS v) q UNION ALL SELECT b FROM s.rp_types))
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN WITH c AS (SELECT floor(f) AS v, g FROM s.rp_types) SELECT * FROM (WITH c AS (SELECT v * g AS x FROM c) SELECT * FROM c UNION ALL SELECT b FROM s.rp_types) q WHERE x = ANY (WITH c AS (SELECT v * g AS x FROM c) SELECT * FROM c)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+EXPLAIN SELECT COALESCE(d) AS d FROM s.rp_types UNION ALL (SELECT DISTINCT ON (floor(max(t.f)) * max(t.g)) floor(max(f)) * floor(g) FROM s.rp_types t GROUP BY floor(g)) UNION ALL SELECT COALESCE(GROUPING(floor(t.g))) FROM s.rp_types t GROUP BY ROLLUP (floor(g)) UNION ALL (WITH c AS (SELECT floor(max(f)) * floor(g) FROM s.rp_types GROUP BY floor(g)) SELECT min(b) + floor(g) + max(floor(f) * g) FROM s.rp_types GROUP BY floor(g))
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# DuckDB binds an aggregate that occurs twice only once
+query II rowsort
+SELECT k, CAST(x * 1000000000 AS BIGINT) FROM (SELECT id % 2 AS k, sum(floor(f) * g) + sum(floor(f) * g) * 2 AS x FROM s.rp_types GROUP BY id % 2 UNION ALL SELECT 1, sum(COALESCE(f)) + sum(COALESCE(f)) * floor(max(f)) FROM s.rp_types UNION ALL SELECT t.id, (SELECT count(floor(i.f) * t.g) + count(floor(i.f) * t.g) * 2 FROM s.rp_types i WHERE i.id = t.id GROUP BY i.id) FROM s.rp_types t UNION ALL (SELECT DISTINCT ON (floor(max(t.f)) * max(t.g)) 7, floor(max(f)) * floor(g) FROM s.rp_types t GROUP BY floor(g), 1)) q
+----
+0	-42000000000
+1	3000000000
+1	8000000000
+1	900000036
+2	3000000000
+3	0
+7	-14000000000
+7	0
+7	NULL
+
+query II
+EXPLAIN SELECT k, CAST(x * 1000000000 AS BIGINT) FROM (SELECT id % 2 AS k, sum(floor(f) * g) + sum(floor(f) * g) * 2 AS x FROM s.rp_types GROUP BY id % 2 UNION ALL SELECT 1, sum(COALESCE(f)) + sum(COALESCE(f)) * floor(max(f)) FROM s.rp_types UNION ALL SELECT t.id, (SELECT count(floor(i.f) * t.g) + count(floor(i.f) * t.g) * 2 FROM s.rp_types i WHERE i.id = t.id GROUP BY i.id) FROM s.rp_types t UNION ALL (SELECT DISTINCT ON (floor(max(t.f)) * max(t.g)) 7, floor(max(f)) * floor(g) FROM s.rp_types t GROUP BY floor(g), 1)) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the average of integers is written with a sum and a count
+query RR
+SELECT avg(CASE WHEN floor(f) + 16777213 = b THEN 1 ELSE 0 END), avg(CAST((SELECT max(floor(i.f)) * t.g * 10 FROM s.rp_types i WHERE i.id = t.id) AS INTEGER)) FROM s.rp_types t
+----
+0.3333333333333333	-68.5
+
+query II
+EXPLAIN SELECT avg(CASE WHEN floor(f) + 16777213 = b THEN 1 ELSE 0 END), avg(CAST((SELECT max(floor(i.f)) * t.g * 10 FROM s.rp_types i WHERE i.id = t.id) AS INTEGER)) FROM s.rp_types t
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a COALESCE of a FLOAT and a DOUBLE is a DOUBLE
+query II
+SELECT id, COALESCE(CAST(floor(CASE WHEN id = 1 THEN f END) AS FLOAT), CAST('0.1' AS DOUBLE)) = CAST('0.1' AS DOUBLE) FROM s.rp_types ORDER BY 1
+----
+1	false
+2	true
+3	true
+
+# two tables of a star have one name
+statement ok
+ATTACH 'dbname=postgresscanner' AS p (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS p.rp_types_schema
+
+statement ok
+CREATE OR REPLACE TABLE p.rp_types_schema.rp_types AS SELECT id, g FROM p.public.rp_types
+
+query I
+WITH a AS (SELECT *, max(floor(public.rp_types.f)) * public.rp_types.id AS r FROM p.public.rp_types JOIN p.rp_types_schema.rp_types ON public.rp_types.id = rp_types_schema.rp_types.id GROUP BY 1, 2, 3, 4, 5, 6, 7, 8) SELECT id FROM p.public.rp_types WHERE floor(f) = 3
+----
+1
+
+query II
+EXPLAIN WITH a AS (SELECT *, max(floor(public.rp_types.f)) * public.rp_types.id AS r FROM p.public.rp_types JOIN p.rp_types_schema.rp_types ON public.rp_types.id = rp_types_schema.rp_types.id GROUP BY 1, 2, 3, 4, 5, 6, 7, 8) SELECT id FROM p.public.rp_types WHERE floor(f) = 3
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+DROP SCHEMA p.rp_types_schema CASCADE
+
+statement ok
+DETACH p
+
+# other statements have no cast
+query II
+EXPLAIN SELECT f * g, COALESCE(f, b), floor(d) * f FROM s.rp_types UNION ALL SELECT g, f, b FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*(Postgres Scan|AS REAL).*
+
+query II
+EXPLAIN SELECT max(floor(d)) + max(floor(d)), max(ceil(d)) + max(ceil(d)), max(f * g) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*(Postgres Scan|AS REAL).*
+
+# the CTE of a query has the name of the table that it reads
+statement ok
+USE s
+
+query II
+SELECT q.id, q.w = CAST(0.6 AS FLOAT) FROM (WITH rp_types AS (SELECT *, floor(f) * g AS v FROM rp_types) SELECT DISTINCT *, v * 2 AS w FROM rp_types ORDER BY v * 2) q WHERE id = 1
+----
+1	true
+
+query I rowsort
+SELECT id FROM rp_types WHERE f IN (SELECT q.x + 0.5 FROM (WITH rp_types(id, d, f) AS (SELECT id, f, d FROM rp_types) SELECT DISTINCT *, floor(d) AS x FROM rp_types ORDER BY floor(d)) q)
+----
+1
+2
+
+query II
+EXPLAIN SELECT id FROM rp_types WHERE f IN (SELECT q.x + 0.5 FROM (WITH rp_types(id, d, f) AS (SELECT id, f, d FROM rp_types) SELECT DISTINCT *, floor(d) AS x FROM rp_types ORDER BY floor(d)) q)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+statement ok
+USE memory
+
+# a key can be a position or a name
+query I
+SELECT q.v FROM (SELECT floor(f) AS v, count(*) AS n FROM s.rp_types GROUP BY 1 HAVING floor(f) > 0) q
+----
+3.0
+
+query II
+EXPLAIN SELECT q.v FROM (SELECT floor(f) AS v, count(*) AS n FROM s.rp_types GROUP BY 1 HAVING floor(f) > 0) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+foreach key 1 v floor(f)*g
+
+query I
+SELECT q.v = CAST(0.3 AS FLOAT) FROM (SELECT floor(f) * g AS v, count(*) AS n FROM s.rp_types GROUP BY {key} HAVING floor(f) * g > 0 ORDER BY floor(f) * g + 1) q
+----
+true
+
+query II
+EXPLAIN SELECT q.v = CAST(0.3 AS FLOAT) FROM (SELECT floor(f) * g AS v, count(*) AS n FROM s.rp_types GROUP BY {key} HAVING floor(f) * g > 0 ORDER BY floor(f) * g + 1) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query II
+SELECT v, n FROM (SELECT floor(f) AS v, count(*) AS n FROM s.rp_types GROUP BY {key}, 1 HAVING floor(f) > 0 UNION ALL SELECT d, b FROM s.rp_types) q ORDER BY ALL
+----
+0.5	16777217
+2.0	3
+3.0	1
+NULL	NULL
+
+endloop
+
+foreach expr floor(f) floor(f)*g -trunc(f) f*g
+
+query II
+SELECT sum(DISTINCT {expr} ORDER BY {expr} DESC) = sum(DISTINCT {expr}), max(ceil(f)) FROM s.rp_types
+----
+true	4.0
+
+query II
+EXPLAIN SELECT sum(DISTINCT {expr} ORDER BY {expr} DESC) = sum(DISTINCT {expr}), max(ceil(f)) FROM s.rp_types
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+endloop
+
+# the table has a column that DuckDB does not know yet
+statement ok
+CREATE OR REPLACE TABLE s.rp_types_table AS SELECT id, f FROM s.rp_types
+
+query I
+SELECT count(*) FROM s.rp_types_table
+----
+3
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE rp_types_table ADD COLUMN w REAL DEFAULT 5')
+
+query II
+SELECT q.id, q.y FROM (SELECT DISTINCT *, floor(f) AS y FROM s.rp_types_table ORDER BY floor(f)) q ORDER BY ALL
+----
+1	3.0
+2	-2.0
+3	NULL
+
+query II
+SELECT id, y FROM (SELECT DISTINCT *, CAST(f AS DOUBLE) AS y FROM s.rp_types_table UNION ALL SELECT *, floor(f) AS y FROM s.rp_types_table) q WHERE id = 1 ORDER BY ALL
+----
+1	3.0
+1	3.5
+
+statement ok
+DROP TABLE s.rp_types_table
+
+# stored results
+statement ok
+CREATE OR REPLACE TABLE s.rp_types_table AS SELECT floor(f) * g = g + g + g AS v, COALESCE(b, ceil(f)) = b - 1 AS w FROM s.rp_types WHERE id = 1
+
+query II
+SELECT * FROM s.rp_types_table
+----
+true	true
+
+statement ok
+DROP TABLE s.rp_types_table
+
+statement ok
+CREATE TABLE s.rp_types_table (v DECIMAL(18, 3))
+
+statement ok
+INSERT INTO s.rp_types_table SELECT CAST(b AS FLOAT) FROM s.rp_types WHERE floor(f) = 3
+
+query I
+SELECT CAST(v AS BIGINT) FROM s.rp_types_table
+----
+16777216
+
+statement ok
+DROP TABLE s.rp_types_table
+
+# a view has the types of DuckDB
+foreach quantifier ALL DISTINCT
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_types_view AS SELECT * FROM (SELECT {quantifier} id, floor(f) AS v, floor(f) * g AS w FROM s.rp_types) q
+
+query III
+SELECT typeof(v), typeof(w), w = CAST(0.3 AS FLOAT) FROM s.rp_types_view WHERE id = 1
+----
+FLOAT	FLOAT	true
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_types_view AS SELECT {quantifier} id, floor(f) AS v, floor(f) * g AS w FROM s.rp_types
+
+query III
+SELECT typeof(v), typeof(w), w = CAST(0.3 AS FLOAT) FROM s.rp_types_view WHERE id = 1
+----
+FLOAT	FLOAT	true
+
+endloop
+
+# the columns of a table can be written through these views
+foreach columns * id,d
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_types_view AS SELECT {columns}, floor(f) AS v, floor(f) * g AS w FROM s.rp_types ORDER BY v, id
+
+# DuckDB writes the text of a view with an order when the collation of the database is not binary
+query I
+SELECT (typeof(v) = 'FLOAT' AND w = CAST(0.3 AS FLOAT)) OR NOT is_binary FROM s.rp_types_view, postgres_query('s', 'SELECT ''a'' > ''B'' AS is_binary') WHERE id = 1
+----
+true
+
+query I
+UPDATE s.rp_types_view SET d = d WHERE id = 1
+----
+1
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_types_view AS SELECT id, floor(f) * g AS v, COALESCE(b, ceil(f)) AS w, CASE WHEN id = 1 THEN b ELSE trunc(f) END AS x FROM s.rp_types
+
+query III
+SELECT v = CAST(0.3 AS FLOAT), CAST(w AS BIGINT), CAST(x AS BIGINT) FROM s.rp_types_view WHERE id = 1
+----
+true	16777216	16777216
+
+statement ok
+DROP VIEW s.rp_types_view
+
+query I
+INSERT INTO s.rp_types VALUES (4, 3.5, 0.1, NULL, NULL, NULL) RETURNING floor(f) * g = CAST(0.3 AS FLOAT)
+----
+true
+
+query I
+INSERT INTO s.rp_types AS t VALUES (4, 3.5, 0.1, CAST(0.3 AS FLOAT), NULL, NULL) ON CONFLICT (id) DO UPDATE SET d = floor(EXCLUDED.f) * excluded.g WHERE floor(t.f) * t.g = excluded.d RETURNING floor(t.f) * t.g = d AND d = CAST(0.3 AS FLOAT)
+----
+true
+
+query R
+SELECT floor("Excluded".f) FROM s.rp_types "Excluded" WHERE id = 1
+----
+3.0
+
+# without a call of these functions the alias of the table hides the types from the pushdown
+statement ok
+INSERT INTO s.rp_types AS t VALUES (4, 3.5, 0.1, NULL, NULL, NULL) ON CONFLICT (id) DO UPDATE SET d = t.g * 3
+
+query I
+SELECT d = CAST(0.3 AS FLOAT) FROM s.rp_types WHERE id = 4
+----
+true
+
+# DuckDB folds the product to a NULL
+query I
+INSERT INTO s.rp_types AS t VALUES (4, 3.5, 0.1, NULL, NULL, NULL) ON CONFLICT (id) DO UPDATE SET d = t.d WHERE COALESCE(floor(t.f) * NULL, t.g) = CAST(0.1 AS FLOAT) RETURNING id
+----
+4
+
+query I
+MERGE INTO s.rp_types t USING (SELECT id + 3 AS id, CAST(3.5 AS FLOAT) AS f, CAST(0.1 AS FLOAT) AS g FROM s.rp_types WHERE id < 3) q ON t.id = q.id WHEN MATCHED THEN UPDATE SET d = floor(q.f) * t.g + 1 WHEN NOT MATCHED THEN INSERT (id, f, g, d) VALUES (q.id, q.f, q.g, floor(q.f) * q.g + 1)
+----
+2
+
+query I
+MERGE INTO s.rp_types t USING (SELECT id, f AS y, g AS z FROM s.rp_types WHERE id = 1) q ON t.id = q.id WHEN MATCHED AND floor(t.f) * t.g <> 3 * q.z THEN DELETE WHEN NOT MATCHED BY SOURCE AND floor(f) * g = 3 * g AND d = CAST(1.3 AS FLOAT) THEN DELETE
+----
+2
+
+query I
+MERGE INTO s.rp_types t USING (SELECT floor(f) + 16777213 AS b FROM s.rp_types) q USING (b) WHEN MATCHED THEN UPDATE SET d = 5
+----
+1
+
+query I
+WITH x AS (UPDATE s.rp_types SET d = floor(f) * g WHERE id = 1 RETURNING d) SELECT d = CAST(0.3 AS FLOAT) FROM x
+----
+true
+
+query I
+WITH x AS (UPDATE s.rp_types t SET d = floor(t.f) * q.g FROM (SELECT g FROM s.rp_types WHERE id = 1) q WHERE t.id = 1 RETURNING d) SELECT d = CAST(0.3 AS FLOAT) FROM x
+----
+true
+
+query I
+WITH x AS (UPDATE s.rp_types t SET d = floor(t.f) * (SELECT i.g + t.g FROM s.rp_types i WHERE i.id = t.id) WHERE id = 1 RETURNING d) SELECT d = CAST(0.6 AS FLOAT) FROM x
+----
+true
+
+query I
+WITH x AS (UPDATE s.rp_types t SET d = floor(t.f) * (SELECT * FROM (SELECT i.g + t.g FROM s.rp_types i WHERE i.id = t.id) q) WHERE id = 1 RETURNING d) SELECT d = CAST(0.6 AS FLOAT) FROM x
+----
+true
+
+query I
+WITH x AS (DELETE FROM s.rp_types WHERE (floor(f) * g > CAST(0.3 AS FLOAT) OR floor(f) * g < CAST(0.3 AS FLOAT)) AND COALESCE(id IN (SELECT id FROM s.rp_types), false) RETURNING id) SELECT id FROM x
+----
+2
+
+statement ok
+DROP TABLE s.rp_types
