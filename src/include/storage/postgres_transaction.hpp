@@ -51,7 +51,7 @@ public:
 	//! only its own connection sees that. current tells whether the results have the catalog as it is now
 	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries,
 	                                                         optional_ptr<bool> current = nullptr);
-	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when the pool has no free one, and
+	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when no free one of the pool can, and
 	//! with one snapshot for all queries. current is false when the results have the older snapshot of the
 	//! transaction. Without use_pool the own connection reads, another one can have another role
 	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current,

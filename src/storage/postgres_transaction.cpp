@@ -216,12 +216,27 @@ PostgresTransaction::ExecuteCatalogQueries(ClientContext &context, const string 
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 
+//! Whether a lock on a system catalog of the database waits, e.g. the one of VACUUM FULL: others wait behind it
+static bool CatalogLockWaits(ClientContext &context, PostgresCatalog &catalog, PostgresConnection &connection) {
+	auto type = catalog.GetPostgresVersion().type_v;
+	if (type != PostgresInstanceType::POSTGRES && type != PostgresInstanceType::AURORA) {
+		return false;
+	}
+	auto result =
+	    connection.Query(context, "SELECT EXISTS (SELECT FROM pg_locks l, pg_stat_get_activity(pg_backend_pid()) own "
+	                              "WHERE l.database IN (0, own.datid) AND l.relation < 16384 AND NOT l.granted "
+	                              "AND l.mode = 'AccessExclusiveLock')");
+	return result->GetBool(0, 0);
+}
+
 vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
                                                                      bool &current, bool use_pool) {
 	current = SeesCurrentCatalog(context);
 	PostgresPoolConnection pool_connection;
 	bool pooled = false;
-	if (!current && use_pool && !HasWritten(context)) {
+	// the start and the reset of a session have no limit for a lock that can wait for this transaction
+	if (!current && use_pool && !HasWritten(context) &&
+	    !CatalogLockWaits(context, postgres_catalog, GetConnectionRaw())) {
 		// a new connection of the pool needs the token of the session
 		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context.GetContext());
 		try {
@@ -234,9 +249,24 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 	if (!pooled) {
 		return ExecuteQueries(context, queries);
 	}
-	current = true;
 	auto begin = GetBeginTransactionQuery(PostgresIsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
-	return pool_connection.GetConnection().ExecuteQueries(context, begin + ";\n" + queries + "COMMIT;\n");
+	// what locks the catalog can wait for this transaction, a shorter limit of the session stays
+	begin += ";\nSELECT set_config('lock_timeout', '1s', true) WHERE "
+	         "current_setting('lock_timeout')::INTERVAL NOT BETWEEN '1 ms' AND '1 s';\n";
+	try {
+		auto results = pool_connection.GetConnection().ExecuteQueries(context, begin + queries + "COMMIT;\n");
+		// the first result is the one of the setting
+		results.erase(results.begin());
+		current = true;
+		return results;
+	} catch (const std::exception &ex) {
+		// the own connection reads what Postgres has refused, an interrupt ends the query
+		auto type = ErrorData(ex).Type();
+		if (type != ExceptionType::INVALID && type != ExceptionType::IO) {
+			throw;
+		}
+	}
+	return ExecuteQueries(context, queries);
 }
 
 bool PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name) {
