@@ -119,8 +119,10 @@ unique_ptr<GlobalSinkState> PostgresUpdate::GetGlobalSinkState(ClientContext &co
 	auto &connection = transaction.GetConnection(context);
 	// create a temporary table to stream the update data into
 	result->update_table_name = "update_data_" + UUID::ToString(UUID::GenerateRandomUUID());
+	// without the check of the column types nothing finds a type name of the catalog that is out of date
 	// the introspection through information_schema does not give the name of every type
-	bool native_types = !PostgresUtils::UseInformationSchemaIntrospection(context);
+	bool native_types =
+	    PostgresColumnCheck::IsEnabled(context) && !PostgresUtils::UseInformationSchemaIntrospection(context);
 	vector<column_t> native_columns;
 	connection.Execute(
 	    context, CreateUpdateTable(result->update_table_name, postgres_table, columns, native_types, native_columns));

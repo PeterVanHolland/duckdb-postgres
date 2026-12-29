@@ -233,6 +233,44 @@ SELECT * FROM postgres_query('ext', 'SELECT n FROM update_native_changed')
 statement ok
 RESET pg_numeric_as_varchar
 
+# without the check of the column types the temporary table takes no type name, the text is stored as it is
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed ALTER COLUMN j TYPE JSONB USING ''{"a": 1}''')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT j FROM s.update_native_changed
+----
+{"a": 1}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed ALTER COLUMN j TYPE TEXT')
+
+statement ok
+SET pg_check_column_types = false
+
+statement ok
+UPDATE s.update_native_changed SET j = '{"a":1,"a":2}' WHERE id = 1
+
+query T
+SELECT * FROM postgres_query('ext', 'SELECT j FROM update_native_changed')
+----
+{"a":1,"a":2}
+
+# the UPDATE of an unchanged JSONB column fails without the check, Postgres assigns no VARCHAR to it
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed ALTER COLUMN j TYPE JSONB USING ''{"a": 1}''')
+
+statement error
+UPDATE s.update_native_changed SET j = '{"a": 2}' WHERE id = 1
+----
+column "j" is of type jsonb but expression is of type character varying
+
+statement ok
+RESET pg_check_column_types
+
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE update_native_changed')
 
