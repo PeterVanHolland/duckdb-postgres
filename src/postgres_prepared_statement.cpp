@@ -5,19 +5,20 @@
 
 namespace duckdb {
 
-PostgresPreparedStatement::PostgresPreparedStatement(PGconn *conn, uint64_t pool_connection_id_p, string name_p,
-                                                     string query_p, PGresult *prepare_result_p)
+PostgresPreparedStatement::PostgresPreparedStatement(PostgresConnection &con, uint64_t pool_connection_id_p,
+                                                     string name_p, string query_p, PGresult *prepare_result_p)
     : pool_connection_id(pool_connection_id_p), name(std::move(name_p)), query(std::move(query_p)),
       prepare_result(prepare_result_p) {
 	if (!prepare_result.res) {
-		const char *error = conn ? PQerrorMessage(conn) : "";
+		const char *error = PQerrorMessage(con.GetConn());
 		// the query is not part of the message - it can contain the values of filters and parameters,
 		// pg_debug_show_queries shows it
 		throw BinderException("Failed to prepare query (no result returned): %s", error);
 	}
 	if (PQresultStatus(prepare_result.res) != PGRES_COMMAND_OK) {
+		auto lock = con.Lock();
 		throw BinderException(PostgresUtils::GetErrorInfo(prepare_result.res),
-		                      "Failed to prepare query: " + PostgresUtils::GetErrorMessage(prepare_result.res, conn));
+		                      "Failed to prepare query: " + con.GetErrorMessage(prepare_result.res));
 	}
 }
 

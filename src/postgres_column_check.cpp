@@ -108,9 +108,9 @@ static void CheckDescribed(PostgresConnection &con, const PostgresDescribeComman
 	for (auto &result : {command.prepare_result.get(), command.describe_result.get()}) {
 		PGresult *res = result ? result->res : nullptr;
 		if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+			auto lock = con.Lock();
 			throw BinderException(PostgresUtils::GetErrorInfo(res),
-			                      "Failed to check the types of Postgres columns: " +
-			                          PostgresUtils::GetErrorMessage(res, con.GetConn()));
+			                      "Failed to check the types of Postgres columns: " + con.GetErrorMessage(res));
 		}
 	}
 }

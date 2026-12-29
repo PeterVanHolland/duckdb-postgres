@@ -66,7 +66,7 @@ void PostgresConnection::BeginCopyTo(ClientContext &context, PostgresCopyState &
 		PostgresResult pg_res(PQExecute(context, query.c_str()));
 		auto result = pg_res.res;
 		if (!result || PQresultStatus(result) != PGRES_COPY_IN) {
-			auto error = PostgresUtils::GetErrorMessage(result, GetConn());
+			auto error = GetErrorMessage(result);
 			throw Exception(PostgresUtils::GetErrorInfo(result), ExceptionType::INVALID,
 			                "Failed to prepare COPY: " + string(error));
 		}

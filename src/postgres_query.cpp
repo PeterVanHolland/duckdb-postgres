@@ -280,8 +280,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		if (command.prepare_result) {
 			std::swap(prepare_result, command.prepare_result->res);
 		}
-		prepared =
-		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepare_result);
+		prepared = make_uniq<PostgresPreparedStatement>(con, pool_connection_id, stmt_name, sql, prepare_result);
 	};
 	if (command.prepare_result && PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK) {
 		take_prepared();

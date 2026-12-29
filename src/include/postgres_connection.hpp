@@ -152,6 +152,9 @@ public:
 	unique_lock<mutex> Lock() {
 		return unique_lock<mutex>(connection_lock);
 	}
+	//! The message of a failed result, with the lock held. For a command that Postgres refuses in a failed
+	//! transaction it names the first error of the transaction as well
+	string GetErrorMessage(PGresult *result);
 	PGconn *GetConn() {
 		if (!connection) {
 			throw IOException("Postgres connection is closed");
@@ -183,6 +186,8 @@ private:
 	//! Brings the connection to the state where it can run a command: discards the results that were not read
 	//! from it (the command is cancelled only if the query of the client context is interrupted)
 	void PrepareForCommand(optional_ptr<ClientContext> context);
+	//! Keeps the first error of a failed transaction, sees every result that is read from the connection
+	void KeepFirstError(PGresult *result);
 	//! Returns false, having sent nothing, if the connection cannot enter pipeline mode
 	bool PipelinePrepareAndDescribe(ClientContext &context, vector<PostgresDescribeCommand> &commands);
 	//! Whether a command was sent to the server and its results were not read to the end
@@ -231,6 +236,8 @@ private:
 	PGconn *connection = nullptr;
 	mutex connection_lock;
 	string dsn;
+	//! The first error of the transaction, until the transaction ends
+	string first_error;
 	//! Identifier of the result stream (rows of a query or COPY data) that is being read from this connection, 0 if
 	//! there is none
 	idx_t active_stream = 0;
