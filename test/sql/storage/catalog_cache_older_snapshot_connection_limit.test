@@ -1,0 +1,102 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_connection_limit.test
+# description: A transaction with an older snapshot loads tables when the server allows no further connection
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA IF EXISTS s.older_limit CASCADE
+
+statement ok
+CALL postgres_execute('s', 'DROP ROLE IF EXISTS older_limit')
+
+statement ok
+CALL postgres_execute('s', 'CREATE ROLE older_limit LOGIN PASSWORD ''older_limit'' CONNECTION LIMIT 2')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA older_limit AUTHORIZATION older_limit')
+
+statement ok
+ATTACH 'dbname=postgresscanner user=older_limit password=older_limit' AS l (TYPE POSTGRES)
+
+# a refused connection fails the test instead of skipping it
+set ignore_error_messages
+
+statement ok
+CREATE TABLE l.older_limit.other AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE l.older_limit.third AS SELECT 3 AS i
+
+query I
+SELECT i FROM l.older_limit.third
+----
+3
+
+# not in the catalog cache
+statement ok
+CALL postgres_execute('l', 'CREATE TABLE older_limit.uncached AS SELECT 7 AS i')
+
+statement ok older
+BEGIN
+
+query I older
+SELECT i FROM l.older_limit.third
+----
+3
+
+# takes the second of the two connections
+statement ok second
+BEGIN
+
+query I second
+SELECT i FROM postgres_query('l', 'SELECT 1 AS i')
+----
+1
+
+query I older
+SELECT i FROM l.older_limit.uncached
+----
+7
+
+statement ok second
+COMMIT
+
+# clears the cached tables of the schema
+statement ok
+ALTER TABLE l.older_limit.other ADD COLUMN j INTEGER
+
+statement ok second
+BEGIN
+
+query I second
+SELECT i FROM postgres_query('l', 'SELECT 1 AS i')
+----
+1
+
+query I older
+SELECT count(*) FROM l.older_limit.third
+----
+1
+
+statement ok second
+COMMIT
+
+statement ok older
+COMMIT
+
+statement ok
+DETACH l
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA older_limit CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP ROLE older_limit')

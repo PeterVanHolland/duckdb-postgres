@@ -224,7 +224,12 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 	if (!current && use_pool && !HasWritten(context)) {
 		// a new connection of the pool needs the token of the session
 		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context.GetContext());
-		pooled = postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection);
+		try {
+			pooled = postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection);
+		} catch (const IOException &) {
+			// e.g. the server allows no further connection
+			pooled = false;
+		}
 	}
 	if (!pooled) {
 		return ExecuteQueries(context, queries);

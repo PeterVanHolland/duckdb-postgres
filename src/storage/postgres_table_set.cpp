@@ -317,8 +317,10 @@ void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		                 : GetInitializeQuery(catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
 		                                      schema.name.GetIdentifierName());
 
-		auto result = RunLoadQuery(context, transaction, query);
+		bool current = false;
+		auto result = RunLoadQuery(context, transaction, query, current);
 		auto rows = result->Count();
+		// a current result still lacks what other transactions have changed and not committed yet
 		transaction.ReloadAfterOlderSnapshot(context, *this);
 
 		CreateEntries(context, transaction, *result, 0, rows);

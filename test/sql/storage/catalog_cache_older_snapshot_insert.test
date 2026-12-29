@@ -1,0 +1,131 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_insert.test
+# description: An INSERT uses the current columns after a transaction with an older snapshot has loaded the tables again
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach change add_column rename_column rolled_back create_table
+
+statement ok
+DROP SCHEMA IF EXISTS s.older_insert CASCADE
+
+statement ok
+CREATE SCHEMA s.older_insert
+
+statement ok
+CREATE TABLE s.older_insert.mine (a INTEGER, b INTEGER)
+
+statement ok
+CREATE TABLE s.older_insert.other AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE s.older_insert.third AS SELECT 3 AS i
+
+statement ok older
+BEGIN
+
+query I older
+SELECT i FROM s.older_insert.third
+----
+3
+
+# made again with its columns in another order
+statement ok
+DROP TABLE s.older_insert.mine
+
+statement ok
+CREATE TABLE s.older_insert.mine (b INTEGER, a INTEGER)
+
+statement ok
+INSERT INTO s.older_insert.mine VALUES (20, 10)
+
+# each of these changes clears the cached tables of the schema
+onlyif change=add_column
+statement ok
+ALTER TABLE s.older_insert.other ADD COLUMN j INTEGER
+
+onlyif change=rename_column
+statement ok
+ALTER TABLE s.older_insert.other RENAME COLUMN i TO j
+
+onlyif change=rolled_back
+statement ok
+BEGIN
+
+onlyif change=rolled_back
+statement ok
+ALTER TABLE s.older_insert.other ADD COLUMN j INTEGER
+
+onlyif change=rolled_back
+statement ok
+ROLLBACK
+
+onlyif change=create_table
+statement ok
+CREATE TABLE s.older_insert.added AS SELECT 4 AS i
+
+# the older transaction loads all tables of the schema again
+query I older
+SELECT count(*) FROM s.older_insert.third
+----
+1
+
+statement ok
+INSERT INTO s.older_insert.mine VALUES (40, 30)
+
+statement ok older
+COMMIT
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.mine ORDER BY a')
+----
+10	20
+30	40
+
+endloop
+
+# the older transaction loads the tables while a change of them is not committed yet
+statement ok
+CREATE TABLE s.older_insert.replaced AS SELECT 10 AS a, 20 AS b
+
+statement ok older
+BEGIN
+
+query I older
+SELECT i FROM s.older_insert.third
+----
+3
+
+statement ok changing
+BEGIN
+
+statement ok changing
+CREATE OR REPLACE TABLE s.older_insert.replaced AS SELECT 20 AS b, 10 AS a
+
+query I older
+SELECT count(*) FROM s.older_insert.third
+----
+1
+
+statement ok changing
+COMMIT
+
+statement ok older
+COMMIT
+
+statement ok
+INSERT INTO s.older_insert.replaced VALUES (40, 30)
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.replaced ORDER BY a')
+----
+10	20
+30	40
+
+statement ok
+DROP SCHEMA s.older_insert CASCADE
