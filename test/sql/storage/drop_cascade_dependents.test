@@ -31,6 +31,18 @@ statement ok
 CALL postgres_execute('ext', 'DROP SEQUENCE IF EXISTS drop_cascade_seq CASCADE')
 
 statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS drop_cascade_staging CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_raw, drop_cascade_plain, drop_cascade_swap CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS drop_cascade_summary, drop_cascade_same, drop_cascade_retyped')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS drop_cascade_level CASCADE')
+
+statement ok
 CALL postgres_execute('ext', 'CREATE TABLE drop_cascade_late (i INTEGER UNIQUE DEFERRABLE INITIALLY DEFERRED)')
 
 statement ok
@@ -502,6 +514,413 @@ DROP TABLE s."DROP_CASCADE_LEAF"
 statement ok
 DROP TABLE s.drop_cascade_typed
 
+# a table that is made from a query under the name of a view that a CASCADE dropped has its rows
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+# Postgres has the rows
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# and when the view is dropped first
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP VIEW s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# when the table is made with OR REPLACE
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE OR REPLACE TABLE s.drop_cascade_summary AS
+SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# when the cache is cleared behind the CASCADE
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# and when a read of the view has failed behind the CASCADE
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement error
+SELECT count(*) FROM s.drop_cascade_summary
+----
+does not exist
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# the CASCADE and the new table in one transaction
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+statement ok
+COMMIT
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# a materialized view
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CALL postgres_execute('s', 'CREATE MATERIALIZED VIEW drop_cascade_summary AS
+    SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(2000) r(i)
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM s.drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# a schema whose table a view of another schema reads
+statement ok
+CREATE SCHEMA s.drop_cascade_staging
+
+statement ok
+CREATE TABLE s.drop_cascade_staging.drop_cascade_raw AS SELECT i::INTEGER AS i FROM range(500) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i FROM drop_cascade_staging.drop_cascade_raw
+
+query I
+SELECT count(*) FROM s.drop_cascade_summary
+----
+500
+
+statement ok
+DROP SCHEMA s.drop_cascade_staging CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i::INTEGER AS i FROM range(500) r(i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+500
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+# a table that is only made when it does not exist
+statement ok
+CREATE TABLE s.drop_cascade_raw AS SELECT i::INTEGER AS i, (i * 10)::INTEGER AS v FROM range(1000) r(i)
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i % 10 AS g, sum(v) AS n FROM drop_cascade_raw GROUP BY i % 10
+
+query I
+SELECT count(DISTINCT g) FROM s.drop_cascade_summary
+----
+10
+
+statement ok
+DROP TABLE s.drop_cascade_raw CASCADE
+
+statement ok
+CREATE TABLE IF NOT EXISTS s.drop_cascade_summary AS SELECT i::INTEGER AS i FROM range(3) r(i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+3
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+# a type with a view on a column of the type
+statement ok
+CREATE TYPE s.drop_cascade_level AS ENUM ('low', 'high')
+
+statement ok
+CREATE TABLE s.drop_cascade_raw (i INTEGER, m s.drop_cascade_level)
+
+statement ok
+INSERT INTO s.drop_cascade_raw VALUES (1, 'low'), (2, 'high')
+
+statement ok
+CREATE VIEW s.drop_cascade_summary AS SELECT i, m FROM drop_cascade_raw
+
+query I
+SELECT count(*) FROM s.drop_cascade_summary
+----
+2
+
+statement ok
+DROP TYPE s.drop_cascade_level CASCADE
+
+statement ok
+CREATE TABLE s.drop_cascade_summary AS SELECT i::BIGINT AS i FROM s.drop_cascade_raw
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM drop_cascade_summary')
+----
+2
+
+statement ok
+DROP TABLE s.drop_cascade_summary
+
+statement ok
+DROP TABLE s.drop_cascade_raw
+
+# two columns exchange their names, a new row is stored in the columns as they are now
+statement ok
+CREATE TABLE s.drop_cascade_plain (a INTEGER, b INTEGER)
+
+statement ok
+ALTER TABLE s.drop_cascade_plain RENAME COLUMN a TO c
+
+statement ok
+ALTER TABLE s.drop_cascade_plain RENAME COLUMN b TO a
+
+statement ok
+ALTER TABLE s.drop_cascade_plain RENAME COLUMN c TO b
+
+statement ok con2
+DESCRIBE s.drop_cascade_plain
+
+statement ok
+INSERT INTO s.drop_cascade_plain VALUES (1, 2)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT b, a FROM drop_cascade_plain')
+----
+1	2
+
+# and after a transaction with an older snapshot has described the table
+statement ok
+CREATE TABLE s.drop_cascade_swap (a INTEGER, b INTEGER)
+
+statement ok con2
+BEGIN
+
+query I con2
+SELECT count(*) FROM s.drop_cascade_late
+----
+1
+
+statement ok
+ALTER TABLE s.drop_cascade_swap RENAME COLUMN a TO c
+
+statement ok
+ALTER TABLE s.drop_cascade_swap RENAME COLUMN b TO a
+
+statement ok
+ALTER TABLE s.drop_cascade_swap RENAME COLUMN c TO b
+
+statement ok con2
+DESCRIBE s.drop_cascade_swap
+
+statement ok con2
+COMMIT
+
+statement ok
+INSERT INTO s.drop_cascade_swap VALUES (1, 2)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT b, a FROM drop_cascade_swap')
+----
+1	2
+
+statement ok
+DROP TABLE s.drop_cascade_plain
+
+statement ok
+DROP TABLE s.drop_cascade_swap
+
 statement ok
 DETACH s
 
@@ -641,6 +1060,100 @@ DROP TABLE s.drop_cascade_other.drop_cascade_unseen
 
 statement ok
 DROP SCHEMA s.drop_cascade_other
+
+# a column comes back with another type, its values are stored and compared with that type
+statement ok
+CREATE TABLE drop_cascade_limit AS SELECT 2 AS most
+
+# with and without the check of the column types
+foreach check true false
+
+statement ok
+SET pg_check_column_types = {check}
+
+statement ok
+CREATE TABLE s.drop_cascade_same (i INTEGER, v BIGINT)
+
+statement ok
+ALTER TABLE s.drop_cascade_same DROP COLUMN v
+
+statement ok
+ALTER TABLE s.drop_cascade_same ADD COLUMN v DOUBLE
+
+statement ok con2
+DESCRIBE s.drop_cascade_same
+
+statement ok
+INSERT INTO s.drop_cascade_same VALUES (1, 1.5), (2, 2.5)
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM drop_cascade_same ORDER BY i')
+----
+1	1.5
+2	2.5
+
+statement ok
+DELETE FROM s.drop_cascade_same USING drop_cascade_limit WHERE v > drop_cascade_limit.most
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM drop_cascade_same ORDER BY i')
+----
+1	1.5
+
+# and after a transaction with an older snapshot has described the table
+statement ok
+CREATE TABLE s.drop_cascade_retyped (i INTEGER, v BIGINT)
+
+statement ok con2
+BEGIN
+
+query I con2
+SELECT count(*) FROM s.drop_cascade_late
+----
+1
+
+statement ok
+ALTER TABLE s.drop_cascade_retyped DROP COLUMN v
+
+statement ok
+ALTER TABLE s.drop_cascade_retyped ADD COLUMN v DOUBLE
+
+statement ok con2
+DESCRIBE s.drop_cascade_retyped
+
+statement ok con2
+COMMIT
+
+statement ok
+INSERT INTO s.drop_cascade_retyped VALUES (1, 1.5), (2, 2.5)
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM drop_cascade_retyped ORDER BY i')
+----
+1	1.5
+2	2.5
+
+statement ok
+DELETE FROM s.drop_cascade_retyped USING drop_cascade_limit WHERE v > drop_cascade_limit.most
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM drop_cascade_retyped ORDER BY i')
+----
+1	1.5
+
+statement ok
+DROP TABLE s.drop_cascade_same
+
+statement ok
+DROP TABLE s.drop_cascade_retyped
+
+endloop
+
+statement ok
+RESET pg_check_column_types
+
+statement ok
+DROP TABLE drop_cascade_limit
 
 statement ok
 DROP TABLE s.drop_cascade_late
