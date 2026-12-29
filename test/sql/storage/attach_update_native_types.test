@@ -378,6 +378,35 @@ SELECT * FROM postgres_query('ext', 'SELECT j FROM update_native_changed_names')
 ----
 {"a":1,"a":2}
 
+# without the check of the column types it takes no type name here either
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed_names ALTER COLUMN j TYPE JSONB USING ''{"a": 1}''')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT j FROM s.update_native_changed_names
+----
+{"a": 1}
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE update_native_changed_names ALTER COLUMN j TYPE TEXT')
+
+statement ok
+SET pg_check_column_types = false
+
+statement ok
+UPDATE s.update_native_changed_names SET j = '{"a":1,"a":2}' WHERE id = 1
+
+query T
+SELECT * FROM postgres_query('ext', 'SELECT j FROM update_native_changed_names')
+----
+{"a":1,"a":2}
+
+statement ok
+RESET pg_check_column_types
+
 statement ok
 CALL postgres_execute('ext', 'DROP TABLE update_native_changed_names')
 
