@@ -4280,20 +4280,30 @@ static bool PostgresIsGroupingKey(const SelectNode &select, const ParsedExpressi
 
 string PostgresSQLWriter::WriteSetOperationBranch(const QueryNode &branch, const vector<LogicalType> &types,
                                                   bool first_branch) {
-	auto branch_str = WriteQueryNode(branch);
 	bool has_exact_type = false;
 	for (auto &type : types) {
 		has_exact_type = has_exact_type || !PostgresExactNumericType(type).empty();
 	}
 	if (!has_exact_type) {
-		return branch_str;
+		return WriteQueryNode(branch);
 	}
 	vector<Identifier> bound_names;
 	auto branch_types = InferQueryTypes(branch, bound_names);
 	if (branch_types.size() != types.size()) {
 		// e.g. a branch with a column of an outer query has no types of its own
-		return branch_str;
+		return WriteQueryNode(branch);
 	}
+	// the branch keeps its own exact types through its DISTINCT, GROUP BY and LIMIT
+	auto own_types = types;
+	for (idx_t i = 0; i < types.size(); i++) {
+		if (!PostgresExactNumericType(types[i]).empty()) {
+			own_types[i] = branch_types[i];
+		}
+	}
+	auto statement_types = result_types;
+	result_types = &own_types;
+	auto branch_str = WriteQueryNode(branch);
+	result_types = statement_types;
 	// Postgres drops the width of a NUMERIC whose branches differ in type, such a result is read as DOUBLE
 	vector<bool> cast_column;
 	bool cast_branch = false;
