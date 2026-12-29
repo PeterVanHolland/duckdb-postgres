@@ -345,6 +345,8 @@ static optional_ptr<TableRef> PostgresFindBinding(TableRef &ref, const Identifie
 		auto left = PostgresFindBinding(*join.left, name, hidden);
 		auto right = PostgresFindBinding(*join.right, name, hidden);
 		hidden = hidden || (right && (join.type == JoinType::SEMI || join.type == JoinType::ANTI));
+		// a join stands for two tables with the name
+		left = hidden && left && right && !left->Equals(*right) ? &ref : left;
 		return left ? left : right;
 	}
 	if (!ref.alias.empty()) {
@@ -380,12 +382,19 @@ bool PostgresSQLWriter::IsFieldOfTableName(const ColumnRefExpression &column_ref
 	auto &column = column_ref.ColumnNames()[1];
 	optional_ptr<TableRef> table_ref;
 	bool hidden = false;
-	for (auto &scope_ref : table_scopes.back()) {
-		if (!table_ref && scope_ref.get()) {
-			table_ref = PostgresFindBinding(*scope_ref.get(), name, hidden);
+	// DuckDB gives these names to functions and subqueries without an alias
+	bool has_namesake = name == "range" || name == "generate_series" || name.StartsWith("unnamed_subquery");
+	for (idx_t i = table_scopes.size(); i > 0; i--) {
+		for (auto &scope_ref : table_scopes[i - 1]) {
+			// the probes do not read the tables of outer queries
+			bool is_hidden = i < table_scopes.size();
+			auto found = scope_ref.get() ? PostgresFindBinding(*scope_ref.get(), name, is_hidden) : nullptr;
+			has_namesake = has_namesake || (found && table_ref && !found->Equals(*table_ref));
+			hidden = table_ref ? hidden : is_hidden;
+			table_ref = table_ref ? table_ref : found;
 		}
 	}
-	if (!table_ref || hidden) {
+	if (!table_ref || (hidden && table_ref->type != TableReferenceType::BASE_TABLE)) {
 		return false;
 	}
 	if (table_ref->type == TableReferenceType::TABLE_FUNCTION &&
@@ -408,10 +417,12 @@ bool PostgresSQLWriter::IsFieldOfTableName(const ColumnRefExpression &column_ref
 				return false;
 			}
 		}
-		catalog_columns_only = table_ref->column_name_alias.empty();
-		if (catalog_columns_only && table->ColumnExists(column)) {
+		auto &aliases = table_ref->column_name_alias;
+		if (std::find(aliases.begin(), aliases.end(), column) != aliases.end() ||
+		    (table->ColumnExists(column) && table->GetColumn(column).Logical().index >= aliases.size())) {
 			return false;
 		}
+		catalog_columns_only = true;
 	}
 	// DuckDB binds a star with a replacement for a column only when a table of the star has the column
 	auto has_column = [&](case_insensitive_map_t<bool> &columns, const Identifier &relation,
@@ -425,11 +436,12 @@ bool PostgresSQLWriter::IsFieldOfTableName(const ColumnRefExpression &column_ref
 		}
 		return entry->second;
 	};
-	if (cte_scopes.size() > 1) {
-		// the probes bind the CTEs of all queries as one list, in which a CTE of an inner query hides others
-		return false;
-	}
-	if (!has_column(scope_columns[table_ref.get()], Identifier(), name)) {
+	// the probes bind the CTEs of all queries as one list, in which a CTE of an inner query hides others
+	if (hidden || cte_scopes.size() > 1 || !has_column(scope_columns[table_ref.get()], Identifier(), name)) {
+		if (catalog_columns_only && !has_namesake) {
+			// every table of Postgres has columns that DuckDB does not know, e.g. xmin
+			throw PostgresPushdownNotSupported("field of a row that has the name of its table");
+		}
 		return false;
 	}
 	if (!catalog_columns_only && has_column(binding_columns[table_ref.get()], name, column)) {
