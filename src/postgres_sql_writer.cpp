@@ -388,6 +388,15 @@ bool PostgresSQLWriter::IsFieldOfTableName(const ColumnRefExpression &column_ref
 	if (!table_ref || hidden) {
 		return false;
 	}
+	if (table_ref->type == TableReferenceType::TABLE_FUNCTION &&
+	    table_ref->Cast<TableFunctionRef>().with_ordinality == OrdinalityType::WITH_ORDINALITY) {
+		// DuckDB binds an uncorrelated function like this as two tables of one name, so its star does not bind
+		const auto function = table_ref->Copy();
+		auto probe = PostgresScopeProbe({function}, column_ref.Copy());
+		if (!InferQueryTypes(*probe).empty()) {
+			return false;
+		}
+	}
 	bool catalog_columns_only = false;
 	if (table_ref->type == TableReferenceType::BASE_TABLE && !IsCTEReference(table_ref->Cast<BaseTableRef>())) {
 		auto table = LookupTable(table_ref->Cast<BaseTableRef>());
