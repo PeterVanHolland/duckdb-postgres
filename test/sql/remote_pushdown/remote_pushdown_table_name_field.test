@@ -388,3 +388,81 @@ CALL postgres_execute('s', 'DROP TYPE rp_tnf_outer')
 
 statement ok
 CALL postgres_execute('s', 'DROP TYPE rp_tnf_pair')
+
+# a field with the name of a system column, which Postgres has in every table
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tnf_bbox')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_tnf_box')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_tnf_box AS (xmin INTEGER, ctid VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tnf_bbox (id INTEGER, rp_tnf_bbox rp_tnf_box)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tnf_bbox
+VALUES (1, ROW(5, ''(0,3)'')), (2, ROW(6, ''(0,2)'')), (3, ROW(7, ''(0,1)''))')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_tnf_edge AS SELECT unnest([5, 8]) AS v
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT id, rp_tnf_bbox.xmin FROM s.rp_tnf_bbox ORDER BY id
+----
+1	5
+2	6
+3	7
+
+query I
+SELECT count(*) FROM s.rp_tnf_bbox WHERE rp_tnf_bbox.xmin = 5
+----
+1
+
+query I
+SELECT max(id) FROM s.rp_tnf_bbox WHERE rp_tnf_bbox.ctid = '(0,1)'
+----
+3
+
+query II
+SELECT id, e.v FROM s.rp_tnf_bbox JOIN s.rp_tnf_edge AS e ON rp_tnf_bbox.xmin = e.v
+----
+1	5
+
+statement ok
+UPDATE s.rp_tnf_bbox SET id = id + 100 WHERE rp_tnf_bbox.xmin = 6
+
+query I
+SELECT id FROM postgres_query('s', 'SELECT id FROM rp_tnf_bbox ORDER BY id')
+----
+1
+3
+102
+
+query II
+EXPLAIN DELETE FROM s.rp_tnf_bbox WHERE rp_tnf_bbox.xmin <> 5
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DELETE FROM .*\("rp_tnf_bbox"\)\."xmin" <> 5.*
+
+# the row with 5 stays
+statement ok
+DELETE FROM s.rp_tnf_bbox WHERE rp_tnf_bbox.xmin <> 5
+
+query I
+SELECT id FROM postgres_query('s', 'SELECT id FROM rp_tnf_bbox')
+----
+1
+
+statement ok
+DROP TABLE s.rp_tnf_bbox
+
+statement ok
+DROP TABLE s.rp_tnf_edge
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_tnf_box')
