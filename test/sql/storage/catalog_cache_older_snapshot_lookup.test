@@ -579,6 +579,66 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 
 statement ok
 CALL postgres_execute('s', 'DROP TABLE older_snap_parted, older_snap_part2')
 
+# a table that is created again from a query has its rows, with and without such a transaction
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_snap_plain, older_snap_made')
+
+statement ok
+CREATE TABLE s.older_snap_plain (i INTEGER)
+
+statement ok
+DROP TABLE s.older_snap_plain
+
+statement error con1
+DESCRIBE s.older_snap_plain
+----
+Table with name older_snap_plain does not exist
+
+statement ok
+CREATE TABLE s.older_snap_plain AS SELECT i::INTEGER AS i FROM range(3) r(i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM older_snap_plain')
+----
+3
+
+statement ok
+CREATE TABLE s.older_snap_made (i INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.older_snap_made
+
+statement error con1
+DESCRIBE s.older_snap_made
+----
+Table with name older_snap_made does not exist
+
+statement ok con1
+COMMIT
+
+statement ok
+CREATE TABLE s.older_snap_made AS SELECT i::INTEGER AS i FROM range(3) r(i)
+
+# Postgres has the rows
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM older_snap_made')
+----
+3
+
+statement ok
+DROP TABLE s.older_snap_plain
+
+statement ok
+DROP TABLE s.older_snap_made
+
 statement ok
 DROP TABLE s.older_snap_other
 
