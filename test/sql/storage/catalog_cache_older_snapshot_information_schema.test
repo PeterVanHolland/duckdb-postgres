@@ -130,6 +130,66 @@ SELECT count(*) FROM s.info_snap_t3
 ----
 Table with name info_snap_t3 does not exist
 
+# a table that is created again from a query after such a transaction has its rows
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS info_snap_plain, info_snap_made')
+
+statement ok
+CREATE TABLE s.info_snap_plain (i INTEGER)
+
+statement ok
+DROP TABLE s.info_snap_plain
+
+statement error con1
+DESCRIBE s.info_snap_plain
+----
+Table with name info_snap_plain does not exist
+
+statement ok
+CREATE TABLE s.info_snap_plain AS SELECT i::INTEGER AS i FROM range(3) r(i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_snap_plain')
+----
+3
+
+statement ok
+CREATE TABLE s.info_snap_made (i INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.info_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.info_snap_made
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.info_snap_made)
+----
+i
+
+statement ok con1
+COMMIT
+
+statement ok
+CREATE TABLE s.info_snap_made AS SELECT i::INTEGER AS i FROM range(3) r(i)
+
+# Postgres has the rows
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM info_snap_made')
+----
+3
+
+statement ok
+DROP TABLE s.info_snap_plain
+
+statement ok
+DROP TABLE s.info_snap_made
+
 statement ok
 DROP TABLE s.info_snap_own
 
