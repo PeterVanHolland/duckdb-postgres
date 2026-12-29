@@ -6,6 +6,10 @@ require postgres_scanner
 
 require-env POSTGRES_TEST_DATABASE_AVAILABLE
 
+# a test runner that autoloads extensions does not load this one for a query of the settings
+statement ok
+LOAD postgres_scanner
+
 query I
 SELECT value FROM duckdb_settings() WHERE name = 'pg_staleness_query_enabled'
 ----
