@@ -90,7 +90,7 @@ public:
 				}
 				auto transaction = Transaction::TryGet(context, *db);
 				if (transaction) {
-					transaction->Cast<PostgresTransaction>().UndoChangesAfterError();
+					transaction->Cast<PostgresTransaction>().UndoChangesAfterError(context);
 				}
 			}
 		} catch (...) { // NOLINT

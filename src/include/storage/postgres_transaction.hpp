@@ -26,6 +26,19 @@ class PostgresTableEntry;
 
 enum class PostgresTransactionState { TRANSACTION_NOT_YET_STARTED, TRANSACTION_STARTED, TRANSACTION_FINISHED };
 
+//! A catalog query that gave up a wait for a lock in Postgres
+struct PostgresCatalogLockWait : public std::exception {
+	PostgresCatalogLockWait(string queries_p, bool use_pool_p) : queries(std::move(queries_p)), use_pool(use_pool_p) {
+	}
+
+	const char *what() const noexcept override {
+		return "The catalog of Postgres cannot be read while another transaction holds a lock on a table";
+	}
+
+	string queries;
+	bool use_pool;
+};
+
 class PostgresTransaction : public Transaction {
 public:
 	PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager, Context &context);
@@ -53,8 +66,11 @@ public:
 	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when the pool has no free one, and
 	//! with one snapshot for all queries. current is false when the results have the older snapshot of the
 	//! transaction. Without use_pool the own connection reads, another one can have another role
+	//! A query that can wait for a lock on a table (waits_for_locks) throws PostgresCatalogLockWait instead
 	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current,
-	                                                bool use_pool = true);
+	                                                bool use_pool = true, bool waits_for_locks = false);
+	//! Waits until the queries get their locks in Postgres
+	void WaitForCatalogLock(ClientContext &context, const PostgresCatalogLockWait &wait);
 	//! Notes a set that the transaction has changed or read with its own view, for the end of the transaction. A
 	//! changed name comes with whether its entry is out of the cache now
 	void ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name = string(),
@@ -63,7 +79,7 @@ public:
 	void NoteCreated(PostgresInSchemaSet &set, const shared_ptr<CatalogEntry> &entry);
 	//! For the sets that are not read again, also when an error has ended the transaction in Postgres
 	void UndoChanges();
-	void UndoChangesAfterError();
+	void UndoChangesAfterError(ClientContext &context);
 	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
 	void ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set);
 	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
@@ -201,6 +217,11 @@ private:
 	bool SeesCurrentCatalog(ClientContext &context);
 	//! Whether the transaction has written something in Postgres, or that is not known
 	bool HasWritten(ClientContext &context);
+	//! Ends a started transaction in Postgres with a ROLLBACK
+	void RollbackInPostgres(ClientContext &context);
+	//! The queries of QueryCatalog, bounded queries give up a wait for a lock in Postgres
+	vector<unique_ptr<PostgresResult>> RunCatalogQueries(ClientContext &context, const string &queries, bool &current,
+	                                                     bool use_pool, bool bounded);
 
 	string GetBeginTransactionQuery();
 	//! Marks the noted sets for a reload, after a commit only the ones that were loaded in between or have

@@ -60,13 +60,19 @@ void PostgresTransaction::Rollback(ClientContext &context) {
 	// a result or of a COPY), do not wait for it to complete
 	con.CancelActiveCommand();
 	con.ResetStreamCancelled();
-	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED) {
-		transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
-		// the connection is closed when the command cannot be cancelled, the server rolls back the transaction then.
-		// The rollback of an interrupted query runs while the client context still reports the interrupt
-		if (con.IsOpen()) {
-			con.QueryNoInterrupt(context, "ROLLBACK");
-		}
+	RollbackInPostgres(context);
+}
+
+void PostgresTransaction::RollbackInPostgres(ClientContext &context) {
+	if (transaction_state != PostgresTransactionState::TRANSACTION_STARTED) {
+		return;
+	}
+	transaction_state = PostgresTransactionState::TRANSACTION_FINISHED;
+	auto &con = GetConnectionRaw();
+	// the connection is closed when the command cannot be cancelled, the server rolls back the transaction then.
+	// The rollback of an interrupted query runs while the client context still reports the interrupt
+	if (con.IsOpen()) {
+		con.QueryNoInterrupt(context, "ROLLBACK");
 	}
 }
 
@@ -216,8 +222,14 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 
-vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
-                                                                     bool &current, bool use_pool) {
+static bool IsLockTimeout(std::exception &ex) {
+	ErrorData error(ex);
+	auto sqlstate = error.ExtraInfo().find("sqlstate");
+	return sqlstate != error.ExtraInfo().end() && sqlstate->second == "55P03";
+}
+
+vector<unique_ptr<PostgresResult>> PostgresTransaction::RunCatalogQueries(ClientContext &context, const string &queries,
+                                                                          bool &current, bool use_pool, bool bounded) {
 	current = SeesCurrentCatalog(context);
 	PostgresPoolConnection pool_connection;
 	bool pooled = false;
@@ -226,12 +238,64 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context.GetContext());
 		pooled = postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection);
 	}
-	if (!pooled) {
+	if (!pooled && !bounded) {
 		return ExecuteQueries(context, queries);
 	}
-	current = true;
-	auto begin = GetBeginTransactionQuery(PostgresIsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
-	return pool_connection.GetConnection().ExecuteQueries(context, begin + ";\n" + queries + "COMMIT;\n");
+	// the queries give up a wait for a lock after 100 ms, a shorter limit of the session stays
+	string lock_timeout;
+	if (bounded) {
+		lock_timeout = "SELECT set_config('lock_timeout', '100', true) FROM pg_settings "
+		               "WHERE name = 'lock_timeout' AND setting::BIGINT NOT BETWEEN 1 AND 100;\n";
+	}
+	vector<unique_ptr<PostgresResult>> results;
+	if (pooled) {
+		current = true;
+		auto begin = GetBeginTransactionQuery(PostgresIsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+		results = pool_connection.GetConnection().ExecuteQueries(context,
+		                                                         begin + ";\n" + lock_timeout + queries + "COMMIT;\n");
+	} else {
+		// the savepoint takes the setting back and keeps a query that gave up out of the transaction of the user
+		const string end_savepoint =
+		    "ROLLBACK TO SAVEPOINT duckdb_catalog_query;\nRELEASE SAVEPOINT duckdb_catalog_query;\n";
+		try {
+			results =
+			    ExecuteQueries(context, "SAVEPOINT duckdb_catalog_query;\n" + lock_timeout + queries + end_savepoint);
+		} catch (std::exception &ex) {
+			if (IsLockTimeout(ex)) {
+				GetConnectionRaw().Execute(context, end_savepoint);
+			}
+			throw;
+		}
+	}
+	if (bounded) {
+		// the first result is the one of the setting
+		results.erase(results.begin());
+	}
+	return results;
+}
+
+vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
+                                                                     bool &current, bool use_pool,
+                                                                     bool waits_for_locks) {
+	auto version = postgres_catalog.GetPostgresVersion();
+	bool is_postgres =
+	    version.type_v == PostgresInstanceType::POSTGRES || version.type_v == PostgresInstanceType::AURORA;
+	if (!waits_for_locks || !is_postgres || version < PostgresVersion(9, 3)) {
+		return RunCatalogQueries(context, queries, current, use_pool, false);
+	}
+	try {
+		return RunCatalogQueries(context, queries, current, use_pool, true);
+	} catch (std::exception &ex) {
+		if (!IsLockTimeout(ex)) {
+			throw;
+		}
+	}
+	throw PostgresCatalogLockWait(queries, use_pool);
+}
+
+void PostgresTransaction::WaitForCatalogLock(ClientContext &context, const PostgresCatalogLockWait &wait) {
+	bool current;
+	RunCatalogQueries(context, wait.queries, current, wait.use_pool, false);
 }
 
 void PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name,
@@ -299,12 +363,15 @@ void PostgresTransaction::UndoChanges() {
 	}
 }
 
-void PostgresTransaction::UndoChangesAfterError() {
-	// Postgres has taken the changes of the transaction back and other transactions can change the entries
-	if (transaction_state == PostgresTransactionState::TRANSACTION_STARTED &&
-	    GetConnectionRaw().InFailedTransaction()) {
-		UndoChanges();
+void PostgresTransaction::UndoChangesAfterError(ClientContext &context) {
+	if (transaction_state != PostgresTransactionState::TRANSACTION_STARTED ||
+	    !GetConnectionRaw().InFailedTransaction()) {
+		return;
 	}
+	// Postgres has taken the changes of the transaction back and other transactions can change the entries
+	UndoChanges();
+	// a query that failed inside a savepoint has left the locks of the transaction, its end gives them back
+	RollbackInPostgres(context);
 }
 
 void PostgresTransaction::ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set) {

@@ -365,7 +365,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		// the indexes of a table whose name is gone are left out
 		auto query = GetInitializeQuery({schema.name.GetIdentifierName()},
 		                                PostgresTableSet::GetCurrentNameCondition(context, transaction, schema));
-		auto results = transaction.QueryCatalog(context, query, current);
+		auto results = transaction.QueryCatalog(context, query, current, true, true);
 		if (results.size() != 1) {
 			throw InternalException("PostgresIndexSet: expected one result for the query that loads indexes");
 		}

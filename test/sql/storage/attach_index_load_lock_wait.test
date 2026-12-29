@@ -1,0 +1,191 @@
+# name: test/sql/storage/attach_index_load_lock_wait.test
+# description: A load of indexes that waits for the table lock of an open transaction leaves the cache to others
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS index_lock_wait')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS index_lock_wait_plain')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE index_lock_wait (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX index_lock_wait_part ON index_lock_wait (a) WHERE b > 0')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE index_lock_wait_plain (a INTEGER, b INTEGER)')
+
+statement ok
+CREATE TABLE memory.main.index_lock_wait_local (a INTEGER, b INTEGER)
+
+# the other connections wait until the first one holds the lock of its ALTER TABLE
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION index_lock_wait_locked(who text) RETURNS void AS $$ BEGIN
+FOR n IN 1..400 LOOP
+  IF who = ''s.index_lock_wait'' OR EXISTS (SELECT 1 FROM pg_locks JOIN pg_class ON pg_class.oid = relation
+      WHERE relname = ''index_lock_wait'' AND mode = ''AccessExclusiveLock'' AND granted) THEN
+    RETURN;
+  END IF;
+  PERFORM pg_sleep(0.025);
+END LOOP;
+RAISE EXCEPTION ''the first connection does not hold its lock'';
+END $$ LANGUAGE plpgsql')
+
+# the first connection waits until another one waits for a lock that it holds
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE FUNCTION index_lock_wait_blocked(who text) RETURNS void AS $$ BEGIN
+FOR n IN 1..400 LOOP
+  IF who <> ''s.index_lock_wait'' OR EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+      AND pg_backend_pid() = ANY (pg_blocking_pids(pid))) THEN
+    RETURN;
+  END IF;
+  PERFORM pg_sleep(0.025);
+END LOOP;
+RAISE EXCEPTION ''no connection waits for the lock of the first one'';
+END $$ LANGUAGE plpgsql')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+# the first connection alters the table of the index, the second reads the indexes on a connection of the pool
+concurrentforeach tbl s.index_lock_wait memory.main.index_lock_wait_local
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE {tbl} RENAME COLUMN b TO c
+
+# Postgres ends a transaction that stays idle, so that a reader that keeps the cache to itself fails the test
+statement ok
+CALL postgres_execute('s', 'SET LOCAL idle_in_transaction_session_timeout = 15000')
+
+statement ok
+CALL postgres_execute('s', 'SELECT index_lock_wait_locked(''{tbl}'')')
+
+statement ok
+CALL postgres_execute('s', 'SELECT index_lock_wait_blocked(''{tbl}'')')
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the same with a second connection that has altered another table and reads the indexes on its own connection
+concurrentforeach tbl s.index_lock_wait s.index_lock_wait_plain
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE {tbl} RENAME COLUMN b TO c
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL idle_in_transaction_session_timeout = 15000')
+
+statement ok
+CALL postgres_execute('s', 'SELECT index_lock_wait_locked(''{tbl}'')')
+
+statement ok
+CALL postgres_execute('s', 'SELECT index_lock_wait_blocked(''{tbl}'')')
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the same after a clear of the cache, the second connection reads the indexes with the list of schemas
+concurrentforeach tbl s.index_lock_wait memory.main.index_lock_wait_local
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE {tbl} RENAME COLUMN b TO c
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL idle_in_transaction_session_timeout = 15000')
+
+statement ok
+CALL postgres_execute('s', 'SELECT index_lock_wait_locked(''{tbl}'')')
+
+statement ok
+CALL postgres_execute('s', 'SELECT index_lock_wait_blocked(''{tbl}'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+ROLLBACK
+
+endloop
+
+# the transactions are rolled back, the index has its predicate
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'index_lock_wait_part'
+    AND sql LIKE '%WHERE b > 0%'
+----
+1
+
+# a query that fails for another reason ends the transaction, Postgres gives its locks back at once
+statement ok con2
+BEGIN
+
+statement ok con2
+ALTER TABLE s.index_lock_wait_plain RENAME COLUMN b TO c
+
+statement ok con2
+CALL postgres_execute('s', 'SET LOCAL statement_timeout = 50')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'LOCK TABLE index_lock_wait IN ACCESS EXCLUSIVE MODE')
+
+statement error con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+Failed to execute query
+
+query I con1
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_locks JOIN pg_class ON pg_class.oid = relation
+    WHERE relname = ''index_lock_wait_plain'' AND mode = ''AccessExclusiveLock''')
+----
+0
+
+statement ok con2
+ROLLBACK
+
+statement ok con1
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'DROP FUNCTION index_lock_wait_locked(text), index_lock_wait_blocked(text)')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE index_lock_wait')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE index_lock_wait_plain')

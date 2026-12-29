@@ -470,7 +470,7 @@ bool PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 
 	bool changing = changers > 0;
 	bool current;
-	auto results = transaction.QueryCatalog(context, full_query, current);
+	auto results = transaction.QueryCatalog(context, full_query, current, true, true);
 	if (!current) {
 		transaction.ReloadSchemasAtEnd();
 	}
