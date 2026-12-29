@@ -3221,8 +3221,8 @@ void PostgresSQLWriter::VerifyRecursiveTerms(QueryNode &node) {
 			std::swap(entry.select.where_clause, where_clause);
 			auto probe = node.Copy();
 			std::swap(entry.select.where_clause, where_clause);
-			PostgresBindQueryTypes(context, catalog.GetName(), *probe, CommonTableExpressionMap(),
-			                       "Postgres computes an aggregate of a subquery in the recursive term");
+			PostgresBindQuery(context, catalog.GetName(), *probe, CommonTableExpressionMap(),
+			                  "Postgres computes an aggregate of a subquery in the recursive term");
 		}
 	}
 }
