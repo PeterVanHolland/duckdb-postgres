@@ -55,12 +55,22 @@ static string GetTableName(const PostgresBindData &bind_data) {
 	       PostgresUtils::WriteIdentifier(bind_data.table_name);
 }
 
-[[noreturn]] static void ThrowChanged(const PostgresBindData &bind_data, const string &message, idx_t type_oid = 0) {
+[[noreturn]] static void ThrowChanged(const PostgresBindData &bind_data, const string &message, idx_t type_oid = 0,
+                                      PGresult *result = nullptr) {
 	// the lowest OID that Postgres gives to a type that is not builtin
 	static constexpr idx_t FIRST_USER_OID = 16384;
 	unordered_map<string, string> error_info {{PostgresColumnCheck::COLUMN_TYPE_CHANGED, bind_data.table_name}};
-	if (type_oid >= FIRST_USER_OID) {
-		// the cached types do not have the new type, or have another one under its name
+	auto &names = bind_data.names;
+	bool has_new_type = type_oid >= FIRST_USER_OID;
+	// the columns behind the changed one can have a new type too
+	for (idx_t i = 0; i < PQnfields(result); i++) {
+		auto entry = std::find(names.begin(), names.end(), PQfname(result, i));
+		bool is_cached =
+		    entry != names.end() && bind_data.postgres_column_types[entry - names.begin()].oid == PQftype(result, i);
+		has_new_type = has_new_type || (PQftype(result, i) >= FIRST_USER_OID && !is_cached);
+	}
+	if (has_new_type) {
+		// the cached types may not have the new type
 		PostgresUtils::SetCompositeMismatch(error_info);
 	}
 	throw Exception(error_info, ExceptionType::INVALID_INPUT, message);
@@ -82,14 +92,14 @@ static void VerifyColumn(const PostgresBindData &bind_data, column_t column_id, 
 		                                "since the query was prepared, it is not %s any more. Prepare "
 		                                "the query again",
 		                                bind_data.names[column_id], type_name),
-		             column_type.oid);
+		             column_type.oid, result);
 	}
 	ThrowChanged(bind_data,
 	             StringUtil::Format("The type of the column \"%s\" of the Postgres table %s was changed since the "
 	                                "table was loaded into the catalog, it is not %s any more. Run the query again "
 	                                "(in a new transaction) to use the current definition of the table",
 	                                bind_data.names[column_id], GetTableName(bind_data), type_name),
-	             column_type.oid);
+	             column_type.oid, result);
 }
 
 void PostgresColumnCheck::VerifyScanResult(const PostgresBindData &bind_data, const vector<column_t> &column_ids,
