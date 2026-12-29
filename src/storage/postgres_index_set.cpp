@@ -109,6 +109,21 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 		sql += info.parsed_expressions[i]->ToString();
 	}
 	sql += ")";
+	vector<string> parameters;
+	for (auto &option : info.options) {
+		// Postgres has its parameter names in lower case
+		auto parameter = PostgresUtils::QuotePostgresIdentifier(StringUtil::Lower(option.first));
+		if (!option.second.IsNull()) {
+			// Postgres parses option values as text
+			parameter += " = " + PostgresUtils::WriteLiteral(option.second.ToString());
+		}
+		parameters.push_back(std::move(parameter));
+	}
+	if (!parameters.empty()) {
+		// the options have no order
+		std::sort(parameters.begin(), parameters.end());
+		sql += " WITH (" + StringUtil::Join(parameters, ", ") + ")";
+	}
 	return sql;
 }
 

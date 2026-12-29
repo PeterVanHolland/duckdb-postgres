@@ -1,0 +1,73 @@
+# name: test/sql/storage/attach_create_index_storage_parameters.test
+# description: CREATE INDEX sends the storage parameters of its WITH clause to Postgres
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS index_parameters')
+
+statement ok
+CREATE TABLE s.index_parameters (a INTEGER, b INTEGER)
+
+statement ok
+CREATE INDEX index_parameters_a ON s.index_parameters (a) WITH (fillfactor = 70)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT reloptions::TEXT FROM pg_class WHERE relname = ''index_parameters_a''')
+----
+{fillfactor=70}
+
+# Postgres checks the name and the value of a parameter
+statement error
+CREATE INDEX index_parameters_e ON s.index_parameters (a) WITH (no_such_parameter = 1)
+----
+unrecognized parameter "no_such_parameter"
+
+statement error
+CREATE INDEX index_parameters_e ON s.index_parameters (a) WITH (fillfactor = 5)
+----
+out of bounds for option "fillfactor"
+
+# a value is sent as one text
+statement error
+CREATE INDEX index_parameters_e ON s.index_parameters (a) WITH (fillfactor = '70''); DROP TABLE index_parameters; --')
+----
+invalid value for integer option "fillfactor"
+
+# a name is sent as one identifier
+statement error
+CREATE INDEX index_parameters_e ON s.index_parameters (a) WITH ("fillfactor) --" = 1)
+----
+unrecognized parameter "fillfactor) --"
+
+# a name in capitals, a boolean, a parameter without a value and a text
+statement ok
+CREATE INDEX index_parameters_b ON s.index_parameters (b) WITH (FILLFACTOR = 80, deduplicate_items = false)
+
+statement ok
+CREATE UNIQUE INDEX index_parameters_c ON s.index_parameters (a, b) WITH (deduplicate_items)
+
+statement ok
+CREATE INDEX index_parameters_d ON s.index_parameters (b, a) WITH (deduplicate_items = 'off')
+
+statement ok
+CREATE INDEX index_parameters_e ON s.index_parameters (a, a)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT relname::TEXT, reloptions::TEXT FROM pg_class
+WHERE relname LIKE ''index_parameters_%'' ORDER BY 1')
+----
+index_parameters_a	{fillfactor=70}
+index_parameters_b	{deduplicate_items=false,fillfactor=80}
+index_parameters_c	{deduplicate_items=true}
+index_parameters_d	{deduplicate_items=off}
+index_parameters_e	NULL
+
+statement ok
+DROP TABLE s.index_parameters
