@@ -75,8 +75,9 @@ public:
 	//! Plain queries with binary results are used, but a scan falls back to the text protocol when it reads a column
 	//! that can only be read using the text protocol
 	bool text_protocol_fallback = false;
-	//! Set by postgres_query's bind when the statement returns no columns (a command like DDL, or
-	//! DML without RETURNING). InitGlobalState executes it and returns a single-row Success result.
+	//! Set by postgres_query's bind when the statement returns no columns (a command like DDL, DML without
+	//! RETURNING, or a query without columns). InitGlobalState executes it and returns its row count, in one row
+	//! for a command and in every row of a query.
 	bool command_only = false;
 	//! Set by postgres_query, clears the attached catalog cache after the query is executed
 	bool clear_catalog_cache = false;

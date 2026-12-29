@@ -432,15 +432,22 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		unique_ptr<PostgresResult> pg_res = con.Query(context, bind_data.sql, bind_data.params);
 		HandleCatalogCache(context, bind_data);
 		vector<LogicalType> rowcount_types {LogicalType::BIGINT};
-		auto materialized = make_uniq<ColumnDataCollection>(Allocator::Get(context), rowcount_types);
+		auto materialized = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), rowcount_types);
 		DataChunk rowcount_chunk;
 		rowcount_chunk.Initialize(Allocator::Get(context), rowcount_types);
-		rowcount_chunk.SetChildCardinality(1);
-		int64_t *vec_data = FlatVector::GetDataMutable<int64_t>(rowcount_chunk.data[0]);
-		vec_data[0] = pg_res->AffectedRows();
+		// a query without columns is described like a command, only its result shows that it has rows
+		bool has_rows = bind_data.prepared_statement && pg_res->IsQueryResult();
+		idx_t row_count = has_rows ? pg_res->Count() : 1;
+		Value affected_rows = Value::BIGINT(pg_res->AffectedRows());
 		ColumnDataAppendState append_state;
 		materialized->InitializeAppend(append_state);
-		materialized->Append(append_state, rowcount_chunk);
+		for (idx_t row = 0; row < row_count; row += STANDARD_VECTOR_SIZE) {
+			context.InterruptCheck();
+			auto chunk_size = MinValue<idx_t>(row_count - row, STANDARD_VECTOR_SIZE);
+			rowcount_chunk.data[0].Reference(affected_rows, count_t(chunk_size));
+			rowcount_chunk.SetChildCardinality(chunk_size);
+			materialized->Append(append_state, rowcount_chunk);
+		}
 		result->collection = std::move(materialized);
 		result->collection->InitializeScan(result->scan_state);
 		return std::move(result);
