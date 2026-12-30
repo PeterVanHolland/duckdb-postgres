@@ -497,7 +497,14 @@ LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &c
 		return LogicalType::INVALID;
 	}
 	// a correlated reference - the innermost enclosing query that has the column decides
-	for (idx_t i = table_scopes.size() - 1; i > 0; i--) {
+	auto table = FindColumnTable(names[0], nullptr, table_scopes.size() - 1, false);
+	return table ? table->GetColumn(names[0]).Type() : LogicalType(LogicalType::INVALID);
+}
+
+optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindColumnTable(const Identifier &name,
+                                                                   optional_ptr<const Identifier> binding,
+                                                                   idx_t scope_count, bool exact) {
+	for (idx_t i = scope_count; i > 0; i--) {
 		vector<reference<const BaseTableRef>> tables;
 		bool only_base_tables = true;
 		for (auto &table_ref : table_scopes[i - 1]) {
@@ -513,21 +520,30 @@ LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &c
 				only_base_tables = false;
 				continue;
 			}
-			if (table->ColumnExists(names[0])) {
+			if (exact && !base.get().column_name_alias.empty()) {
+				// a list of column aliases renames the columns
+				only_base_tables = false;
+				continue;
+			}
+			auto base_binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+			if (binding && base_binding != *binding) {
+				continue;
+			}
+			if (table->ColumnExists(name)) {
 				found = table;
 				matches++;
 			}
 		}
-		if (matches == 1) {
+		if (matches == 1 && (!exact || only_base_tables)) {
 			// the query was bound by DuckDB - the reference is not ambiguous
-			return found->GetColumn(names[0]).Type();
+			return found;
 		}
 		if (matches > 1 || !only_base_tables) {
 			// the column might be defined by a subquery of this scope
-			return LogicalType::INVALID;
+			return nullptr;
 		}
 	}
-	return LogicalType::INVALID;
+	return nullptr;
 }
 
 //===--------------------------------------------------------------------===//
@@ -1599,6 +1615,54 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 //===--------------------------------------------------------------------===//
 // Expressions
 //===--------------------------------------------------------------------===//
+//! Whether a SELECT orders its result or picks its distinct rows by a name alone
+static bool PostgresOrdersByName(const SelectNode &node, const string &name) {
+	auto is_name = [&](const ParsedExpression &expr) {
+		return expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
+		       !expr.Cast<ColumnRefExpression>().IsQualified() && expr.GetName() == name;
+	};
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			for (auto &order : modifier->Cast<OrderModifier>().orders) {
+				if (is_name(*order.expression)) {
+					return true;
+				}
+			}
+		} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+			for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
+				if (is_name(*target)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+//! The subscript and the field name of the POINT coordinate that a column reference reads, if any
+static optional_idx PostgresPointCoordinate(optional_ptr<TableCatalogEntry> table, const vector<Identifier> &names,
+                                            idx_t column_index, string &field_name) {
+	if (!table) {
+		return optional_idx();
+	}
+	// a POINT is read as a STRUCT with the fields x and y, it can be a field of a composite
+	auto &column = table->GetColumn(names[column_index]);
+	reference<const LogicalType> type = column.Type();
+	reference<const PostgresType> postgres_type =
+	    table->Cast<PostgresTableEntry>().postgres_types[column.Logical().index];
+	for (idx_t i = column_index + 1; i + 1 < names.size(); i++) {
+		auto field = StructType::GetChildIndexUnsafe(type.get(), names[i].GetIdentifierName());
+		type = StructType::GetChildType(type.get(), field);
+		postgres_type = postgres_type.get().children[field];
+	}
+	if (postgres_type.get().info != PostgresTypeAnnotation::GEOM_POINT) {
+		return optional_idx();
+	}
+	auto coordinate = StructType::GetChildIndexUnsafe(type.get(), names.back().GetIdentifierName());
+	field_name = StructType::GetChildName(type.get(), coordinate).GetIdentifierName();
+	return coordinate;
+}
+
 string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpression>> &expressions,
                                               const string &separator) {
 	string result;
@@ -1667,6 +1731,18 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		throw PostgresPushdownNotSupported("ambiguous column name " + names[0].GetIdentifierName());
 	}
 	string result;
+	if (column_index + 1 < names.size()) {
+		string field_name;
+		auto binding = column_index > 0 ? &names[column_index - 1] : nullptr;
+		auto table = FindColumnTable(names[column_index], binding, table_scopes.size(), true);
+		auto coordinate = PostgresPointCoordinate(table, names, column_index, field_name);
+		if (coordinate.IsValid()) {
+			// Postgres has no field notation for a point
+			point_coordinates[&column_ref] = field_name;
+			ColumnRefExpression point(vector<Identifier>(names.begin(), names.end() - 1));
+			return "(" + WriteColumnRef(point) + ")[" + to_string(coordinate.GetIndex()) + "]";
+		}
+	}
 	for (idx_t i = 0; i <= column_index; i++) {
 		if (i > 0) {
 			result += ".";
@@ -4065,6 +4141,15 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		auto expr_class = select_expr.GetExpressionClass();
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
+			auto coordinate = point_coordinates.find(&select_expr);
+			if (select_expr.GetAlias().empty() && coordinate != point_coordinates.end()) {
+				if (PostgresOrdersByName(node, coordinate->second)) {
+					// DuckDB reads the name as a column there, Postgres as the result
+					throw PostgresPushdownNotSupported("ORDER BY of the name of a POINT coordinate");
+				}
+				// Postgres names a subscript after its column and a field after the field
+				result += " AS " + WriteIdentifier(coordinate->second);
+			}
 		} else if (use_result_types) {
 			result += WriteResultCast(expr_str, i);
 		} else {
