@@ -666,6 +666,67 @@ SELECT * FROM postgres_query('ext', 'SELECT * FROM composite_change_open')
 
 endloop
 
+# what was read together with the schemas does not have a change that is executed in Postgres before it is used
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA composite_change_schema; CREATE TYPE composite_change_schema.composite_change_pair AS (i INTEGER, j INTEGER); CREATE TYPE composite_change_schema.composite_change_label AS ENUM (''a'')', prepare = FALSE)
+
+foreach change attach drop_index replace_table
+
+statement ok
+CREATE INDEX composite_change_index ON other.composite_change_open (i)
+
+onlyif change=attach
+statement ok
+DETACH other; ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES)
+
+skipif change=attach
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE {change} INTEGER CASCADE')
+
+skipif change=attach
+statement error
+SELECT * FROM other.composite_change_list
+----
+field(s) for a value of type STRUCT(a INTEGER
+
+skipif change=replace_table
+statement ok
+DROP INDEX IF EXISTS other.composite_change_index
+
+onlyif change=replace_table
+statement ok
+CREATE OR REPLACE TABLE other.composite_change_open AS SELECT 2 AS j, 1 AS i
+
+# the types of the schema are loaded before the new one is created
+onlyif change=replace_table
+statement ok
+USE other; DROP TYPE IF EXISTS composite_change_schema.composite_change_pair; SELECT 'a'::composite_change_schema.composite_change_label IS NOT NULL; CREATE TYPE composite_change_schema.composite_change_pair AS STRUCT(j INTEGER, i INTEGER); USE memory
+
+statement ok
+CREATE INDEX IF NOT EXISTS composite_change_index ON other.composite_change_open (i); DROP INDEX other.composite_change_index
+
+endloop
+
+statement ok
+INSERT INTO other.composite_change_open VALUES (4, 3)
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT i FROM composite_change_open WHERE j = 4')
+----
+3
+
+query I
+SELECT {'j': 4, 'i': 3}::other.composite_change_schema.composite_change_pair FROM range(1)
+----
+{'j': 4, 'i': 3}
+
+statement ok
+DROP SCHEMA other.composite_change_schema CASCADE
+
+# CREATE TYPE creates a type in the first schema of the search path
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_change_pair')
+
 statement ok
 DROP TABLE other.composite_change_open
 

@@ -229,6 +229,8 @@ bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
 }
 
 void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name) {
+	// the entries that were read with the schemas do not have the change
+	GetCatalogSet(type).LoadPreloadedEntries(context, PostgresTransaction::Get(context, catalog));
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 		// information_schema does not tell which tables have partitions, and the indexes are not read from it
 		return;

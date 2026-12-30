@@ -59,6 +59,8 @@ public:
 	          const std::function<void(CatalogEntry &)> &callback);
 	//! Loads the entries again, the cached ones stay when this fails
 	void ReplaceEntries(ClientContext &context, PostgresTransaction &transaction);
+	//! Loads the entries that were read from Postgres in advance, a set that was cleared has none
+	void LoadPreloadedEntries(ClientContext &context, PostgresTransaction &transaction);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	void ClearEntries();
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes
@@ -155,6 +157,8 @@ private:
 	unordered_map<string, shared_ptr<CatalogEntry>> entries;
 	case_insensitive_map_t<string> entry_map;
 	atomic<bool> is_loaded;
+	//! Whether the entries were removed from the cache at least once
+	atomic<bool> was_cleared {false};
 	atomic<thread_id> loading_thread;
 	//! Entries that were removed from the cache and may still exist in Postgres (protected by entry_lock)
 	unordered_set<string> invalidated_entries;
