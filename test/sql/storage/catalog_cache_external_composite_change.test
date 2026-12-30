@@ -26,7 +26,7 @@ statement ok
 SET pg_query_mode = '{mode}'
 
 statement ok
-CALL postgres_execute('ext', 'DROP TABLE IF EXISTS composite_change, composite_change_list, composite_change_nested, composite_change_plain')
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS composite_change, composite_change_two, composite_change_list, composite_change_nested, composite_change_plain')
 
 statement ok
 CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_change_outer')
@@ -740,13 +740,16 @@ statement ok
 RESET pg_query_mode
 
 statement ok
-CALL postgres_execute('ext', 'DROP TABLE composite_change, composite_change_list, composite_change_nested, composite_change_plain')
+CALL postgres_execute('ext', 'DROP TABLE composite_change, composite_change_two, composite_change_list, composite_change_nested, composite_change_plain')
 
 statement ok
 CALL postgres_execute('ext', 'DROP TYPE composite_change_outer')
 
 statement ok
 CALL postgres_execute('ext', 'DROP TYPE composite_change_other')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE composite_change_next')
 
 statement ok
 CALL postgres_execute('ext', 'DROP TYPE composite_change_type')
