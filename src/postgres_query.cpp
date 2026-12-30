@@ -58,6 +58,8 @@ static unique_ptr<FunctionData> BindDML(ClientContext &context, TableFunctionBin
 	// InitGlobalState (execution time, not bind, so EXPLAIN does not run it).
 	auto result = make_uniq<PostgresBindData>(context, catalog.GetName());
 	result->command_only = true;
+	// only a remote INSERT, UPDATE, DELETE or MERGE reports its changed rows
+	result->may_change_catalog = !ExtractFlag(input, "return_changed_rows", false);
 	result->clear_catalog_cache = ExtractFlag(input, "clear_catalog_cache", false);
 	result->pinned_connection_id = pinned_connection_id;
 	if (ExtractFlag(input, "suppress_dml_output", false)) {
@@ -445,6 +447,9 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	result->use_transaction = use_transaction;
 	result->prepared_statement = std::move(prepared);
 	result->clear_catalog_cache = ExtractFlag(input, "clear_catalog_cache", false);
+	// a query that the user wrote can call a function that changes the catalog
+	bool remote_query = column_check || !ExtractFlag(input, "modifies_database", true);
+	result->may_change_catalog = result->clear_catalog_cache || !remote_query;
 	PostgresScanFunction::PrepareBind(catalog.GetPostgresVersion(), context, *result, 0, catalog);
 	RegisterDatabaseAccess(context, input, catalog);
 	return std::move(result);

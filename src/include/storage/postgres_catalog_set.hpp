@@ -57,6 +57,8 @@ public:
 	void DropEntry(ClientContext &context, PostgresTransaction &transaction, DropInfo &info);
 	void Scan(ClientContext &context, PostgresTransaction &transaction,
 	          const std::function<void(CatalogEntry &)> &callback);
+	//! Loads the entries again, the cached ones stay when this fails
+	void ReplaceEntries(ClientContext &context, PostgresTransaction &transaction);
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	void ClearEntries();
 	//! The entry if it is cached: nothing is loaded from Postgres and the entry is not checked for changes

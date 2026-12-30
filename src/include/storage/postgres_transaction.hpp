@@ -25,6 +25,20 @@ class PostgresTableEntry;
 
 enum class PostgresTransactionState { TRANSACTION_NOT_YET_STARTED, TRANSACTION_STARTED, TRANSACTION_FINISHED };
 
+//! Counts an open transaction that has changed the catalog in Postgres, see PostgresCatalog::RequestReload
+class PostgresCatalogChange {
+public:
+	explicit PostgresCatalogChange(PostgresCatalog &catalog) : catalog(catalog) {
+	}
+	~PostgresCatalogChange();
+
+	void Start();
+
+private:
+	PostgresCatalog &catalog;
+	bool started = false;
+};
+
 class PostgresTransaction : public Transaction {
 public:
 	PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager, Context &context);
@@ -58,7 +72,8 @@ public:
 
 	string GetTemporarySchema(ClientContext &context);
 
-	PostgresTransactionState GetTransactionState() const {
+	PostgresTransactionState GetTransactionState() {
+		lock_guard<mutex> guard(transaction_state_lock);
 		return transaction_state;
 	}
 
@@ -78,6 +93,16 @@ public:
 	//! Removes the entries that the active statement has looked up from the cache - it has failed with an error
 	//! that an entry that is not the same in Postgres any more can cause. Returns the number of removed entries
 	idx_t InvalidateStatementLookups(ClientContext &context);
+
+	void SetCatalogChanged() {
+		catalog_change.Start();
+	}
+	//! Called before a statement that writes is executed
+	void SetModifications(DatabaseModificationType type) override;
+	//! SetCatalogChanged for a statement that was bound with a schema. Returns the one that the cache has now, with
+	//! the entry loaded so that the indexes of a table are removed with it
+	static SchemaCatalogEntry &StartCatalogChange(ClientContext &context, SchemaCatalogEntry &schema, CatalogType type,
+	                                              const Identifier &name);
 
 	//! Passes the check of the columns of a query that is pushed down to the bind of its postgres_query: they are
 	//! described in the same round trip as the query
@@ -105,6 +130,7 @@ private:
 	bool has_written = false;
 	AccessMode access_mode;
 	PostgresIsolationLevel isolation_level;
+	PostgresCatalogChange catalog_change {postgres_catalog};
 	string temporary_schema;
 	mutex referenced_entries_lock;
 	reference_map_t<CatalogEntry, shared_ptr<CatalogEntry>> referenced_entries;

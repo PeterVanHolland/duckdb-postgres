@@ -557,6 +557,29 @@ void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &trans
 	}
 }
 
+void PostgresCatalogSet::ReplaceEntries(ClientContext &context, PostgresTransaction &transaction) {
+	lock_guard<mutex> load_guard(load_lock);
+	bool was_loaded = is_loaded;
+	unordered_map<string, shared_ptr<CatalogEntry>> cached_entries;
+	case_insensitive_map_t<string> cached_names;
+	{
+		lock_guard<mutex> l(entry_lock);
+		cached_entries = entries;
+		cached_names = entry_map;
+	}
+	ClearEntriesLocked();
+	try {
+		LoadEntriesLocked(context, transaction);
+	} catch (...) {
+		// an older transaction would load the tables of its snapshot into an empty cache
+		lock_guard<mutex> l(entry_lock);
+		entries = std::move(cached_entries);
+		entry_map = std::move(cached_names);
+		is_loaded = was_loaded;
+		throw;
+	}
+}
+
 optional_ptr<CatalogEntry> PostgresCatalogSet::CreateEntry(PostgresTransaction &transaction,
                                                            shared_ptr<CatalogEntry> entry) {
 	lock_guard<mutex> l(entry_lock);
