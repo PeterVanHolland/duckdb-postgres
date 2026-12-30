@@ -980,6 +980,10 @@ string PostgresSQLWriter::WriteCast(const string &child_str, const LogicalType &
 		return "CAST(" + expr + " AS " + WriteType(target_type) + ")";
 	};
 	auto source_id = source_type.id();
+	if (source_id == LogicalTypeId::UINTEGER && PostgresIsNumericType(target_type)) {
+		// an OID is read as UINTEGER, Postgres has an exact cast for it only to BIGINT
+		return WriteCast("CAST(" + child_str + " AS BIGINT)", LogicalType::BIGINT, target_type);
+	}
 	if (source_id == LogicalTypeId::SQLNULL) {
 		return cast(child_str);
 	}
