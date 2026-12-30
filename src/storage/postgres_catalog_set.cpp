@@ -226,6 +226,12 @@ void PostgresCatalogSet::TryLoadEntries(ClientContext &context, PostgresTransact
 	LoadEntriesLocked(context, transaction);
 }
 
+void PostgresCatalogSet::LoadPreloadedEntries(ClientContext &context, PostgresTransaction &transaction) {
+	if (!was_cleared) {
+		TryLoadEntries(context, transaction);
+	}
+}
+
 bool PostgresCatalogSet::SnapshotUnchanged(ClientContext &context, idx_t query_number) {
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	string snapshot;
@@ -556,6 +562,29 @@ void PostgresCatalogSet::Scan(ClientContext &context, PostgresTransaction &trans
 	}
 }
 
+void PostgresCatalogSet::ReplaceEntries(ClientContext &context, PostgresTransaction &transaction) {
+	lock_guard<mutex> load_guard(load_lock);
+	bool was_loaded = is_loaded;
+	unordered_map<string, shared_ptr<CatalogEntry>> cached_entries;
+	case_insensitive_map_t<string> cached_names;
+	{
+		lock_guard<mutex> l(entry_lock);
+		cached_entries = entries;
+		cached_names = entry_map;
+	}
+	ClearEntriesLocked();
+	try {
+		LoadEntriesLocked(context, transaction);
+	} catch (...) {
+		// an older transaction would load the tables of its snapshot into an empty cache
+		lock_guard<mutex> l(entry_lock);
+		entries = std::move(cached_entries);
+		entry_map = std::move(cached_names);
+		is_loaded = was_loaded;
+		throw;
+	}
+}
+
 optional_ptr<CatalogEntry> PostgresCatalogSet::CreateEntry(PostgresTransaction &transaction,
                                                            shared_ptr<CatalogEntry> entry) {
 	lock_guard<mutex> l(entry_lock);
@@ -605,6 +634,7 @@ void PostgresCatalogSet::ClearEntriesLocked() {
 	set_signature.clear();
 	set_snapshot.clear();
 	set_checked_at = 0;
+	was_cleared = true;
 	is_loaded = false;
 	EntriesCleared();
 }

@@ -1,0 +1,90 @@
+# name: test/sql/storage/attach_row_type_changed.test
+# description: The row type of a table that a statement of the attachment has altered or replaced is still cached with its old fields: a read of a value of it fails with an error at most once, and the next statement reads the type again
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS row_type_changed_user')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS row_type_changed CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_type_changed (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO row_type_changed VALUES (1, 2)')
+
+# the column of the view is a whole row of the table
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW row_type_changed_v AS SELECT t FROM row_type_changed t')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT * FROM s.row_type_changed_v
+----
+{'a': 1, 'b': 2}
+
+statement ok
+ALTER TABLE s.row_type_changed ADD COLUMN k INTEGER
+
+# the read fails as long as the cache does not follow the statement
+statement maybe
+SELECT * FROM s.row_type_changed_v
+----
+expected 2 field(s) for a value of type STRUCT(a INTEGER, b INTEGER), got 3
+
+query I
+SELECT 42
+----
+42
+
+query T
+SELECT * FROM s.row_type_changed_v
+----
+{'a': 1, 'b': 2, 'k': NULL}
+
+# the table is dropped and created with other columns, a column of another table has its row type
+statement ok
+CALL postgres_execute('s', 'DROP VIEW row_type_changed_v')
+
+statement ok
+DROP TABLE s.row_type_changed
+
+statement ok
+CREATE TABLE s.row_type_changed (a INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE row_type_changed_user (c row_type_changed)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO row_type_changed_user VALUES (ROW(7))')
+
+statement maybe
+SELECT * FROM s.row_type_changed_user
+----
+expected 3 field(s) for a value of type STRUCT(a INTEGER, b INTEGER, k INTEGER), got 1
+
+query I
+SELECT 42
+----
+42
+
+query T
+SELECT * FROM s.row_type_changed_user
+----
+{'a': 7}
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE row_type_changed_user')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE row_type_changed')

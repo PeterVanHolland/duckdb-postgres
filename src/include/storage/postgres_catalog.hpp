@@ -35,6 +35,8 @@ class PostgresSchemaEntry;
 struct PostgresCacheInvalidation;
 
 class PostgresCatalog : public Catalog {
+	friend class PostgresCatalogChange;
+
 public:
 	explicit PostgresCatalog(ClientContext &ctx, AttachedDatabase &db_p, string attach_path, AccessMode access_mode,
 	                         vector<string> schemas_to_load, PostgresIsolationLevel isolation_level,
@@ -57,6 +59,13 @@ public:
 	}
 
 	string GetConnectionString();
+
+	//! The next transaction that starts while no open one has changed the catalog loads the cache again, nobody else
+	//! can load such a change before its commit
+	void RequestReload() {
+		lock_guard<mutex> l(catalog_changes_lock);
+		reload_requested = true;
+	}
 
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
 
@@ -167,6 +176,7 @@ public:
 
 private:
 	void DropSchema(ClientContext &context, DropInfo &info) override;
+	void ReloadIfRequested(ClientContext &context);
 
 	void RegisterSecretStorage();
 	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
@@ -193,6 +203,12 @@ private:
 	string connect_display;
 	//! The CONNECT sessions of the clients
 	std::shared_ptr<dbconnector::connect::ConnectSessions<PostgresConnection>> connect_sessions;
+
+	//! No transaction starts to change the catalog while the cache is loaded again
+	mutex catalog_changes_lock;
+	//! The number of open transactions that have changed the catalog, see PostgresCatalogChange
+	atomic<idx_t> catalog_changes {0};
+	atomic<bool> reload_requested {false};
 
 	//! See SetStalenessSnapshot
 	mutex staleness_snapshot_lock;
