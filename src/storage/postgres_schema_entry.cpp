@@ -72,6 +72,7 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction t
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &base_info = info.Base();
 	string table_name = base_info.GetTableName().GetIdentifierName();
+	NoteChange(transaction.GetContext(), postgres_transaction, CatalogType::TABLE_ENTRY, table_name);
 	if (base_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		// CREATE OR REPLACE - drop any existing entries first (if any)
 		TryDropEntry(transaction.GetContext(), CatalogType::TABLE_ENTRY, table_name);
@@ -132,6 +133,7 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 		}
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
+	postgres_transaction.ReloadAtEnd(transaction.GetContext(), tables, info.GetViewName().GetIdentifierName());
 	postgres_transaction.Query(transaction.GetContext(), PGGetCreateViewSQL(*this, info));
 	return tables.ReloadEntry(transaction.GetContext(), postgres_transaction, info.GetViewName().GetIdentifierName());
 }
@@ -245,11 +247,7 @@ void PostgresSchemaEntry::InvalidateEntry(ClientContext &context, CatalogType ty
 
 void PostgresSchemaEntry::NoteChange(ClientContext &context, PostgresTransaction &transaction, CatalogType type,
                                      const string &name) {
-	if (type == CatalogType::INDEX_ENTRY) {
-		transaction.ReloadAtEnd(context, indexes, name);
-	} else if (type == CatalogType::TYPE_ENTRY) {
-		transaction.ReloadAtEnd(context, types, name);
-	}
+	transaction.ReloadAtEnd(context, static_cast<PostgresInSchemaSet &>(GetCatalogSet(type)), name);
 }
 
 void PostgresSchemaEntry::InvalidateTables() {

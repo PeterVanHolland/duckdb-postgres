@@ -30,6 +30,8 @@ PostgresCatalogSet::PostgresCatalogSet(Catalog &catalog, bool is_loaded_p)
 }
 
 void PostgresCatalogSet::ShareDroppedNames(shared_ptr<PostgresDroppedNames> names) {
+	// counts as a reload that the replaced set has not served, a transaction that has changed it notes the next one
+	reloads_served = ReloadNoted() ? names->noted_reloads++ : ++names->noted_reloads;
 	dropped_entries = std::move(names);
 }
 
@@ -258,7 +260,7 @@ void PostgresCatalogSet::LoadEntriesLocked(ClientContext &context, PostgresTrans
 			VerifyPreloadedEntries(check);
 		}
 		LoadEntries(context, transaction);
-		if (mode != PostgresStalenessMode::NONE) {
+		if (mode != PostgresStalenessMode::NONE && !ReloadNoted()) {
 			lock_guard<mutex> l(entry_lock);
 			entry_staleness.clear();
 			for (auto &signature : check.signatures) {
@@ -291,14 +293,14 @@ unique_lock<mutex> PostgresCatalogSet::LoadEntriesForRead(ClientContext &context
 }
 
 void PostgresCatalogSet::TryLoadEntries(ClientContext &context, PostgresTransaction &transaction) {
-	if (is_loaded) {
+	if (is_loaded && !ReloadNoted()) {
 		return;
 	}
 	if (HasInternalDependencies() && loading_thread == ThreadUtil::GetThreadId()) {
 		return;
 	}
 	lock_guard<mutex> lock(load_lock);
-	if (is_loaded) {
+	if (is_loaded && (!ReloadNoted() || (open_changes != 0 && open_changes != CastPointerToValue(&transaction)))) {
 		// someone else already loaded while we were waiting for the lock.
 		return;
 	}
@@ -706,6 +708,7 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::CreateEntry(PostgresTransaction &
 	}
 	entry_map.insert(make_pair(result->name, result->name));
 	entries.insert(make_pair(result->name, std::move(entry)));
+	changed_at = DatabaseManager::Get(catalog.GetAttached()).ActiveQueryNumber() - 1;
 	return result;
 }
 
@@ -745,7 +748,7 @@ void PostgresCatalogSet::ClearEntries(bool keep_names) {
 bool PostgresCatalogSet::IsEmpty() {
 	lock_guard<mutex> load_guard(load_lock);
 	lock_guard<mutex> entry_guard(entry_lock);
-	return entries.empty() && (is_loaded || PreloadedEntriesEmpty());
+	return entries.empty() && !ReloadNoted() && (is_loaded || PreloadedEntriesEmpty());
 }
 
 void PostgresCatalogSet::ClearEntriesLocked(bool keep_names) {

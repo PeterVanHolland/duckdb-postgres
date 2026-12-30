@@ -303,27 +303,37 @@ void PostgresTableSet::CreateEntries(ClientContext &context, PostgresTransaction
 }
 
 void PostgresTableSet::ReloadAtNextUse(changed_entries_t changed) {
-	ClearEntries(/*keep_names=*/true);
+	dropped_entries->noted_reloads++;
+	for (auto &entry : changed) {
+		InvalidateEntry(entry.first);
+	}
 }
 
 void PostgresTableSet::LoadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	loads_started++;
-	if (table_result) {
+	if (table_result && !ReloadNoted()) {
 		CreateEntries(context, transaction, table_result->GetResult(), table_result->start, table_result->end);
 		table_result.reset();
 	} else {
+		idx_t reloads = dropped_entries->noted_reloads;
 		auto query = PostgresUtils::UseInformationSchemaIntrospection(context)
 		                 ? GetInitializeQueryInformationSchema(schema.name.GetIdentifierName())
 		                 : GetInitializeQuery(catalog.Cast<PostgresCatalog>().GetPostgresVersion(),
 		                                      schema.name.GetIdentifierName());
 
 		bool current = false;
-		auto result = RunLoadQuery(context, transaction, query, current);
-		auto rows = result->Count();
+		auto result = RunLoadQuery(context, transaction, transaction.GetOwnCatalogRows(context) + query, current);
 		// a current result still lacks what other transactions have changed and not committed yet
 		transaction.ReloadAfterOlderSnapshot(context, *this);
 
-		CreateEntries(context, transaction, *result, 0, rows);
+		// an older view does not take the place of tables that have changed since, they stay until a later load
+		if (current || !is_loaded || transaction.started_query >= changed_at) {
+			if (is_loaded) {
+				ClearEntriesLocked(/*keep_names=*/true);
+			}
+			CreateEntries(context, transaction, *result, 0, result->Count());
+			reloads_served = reloads;
+		}
 	}
 	loads_ended = loads_started.load();
 }
@@ -763,6 +773,7 @@ void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &t
 }
 
 void PostgresTableSet::AlterTable(ClientContext &context, PostgresTransaction &transaction, AlterTableInfo &alter) {
+	transaction.ReloadAtEnd(context, *this, alter.GetQualifiedName().Name().GetIdentifierName());
 	switch (alter.alter_table_type) {
 	case AlterTableType::RENAME_TABLE:
 		AlterTable(context, transaction, alter.Cast<RenameTableInfo>());

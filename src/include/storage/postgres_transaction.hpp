@@ -51,11 +51,13 @@ public:
 	//! only its own connection sees that. current tells whether the results have the catalog as it is now
 	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries,
 	                                                         optional_ptr<bool> current = nullptr);
-	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when no free one of the pool can, and
+	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when no other one can at once, and
 	//! with one snapshot for all queries. current is false when the results have the older snapshot of the
 	//! transaction. Without use_pool the own connection reads, another one can have another role
 	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current,
 	                                                bool use_pool = true);
+	//! A WITH clause with which another connection reads the tables with what this transaction has changed itself
+	string GetOwnCatalogRows(ClientContext &context);
 	//! Notes a set that the transaction has changed (with the name of the entry) or read with its own view, it is
 	//! loaded again after the transaction. False for indexes and types with the information schema, they are not
 	//! read then
@@ -131,6 +133,7 @@ private:
 		unordered_map<string, shared_ptr<CatalogEntry>> changed;
 		//! Whether an entry of the set was read alone with an older snapshot
 		bool older_read = false;
+		bool in_open_changes = false;
 	};
 	//! Protected by referenced_entries_lock
 	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
@@ -148,6 +151,7 @@ private:
 	unordered_map<string, unique_ptr<PostgresColumnCheck>> column_checks;
 
 private:
+	friend class PostgresTableSet;
 	//! Retrieves the connection **without** starting a transaction if none is active
 	PostgresConnection &GetConnectionRaw();
 	//! Whether the catalog queries of the transaction see everything that was committed before the active statement

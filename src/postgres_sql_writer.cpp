@@ -3903,7 +3903,7 @@ string PostgresSQLWriter::WriteAlter(const AlterInfo &info, PostgresWriterResult
 	// like a regular ALTER TABLE, all tables of the schema are reloaded (e.g. because of renamed tables)
 	PostgresCacheInvalidation invalidation;
 	invalidation.type = CatalogType::TABLE_ENTRY;
-	invalidation.schema = ResolveEntryName(alter_info.GetQualifiedName()).first;
+	std::tie(invalidation.schema, invalidation.name) = ResolveEntryName(alter_info.GetQualifiedName());
 	invalidation.all_tables = true;
 	invalidation.indexes = true;
 	write_result.invalidations.push_back(std::move(invalidation));

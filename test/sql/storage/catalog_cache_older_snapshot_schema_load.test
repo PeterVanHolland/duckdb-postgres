@@ -78,7 +78,7 @@ SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name 
 older_load_new
 older_load_other
 
-# a transaction that has written reads the catalog on its own connection, only that one sees its changes
+# a transaction that has written reads the tables as they are now together with its own changes
 statement ok
 CREATE TABLE s.older_load_t (i INTEGER)
 
@@ -135,10 +135,10 @@ CALL postgres_clear_cache()
 query I con1
 SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'older_load_%' ORDER BY ALL
 ----
+older_load_first
 older_load_new
 older_load_other
 older_load_own
-older_load_t
 
 statement ok con1
 ROLLBACK

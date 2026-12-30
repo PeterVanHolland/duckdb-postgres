@@ -53,6 +53,7 @@ class PostgresDroppedNames {
 public:
 	bool Contains(const string &name);
 	void Insert(const string &name);
+	atomic<idx_t> noted_reloads {0};
 
 private:
 	mutex lock;
@@ -93,6 +94,8 @@ public:
 	//! The name in Postgres of the entry that a DROP statement means by a name. A name that is found in another
 	//! case only is the one entry that Postgres has for it in any case
 	string GetEntryName(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	//! The open transactions with a change (the sum of their addresses), and the first query that can see the last one
+	atomic<idx_t> open_changes {0}, changed_at {0};
 
 protected:
 	//! Whether the set holds a result that was read with the schemas and has no rows, called with load_lock held
@@ -145,8 +148,11 @@ protected:
 	//! An entry was created or dropped in Postgres by this transaction: the markers that are stored for it (or for
 	//! the set) do not describe it any more
 	void SetEntryModified(ClientContext &context, PostgresTransaction &transaction, const string &name, bool dropped);
+	//! Whether loaded entries are to be loaded again, they stay in use until they can be read as they are now
+	bool ReloadNoted() const {
+		return reloads_served != dropped_entries->noted_reloads;
+	}
 
-private:
 	//! The staleness state of a cached entry (PER_ENTRY)
 	struct EntryStaleness {
 		//! Identity and revision marker of the entry when it was loaded, empty if not known
@@ -191,7 +197,6 @@ private:
 protected:
 	Catalog &catalog;
 
-private:
 	mutex entry_lock;
 	mutex load_lock;
 	unordered_map<string, shared_ptr<CatalogEntry>> entries;
@@ -202,6 +207,7 @@ private:
 	unordered_set<string> invalidated_entries;
 	//! Entries that a statement has dropped, or that a statement that was pushed down was to drop
 	shared_ptr<PostgresDroppedNames> dropped_entries;
+	atomic<idx_t> reloads_served {0};
 	//! Staleness state, protected by entry_lock
 	unordered_map<string, EntryStaleness> entry_staleness;
 	//! The result of the custom staleness query when the entries were loaded (WHOLE_SET)
@@ -235,7 +241,7 @@ public:
 	bool LoadedSince(idx_t count) const {
 		idx_t started = loads_started;
 		idx_t ended = loads_ended;
-		return ended != count || started != ended;
+		return ended != count || started != ended || ReloadNoted();
 	}
 
 protected:
