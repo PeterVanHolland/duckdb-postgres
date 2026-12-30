@@ -1,0 +1,185 @@
+# name: test/sql/scanner/postgres_query_text_parameters_no_transaction.test
+# description: A text read with parameters outside of a transaction reads a value as it is, whatever the session says
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the session settings come from the options of a connection string, a pooler in the transaction mode (PgBouncer)
+# does not take them to the server connection of the read
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c extra_float_digits=0 -c DateStyle=German -c bytea_output=escape''' AS o
+    (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_parameters_no_transaction')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_parameters_no_transaction (f float8)')
+
+statement ok
+SET VARIABLE values_query = 'SELECT 3.141592653589793::float8 + $1::int AS f, 2.7182817::float4 AS r, '
+    || 'DATE ''2024-03-04'' + $1::int AS d, TIMESTAMP ''2024-03-04 05:06:07.5'' AS ts, '
+    || 'TIMESTAMPTZ ''2024-03-04 05:06:07+00'' AS tz, ''\x00ff6162''::bytea AS b, '
+    || 'ARRAY[3.141592653589793::float8, 0.1] AS fs'
+
+# the session writes 15 digits, the day first and no hex digits
+query III
+SELECT * FROM postgres_query('o', 'SELECT (3.141592653589793::float8 + $1::int)::text, DATE ''2024-03-04''::text, ' ||
+    '''\x00ff6162''::bytea::text', params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.14159265358979	04.03.2024	\000\377ab
+
+query IIIIIII
+SELECT f = 3.141592653589793::DOUBLE, r = 2.7182817::FLOAT, d = DATE '2024-03-04',
+    ts = TIMESTAMP '2024-03-04 05:06:07.5', tz = TIMESTAMPTZ '2024-03-04 05:06:07+00', b = '\x00\xFFab'::BLOB,
+    fs = [3.141592653589793::DOUBLE, 0.1]
+FROM postgres_query('o', getvariable('values_query'), params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT',
+    use_transaction=false)
+----
+true	true	true	true	true	true	true
+
+# the text protocol of the session in place of the query mode of the call
+statement ok
+SET pg_use_text_protocol = true
+
+query II
+SELECT f = 3.141592653589793::DOUBLE, d = DATE '2024-03-04'
+FROM postgres_query('o', getvariable('values_query'), params=row(0::INTEGER), use_transaction=false)
+----
+true	true
+
+statement ok
+RESET pg_use_text_protocol
+
+# a comment at the end of the read, and rows in the order of the read
+query II
+SELECT count(*), count(*) FILTER (f = 3.141592653589793::DOUBLE + i AND i = 10001 - rowid_in_result)
+FROM (SELECT i, f, row_number() OVER () AS rowid_in_result
+      FROM postgres_query('o', 'SELECT i, 3.141592653589793::float8 + i AS f FROM generate_series(1, $1::int) AS t(i) '
+          || 'ORDER BY i DESC -- the last ones first', params=row(10000::INTEGER), query_mode='PLAIN_QUERY_TEXT',
+          use_transaction=false))
+----
+10000	10000
+
+# comments in front of the read
+query II
+SELECT a.f = 3.141592653589793::DOUBLE, b.f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', '/* a /* b */ */ SELECT 3.141592653589793::float8 + $1::int AS f', params=row(0::INTEGER),
+         query_mode='PLAIN_QUERY_TEXT', use_transaction=false) a,
+     postgres_query('o', '-- a' || chr(10) || 'SELECT 3.141592653589793::float8 + $1::int AS f',
+         params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false) b
+----
+true	true
+
+# a function whose value changes from call to call
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int + floor(random())::int AS f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+# a name that holds a word of a statement that changes data
+query I
+SELECT updated_f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS updated_f', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+# a quote behind a backslash and a comment sign in a string of a session without standard strings
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c extra_float_digits=0 -c standard_conforming_strings=off''' AS q
+    (TYPE POSTGRES)
+
+query II
+SELECT f = 3.141592653589793::DOUBLE, t
+FROM postgres_query('q', 'SELECT 3.141592653589793::float8 + $1::int AS f, ''a\''--b'' AS t', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true	a'--b
+
+# only a plain query is read through a query around it. A statement with a semicolon, with a string that holds a
+# word of a statement that changes data, or that changes data is sent as it is and runs once
+query I
+SELECT count(*)
+FROM postgres_query('o', ';-- a' || chr(10) || ' SELECT 1.5::float8 + $1::int AS f', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+1
+
+query I
+SELECT count(*)
+FROM postgres_query('o', 'SELECT 1.5::float8 + $1::int AS f ; /* a */ ; -- b', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+1
+
+query I
+SELECT count(*)
+FROM postgres_query('o', 'SELECT 1.5::float8 + $1::int AS f, ''an update'' AS t', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+1
+
+query I
+SELECT count(*)
+FROM postgres_query('o', 'INSERT INTO text_parameters_no_transaction VALUES (3.141592653589793 + $1::int) RETURNING f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+1
+
+query I
+SELECT count(*)
+FROM postgres_query('o', 'WITH added AS (INSERT INTO text_parameters_no_transaction VALUES (1.5 + $1::int) '
+    || 'RETURNING f) SELECT f FROM added', params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT',
+    use_transaction=false)
+----
+1
+
+query I
+SELECT count(*)
+FROM postgres_query('o', '(WITH added AS (WITH source AS (SELECT 2.5 + $1::int AS f) INSERT INTO '
+    || 'text_parameters_no_transaction SELECT f FROM source RETURNING f) SELECT f FROM added)',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+1
+
+query II
+SELECT count(*), sum(f) = 3.141592653589793::DOUBLE + 4 FROM s.text_parameters_no_transaction
+----
+3	true
+
+# the session settings are unchanged after the reads
+query III
+SELECT * FROM postgres_query('o', 'SELECT (3.141592653589793::float8 + $1::int)::text, DATE ''2024-03-04''::text, ' ||
+    '''\x00ff6162''::bytea::text', params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.14159265358979	04.03.2024	\000\377ab
+
+# a read on a pinned connection leaves the settings of its session as they are
+statement ok
+SET VARIABLE conn = postgres_pin_connection('o')
+
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS f', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+true
+
+query III
+SELECT * FROM postgres_query('o', 'SELECT current_setting(''extra_float_digits''), current_setting(''DateStyle''), '
+    || 'current_setting(''bytea_output'')', query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+0	German, DMY	escape
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE text_parameters_no_transaction')

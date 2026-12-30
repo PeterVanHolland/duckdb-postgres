@@ -72,6 +72,8 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	string snapshot;
 	//! The settings that a text read outside of a transaction sends in front of its query
 	string text_output_settings;
+	//! The settings as the condition of a query over a text read with parameters
+	string text_output_condition;
 
 	//! Returns the pinned connection if there is one, otherwise the connection of the current transaction
 	PostgresConnection &GetConnection(ClientContext &context);
@@ -385,20 +387,20 @@ static void PostgresScanConnect(ClientContext &context, PostgresConnection &conn
 
 //! Postgres writes the values of these types as text the way its session is set up, and the reader of the text
 //! protocol expects one form of each. None of the settings changes how Postgres reads a value
-static void AddTextOutputSettings(const LogicalType &type, set<string> &settings) {
+static void AddTextOutputSettings(const LogicalType &type, map<string, string> &settings) {
 	switch (type.id()) {
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE:
-		settings.insert("SET LOCAL extra_float_digits = 3");
+		settings["extra_float_digits"] = "3";
 		break;
 	case LogicalTypeId::DATE:
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_TZ:
 		// without an order of day and month, the order that the session reads its input with stays
-		settings.insert("SET LOCAL DateStyle = 'ISO'");
+		settings["DateStyle"] = "'ISO'";
 		break;
 	case LogicalTypeId::BLOB:
-		settings.insert("SET LOCAL bytea_output = 'hex'");
+		settings["bytea_output"] = "'hex'";
 		break;
 	case LogicalTypeId::LIST:
 		AddTextOutputSettings(ListType::GetChildType(type), settings);
@@ -413,20 +415,54 @@ static void AddTextOutputSettings(const LogicalType &type, set<string> &settings
 	}
 }
 
-//! Whether a statement is a CALL, a procedure may commit
-static bool CallsProcedure(const string &sql) {
-	for (auto &token : Parser::Tokenize(sql)) {
-		if (token.type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT || sql[token.start] == ';') {
+//! The first word of a statement in lower case, behind its leading comments and semicolons
+static string FirstWord(const string &sql) {
+	auto tokens = Parser::Tokenize(sql);
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		if (tokens[i].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT || sql[tokens[i].start] == ';') {
 			continue;
 		}
-		return StringUtil::CIEquals(sql.substr(token.start, 4), "call");
+		auto end = i + 1 < tokens.size() ? tokens[i + 1].start : sql.size();
+		auto word = StringUtil::Lower(sql.substr(tokens[i].start, end - tokens[i].start));
+		StringUtil::Trim(word);
+		return word;
+	}
+	return string();
+}
+
+static bool ContainsWord(const string &text, const string &word) {
+	auto is_name_part = [&](idx_t pos) {
+		return pos < text.size() && (StringUtil::CharacterIsAlphaNumeric(text[pos]) || text[pos] == '_');
+	};
+	for (auto pos = text.find(word); pos != string::npos; pos = text.find(word, pos + 1)) {
+		if ((pos == 0 || !is_name_part(pos - 1)) && !is_name_part(pos + word.size())) {
+			return true;
+		}
 	}
 	return false;
 }
 
-//! Applies the settings of a text read in a transaction or returns them as a query prefix
+//! Whether a read can be a derived table, by its text without a look at quotes. A read in doubt is sent as it is
+static bool IsPlainQuery(const string &sql, const string &first_word) {
+	if (first_word != "select" && first_word != "values" && first_word != "table" && first_word != "with" &&
+	    first_word != "(") {
+		return false;
+	}
+	auto text = StringUtil::Lower(sql);
+	if (text.find(';') != string::npos) {
+		return false;
+	}
+	for (auto &word : {"insert", "update", "delete", "merge"}) {
+		if (ContainsWord(text, word)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Applies the settings of a text read in a transaction, or returns them as a query prefix or a query condition
 static string SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
-                                    const vector<column_t> &column_ids) {
+                                    const vector<column_t> &column_ids, string &condition) {
 	if (!bind_data.use_text_protocol) {
 		return string();
 	}
@@ -435,7 +471,7 @@ static string SetTextOutputSettings(ClientContext &context, PostgresConnection &
 		// other servers do not have all of these settings
 		return string();
 	}
-	set<string> settings;
+	map<string, string> settings;
 	for (auto column_id : column_ids) {
 		if (column_id < bind_data.types.size()) {
 			AddTextOutputSettings(bind_data.types[column_id], settings);
@@ -444,16 +480,31 @@ static string SetTextOutputSettings(ClientContext &context, PostgresConnection &
 	if (settings.empty()) {
 		return string();
 	}
-	auto statements = StringUtil::Join(settings, "; ");
+	vector<string> set_local;
+	vector<string> set_config;
+	for (auto &setting : settings) {
+		set_local.push_back("SET LOCAL " + setting.first + " = " + setting.second);
+		set_config.push_back("pg_catalog.set_config(" + PostgresUtils::WriteLiteral(setting.first) + ", " +
+		                     setting.second + "::pg_catalog.text, true) IS NOT NULL");
+	}
+	auto statements = StringUtil::Join(set_local, "; ");
 	if (conn.InTransaction()) {
 		conn.Execute(context, statements);
 		return string();
 	}
-	// The statements of one message share a transaction, parameters and a procedure that commits need their own
-	if (!bind_data.params.Empty() || CallsProcedure(bind_data.sql)) {
+	// The statements of one message share a transaction, a procedure that commits needs its own
+	auto first_word = FirstWord(bind_data.sql);
+	if (first_word == "call") {
 		return string();
 	}
-	return statements;
+	if (bind_data.params.Empty()) {
+		return statements;
+	}
+	// a statement with parameters is alone in its message, the settings go into the statement itself
+	if (IsPlainQuery(bind_data.sql, first_word)) {
+		condition = "(SELECT " + StringUtil::Join(set_config, " AND ") + ")";
+	}
+	return string();
 }
 
 static void HandleCatalogCache(ClientContext &context, const PostgresBindData &bind_data) {
@@ -522,7 +573,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		return std::move(result);
 	}
 
-	result->text_output_settings = SetTextOutputSettings(context, con, bind_data, input.column_ids);
+	result->text_output_settings =
+	    SetTextOutputSettings(context, con, bind_data, input.column_ids, result->text_output_condition);
 
 	if (bind_data.requires_materialization) {
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
@@ -711,7 +763,13 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		if (!exec) {
 			try {
 				const auto &settings = gstate.text_output_settings;
-				reader->BeginCopy(context, settings.empty() ? sql : settings + "; " + sql);
+				const auto &condition = gstate.text_output_condition;
+				if (!condition.empty()) {
+					// the line break keeps a comment at the end of the read out of the query
+					reader->BeginCopy(context, "SELECT * FROM (" + sql + "\n) AS duckdb_text_read WHERE " + condition);
+				} else {
+					reader->BeginCopy(context, settings.empty() ? sql : settings + "; " + sql);
+				}
 			} catch (std::exception &ex) {
 				PostgresColumnCheck::ThrowTypeError(bind_data.table_name, ex);
 				throw;
