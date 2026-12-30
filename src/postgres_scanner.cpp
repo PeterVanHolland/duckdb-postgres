@@ -72,8 +72,8 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	string snapshot;
 	//! The settings that a text read outside of a transaction sends in front of its query
 	string text_output_settings;
-	//! The settings as the condition of a query over a text read with parameters
-	string text_output_condition;
+	//! Whether the settings are a query of its own, sent in a pipeline with the read
+	bool text_output_pipeline = false;
 
 	//! Returns the pinned connection if there is one, otherwise the connection of the current transaction
 	PostgresConnection &GetConnection(ClientContext &context);
@@ -430,39 +430,10 @@ static string FirstWord(const string &sql) {
 	return string();
 }
 
-static bool ContainsWord(const string &text, const string &word) {
-	auto is_name_part = [&](idx_t pos) {
-		return pos < text.size() && (StringUtil::CharacterIsAlphaNumeric(text[pos]) || text[pos] == '_');
-	};
-	for (auto pos = text.find(word); pos != string::npos; pos = text.find(word, pos + 1)) {
-		if ((pos == 0 || !is_name_part(pos - 1)) && !is_name_part(pos + word.size())) {
-			return true;
-		}
-	}
-	return false;
-}
-
-//! Whether a read can be a derived table, by its text without a look at quotes. A read in doubt is sent as it is
-static bool IsPlainQuery(const string &sql, const string &first_word) {
-	if (first_word != "select" && first_word != "values" && first_word != "table" && first_word != "with" &&
-	    first_word != "(") {
-		return false;
-	}
-	auto text = StringUtil::Lower(sql);
-	if (text.find(';') != string::npos) {
-		return false;
-	}
-	for (auto &word : {"insert", "update", "delete", "merge"}) {
-		if (ContainsWord(text, word)) {
-			return false;
-		}
-	}
-	return true;
-}
-
-//! Applies the settings of a text read in a transaction, or returns them as a query prefix or a query condition
+//! Applies the settings of a text read in a transaction. Outside of one it returns them as the prefix of the read, or
+//! as a query that is sent in front of it in a pipeline
 static string SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
-                                    const vector<column_t> &column_ids, string &condition) {
+                                    const vector<column_t> &column_ids, bool &pipeline) {
 	if (!bind_data.use_text_protocol) {
 		return string();
 	}
@@ -485,26 +456,21 @@ static string SetTextOutputSettings(ClientContext &context, PostgresConnection &
 	for (auto &setting : settings) {
 		set_local.push_back("SET LOCAL " + setting.first + " = " + setting.second);
 		set_config.push_back("pg_catalog.set_config(" + PostgresUtils::WriteLiteral(setting.first) + ", " +
-		                     setting.second + "::pg_catalog.text, true) IS NOT NULL");
+		                     setting.second + "::pg_catalog.text, true)");
 	}
 	auto statements = StringUtil::Join(set_local, "; ");
 	if (conn.InTransaction()) {
 		conn.Execute(context, statements);
 		return string();
 	}
-	// The statements of one message share a transaction, a procedure that commits needs its own
-	auto first_word = FirstWord(bind_data.sql);
-	if (first_word == "call") {
-		return string();
-	}
-	if (bind_data.params.Empty()) {
+	if (bind_data.params.Empty() && FirstWord(bind_data.sql) != "call") {
+		// the statements of one message share a transaction
 		return statements;
 	}
-	// a statement with parameters is alone in its message, the settings go into the statement itself
-	if (IsPlainQuery(bind_data.sql, first_word)) {
-		condition = "(SELECT " + StringUtil::Join(set_config, " AND ") + ")";
-	}
-	return string();
+	// a statement with parameters is alone in its message, and a procedure that commits fails behind another
+	// statement of its message. A pipeline is one transaction too, a commit of the procedure ends the settings
+	pipeline = true;
+	return "SELECT " + StringUtil::Join(set_config, ", ");
 }
 
 static void HandleCatalogCache(ClientContext &context, const PostgresBindData &bind_data) {
@@ -574,7 +540,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	}
 
 	result->text_output_settings =
-	    SetTextOutputSettings(context, con, bind_data, input.column_ids, result->text_output_condition);
+	    SetTextOutputSettings(context, con, bind_data, input.column_ids, result->text_output_pipeline);
 
 	if (bind_data.requires_materialization) {
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
@@ -763,10 +729,9 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		if (!exec) {
 			try {
 				const auto &settings = gstate.text_output_settings;
-				const auto &condition = gstate.text_output_condition;
-				if (!condition.empty()) {
-					// the line break keeps a comment at the end of the read out of the query
-					reader->BeginCopy(context, "SELECT * FROM (" + sql + "\n) AS duckdb_text_read WHERE " + condition);
+				if (gstate.text_output_pipeline) {
+					reader->SetSettingsQuery(settings);
+					reader->BeginCopy(context, sql);
 				} else {
 					reader->BeginCopy(context, settings.empty() ? sql : settings + "; " + sql);
 				}

@@ -33,6 +33,10 @@ struct PostgresResultReader {
 	PostgresConnection &GetConn() {
 		return con;
 	}
+	//! A query that is sent in front of the query of BeginCopy, see PostgresConnection::QueryStream
+	void SetSettingsQuery(string settings) {
+		settings_query = std::move(settings);
+	}
 
 public:
 	virtual void BeginCopy(ClientContext &context, const string &sql) = 0;
@@ -57,6 +61,7 @@ protected:
 	const PostgresBindData &bind_data;
 	//! Statement prepared on con, executed instead of the query if the query matches it
 	optional_ptr<PostgresPreparedStatement> prepared_statement;
+	string settings_query;
 	//! Result of the query started with BeginStream, set until all its rows are read
 	unique_ptr<PostgresResultStream> stream;
 	//! Current chunk of rows of the stream

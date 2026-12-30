@@ -38,7 +38,7 @@ void PostgresResultReader::BeginStream(ClientContext &context, const string &sql
 	    prepared_statement->GetQuery() == sql) {
 		// the statement is closed after the last row is read, the connection cannot run commands before that
 		try {
-			stream = con.QueryStmtStream(context, *prepared_statement, bind_data.params, format);
+			stream = con.QueryStmtStream(context, *prepared_statement, bind_data.params, format, settings_query);
 		} catch (...) {
 			// the query has failed or was interrupted, the connection can run commands again
 			try {
@@ -52,7 +52,7 @@ void PostgresResultReader::BeginStream(ClientContext &context, const string &sql
 	}
 	// the query was modified, the statement will not be used
 	DestroyPreparedStatement();
-	stream = con.QueryStream(context, sql, bind_data.params, format);
+	stream = con.QueryStream(context, sql, bind_data.params, format, settings_query);
 }
 
 bool PostgresResultReader::NextResultChunk() {

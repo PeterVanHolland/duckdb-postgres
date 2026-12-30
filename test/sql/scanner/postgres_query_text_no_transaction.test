@@ -80,7 +80,7 @@ SELECT * FROM postgres_query('s', 'SELECT current_setting(''extra_float_digits''
 ----
 0	German, DMY	escape	sql_standard
 
-# a procedure that commits runs in a message of its own, and so does a statement with parameters
+# a procedure that commits runs, and so does a statement with parameters
 statement ok
 CALL postgres_execute('s', 'CREATE OR REPLACE PROCEDURE text_no_transaction_commits(OUT f float8) LANGUAGE plpgsql ' ||
     'AS $$ BEGIN f := 3.5; COMMIT; END $$')
