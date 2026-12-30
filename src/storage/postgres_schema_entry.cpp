@@ -55,6 +55,11 @@ void PostgresSchemaEntry::TryDropEntry(ClientContext &context, CatalogType catal
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateTable(CatalogTransaction transaction,
                                                             BoundCreateTableInfo &info) {
+	auto &current_schema = PostgresTransaction::StartCatalogChange(
+	    transaction.GetContext(), *this, CatalogType::TABLE_ENTRY, info.Base().GetTableName());
+	if (&current_schema != this) {
+		return current_schema.CreateTable(transaction, info);
+	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto &base_info = info.Base();
 	string table_name = base_info.GetTableName().GetIdentifierName();
@@ -123,6 +128,11 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo &info) {
+	auto &current_schema = PostgresTransaction::StartCatalogChange(transaction.GetContext(), *this,
+	                                                               CatalogType::TYPE_ENTRY, info.GetTypeName());
+	if (&current_schema != this) {
+		return current_schema.CreateType(transaction, info);
+	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto type_name = info.GetTypeName();
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
@@ -224,6 +234,8 @@ bool PostgresSchemaEntry::TableHasChildren(const string &table_name) {
 }
 
 void PostgresSchemaEntry::InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name) {
+	// the entries that were read with the schemas do not have the change
+	GetCatalogSet(type).LoadPreloadedEntries(context, PostgresTransaction::Get(context, catalog));
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 		// information_schema does not tell which tables have partitions, and the indexes are not read from it
 		return;

@@ -437,6 +437,305 @@ SELECT * FROM s.composite_change_list
 statement ok
 RESET GLOBAL pg_staleness_query_enabled
 
+# only a transaction that is open can load what it has changed in the catalog, the cache is loaded again behind it
+statement ok
+SET GLOBAL pg_staleness_query_enabled = false
+
+statement ok
+CREATE OR REPLACE TABLE s.composite_change_open (i INTEGER, j INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TABLE s.composite_change_open
+
+statement ok con1
+CREATE TABLE s.composite_change_open (j INTEGER, i INTEGER)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+SELECT * FROM s.composite_change_plain
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE b INTEGER CASCADE')
+
+statement error
+SELECT * FROM s.composite_change_list
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 2
+
+# a table with a column that has another type now is loaded again before that
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE composite_change ALTER COLUMN c TYPE composite_change_other
+    USING ROW((c).a, 6, 7)::composite_change_other')
+
+statement maybe
+SELECT c FROM s.composite_change
+----
+The type of the column "c" of the Postgres table "public"."composite_change" was changed
+
+query T
+SELECT c FROM s.composite_change
+----
+{'x': 1, 'y': 6, 'w': 7}
+
+statement ok con1
+INSERT INTO s.composite_change_open VALUES (1, 2)
+
+statement ok con1
+COMMIT
+
+# this transaction has a snapshot from before the commit
+statement ok con2
+SELECT * FROM s.composite_change_plain
+
+statement ok con2
+COMMIT
+
+statement ok
+INSERT INTO s.composite_change_open VALUES (1, 2)
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT i, j FROM composite_change_open')
+----
+2	1
+2	1
+
+statement ok
+DROP TABLE s.composite_change_open
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1, 'b': NULL}]
+
+# the statement that fails has changed the catalog itself
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type DROP ATTRIBUTE b CASCADE')
+
+statement error
+CREATE TABLE s.composite_change_copy AS SELECT len(l) AS n FROM s.composite_change_list
+----
+expected 2 field(s) for a value of type STRUCT(a INTEGER, b INTEGER), got 1
+
+query T
+SELECT * FROM s.composite_change_list
+----
+[{'a': 1}]
+
+# the cache is loaded again while a CREATE TABLE AS is bound
+statement ok
+CREATE OR REPLACE TABLE s.composite_change_open (i INTEGER, j INTEGER)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE b INTEGER CASCADE')
+
+concurrentloop c 0 2
+
+onlyif c=0
+statement ok
+CREATE OR REPLACE TABLE s.composite_change_open AS
+SELECT 1 AS j, 2 AS i FROM range(CASE WHEN sleep_ms(1000) IS NULL THEN 1 ELSE 2 END)
+
+onlyif c=1
+statement ok
+SELECT sleep_ms(300)
+
+onlyif c=1
+statement error
+SELECT * FROM s.composite_change_list
+----
+expected 1 field(s) for a value of type STRUCT(a INTEGER), got 2
+
+onlyif c=1
+statement ok
+SELECT * FROM s.composite_change_plain
+
+endloop
+
+statement ok
+INSERT INTO s.composite_change_open VALUES (1, 2)
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT i, j FROM composite_change_open')
+----
+2	1
+2	1
+
+statement ok
+DROP TABLE s.composite_change_open
+
+# the load behind the error fails, an older transaction finds the tables that were cached before
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c lock_timeout=300''' AS other (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE other.composite_change_open (i INTEGER, j INTEGER)
+
+query T
+SELECT * FROM other.composite_change_list
+----
+[{'a': 1, 'b': NULL}]
+
+statement ok con1
+BEGIN
+
+statement ok con1
+SELECT * FROM other.composite_change_plain
+
+statement ok
+CREATE OR REPLACE TABLE other.composite_change_open (j INTEGER, i INTEGER)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type DROP ATTRIBUTE b CASCADE')
+
+statement error
+SELECT * FROM other.composite_change_list
+----
+expected 2 field(s) for a value of type STRUCT(a INTEGER, b INTEGER), got 1
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CALL postgres_execute('ext', 'LOCK TABLE pg_catalog.pg_enum IN ACCESS EXCLUSIVE MODE')
+
+statement error
+SELECT * FROM other.composite_change_plain
+----
+<REGEX>:.*(lock timeout|transaction is aborted).*
+
+statement ok con2
+ROLLBACK
+
+statement ok con1
+INSERT INTO other.composite_change_open VALUES (1, 2)
+
+statement ok con1
+COMMIT
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT i, j FROM composite_change_open')
+----
+2	1
+
+query T
+SELECT * FROM other.composite_change_list
+----
+[{'a': 1}]
+
+# a change that is executed in Postgres as one statement: the columns are in the other order every time
+foreach change pushed_down postgres_execute postgres_query
+
+onlyif change=pushed_down
+statement ok con1
+BEGIN; CREATE OR REPLACE TABLE other.composite_change_open AS SELECT i, i AS j FROM other.composite_change_plain
+
+onlyif change=postgres_execute
+statement ok con1
+BEGIN; CALL postgres_execute('other', 'DROP TABLE composite_change_open; CREATE TABLE composite_change_open (j INTEGER, i INTEGER)', prepare = FALSE, clear_catalog_cache = TRUE)
+
+onlyif change=postgres_query
+statement ok con1
+BEGIN; FROM postgres_query('other', 'SELECT 1', preliminary_queries = ['DROP TABLE composite_change_open', 'CREATE TABLE composite_change_open (i INTEGER, j INTEGER)'], clear_catalog_cache = TRUE)
+
+statement ok con1
+DELETE FROM other.composite_change_open
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE {change} INTEGER CASCADE')
+
+statement error
+SELECT * FROM other.composite_change_list
+----
+field(s) for a value of type STRUCT(a INTEGER
+
+statement ok
+SELECT * FROM other.composite_change_plain
+
+statement ok con1
+INSERT INTO other.composite_change_open VALUES (1, 2); COMMIT
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT * FROM composite_change_open')
+----
+1	2
+
+endloop
+
+# what was read together with the schemas does not have a change that is executed in Postgres before it is used
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA composite_change_schema; CREATE TYPE composite_change_schema.composite_change_pair AS (i INTEGER, j INTEGER); CREATE TYPE composite_change_schema.composite_change_label AS ENUM (''a'')', prepare = FALSE)
+
+foreach change attach drop_index replace_table
+
+statement ok
+CREATE INDEX composite_change_index ON other.composite_change_open (i)
+
+onlyif change=attach
+statement ok
+DETACH other; ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES)
+
+skipif change=attach
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE composite_change_type ADD ATTRIBUTE {change} INTEGER CASCADE')
+
+skipif change=attach
+statement error
+SELECT * FROM other.composite_change_list
+----
+field(s) for a value of type STRUCT(a INTEGER
+
+skipif change=replace_table
+statement ok
+DROP INDEX IF EXISTS other.composite_change_index
+
+onlyif change=replace_table
+statement ok
+CREATE OR REPLACE TABLE other.composite_change_open AS SELECT 2 AS j, 1 AS i
+
+# the types of the schema are loaded before the new one is created
+onlyif change=replace_table
+statement ok
+USE other; DROP TYPE IF EXISTS composite_change_schema.composite_change_pair; SELECT 'a'::composite_change_schema.composite_change_label IS NOT NULL; CREATE TYPE composite_change_schema.composite_change_pair AS STRUCT(j INTEGER, i INTEGER); USE memory
+
+statement ok
+CREATE INDEX IF NOT EXISTS composite_change_index ON other.composite_change_open (i); DROP INDEX other.composite_change_index
+
+endloop
+
+statement ok
+INSERT INTO other.composite_change_open VALUES (4, 3)
+
+query I
+SELECT * FROM postgres_query('ext', 'SELECT i FROM composite_change_open WHERE j = 4')
+----
+3
+
+query I
+SELECT {'j': 4, 'i': 3}::other.composite_change_schema.composite_change_pair FROM range(1)
+----
+{'j': 4, 'i': 3}
+
+statement ok
+DROP SCHEMA other.composite_change_schema CASCADE
+
+# CREATE TYPE creates a type in the first schema of the search path
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS composite_change_pair')
+
+statement ok
+DROP TABLE other.composite_change_open
+
+statement ok
+DETACH other
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
 statement ok
 RESET pg_query_mode
 

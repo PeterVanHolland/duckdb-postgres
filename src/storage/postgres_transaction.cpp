@@ -12,6 +12,20 @@
 
 namespace duckdb {
 
+PostgresCatalogChange::~PostgresCatalogChange() {
+	if (started) {
+		catalog.catalog_changes--;
+	}
+}
+
+void PostgresCatalogChange::Start() {
+	lock_guard<mutex> l(catalog.catalog_changes_lock);
+	if (!started) {
+		started = true;
+		catalog.catalog_changes++;
+	}
+}
+
 PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, TransactionManager &manager,
                                          ClientContext &context)
     : Transaction(manager, context), postgres_catalog(postgres_catalog), access_mode(postgres_catalog.access_mode),
@@ -21,6 +35,24 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
 }
 
 PostgresTransaction::~PostgresTransaction() = default;
+
+void PostgresTransaction::SetModifications(DatabaseModificationType type) {
+	// CREATE TABLE AS and CREATE TYPE with a query can have only the type of inserted rows, see StartCatalogChange
+	if (type.CreateCatalogEntry() || !(type.InsertData() || type.DeleteData() || type.UpdateData())) {
+		SetCatalogChanged();
+	}
+}
+
+SchemaCatalogEntry &PostgresTransaction::StartCatalogChange(ClientContext &context, SchemaCatalogEntry &schema,
+                                                            CatalogType type, const Identifier &name) {
+	auto &catalog = schema.ParentCatalog();
+	Get(context, catalog).SetCatalogChanged();
+	auto &current_schema = catalog.GetSchema(context, schema.name);
+	if (&current_schema != &schema) {
+		current_schema.GetEntry(catalog.GetCatalogTransaction(context), type, name);
+	}
+	return current_schema;
+}
 
 optional_ptr<ClientContext> PostgresTransaction::GetContext() {
 	return context.lock();

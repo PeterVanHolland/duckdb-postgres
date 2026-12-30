@@ -4,6 +4,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "storage/postgres_index.hpp"
+#include "storage/postgres_transaction.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -27,7 +28,8 @@ PostgresCreateIndex::PostgresCreateIndex(PhysicalPlan &physical_plan, unique_ptr
 SourceResultType PostgresCreateIndex::GetDataInternal(ExecutionContext &context, DataChunk &chunk,
                                                       OperatorSourceInput &input) const {
 	auto &catalog = table.catalog;
-	auto &schema = table.schema;
+	auto &schema =
+	    PostgresTransaction::StartCatalogChange(context.client, table.schema, CatalogType::TABLE_ENTRY, table.name);
 	auto transaction = catalog.GetCatalogTransaction(context.client);
 	auto existing = schema.GetEntry(transaction, CatalogType::INDEX_ENTRY, info->GetIndexName());
 	if (existing) {

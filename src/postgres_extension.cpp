@@ -57,9 +57,7 @@ public:
 		if (!error) {
 			return;
 		}
-		// A composite value did not have the fields of its cached type: the type was changed in Postgres since it
-		// was cached. A type is not loaded on its own, so the whole cache of the databases of the transaction is
-		// cleared
+		// a composite type that was changed in Postgres is not loaded on its own, the whole cache is loaded again
 		bool stale_type = PostgresUtils::IsCompositeMismatch(*error);
 		if (!stale_type && !IsStaleCatalogError(*error)) {
 			return;
@@ -81,10 +79,9 @@ public:
 					continue;
 				}
 				if (stale_type) {
-					db->GetCatalog().Cast<PostgresCatalog>().ClearCache();
-				} else {
-					transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
+					db->GetCatalog().Cast<PostgresCatalog>().RequestReload();
 				}
+				transaction->Cast<PostgresTransaction>().InvalidateStatementLookups();
 			}
 		} catch (...) { // NOLINT
 		}
