@@ -1101,3 +1101,220 @@ query I
 WITH c AS (SELECT id, nick AS p, name AS p FROM s.rp_names ORDER BY p LIMIT 2) SELECT sum(id) FROM c
 ----
 4
+
+# a field of a column of an outer query is a result with its name, a field of the query's own tables is none
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_names_outer, rp_names_inner, rp_names_ids')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_names_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_names_pair AS (x INTEGER, t TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_names_outer (oid INTEGER, price INTEGER, pair rp_names_pair, opair rp_names_pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_names_outer VALUES (1, 10, ROW(1, ''b''), ROW(1, ''b'')), (2, 20, ROW(2, ''B''), ROW(2, ''B''))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_names_inner (id INTEGER, price INTEGER, pair rp_names_pair, x INTEGER, t TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_names_inner VALUES (1, 7, ROW(2, ''b''), 30, ''c''), (2, 5, ROW(1, ''a''), 20, ''b''), (3, 9, ROW(3, ''c''), 10, ''a'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT oid, (SELECT id FROM (SELECT f.id, o.pair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT oid, q.id FROM s.rp_names_outer, LATERAL (SELECT f.id, opair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT oid, (SELECT count(*) FROM (SELECT DISTINCT ON (x) f.id, o.pair.x FROM s.rp_names_inner f) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT oid, (SELECT id FROM (SELECT f.id, o.pair.t FROM s.rp_names_inner f ORDER BY t, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT oid, (SELECT id FROM (SELECT f.id, o.pair.x, f.pair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT oid, (SELECT id FROM (SELECT p.id, o.pair.x FROM (SELECT f.id, f.x, o.price FROM s.rp_names_inner f) p ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT oid, (SELECT id FROM (SELECT f.id, f.pair.x, o.pair.x FROM s.rp_names_inner f JOIN s.rp_names_outer g ON g.oid <= f.id AND g.oid <> o.oid ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	2
+2	1
+
+query III
+SELECT o.oid, (SELECT id FROM (SELECT o.*, f.id FROM s.rp_names_inner f ORDER BY t, id LIMIT 1) q), (SELECT count(*) FROM s.rp_names_outer o) FROM (SELECT oid, 'b' AS t FROM s.rp_names_outer) o JOIN s.rp_names_outer g ON g.oid = o.oid ORDER BY 1
+----
+1	1	2
+2	1	2
+
+query II
+SELECT e.oid, q.id FROM s.rp_names_outer e JOIN s.rp_names_outer o(oid, z, pair, opair) ON o.oid = e.oid, LATERAL (SELECT o.*, e.price, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q ORDER BY e.oid
+----
+1	1
+2	1
+
+query II
+WITH b AS (SELECT id, x FROM s.rp_names_inner), a AS (SELECT * FROM b) SELECT oid, q.id FROM s.rp_names_outer, LATERAL (WITH b AS (SELECT id, x, pair FROM s.rp_names_inner) SELECT a.id, pair.x FROM a ORDER BY x, id LIMIT 1) q ORDER BY oid
+----
+1	1
+2	1
+
+query II
+SELECT pair.oid, (SELECT id FROM (SELECT pair.*, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer pair ORDER BY oid
+----
+1	2
+2	2
+
+# a name that several results have is the column of the query's own tables
+query II
+SELECT oid, (SELECT id FROM (SELECT f.id, f.x, o.pair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	3
+2	3
+
+query II
+EXPLAIN SELECT oid, (SELECT id FROM (SELECT f.id, f.x, o.pair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("x" AS INTEGER\) ASC.*
+
+query II
+SELECT oid, (SELECT id FROM (SELECT f.id, f.price, o.price FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	2
+2	2
+
+query II
+EXPLAIN SELECT oid, (SELECT id FROM (SELECT f.id, f.price, o.price FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("price" AS INTEGER\) ASC.*
+
+query II
+SELECT oid, (SELECT id FROM (SELECT o.price, o.price, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	2
+2	2
+
+query II
+EXPLAIN SELECT oid, (SELECT id FROM (SELECT o.price, o.price, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("price" AS INTEGER\) ASC.*
+
+query II
+SELECT oid, (SELECT count(*) FROM (SELECT DISTINCT ON (price) o.price, o.price, f.id FROM s.rp_names_inner f) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	3
+2	3
+
+query II
+EXPLAIN SELECT oid, (SELECT count(*) FROM (SELECT DISTINCT ON (price) o.price, o.price, f.id FROM s.rp_names_inner f) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DISTINCT ON \(CAST\("price" AS INTEGER\)\).*
+
+query II
+SELECT oid, (SELECT id FROM (SELECT *, o.price FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	2
+2	2
+
+query II
+EXPLAIN SELECT oid, (SELECT id FROM (SELECT *, o.price FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("price" AS INTEGER\) ASC.*
+
+query II
+SELECT oid, (SELECT id FROM (SELECT o.*, o.price, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	2
+2	2
+
+query II
+EXPLAIN SELECT oid, (SELECT id FROM (SELECT o.*, o.price, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY CAST\("price" AS INTEGER\) ASC.*
+
+query II
+SELECT oid, (SELECT id FROM (SELECT o.*, f.x AS k, f.price AS k, f.id FROM s.rp_names_inner f ORDER BY k, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+1	2
+2	2
+
+query II
+EXPLAIN SELECT oid, (SELECT id FROM (SELECT o.*, f.x AS k, f.price AS k, f.id FROM s.rp_names_inner f ORDER BY k, id LIMIT 1) q) FROM s.rp_names_outer o ORDER BY oid
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 6 ASC.*
+
+# columns with different spellings are joined in DuckDB
+statement ok
+CREATE OR REPLACE TABLE s.rp_names_ids AS SELECT 3 AS "ID"
+
+query I
+SELECT f.id FROM s.rp_names_inner f JOIN s.rp_names_ids USING (id)
+----
+3
+
+# a table has the row that DuckDB finds, and a DELETE removes it
+statement ok
+CREATE OR REPLACE TABLE s.rp_names_ids AS SELECT oid, (SELECT id FROM (SELECT f.id, o.pair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q) AS id FROM s.rp_names_outer o
+
+query II
+FROM s.rp_names_ids ORDER BY oid
+----
+1	1
+2	1
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_names_ids AS SELECT oid, (SELECT id FROM (SELECT f.id, f.x, f.x FROM s.rp_names_inner f JOIN s.rp_names_outer g ON g.oid <= f.id AND g.oid <> o.oid ORDER BY x, id LIMIT 1) q) AS id FROM s.rp_names_outer o
+
+query II
+FROM s.rp_names_ids ORDER BY oid
+----
+1	3
+2	3
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_names_ids AS SELECT id AS i FROM s.rp_names_inner
+
+statement ok
+DELETE FROM s.rp_names_ids WHERE i IN (SELECT (SELECT id FROM (SELECT f.id, o.pair.x FROM s.rp_names_inner f ORDER BY x, id LIMIT 1) q) FROM s.rp_names_outer o)
+
+query I
+FROM s.rp_names_ids ORDER BY i
+----
+2
+3
+
+statement ok
+DELETE FROM s.rp_names_ids WHERE i IN (SELECT (SELECT id FROM (SELECT o.price, o.price, f.id FROM s.rp_names_inner f ORDER BY price, id LIMIT 1) q) FROM s.rp_names_outer o)
+
+query I
+FROM s.rp_names_ids ORDER BY i
+----
+3

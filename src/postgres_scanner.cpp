@@ -246,8 +246,74 @@ static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector
 	return false;
 }
 
+//! Postgres cuts a name of more than 63 bytes, what is left can be the name of another result
+static constexpr idx_t MAX_IDENTIFIER_LENGTH = 63;
+
+//! The name as Postgres cuts it, without a part of a character of several bytes
+static string CutIdentifier(const string &name) {
+	idx_t size = MinValue<idx_t>(name.size(), MAX_IDENTIFIER_LENGTH);
+	while (size > 0 && size < name.size() && (static_cast<uint8_t>(name[size]) & 0xC0) == 0x80) {
+		size--;
+	}
+	return name.substr(0, size);
+}
+
+//! The names for the results of a wrapped query when Postgres would cut one of DuckDB's names, else empty
+static vector<string> GetWrappedNames(const PostgresBindData &bind_data) {
+	bool is_cut = false;
+	for (auto &name : bind_data.names) {
+		is_cut = is_cut || name.size() > MAX_IDENTIFIER_LENGTH;
+	}
+	vector<string> names;
+	if (is_cut && bind_data.renamed_results) {
+		for (idx_t i = 0; i < bind_data.names.size(); i++) {
+			names.push_back("__column_" + to_string(i + 1));
+		}
+	}
+	return names;
+}
+
+//! Whether Postgres finds each column that the scan reads by the name DuckDB gave it, among results of these names
+static bool IsSafeByName(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
+                         const vector<string> &described_names, bool is_bound = true) {
+	for (auto column_id : lstate.column_ids) {
+		if (column_id >= bind_data.names.size()) {
+			continue;
+		}
+		auto &name = bind_data.names[column_id];
+		auto count = NumericCast<idx_t>(std::count(described_names.begin(), described_names.end(), name));
+		if (count == 0 && !is_bound) {
+			count = NumericCast<idx_t>(std::count(described_names.begin(), described_names.end(), CutIdentifier(name)));
+		}
+		if (count != 1 || (is_bound && described_names[column_id] != name)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! The names of the results as Postgres describes them now, a describe that fails raises the error of Postgres
+static vector<string> DescribeNames(ClientContext &context, PostgresConnection &con, const string &sql) {
+	vector<PostgresDescribeCommand> commands;
+	commands.emplace_back(string(), sql);
+	con.PrepareAndDescribe(context, commands);
+	for (auto &result : {commands[0].prepare_result.get(), commands[0].describe_result.get()}) {
+		PGresult *res = result ? result->res : nullptr;
+		if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+			throw Exception(PostgresUtils::GetErrorInfo(res), ExceptionType::INVALID,
+			                "Failed to describe query: " + PostgresUtils::GetErrorMessage(res, con.GetConn()));
+		}
+	}
+	auto &described = commands[0].describe_result;
+	vector<string> names;
+	for (idx_t i = 0; i < NumericCast<idx_t>(PQnfields(described->res)); i++) {
+		names.emplace_back(PQfname(described->res, i));
+	}
+	return names;
+}
+
 static string WriteColumnNames(const PostgresBindData &bind_data, const PostgresLocalState &lstate,
-                               bool &col_names_required) {
+                               const vector<string> &names, bool &col_names_required) {
 	string col_names;
 	col_names_required = bind_data.names.size() != lstate.column_ids.size();
 	for (idx_t i = 0; i < lstate.column_ids.size(); i++) {
@@ -271,7 +337,7 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 			col_names += bind_data.table_name.empty() ? "NULL" : "tableoid::BIGINT";
 			col_names_required = true;
 		} else {
-			col_names += PostgresUtils::WriteIdentifier(bind_data.names[column_id]);
+			col_names += PostgresUtils::WriteIdentifier(names[column_id]);
 			if (bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::TEXT_PROTOCOL_ONLY &&
 			    !lstate.use_text_protocol) {
 				throw NotImplementedException("Error reading table \"%s\" - column \"%s\" can only be read using the "
@@ -304,8 +370,22 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 
 	lstate.use_text_protocol = bind_data.use_text_protocol ||
 	                           (bind_data.text_protocol_fallback && RequiresTextProtocol(bind_data, lstate.column_ids));
+	bool names_required = bind_data.renamed_results && !IsSafeByName(bind_data, lstate, bind_data.described_names);
+	auto wrapped_names = names_required ? GetWrappedNames(bind_data) : vector<string>();
+	auto &column_names = wrapped_names.empty() ? bind_data.names : wrapped_names;
 	bool col_names_required = false;
-	string col_names = WriteColumnNames(bind_data, lstate, col_names_required);
+	string col_names = WriteColumnNames(bind_data, lstate, column_names, col_names_required);
+	if (col_names_required && names_required) {
+		// the names stand for places, the results can have changed since the bind described them
+		auto described_names = DescribeNames(context, lstate.GetConnection(), bind_data.sql);
+		names_required = described_names == bind_data.described_names;
+		if (!names_required && !IsSafeByName(bind_data, lstate, described_names, false)) {
+			throw InvalidInputException("The results of the Postgres query changed since the query was bound");
+		}
+		if (!names_required) {
+			col_names = WriteColumnNames(bind_data, lstate, bind_data.names, col_names_required);
+		}
+	}
 	string filter_string = PostgresFilterPushdown::TransformFilters(lstate.column_ids, lstate.filters, bind_data);
 
 	string filter;
@@ -327,12 +407,14 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	string query;
 	if (bind_data.table_name.empty()) {
 		D_ASSERT(!bind_data.sql.empty());
-		if (col_names_required) {
+		if (col_names_required && names_required) {
 			// several columns of the query can have the same name
-			auto names =
-			    StringUtil::Join(bind_data.names, bind_data.names.size(), ", ", PostgresUtils::WriteIdentifier);
+			auto names = StringUtil::Join(column_names, column_names.size(), ", ", PostgresUtils::WriteIdentifier);
 			query = StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery(%s) %s", col_names, bind_data.sql,
 			                           names, filter);
+		} else if (col_names_required) {
+			query =
+			    StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery %s", col_names, bind_data.sql, filter);
 		} else if (!filter.empty()) {
 			query = StringUtil::Format("%s %s", bind_data.sql, filter);
 		} else {

@@ -230,11 +230,13 @@ private:
 	//! The keys of an ORDER BY or of a DISTINCT ON, ORDER BY ALL has several keys
 	vector<vector<string>> WriteOrderKeys(const vector<reference<const ParsedExpression>> &exprs,
 	                                      optional_ptr<const QueryNode> node);
-	//! The names of the columns of a star over the FROM clause of a query, returns false if they are not known
-	bool GetStarNames(const SelectNode &select, const Identifier &relation, vector<Identifier> &names);
-	//! The columns in a select list with a name, "has_field" is set when the field of a struct has the name too
+	//! The names of the columns of a star over the FROM clause of a query, returns false if they are not known,
+	//! "with_outer" - whether the tables of outer queries are read too
+	bool GetStarNames(const SelectNode &select, const Identifier &relation, vector<Identifier> &names,
+	                  bool with_outer = false);
+	//! The columns in a select list with a name, "is_ambiguous" is set when the name alone is another one in Postgres
 	vector<reference<const ParsedExpression>> FindResultColumns(const SelectNode &select,
-	                                                            const ColumnRefExpression &name, bool &has_field);
+	                                                            const ColumnRefExpression &name, bool &is_ambiguous);
 	//! "ordering" - whether the operands are ordered (e.g. <, BETWEEN), as opposed to compared for equality
 	vector<string> WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
 	                                       bool ordering = false);
