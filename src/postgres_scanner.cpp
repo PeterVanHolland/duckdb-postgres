@@ -281,8 +281,11 @@ static bool IsSafeByName(const PostgresBindData &bind_data, const PostgresLocalS
 			continue;
 		}
 		auto &name = bind_data.names[column_id];
-		if (std::count(described_names.begin(), described_names.end(), CutIdentifier(name)) != 1 ||
-		    (is_bound && described_names[column_id] != name)) {
+		auto count = NumericCast<idx_t>(std::count(described_names.begin(), described_names.end(), name));
+		if (count == 0 && !is_bound) {
+			count = NumericCast<idx_t>(std::count(described_names.begin(), described_names.end(), CutIdentifier(name)));
+		}
+		if (count != 1 || (is_bound && described_names[column_id] != name)) {
 			return false;
 		}
 	}
