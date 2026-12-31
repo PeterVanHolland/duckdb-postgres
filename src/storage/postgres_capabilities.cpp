@@ -4,6 +4,7 @@
 #include "duckdb/catalog/default/default_types.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -722,6 +723,26 @@ static bool PostgresIsPlainStar(const ParsedExpression &expr) {
 	       star.RenameList().empty() && !star.Expression();
 }
 
+//! Whether an expression tree, or a subquery in it, contains a CASE with an operand
+static bool PostgresContainsSimpleCase(const ParsedExpression &expr, bool visit_subqueries = true) {
+	bool result = false;
+	ParsedExpressionIterator::VisitExpression<CaseExpression>(expr, [&](const CaseExpression &case_expr) {
+		result = result || case_expr.CaseOperand();
+		// the visit stops at a CASE, the ones inside it follow here
+		ParsedExpressionIterator::EnumerateChildren(case_expr, [&](const ParsedExpression &child) {
+			result = result || PostgresContainsSimpleCase(child, false);
+		});
+	});
+	if (visit_subqueries) {
+		ParsedExpressionIterator::EnumerateQueryNodes(expr, [&](QueryNode &node) {
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &child) {
+				result = result || PostgresContainsSimpleCase(*child, false);
+			});
+		});
+	}
+	return result;
+}
+
 //! Whether an expression tree contains a COLUMNS(*) expression
 static bool PostgresContainsColumnsStar(const ParsedExpression &expr) {
 	if (expr.GetExpressionClass() == ExpressionClass::STAR && expr.Cast<StarExpression>().IsColumns()) {
@@ -1135,21 +1156,7 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 	case ExpressionClass::WINDOW:
 		return SupportsWindow(expr.Cast<WindowExpression>());
 	case ExpressionClass::COMPARISON:
-		switch (expr.GetExpressionType()) {
-		case ExpressionType::COMPARE_EQUAL:
-		case ExpressionType::COMPARE_NOTEQUAL:
-		case ExpressionType::COMPARE_DISTINCT_FROM:
-		case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
-			return true;
-		case ExpressionType::COMPARE_LESSTHAN:
-		case ExpressionType::COMPARE_GREATERTHAN:
-		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-			// string ordering must match DuckDB's binary ordering
-			return !StringOrderingDiffers();
-		default:
-			return false;
-		}
+		return SupportsComparison(expr.GetExpressionType());
 	case ExpressionClass::BETWEEN:
 		return !StringOrderingDiffers();
 	case ExpressionClass::OPERATOR:
@@ -1218,7 +1225,21 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		}
 		return colref.ColumnNames().size() <= 3;
 	}
-	case ExpressionClass::CASE:
+	case ExpressionClass::CASE: {
+		auto &case_expr = expr.Cast<CaseExpression>();
+		if (case_expr.CaseOperand() && case_expr.CaseOperand()->HasSubquery()) {
+			// DuckDB evaluates such an operand once, the searched form that is sent repeats it
+			return false;
+		}
+		for (auto &check : case_expr.SimpleChecks()) {
+			for (auto &alternative : check.when) {
+				if (!SupportsComparison(alternative.comparison_type)) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 	case ExpressionClass::CONJUNCTION:
 		return true;
 	case ExpressionClass::DEFAULT:
@@ -1226,6 +1247,24 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		return true;
 	default:
 		// parameters, COLLATE, lambdas, positional references, ... - not supported
+		return false;
+	}
+}
+
+bool PostgresCapabilities::SupportsComparison(ExpressionType type) const {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+	case ExpressionType::COMPARE_NOTEQUAL:
+	case ExpressionType::COMPARE_DISTINCT_FROM:
+	case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+		return true;
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		// string ordering must match DuckDB's binary ordering
+		return !StringOrderingDiffers();
+	default:
 		return false;
 	}
 }
@@ -1424,6 +1463,17 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 				    expr->Cast<StarExpression>().RelationName().empty()) {
 					return false;
 				}
+			}
+		}
+		if (select.groups.grouping_sets.size() > 1) {
+			bool has_simple_case = false;
+			auto copy = node.Copy();
+			ParsedExpressionIterator::EnumerateQueryNodeChildren(*copy, [&](unique_ptr<ParsedExpression> &child) {
+				has_simple_case = has_simple_case || PostgresContainsSimpleCase(*child);
+			});
+			if (has_simple_case) {
+				// DuckDB tells such a CASE from its searched form, both are sent alike
+				return false;
 			}
 		}
 		return SupportsResultModifiers(node, &select.select_list);

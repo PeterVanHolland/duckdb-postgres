@@ -75,6 +75,7 @@ private:
 	                          optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list = nullptr);
 	bool SupportsSelectAliasUsage(const SelectNode &select);
 	bool SupportsCastType(const LogicalType &type);
+	bool SupportsComparison(ExpressionType type) const;
 	//! Whether an expression / query can be serialized without depending on the types it operates on
 	bool SupportsTypeIndependent(ParsedExpression &expr);
 	bool SupportsQueryTypeIndependent(QueryNode &node);
