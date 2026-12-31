@@ -88,6 +88,101 @@ SELECT p.g, x.id FROM c.p p, LATERAL (SELECT * FROM c.t WHERE t.g = p.g ORDER BY
 ----
 out of range
 
+# the sign of a zero depends on the types of the operands, also of columns of an enclosing query
+statement ok
+CREATE TABLE c.z AS SELECT 2::INTEGER AS i, 1::SMALLINT AS k, '-0.0'::REAL AS r, '-0.0'::DOUBLE AS d, 'a' AS t
+
+query RR
+SELECT 1 / (SELECT greatest(q.r, z.i - 3) FROM c.z), 1 / (SELECT arg_min(z.d, z.i + q.k) FROM c.z) FROM (SELECT r, k FROM c.z) q
+----
+inf	-inf
+
+query II
+EXPLAIN SELECT 1 / (SELECT greatest(q.r, z.i - 3) FROM c.z), 1 / (SELECT arg_min(z.d, z.i + q.k) FROM c.z) FROM (SELECT r, k FROM c.z) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query RI
+SELECT 1 / x, y FROM (SELECT greatest(r * 1, GROUPING(r * 1) - 1) AS x, least(max(i), GROUPING(r * 1) + 1) AS y FROM c.z GROUP BY ROLLUP (r * 1)) q ORDER BY y
+----
+inf	1
+inf	2
+
+query II
+EXPLAIN SELECT 1 / x, y FROM (SELECT greatest(r * 1, GROUPING(r * 1) - 1) AS x, least(max(i), GROUPING(r * 1) + 1) AS y FROM c.z GROUP BY ROLLUP (r * 1)) q ORDER BY y
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# an aggregate of the outer query in an aggregate and a computed key beside a subquery have no known type
+query IT
+SELECT g, (SELECT greatest(min(x.v) FILTER (WHERE x.g >= max(t.g)), 'A') FROM c.t x) FROM c.t GROUP BY g ORDER BY g
+----
+1	A
+2	B
+
+query II
+EXPLAIN SELECT g, (SELECT greatest(min(x.v) FILTER (WHERE x.g >= max(t.g)), 'A') FROM c.t x) FROM c.t GROUP BY g ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+query IT
+SELECT abs(g) AS k, least('b', CASE WHEN sum(g) * abs(g) IN (SELECT id FROM c.t) THEN 'a' ELSE 'c' END) FROM c.t GROUP BY 1 ORDER BY k
+----
+1	a
+2	b
+
+query II
+EXPLAIN SELECT abs(g) AS k, least('b', CASE WHEN sum(g) * abs(g) IN (SELECT id FROM c.t) THEN 'a' ELSE 'c' END) FROM c.t GROUP BY 1 ORDER BY k
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# the action of a MERGE for rows without a match only finds one of its tables, only version 17 returns the rows
+statement maybe
+MERGE INTO c.z USING (SELECT i + 1 AS i, d AS r, d AS t FROM c.z) n ON z.i = n.i WHEN NOT MATCHED AND greatest(r, -1) IS NOT NULL AND EXISTS (SELECT 1 FROM (SELECT 1 AS one) o WHERE greatest(t, one) IS NOT NULL) THEN INSERT (i, r) VALUES (n.i, n.r) WHEN NOT MATCHED BY SOURCE AND greatest(r, -1) IS NOT NULL THEN DELETE RETURNING z.i
+----
+RETURNING is not implemented for Postgres yet
+
+query I
+SELECT (SELECT max(i) FROM c.z) = (SELECT 2 + count(*) FROM postgres_query('c', 'SELECT 1 WHERE current_setting(''server_version_num'')::INTEGER >= 170000'))
+----
+true
+
+# only Postgres finds the column beside the primary key of a query that nothing reads
+statement ok
+CREATE TABLE c.k (id INTEGER PRIMARY KEY, r REAL)
+
+query I
+WITH unused AS (SELECT greatest(y, 1) AS x FROM (SELECT o.r AS y FROM c.k o GROUP BY o.id) q) SELECT count(*) FROM c.k
+----
+0
+
+query II
+EXPLAIN WITH unused AS (SELECT greatest(y, 1) AS x FROM (SELECT o.r AS y FROM c.k o GROUP BY o.id) q) SELECT count(*) FROM c.k
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
+# a string constant that orders the rows of its query has the type TEXT, not that of the other query
+statement ok
+CALL postgres_execute('c', 'CREATE TABLE ch AS SELECT 1.5::REAL AS f, ''a''::CHAR(4) AS v')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach keys x 1 ALL v,x
+
+query I
+SELECT count(*) FROM ((SELECT 'a ' AS x, id AS v FROM c.t ORDER BY {keys} LIMIT 1) UNION ALL SELECT v, floor(f) FROM c.ch) q WHERE x = 'a '
+----
+1
+
+endloop
+
+# an ordered expression with GROUPING occurs twice
+query II
+EXPLAIN SELECT floor(max(f)), f IS NULL AS k, GROUPING(f IS NULL) * 2 FROM c.ch GROUP BY ROLLUP (f IS NULL) ORDER BY GROUPING(f IS NULL) * 2, k
+----
+physical_plan	<!REGEX>:(?s).*Postgres Scan.*
+
 statement ok
 DETACH c
 
