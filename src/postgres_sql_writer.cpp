@@ -2613,6 +2613,9 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		} else if (!join.using_columns.empty()) {
 			result += " USING (";
 			for (idx_t i = 0; i < join.using_columns.size(); i++) {
+				if (ambiguous_identifiers.count(join.using_columns[i].GetIdentifierName()) > 0) {
+					throw PostgresPushdownNotSupported("a join of columns with different spellings");
+				}
 				if (i > 0) {
 					result += ", ";
 				}
@@ -2823,7 +2826,8 @@ static idx_t PostgresCountName(const vector<Identifier> &names, const Identifier
 	return NumericCast<idx_t>(std::count(names.begin(), names.end(), name));
 }
 
-bool PostgresSQLWriter::GetStarNames(const SelectNode &select, const Identifier &relation, vector<Identifier> &names) {
+bool PostgresSQLWriter::GetStarNames(const SelectNode &select, const Identifier &relation, vector<Identifier> &names,
+                                     bool with_outer) {
 	vector<reference<const BaseTableRef>> tables;
 	bool is_known = true;
 	CollectScopeTables(*select.from_table, tables, is_known);
@@ -2840,11 +2844,31 @@ bool PostgresSQLWriter::GetStarNames(const SelectNode &select, const Identifier 
 			}
 		}
 	}
-	if (!is_known) {
-		SelectNode probe;
-		probe.select_list.push_back(make_uniq<StarExpression>(relation));
-		probe.from_table = select.from_table->Copy();
-		is_known = !InferQueryTypes(probe, names).empty();
+	if (is_known && (relation.empty() || !with_outer)) {
+		return true;
+	}
+	const Identifier alias("probe");
+	auto probe = make_uniq<SelectNode>();
+	probe->select_list.push_back(make_uniq<StarExpression>(relation));
+	probe->from_table = select.from_table->Copy();
+	is_known = !InferQueryTypes(*probe, names).empty();
+	bool has_cte = std::any_of(cte_scopes.begin(), cte_scopes.end(),
+	                           [](const CommonTableExpressionMap &scope) { return !scope.map.empty(); });
+	for (idx_t i = with_outer && !has_cte ? table_scopes.size() : 0; i > 0 && !is_known; i--) {
+		// e.g. the star of a table of an outer query
+		for (auto &table : table_scopes[i - 1]) {
+			if (table.get() && table.get() != select.from_table) {
+				auto statement = make_uniq<SelectStatement>();
+				statement->node = std::move(probe);
+				auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+				join->left = table.get()->Copy();
+				join->right = make_uniq<SubqueryRef>(std::move(statement), alias);
+				probe = make_uniq<SelectNode>();
+				probe->select_list.push_back(make_uniq<StarExpression>(alias));
+				probe->from_table = std::move(join);
+			}
+		}
+		is_known = !InferQueryTypes(*probe, names).empty();
 	}
 	return is_known;
 }
@@ -2991,21 +3015,49 @@ PostgresLeftmostSelect(const QueryNode &node, vector<reference<const CommonTable
 	}
 }
 
+//! Whether a FROM clause has a table or subquery with a name
+static bool PostgresHasTable(const TableRef &ref, const Identifier &name) {
+	if (ref.type == TableReferenceType::JOIN && ref.alias.empty()) {
+		auto &join = ref.Cast<JoinRef>();
+		return PostgresHasTable(*join.left, name) || PostgresHasTable(*join.right, name);
+	}
+	bool is_table = ref.type == TableReferenceType::BASE_TABLE && ref.alias.empty();
+	return (is_table ? ref.Cast<BaseTableRef>().Table() : ref.alias) == name;
+}
+
 vector<reference<const ParsedExpression>>
-PostgresSQLWriter::FindResultColumns(const SelectNode &select, const ColumnRefExpression &name, bool &has_field) {
+PostgresSQLWriter::FindResultColumns(const SelectNode &select, const ColumnRefExpression &name, bool &is_ambiguous) {
 	vector<reference<const ParsedExpression>> result;
+	auto &from = *select.from_table;
+	auto has_column = [&](const Identifier &column) {
+		if (from.type == TableReferenceType::EMPTY_FROM) {
+			return false;
+		}
+		vector<Identifier> columns;
+		// a CTE of the query can have the name of one that another CTE reads
+		if (!cte_scopes.empty() || !GetStarNames(select, Identifier(), columns, true)) {
+			throw PostgresPushdownNotSupported("ORDER BY name that cannot be resolved");
+		}
+		return PostgresCountName(columns, column) > 0;
+	};
+	bool has_star = false;
+	bool has_outer = false;
 	for (auto &entry : select.select_list) {
 		if (entry->GetExpressionClass() == ExpressionClass::STAR) {
 			auto &relation = entry->Cast<StarExpression>().RelationName();
 			if (relation.empty() && !name.IsQualified()) {
 				// the columns of a star without a table are the ones of the FROM clause
+				has_star = true;
 				continue;
 			}
+			bool is_outer = !relation.empty() && !PostgresHasTable(from, relation);
 			vector<Identifier> names;
-			if (!GetStarNames(select, relation, names)) {
-				if (name.IsQualified()) {
+			// the star of a column with fields has the name of a table for Postgres if there is one
+			if ((is_outer && has_column(relation)) || !GetStarNames(select, relation, names, is_outer)) {
+				if (name.IsQualified() || is_outer) {
 					throw PostgresPushdownNotSupported("ORDER BY name that cannot be resolved");
 				}
+				has_star = true;
 				continue;
 			}
 			for (auto &column : names) {
@@ -3013,6 +3065,7 @@ PostgresSQLWriter::FindResultColumns(const SelectNode &select, const ColumnRefEx
 					auto path = relation.empty() ? vector<Identifier> {column} : vector<Identifier> {relation, column};
 					star_columns.push_back(make_uniq<ColumnRefExpression>(path));
 					result.push_back(*star_columns.back());
+					has_outer = has_outer || is_outer;
 				}
 			}
 		} else if (entry->GetExpressionClass() == ExpressionClass::COLUMN_REF &&
@@ -3025,11 +3078,25 @@ PostgresSQLWriter::FindResultColumns(const SelectNode &select, const ColumnRefEx
 					column_index = i + 1;
 				}
 			}
-			if (column_index + 1 < names.size()) {
-				has_field = true;
+			bool is_outer = column_index > 0 ? !PostgresHasTable(from, names[column_index - 1])
+			                                 : names.size() > 1 && table_scopes.size() > 1 && !has_column(names[0]);
+			if (column_index + 1 < names.size() && !is_outer) {
+				// the field of a column of the FROM clause is no result with its name
+				is_ambiguous = true;
 			} else {
 				result.push_back(*entry);
+				has_outer = has_outer || is_outer;
 			}
+		}
+	}
+	if (has_outer && ambiguous_identifiers.count(name.GetColumnName().GetIdentifierName()) > 0) {
+		throw PostgresPushdownNotSupported("ORDER BY name that cannot be resolved");
+	}
+	if (has_outer && (has_star || result.size() > 1) && has_column(name.GetColumnName())) {
+		// Postgres takes the name alone for results that are the same column, DuckDB for the one of the FROM clause
+		is_ambiguous = true;
+		if (has_star) {
+			result.push_back(name);
 		}
 	}
 	return result;
@@ -3090,8 +3157,10 @@ vector<vector<string>> PostgresSQLWriter::WriteOrderKeys(const vector<reference<
 				result_names.push_back(entry->GetName());
 				continue;
 			}
+			auto &relation = entry->Cast<StarExpression>().RelationName();
+			bool is_outer = !relation.empty() && !PostgresHasTable(*leftmost->from_table, relation);
 			vector<Identifier> names;
-			if (!GetStarNames(*leftmost, entry->Cast<StarExpression>().RelationName(), names)) {
+			if (!GetStarNames(*leftmost, relation, names, is_outer)) {
 				result_names.clear();
 				break;
 			}
