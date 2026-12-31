@@ -54,12 +54,16 @@ public:
 		return info;
 	}
 
+	//! Whether a SELECT reads a NATURAL or USING join, which merges columns
+	static bool HasCoalescingJoin(const SelectNode &select);
 	//! Resolve a cast target / column type expression against the built-in DuckDB types,
 	//! returns LogicalTypeId::INVALID for types that are not built-in
 	static LogicalType ResolveType(const TypeExpression &type_expr);
 	//! Constant INTERVAL values are represented as add(add(to_months(m), to_days(d)), to_microseconds(us)) -
 	//! recognize this representation
 	static bool TryGetIntervalLiteral(const ParsedExpression &expr, interval_t &result);
+	//! Whether a function is an aggregate that can be pushed down
+	static bool IsAggregateFunction(const string &name);
 	//! Whether a constant value can be serialized as a Postgres literal
 	static bool SupportsValue(const Value &value);
 	//! Get the value of a constant expression (or of a cast of a constant)

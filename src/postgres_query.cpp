@@ -340,6 +340,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		char *name_ptr = PQfname(describe_prepared, c);
 		string name = name_ptr ? name_ptr : "unnamed";
 		names.emplace_back(name);
+		result->described_names.push_back(name);
 	}
 	PostgresUtils::DeduplicateColumns(names);
 
@@ -352,6 +353,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	for (auto &nm : names) {
 		result->names.emplace_back(nm.GetIdentifierName());
 	}
+	result->renamed_results = result->names != result->described_names;
 	result->read_only = false;
 	result->preliminary_queries = std::move(preliminary_queries);
 	result->sql = std::move(sql);
