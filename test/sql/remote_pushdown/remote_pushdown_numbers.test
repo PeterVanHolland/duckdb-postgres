@@ -1,0 +1,889 @@
+# name: test/sql/remote_pushdown/remote_pushdown_numbers.test
+# description: Test remote pushdown of numbers that Postgres computes, rounds or writes in another way than DuckDB
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# newer versions of DuckDB have DECIMAL types with more digits
+statement maybe
+SET max_decimal_width = 38
+----
+max_decimal_width
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rn_items, rn_ids, rn_keys, rn_times, rn_texts, rn_docs')
+
+statement ok
+CREATE TABLE s.rn_items (id INTEGER, i INTEGER, d DECIMAL(6,2), h DECIMAL(38,0), f FLOAT, x DOUBLE, v VARCHAR)
+
+statement ok
+INSERT INTO s.rn_items VALUES (1, 1, 1.5, 12345678901234567890123, 0.1, 0.1, 'a'), (2, 2, NULL, 10, 0.2, 0.2, '0'), (3, 4, 1.75, 3, 0.3, 0.3, 'b'), (4, 5, 0, 7, 0.4, 0.4, 'c'), (5, 7, 2.25, 8, 0.5, 0.5, 'd'), (6, 9, 2.3, 9, 0.6, 0.6, 'e'), (7, 10, 2.4, 11, 0.7, 0.7, 'f')
+
+# DuckDB writes a DECIMAL with the scale of its type, Postgres with the one of the value
+query I
+SELECT id FROM s.rn_items WHERE coalesce(d, 0)::VARCHAR = '0.00' ORDER BY id
+----
+2
+4
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE coalesce(d, 0)::VARCHAR = '0.00' ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT id FROM s.rn_items WHERE coalesce(d, 0) || ' EUR' = '0.00 EUR' ORDER BY id
+----
+2
+4
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE coalesce(d, 0) || ' EUR' = '0.00 EUR' ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT id FROM s.rn_items WHERE 'EUR ' || (CASE WHEN d > 1 THEN d ELSE 0 END) = 'EUR 0.00' ORDER BY id
+----
+2
+4
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE 'EUR ' || (CASE WHEN d > 1 THEN d ELSE 0 END) = 'EUR 0.00' ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT id FROM s.rn_items WHERE concat(greatest(d, 2), v) = concat('2.00', v) ORDER BY id
+----
+1
+2
+3
+4
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE concat(greatest(d, 2), v) = concat('2.00', v) ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT id FROM s.rn_items WHERE concat_ws('-', v, round(d, 4)) = concat_ws('-', v, d) ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE concat_ws('-', v, round(d, 4)) = concat_ws('-', v, d) ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT count(DISTINCT coalesce(d, 0)::VARCHAR) AS n, sum(length(coalesce(d, 0)::VARCHAR)) AS m FROM s.rn_items
+----
+6	28
+
+query II
+EXPLAIN SELECT count(DISTINCT coalesce(d, 0)::VARCHAR) AS n, sum(length(coalesce(d, 0)::VARCHAR)) AS m FROM s.rn_items
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT d AS c FROM s.rn_items UNION ALL SELECT 0) AS q WHERE q.c::VARCHAR = '0.00'
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT d AS c FROM s.rn_items UNION ALL SELECT 0) AS q WHERE q.c::VARCHAR = '0.00'
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM (SELECT id, lag(d, 1, 0) OVER (ORDER BY id) AS c FROM s.rn_items) AS q WHERE q.c || 'x' = '0.00x'
+----
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT id, lag(d, 1, 0) OVER (ORDER BY id) AS c FROM s.rn_items) AS q WHERE q.c || 'x' = '0.00x'
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+UPDATE s.rn_items SET v = coalesce(d, 0) WHERE id < 4
+
+query II
+SELECT id, v FROM s.rn_items ORDER BY id
+----
+1	1.50
+2	0.00
+3	1.75
+4	c
+5	d
+6	e
+7	f
+
+statement ok
+DELETE FROM s.rn_items WHERE coalesce(d, 0)::VARCHAR = '0'
+
+query I
+SELECT count(*) AS n FROM s.rn_items
+----
+7
+
+# and it writes .1 for a DECIMAL(1,1), Postgres 0.1
+query I
+SELECT id FROM s.rn_items WHERE (i % 10 / 10)::DECIMAL(1,1)::VARCHAR IN ('.5', '.0') ORDER BY id
+----
+4
+7
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE (i % 10 / 10)::DECIMAL(1,1)::VARCHAR IN ('.5', '.0') ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT id FROM s.rn_items WHERE 'x' || ((i % 10 - 5) / 100)::DECIMAL(2,2) || 'x' IN ('x-.01x', 'x.02x') ORDER BY id
+----
+3
+5
+
+query II
+EXPLAIN SELECT id FROM s.rn_items WHERE 'x' || ((i % 10 - 5) / 100)::DECIMAL(2,2) || 'x' IN ('x-.01x', 'x.02x') ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT count(DISTINCT concat((i % 10 / 10)::DECIMAL(3,3))) AS n, sum(length(concat_ws('-', v, (i % 10 / 10)::DECIMAL(3,3)))) AS m FROM s.rn_items
+----
+7	51
+
+query II
+EXPLAIN SELECT count(DISTINCT concat((i % 10 / 10)::DECIMAL(3,3))) AS n, sum(length(concat_ws('-', v, (i % 10 / 10)::DECIMAL(3,3)))) AS m FROM s.rn_items
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT length((i / 10)::DECIMAL(2,1)::VARCHAR) AS y FROM s.rn_items ORDER BY 1
+----
+3
+
+query II
+EXPLAIN SELECT DISTINCT length((i / 10)::DECIMAL(2,1)::VARCHAR) AS y FROM s.rn_items ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a number in JSON has a digit before the point
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS rn_text')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN rn_text AS TEXT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rn_texts (n NUMERIC(4,4), v VARCHAR, t rn_text, m MONEY, j JSON, jb JSONB)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rn_texts VALUES (0.5)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+UPDATE s.rn_texts SET v = n, t = n, m = n, j = n, jb = n
+
+query II
+EXPLAIN UPDATE s.rn_texts SET v = n, t = n, m = n, j = n, jb = n
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+INSERT INTO s.rn_texts (jb) SELECT i::DOUBLE FROM s.rn_items WHERE id = 1
+
+query IIIII
+SELECT * FROM postgres_query('s', 'SELECT v, t, m, j, jb FROM rn_texts ORDER BY v')
+----
+.5000	.5000	$0.50	0.5000	0.5000
+NULL	NULL	NULL	NULL	1.0
+
+# the names of the types have no schema there
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+UPDATE s.rn_texts SET j = 0.25::DECIMAL(2,2), jb = 0.25::DECIMAL(2,2)
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT DISTINCT CAST(j AS TEXT) AS j, jb FROM rn_texts')
+----
+0.25	0.25
+
+# DuckDB computes the remainder of numbers with too many digits as DOUBLE
+query I
+SELECT DISTINCT i::DECIMAL(38,0) % 0.7 > 0.3 AS y FROM s.rn_items ORDER BY 1
+----
+false
+true
+
+query II
+EXPLAIN SELECT DISTINCT i::DECIMAL(38,0) % 0.7 > 0.3 AS y FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT t.id, l.y FROM s.rn_items AS t, LATERAL (SELECT t.h % 0.7 AS y) AS l ORDER BY 1
+----
+1	0.3126159783949638
+2	0.20000000000000062
+3	0.20000000000000018
+4	4.440892098500626e-16
+5	0.3000000000000005
+6	0.6000000000000005
+7	0.5000000000000007
+
+query II
+EXPLAIN SELECT t.id, l.y FROM s.rn_items AS t, LATERAL (SELECT t.h % 0.7 AS y) AS l ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT i % 5::UHUGEINT AS y FROM s.rn_items ORDER BY 1
+----
+0.0
+1.0
+2.0
+4.0
+
+query II
+EXPLAIN SELECT DISTINCT i % 5::UHUGEINT AS y FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT '7' % i AS y FROM s.rn_items ORDER BY 1
+----
+0
+1
+2
+3
+7
+
+query II
+EXPLAIN SELECT DISTINCT '7' % i AS y FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT i % '7' AS y FROM s.rn_items ORDER BY 1
+----
+0
+1
+2
+3
+4
+5
+
+query II
+EXPLAIN SELECT DISTINCT i % '7' AS y FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT t.id, l.y FROM s.rn_items AS t, LATERAL (SELECT t.d % 3::HUGEINT AS y) AS l ORDER BY 1
+----
+1	1.5
+2	NULL
+3	1.75
+4	0.0
+5	2.25
+6	2.3
+7	2.4
+
+query II
+EXPLAIN SELECT t.id, l.y FROM s.rn_items AS t, LATERAL (SELECT t.d % 3::HUGEINT AS y) AS l ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT t.id, l.y FROM s.rn_items AS t, LATERAL (SELECT t.i % 0.1234567890123456789012345678901234567 AS y) AS l ORDER BY 1
+----
+1	0.012345687901234581
+2	0.024691375802469162
+3	0.049382751604938324
+4	0.061728439506172905
+5	0.08641981530864207
+6	0.11111119111111123
+7	9.000000013303922e-08
+
+query II
+EXPLAIN SELECT t.id, l.y FROM s.rn_items AS t, LATERAL (SELECT t.i % 0.1234567890123456789012345678901234567 AS y) AS l ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, i::DECIMAL(9,1) % 0.7 AS y FROM (SELECT DISTINCT id, i FROM s.rn_items) AS q ORDER BY 1
+----
+1	0.3
+2	0.6
+3	0.5
+4	0.1
+5	0.0
+6	0.6
+7	0.2
+
+query II
+EXPLAIN SELECT id, i::DECIMAL(9,1) % 0.7 AS y FROM (SELECT DISTINCT id, i FROM s.rn_items) AS q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT id FROM s.rn_items AS t WHERE EXISTS (SELECT 1 FROM s.rn_items AS u WHERE u.id = t.i % 3) ORDER BY 1
+----
+1
+2
+3
+4
+5
+7
+
+query II
+EXPLAIN SELECT id FROM s.rn_items AS t WHERE EXISTS (SELECT 1 FROM s.rn_items AS u WHERE u.id = t.i % 3) ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT DISTINCT mod(i, 7) AS y, mod(i::DECIMAL(9,1), 0.7) AS z FROM s.rn_items ORDER BY 1, 2
+----
+0	0.0
+1	0.3
+2	0.6
+3	0.2
+4	0.5
+5	0.1
+
+query II
+EXPLAIN SELECT DISTINCT mod(i, 7) AS y, mod(i::DECIMAL(9,1), 0.7) AS z FROM s.rn_items ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT mod(x, 2) AS y FROM s.rn_items ORDER BY 1
+----
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+
+query II
+EXPLAIN SELECT DISTINCT mod(x, 2) AS y FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+DELETE FROM s.rn_items AS t WHERE (SELECT t.h % 0.1) < 0.05
+
+query I
+SELECT count(*) AS n FROM s.rn_items
+----
+7
+
+# DuckDB adds the offset of a frame to the key, Postgres casts it to the type of the key
+query II
+SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	2
+3	1
+4	2
+5	1
+6	1
+7	2
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 1.5 PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 0.049 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 0.049 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY (i / 10)::DECIMAL(4,1) RANGE BETWEEN CURRENT ROW AND 1e-1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	2
+2	1
+3	2
+4	1
+5	1
+6	2
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY (i / 10)::DECIMAL(4,1) RANGE BETWEEN CURRENT ROW AND 1e-1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY f RANGE BETWEEN CURRENT ROW AND 0.1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	2
+2	2
+3	2
+4	2
+5	2
+6	2
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY f RANGE BETWEEN CURRENT ROW AND 0.1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 10000 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	5
+2	1
+3	4
+4	6
+5	3
+6	2
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 10000 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN NULL::INTEGER PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN NULL::INTEGER PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND NULL::DOUBLE FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND NULL::DOUBLE FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY i GROUPS BETWEEN NULL::INTEGER PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	1
+3	1
+4	1
+5	1
+6	1
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY i GROUPS BETWEEN NULL::INTEGER PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 2.0 PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	2
+3	2
+4	2
+5	2
+6	2
+7	2
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY i RANGE BETWEEN 2.0 PRECEDING AND CURRENT ROW) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 0.05 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	1
+2	1
+3	1
+4	1
+5	2
+6	1
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 0.05 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND 0.1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	2
+2	2
+3	2
+4	2
+5	2
+6	2
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND 0.1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND 1e-1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+1	2
+2	2
+3	2
+4	2
+5	2
+6	2
+7	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY x RANGE BETWEEN CURRENT ROW AND 1e-1 FOLLOWING) AS n FROM s.rn_items ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# DuckDB adds the days of an offset to a TIME, Postgres ignores them
+statement ok
+CREATE TABLE s.rn_times (id INTEGER, t TIME, v INTERVAL)
+
+statement ok
+INSERT INTO s.rn_times VALUES (1, '01:30:00', INTERVAL 1 DAY), (2, '02:30:00', INTERVAL 30 HOUR), (3, '23:30:00', INTERVAL 1 MONTH)
+
+query II
+SELECT id, count(*) OVER (ORDER BY t RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+1	1
+2	2
+3	3
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY t RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1 month'::INTERVAL FOLLOWING) AS n FROM s.rn_times ORDER BY 1
+----
+1	3
+2	2
+3	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY t RANGE BETWEEN CURRENT ROW AND '1 month'::INTERVAL FOLLOWING) AS n FROM s.rn_times ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY v RANGE BETWEEN NULL::INTERVAL PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY v RANGE BETWEEN NULL::INTERVAL PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY t RANGE BETWEEN '2 hours'::INTERVAL PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+1	1
+2	2
+3	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY t RANGE BETWEEN '2 hours'::INTERVAL PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) OVER (ORDER BY v RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+1	1
+2	2
+3	1
+
+query II
+EXPLAIN SELECT id, count(*) OVER (ORDER BY v RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS n FROM s.rn_times ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# DuckDB reads this NUMERIC as DOUBLE, Postgres casts a DOUBLE PRECISION to a NUMERIC with 15 digits
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rn_ids (k INTEGER PRIMARY KEY, id NUMERIC)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.rn_ids VALUES (1, 1234567890123456), (2, 42)
+
+statement ok
+CREATE TABLE s.rn_keys (n DECIMAL(38,0), v VARCHAR)
+
+statement ok
+INSERT INTO s.rn_keys VALUES (1234567890123456, 'a'), (1234567890123460, 'b'), (42, 'c')
+
+query II
+SELECT q.k, q.id::DECIMAL(38,0) AS n FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k > 0 ORDER BY 1
+----
+1	1234567890123456
+2	42
+
+query II
+EXPLAIN SELECT q.k, q.id::DECIMAL(38,0) AS n FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+INSERT INTO s.rn_ids SELECT q.k + 2, q.id FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k = 1
+
+query I
+SELECT count(*) AS n FROM s.rn_ids WHERE id = 1234567890123456
+----
+2
+
+statement ok
+INSERT INTO s.rn_ids VALUES (4, 0.1), (5, 2.5), (6, 0.30000000000000004)
+
+query III
+SELECT q.k, q.id::INTEGER AS i, q.id * 3 = 0.3 AS e FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k > 3 ORDER BY 1
+----
+4	0	false
+5	2	false
+6	0	false
+
+query II
+EXPLAIN SELECT q.k, q.id::INTEGER AS i, q.id * 3 = 0.3 AS e FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k > 3 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT q.k, count(*) OVER (ORDER BY q.id RANGE BETWEEN 2.4 PRECEDING AND CURRENT ROW) AS n FROM (SELECT * FROM s.rn_ids) AS q ORDER BY 1
+----
+1	2
+2	1
+3	2
+4	1
+5	2
+6	2
+
+query II
+EXPLAIN SELECT q.k, count(*) OVER (ORDER BY q.id RANGE BETWEEN 2.4 PRECEDING AND CURRENT ROW) AS n FROM (SELECT * FROM s.rn_ids) AS q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+UPDATE s.rn_keys AS t SET v = 'hit' FROM (SELECT * FROM s.rn_ids) AS q WHERE q.id::DECIMAL(38,0) = t.n
+
+query II
+SELECT n, v FROM s.rn_keys ORDER BY n
+----
+42	hit
+1234567890123456	hit
+1234567890123460	b
+
+statement ok
+DELETE FROM s.rn_keys AS t USING (SELECT * FROM s.rn_ids) AS q WHERE q.id::DECIMAL(38,0) = t.n
+
+query II
+SELECT n, v FROM s.rn_keys ORDER BY n
+----
+1234567890123460	b
+
+statement ok
+DELETE FROM s.rn_keys AS t USING (SELECT * FROM s.rn_ids) AS q WHERE q.id * 3 = 0.3
+
+query I
+SELECT count(*) AS n FROM s.rn_keys
+----
+1
+
+# a value keeps its digits when it is stored
+statement ok
+INSERT INTO s.rn_ids SELECT k + 10, id FROM s.rn_ids WHERE k < 10 ON CONFLICT DO NOTHING
+
+query II
+EXPLAIN INSERT INTO s.rn_ids SELECT k + 10, id FROM s.rn_ids WHERE k < 10 ON CONFLICT DO NOTHING
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+INSERT INTO s.rn_ids SELECT rn_ids.k + 20, rn_ids.id FROM (SELECT * FROM s.rn_ids) AS rn_ids WHERE rn_ids.k < 10 ON CONFLICT DO NOTHING
+
+query II
+EXPLAIN INSERT INTO s.rn_ids SELECT rn_ids.k + 20, rn_ids.id FROM (SELECT * FROM s.rn_ids) AS rn_ids WHERE rn_ids.k < 10 ON CONFLICT DO NOTHING
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+INSERT INTO s.rn_ids WITH c AS (SELECT * FROM s.rn_ids) SELECT c.k + 30, max(c.id) FROM c WHERE c.k < 10 GROUP BY c.k ON CONFLICT DO NOTHING
+
+query II
+EXPLAIN INSERT INTO s.rn_ids WITH c AS (SELECT * FROM s.rn_ids) SELECT c.k + 30, max(c.id) FROM c WHERE c.k < 10 GROUP BY c.k ON CONFLICT DO NOTHING
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) AS n FROM s.rn_ids GROUP BY id ORDER BY 1
+----
+0.1	4
+0.30000000000000004	4
+2.5	4
+42.0	4
+1234567890123456.0	8
+
+statement ok
+UPDATE s.rn_ids AS t SET id = q.id FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k = t.k
+
+query II
+EXPLAIN UPDATE s.rn_ids AS t SET id = q.id FROM (SELECT * FROM s.rn_ids) AS q WHERE q.k = t.k
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+INSERT INTO s.rn_ids VALUES (6, 0.30000000000000004::DOUBLE), (1, 1234567890123456::DOUBLE) ON CONFLICT (k) DO UPDATE SET id = excluded.id
+
+query II
+EXPLAIN INSERT INTO s.rn_ids VALUES (6, 0.30000000000000004::DOUBLE), (1, 1234567890123456::DOUBLE) ON CONFLICT (k) DO UPDATE SET id = excluded.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+MERGE INTO s.rn_ids AS t USING (SELECT * FROM s.rn_ids) AS q ON t.k = q.k WHEN MATCHED THEN UPDATE SET id = q.id
+
+query II
+EXPLAIN MERGE INTO s.rn_ids AS t USING (SELECT * FROM s.rn_ids) AS q ON t.k = q.k WHEN MATCHED THEN UPDATE SET id = q.id
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, count(*) AS n FROM s.rn_ids GROUP BY id ORDER BY 1
+----
+0.1	4
+0.30000000000000004	4
+2.5	4
+42.0	4
+1234567890123456.0	8
+
+# MERGE compares the columns of its USING clause as DuckDB reads them
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rn_docs (id NUMERIC, doc JSONB, n INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rn_docs VALUES (9007199254740993, ''1.0'', 1), (9007199254740992, ''1.00'', 2), (3, ''2'', 3), (3, ''3'', 4)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+MERGE INTO s.rn_docs AS t USING (SELECT * FROM s.rn_docs WHERE n = 1) AS q USING (id) WHEN MATCHED THEN UPDATE SET n = t.n + 10
+
+query II
+EXPLAIN MERGE INTO s.rn_docs AS t USING (SELECT * FROM s.rn_docs WHERE n = 1) AS q USING (id) WHEN MATCHED THEN UPDATE SET n = t.n + 10
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT doc, n FROM s.rn_docs ORDER BY n
+----
+2	3
+3	4
+1.0	11
+1.00	12
+
+statement ok
+MERGE INTO s.rn_docs AS t USING s.rn_docs AS q USING (id, doc) WHEN MATCHED AND q.n = 12 THEN DELETE
+
+query II
+EXPLAIN MERGE INTO s.rn_docs AS t USING s.rn_docs AS q USING (id, doc) WHEN MATCHED AND q.n = 12 THEN DELETE
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT doc, n FROM s.rn_docs ORDER BY n
+----
+2	3
+3	4
+1.0	11
+
+statement ok
+DROP TABLE s.rn_items
+
+statement ok
+DROP TABLE s.rn_ids
+
+statement ok
+DROP TABLE s.rn_keys
+
+statement ok
+DROP TABLE s.rn_times
+
+statement ok
+DROP TABLE s.rn_texts
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN rn_text')
+
+statement ok
+DROP TABLE s.rn_docs

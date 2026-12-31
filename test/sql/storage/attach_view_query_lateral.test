@@ -1,0 +1,1292 @@
+# name: test/sql/storage/attach_view_query_lateral.test
+# description: Test that a join in a view and in a pushed query reads the tables on its left like in DuckDB
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA IF EXISTS s.vj CASCADE
+
+statement ok
+CREATE SCHEMA s.vj
+
+statement ok
+CREATE TABLE s.vj.o (x INTEGER, m INTEGER)
+
+statement ok
+CREATE TABLE s.vj.t (x INTEGER)
+
+statement ok
+CREATE TABLE s.vj.a (id INTEGER, n INTEGER)
+
+statement ok
+INSERT INTO s.vj.o VALUES (1, 5), (2, 6), (3, 7)
+
+statement ok
+INSERT INTO s.vj.t VALUES (1), (7)
+
+statement ok
+INSERT INTO s.vj.a VALUES (1, 10), (2, 20)
+
+# a subquery in front of a join reads a table on the left of the join, the outer query has the name as well
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, q.v FROM s.vj.t, LATERAL (SELECT t.x AS v) q JOIN s.vj.a ON a.id = q.v ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+
+query II
+SELECT t.x, q.v FROM s.vj.t, LATERAL (SELECT t.x AS v) q JOIN s.vj.a ON a.id = q.v ORDER BY 1
+----
+1	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, q.v FROM s.vj.t CROSS JOIN (LATERAL (SELECT x AS v) q JOIN s.vj.a ON a.id = v) ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+
+query II
+SELECT t.x, q.v FROM s.vj.t CROSS JOIN (LATERAL (SELECT x AS v) q JOIN s.vj.a ON a.id = v) ORDER BY 1
+----
+1	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t, LATERAL (SELECT x AS v) q JOIN s.vj.a ON a.id = q.v) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t, LATERAL (SELECT x AS v) q JOIN s.vj.a ON a.id = q.v) AS s FROM s.vj.o ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.x AS v) q JOIN s.vj.a ON a.id = q.v) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.x AS v) q JOIN s.vj.a ON a.id = q.v) AS s FROM s.vj.o ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(n) FROM s.vj.t, s.vj.a RIGHT JOIN (SELECT x AS v) q ON a.id = q.v) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	10
+2	10
+3	10
+
+query II
+SELECT x, (SELECT sum(n) FROM s.vj.t, s.vj.a RIGHT JOIN (SELECT x AS v) q ON a.id = q.v) AS s FROM s.vj.o ORDER BY 1
+----
+1	10
+2	10
+3	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(y) FROM s.vj.t AS o, (VALUES (o.x), (o.x + 1)) v(y) JOIN s.vj.a ON a.id = y) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT x, (SELECT sum(y) FROM s.vj.t AS o, (VALUES (o.x), (o.x + 1)) v(y) JOIN s.vj.a ON a.id = y) AS s FROM s.vj.o ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(r) FROM s.vj.t AS o, range(o.x) r JOIN s.vj.a ON a.id = r) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT x, (SELECT sum(r) FROM s.vj.t AS o, range(o.x) r JOIN s.vj.a ON a.id = r) AS s FROM s.vj.o ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a SEMI JOIN s.vj.o AS p ON a.id = p.x AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a SEMI JOIN s.vj.o AS p ON a.id = p.x AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a ANTI JOIN s.vj.o AS p ON a.id = p.x AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a ANTI JOIN s.vj.o AS p ON a.id = p.x AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, q.v, w.z FROM s.vj.t, (SELECT t.x AS v) q LEFT JOIN (s.vj.a JOIN (SELECT q.v + t.x + a.n AS z) w ON z > n) ON a.id = q.v ORDER BY 1
+
+query III
+SELECT * FROM s.vj.v
+----
+1	1	12
+7	7	NULL
+
+query III
+SELECT t.x, q.v, w.z FROM s.vj.t, (SELECT t.x AS v) q LEFT JOIN (s.vj.a JOIN (SELECT q.v + t.x + a.n AS z) w ON z > n) ON a.id = q.v ORDER BY 1
+----
+1	1	12
+7	7	NULL
+
+statement ok
+DELETE FROM s.vj.o WHERE EXISTS (SELECT 1 FROM s.vj.t, LATERAL (SELECT x AS v) q JOIN s.vj.a ON a.id = q.v AND a.id = 2)
+
+query II
+SELECT * FROM s.vj.o ORDER BY x
+----
+1	5
+2	6
+3	7
+
+# DuckDB takes the column of the nearest table on the left, Postgres looks at all of them at once
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT max(r) AS v FROM s.vj.t, s.vj.o LEFT JOIN range(x) AS r ON true
+----
+<REGEX>:.*cannot be translated to Postgres \(the column x of several tables on the left of a join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(v) AS v FROM s.vj.t, (s.vj.o AS p CROSS JOIN (s.vj.a CROSS JOIN (SELECT x AS v) q))
+----
+<REGEX>:.*cannot be translated to Postgres \(the column x of several tables on the left of a join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(v) AS v FROM s.vj.t RIGHT JOIN (s.vj.o AS p CROSS JOIN (SELECT x AS v) q) ON t.x = p.x
+----
+<REGEX>:.*cannot be translated to Postgres \(the column x of several tables on the left of a join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT count(*) AS n FROM s.vj.t, (s.vj.o AS p CROSS JOIN (SELECT q.v FROM s.vj.a AS r, (SELECT x + 1 AS v) AS q) AS w)
+----
+<REGEX>:.*cannot be translated to Postgres \(the column x of several tables on the left of a join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(v) AS v FROM s.vj.o, ((SELECT r.id AS z, 5 AS m FROM s.vj.a AS r) AS p CROSS JOIN (SELECT m + 1 AS v) AS q)
+----
+<REGEX>:.*cannot be translated to Postgres \(the column m of several tables on the left of a join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(c.n) AS n FROM s.vj.a AS c WHERE EXISTS (SELECT 1 FROM s.vj.o, ((SELECT c.id AS z, 5 AS m) AS p CROSS JOIN (SELECT m + 1 AS v) AS q) WHERE q.v = 6)
+----
+<REGEX>:.*cannot be translated to Postgres \(the column m of several tables on the left of a join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(c.n) AS n FROM s.vj.a AS c WHERE EXISTS (SELECT 1 FROM (SELECT c.id AS z, 5 AS m) AS p, (s.vj.o CROSS JOIN (SELECT m + 1 AS v) AS q) WHERE q.v = 7)
+----
+<REGEX>:.*cannot be translated to Postgres \(the column m of several tables on the left of a join\).*
+
+query I
+SELECT max(r) AS v FROM s.vj.t, s.vj.o LEFT JOIN range(x) AS r ON true
+----
+2
+
+query I
+SELECT sum(v) AS v FROM s.vj.t RIGHT JOIN (s.vj.o AS p CROSS JOIN (SELECT x AS v) q) ON t.x = p.x
+----
+6
+
+query I
+SELECT sum(v) AS v FROM s.vj.t, (s.vj.o AS p CROSS JOIN (s.vj.a CROSS JOIN (SELECT x AS v) q))
+----
+24
+
+query I
+SELECT count(*) AS n FROM s.vj.t, (s.vj.o AS p CROSS JOIN (SELECT q.v FROM s.vj.a AS r, (SELECT x + 1 AS v) AS q) AS w)
+----
+12
+
+query I
+SELECT sum(v) AS v FROM s.vj.o, ((SELECT r.id AS z, 5 AS m FROM s.vj.a AS r) AS p CROSS JOIN (SELECT m + 1 AS v) AS q)
+----
+36
+
+query I
+SELECT sum(c.n) AS n FROM s.vj.a AS c WHERE EXISTS (SELECT 1 FROM s.vj.o, ((SELECT c.id AS z, 5 AS m) AS p CROSS JOIN (SELECT m + 1 AS v) AS q) WHERE q.v = 6)
+----
+30
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT count(*) AS n FROM s.vj.a AS l, (s.vj.a AS o CROSS JOIN (SELECT id.x FROM s.vj.t AS id WHERE id.x = o.id) AS q)
+
+query I
+SELECT * FROM s.vj.v
+----
+2
+
+query I
+SELECT count(*) AS n FROM s.vj.a AS l, (s.vj.a AS o CROSS JOIN (SELECT id.x FROM s.vj.t AS id WHERE id.x = o.id) AS q)
+----
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(v) AS v FROM s.vj.t, (s.vj.o AS p CROSS JOIN (s.vj.a CROSS JOIN (SELECT p.x AS v) q))
+
+query I
+SELECT * FROM s.vj.v
+----
+24
+
+query I
+SELECT sum(v) AS v FROM s.vj.t, (s.vj.o AS p CROSS JOIN (s.vj.a CROSS JOIN (SELECT p.x AS v) q))
+----
+24
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(v) AS v FROM s.vj.t, (s.vj.o AS p CROSS JOIN (SELECT x AS v FROM s.vj.t AS r) q)
+
+query I
+SELECT * FROM s.vj.v
+----
+48
+
+query I
+SELECT sum(v) AS v FROM s.vj.t, (s.vj.o AS p CROSS JOIN (SELECT x AS v FROM s.vj.t AS r) q)
+----
+48
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(w) AS v FROM s.vj.t, (s.vj.a CROSS JOIN (SELECT sum(v) AS w FROM s.vj.o, (SELECT x AS v) q) r)
+
+query I
+SELECT * FROM s.vj.v
+----
+24
+
+query I
+SELECT sum(w) AS v FROM s.vj.t, (s.vj.a CROSS JOIN (SELECT sum(v) AS w FROM s.vj.o, (SELECT x AS v) q) r)
+----
+24
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT sum(v) AS v FROM s.vj.t, (s.vj.a CROSS JOIN (SELECT (SELECT x + n) AS v) q)
+
+query I
+SELECT * FROM s.vj.v
+----
+76
+
+query I
+SELECT sum(v) AS v FROM s.vj.t, (s.vj.a CROSS JOIN (SELECT (SELECT x + n) AS v) q)
+----
+76
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(v) FROM s.vj.a, (s.vj.t AS p CROSS JOIN (SELECT m + n AS v) q)) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	80
+2	84
+3	88
+
+query II
+SELECT x, (SELECT sum(v) FROM s.vj.a, (s.vj.t AS p CROSS JOIN (SELECT m + n AS v) q)) AS s FROM s.vj.o ORDER BY 1
+----
+1	80
+2	84
+3	88
+
+# Postgres does not find a table on the left of a join in the condition of the join
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, a.id FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND t.x = 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND x = 1) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o, (s.vj.a JOIN s.vj.a AS b ON a.id = b.id) JOIN s.vj.a AS c ON c.id = b.id AND o.x = 1) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON EXISTS (SELECT 1 FROM s.vj.a AS c WHERE c.id = x)) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM (SELECT x + 1 AS y FROM s.vj.t) t, s.vj.a LEFT JOIN s.vj.a AS b ON a.id = b.id AND y = 2) AS s FROM (SELECT x, m AS y FROM s.vj.o) o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, a.id FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND EXISTS (SELECT 1 FROM range(3) WHERE range = t.x)
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT t.x, a.id FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND EXISTS (SELECT 1 FROM range(3) WHERE range = t.x) ORDER BY 1, 2
+----
+1	1
+1	2
+
+query II
+SELECT t.x, a.id FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND t.x = 1 ORDER BY 1, 2
+----
+1	1
+1	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND x = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o, (s.vj.a JOIN s.vj.a AS b ON a.id = b.id) JOIN s.vj.a AS c ON c.id = b.id AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON EXISTS (SELECT 1 FROM s.vj.a AS c WHERE c.id = x)) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+query II
+SELECT x, (SELECT count(*) FROM (SELECT x + 1 AS y FROM s.vj.t) t, s.vj.a LEFT JOIN s.vj.a AS b ON a.id = b.id AND y = 2) AS s FROM (SELECT x, m AS y FROM s.vj.o) o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+statement ok
+UPDATE s.vj.o SET m = (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND x = 1)
+
+statement ok
+DELETE FROM s.vj.o AS q WHERE NOT EXISTS (SELECT 1 FROM s.vj.a AS q, s.vj.a JOIN s.vj.a AS b ON b.id = q.id)
+
+query II
+SELECT * FROM s.vj.o ORDER BY x
+----
+1	2
+2	2
+3	2
+
+# other names in the condition are the ones of the join or of an outer query
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, a.id, b.n FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vj.v
+----
+1	1	10
+1	2	20
+7	1	10
+7	2	20
+
+query III
+SELECT t.x, a.id, b.n FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id ORDER BY 1, 2
+----
+1	1	10
+1	2	20
+7	1	10
+7	2	20
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	4
+2	0
+3	0
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	0
+3	0
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND m = 2 AND b.n = 10) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND m = 2 AND b.n = 10) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, (SELECT x AS v) q JOIN s.vj.a ON id = v AND EXISTS (SELECT 1 FROM s.vj.a AS c WHERE c.id = v AND m = 2)) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, (SELECT x AS v) q JOIN s.vj.a ON id = v AND EXISTS (SELECT 1 FROM s.vj.a AS c WHERE c.id = v AND m = 2)) AS s FROM s.vj.o ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND x = 1, s.vj.t) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	4
+2	0
+3	0
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND x = 1, s.vj.t) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	0
+3	0
+
+# a table on the left hides a table of the outer query only with the columns that it has
+statement ok
+UPDATE s.vj.o SET m = x + 4
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND o.m = 5) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	4
+2	0
+3	0
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND o.m = 5) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	0
+3	0
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM (SELECT 1 AS v) AS o, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND o.x > 1) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	0
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM (SELECT 1 AS v) AS o, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND o.x > 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	0
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, (VALUES (x), (m)) AS q(v) JOIN s.vj.a ON a.id = o.x) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	4
+2	4
+3	0
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, (VALUES (x), (m)) AS q(v) JOIN s.vj.a ON a.id = o.x) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	4
+3	0
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND EXISTS (SELECT 1 FROM s.vj.o AS c WHERE x = a.id AND m = 5)) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND EXISTS (SELECT 1 FROM s.vj.o AS c WHERE x = a.id AND m = 5)) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.a AS c, (SELECT 1 AS v) q JOIN s.vj.a ON id = v AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	2
+2	0
+3	0
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.a AS c, (SELECT 1 AS v) q JOIN s.vj.a ON id = v AND o.x = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	2
+2	0
+3	0
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.a AS c, (VALUES (c.id), (m)) AS q(v) JOIN s.vj.a ON a.id = id AND n > 10) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	4
+2	4
+3	4
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.a AS c, (VALUES (c.id), (m)) AS q(v) JOIN s.vj.a ON a.id = id AND n > 10) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS p, (VALUES (p.x), (m)) AS q(v) JOIN s.vj.a ON a.id = id AND m <> 6) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	8
+2	0
+3	8
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS p, (VALUES (p.x), (m)) AS q(v) JOIN s.vj.a ON a.id = id AND m <> 6) AS s FROM s.vj.o ORDER BY 1
+----
+1	8
+2	0
+3	8
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM range(n) AS q, s.vj.a AS r JOIN (SELECT m AS v, n AS w) AS a ON r.n = n AND o.n <> 7) AS s FROM (SELECT x, m, 2 AS n FROM s.vj.o) AS o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	4
+2	4
+3	4
+
+query II
+SELECT x, (SELECT count(*) FROM range(n) AS q, s.vj.a AS r JOIN (SELECT m AS v, n AS w) AS a ON r.n = n AND o.n <> 7) AS s FROM (SELECT x, m, 2 AS n FROM s.vj.o) AS o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(col0) FROM s.vj.t AS o, (VALUES (o.x), (o.x + 1)) JOIN s.vj.a ON a.id = col0) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT x, (SELECT sum(col0) FROM s.vj.t AS o, (VALUES (o.x), (o.x + 1)) JOIN s.vj.a ON a.id = col0) AS s FROM s.vj.o ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM (SELECT x AS y) AS q, s.vj.a AS r JOIN s.vj.a AS b ON r.id = b.id AND EXISTS (SELECT 1 FROM s.vj.a AS c WHERE c.id = b.id AND c.id = q.y)) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, a.id FROM s.vj.t, s.vj.a JOIN s.vj.a AS b ON a.id = b.id AND vj.t.x = 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.a AS o FULL JOIN s.vj.o AS r ON r.m = id, (VALUES (x), (m)) AS q(v) JOIN s.vj.o AS p ON p.x = o.id) AS s FROM (SELECT x, m, 1 AS id FROM s.vj.o) o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.a AS o FULL JOIN s.vj.o AS r ON r.m = id, (VALUES (x), (m)) AS q(v) JOIN s.vj.o AS p ON p.x = o.id) AS s FROM (SELECT x, m, 1 AS id FROM s.vj.o) o ORDER BY 1
+----
+1	4
+2	4
+3	4
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.m AS v) q JOIN s.vj.a ON a.id = 1) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.m AS v) q) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(y) FROM s.vj.t AS o, (VALUES (o.m)) v(y)) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a SEMI JOIN s.vj.a AS b ON a.id = b.id AND o.m = 5) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.a, (s.vj.t AS o CROSS JOIN (SELECT o.m AS v) q)) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.a, (s.vj.t AS o CROSS JOIN (SELECT o.m AS v) q)) AS s FROM s.vj.o ORDER BY 1
+----
+1	20
+2	24
+3	28
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.m AS v) q JOIN s.vj.a ON a.id = 1) AS s FROM s.vj.o ORDER BY 1
+----
+1	10
+2	12
+3	14
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.m AS v) q) AS s FROM s.vj.o ORDER BY 1
+----
+1	10
+2	12
+3	14
+
+query II
+SELECT x, (SELECT sum(y) FROM s.vj.t AS o, (VALUES (o.m)) v(y)) AS s FROM s.vj.o ORDER BY 1
+----
+1	10
+2	12
+3	14
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a SEMI JOIN s.vj.a AS b ON a.id = b.id AND o.m = 5) AS s FROM s.vj.o ORDER BY 1
+----
+1	4
+2	0
+3	0
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o, s.vj.a ANTI JOIN s.vj.a AS b ON a.id = b.id AND o.m = 5) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT max(w) FROM s.vj.t AS o, (SELECT o.x AS v, o.m AS w) AS q) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(v) FROM s.vj.t JOIN s.vj.a AS o ON o.id = t.x, (SELECT o.x AS v) AS q) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.x of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(v) FROM range(3) AS o, (SELECT o.x AS v) q) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.x of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(v) FROM range(3), (SELECT range.x AS v) q) AS s FROM s.vj.o AS range
+----
+<REGEX>:.*cannot be translated to Postgres \(range\.x of an outer query beside another table range\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o FULL JOIN range(o.m) AS r ON r.r = o.x) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.t AS o RIGHT JOIN (range(o.m) AS r CROSS JOIN s.vj.a) ON r.r = o.x) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o FULL JOIN range(o.m) AS r ON r.r = o.x) AS s FROM s.vj.o ORDER BY 1
+----
+1	6
+2	7
+3	8
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.t AS o RIGHT JOIN (range(o.m) AS r CROSS JOIN s.vj.a) ON r.r = o.x) AS s FROM s.vj.o ORDER BY 1
+----
+1	10
+2	12
+3	14
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o RIGHT JOIN ((SELECT o.m AS v) q JOIN s.vj.a ON a.id = 1) ON q.v > 5) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	5
+2	12
+3	14
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o RIGHT JOIN ((SELECT o.m AS v) q JOIN s.vj.a ON a.id = 1) ON q.v > 5) AS s FROM s.vj.o ORDER BY 1
+----
+1	5
+2	12
+3	14
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o RIGHT JOIN (SELECT o.m AS v) q ON q.v > 5) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	5
+2	12
+3	14
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o RIGHT JOIN (SELECT o.m AS v) q ON q.v > 5) AS s FROM s.vj.o ORDER BY 1
+----
+1	5
+2	12
+3	14
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(v) FROM s.vj.t SEMI JOIN s.vj.a AS o ON o.id = t.x, (SELECT o.x AS v) AS q) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+2	2
+3	3
+
+query II
+SELECT x, (SELECT sum(v) FROM s.vj.t SEMI JOIN s.vj.a AS o ON o.id = t.x, (SELECT o.x AS v) AS q) AS s FROM s.vj.o ORDER BY 1
+----
+1	1
+2	2
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(v) FROM s.vj.t ANTI JOIN s.vj.a AS o ON o.id = t.x, (SELECT o.x AS v) AS q) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+2	2
+3	3
+
+query II
+SELECT x, (SELECT sum(v) FROM s.vj.t ANTI JOIN s.vj.a AS o ON o.id = t.x, (SELECT o.x AS v) AS q) AS s FROM s.vj.o ORDER BY 1
+----
+1	1
+2	2
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT c.id, q.v FROM s.vj.a AS c, (SELECT c.m AS v FROM s.vj.t AS r JOIN s.vj.o AS c ON c.x = r.x) q ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vj.v
+----
+1	5
+2	5
+
+query II
+SELECT c.id, q.v FROM s.vj.a AS c, (SELECT c.m AS v FROM s.vj.t AS r JOIN s.vj.o AS c ON c.x = r.x) q ORDER BY 1, 2
+----
+1	5
+2	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT c.id, q.v FROM s.vj.a AS c, (SELECT (SELECT max(c.m) FROM s.vj.o AS c WHERE c.x = r.x) AS v FROM s.vj.t AS r) q ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vj.v
+----
+1	5
+1	NULL
+2	5
+2	NULL
+
+query II
+SELECT c.id, q.v FROM s.vj.a AS c, (SELECT (SELECT max(c.m) FROM s.vj.o AS c WHERE c.x = r.x) AS v FROM s.vj.t AS r) q ORDER BY 1, 2
+----
+1	5
+1	NULL
+2	5
+2	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS p, (SELECT o.m AS v FROM s.vj.o WHERE o.x = p.x) q) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	5
+2	5
+3	5
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS p, (SELECT o.m AS v FROM s.vj.o WHERE o.x = p.x) q) AS s FROM s.vj.o ORDER BY 1
+----
+1	5
+2	5
+3	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.m AS v FROM s.vj.o WHERE o.x = 2) q) AS s FROM s.vj.o ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	12
+2	12
+3	12
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT o.m AS v FROM s.vj.o WHERE o.x = 2) q) AS s FROM s.vj.o ORDER BY 1
+----
+1	12
+2	12
+3	12
+
+statement ok
+DELETE FROM s.vj.o WHERE x IN (SELECT max(r) FROM s.vj.t, s.vj.o AS p LEFT JOIN range(x) AS r ON true)
+
+query I
+SELECT x FROM s.vj.o ORDER BY x
+----
+1
+3
+
+# a table inside a subquery of the condition does not hide the table on the left
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT q.x FROM s.vj.o AS q) AS z WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT q.x FROM s.vj.o AS q) AS z WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH z AS (SELECT q.x FROM s.vj.o AS q) SELECT 1 FROM z WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH z AS (SELECT q.x FROM s.vj.o AS q) SELECT 1 FROM z WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z ANTI JOIN s.vj.a AS q ON q.id = z.x WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z ANTI JOIN s.vj.a AS q ON q.id = z.x WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS q WHERE q.x = 9 UNION ALL SELECT 1 FROM s.vj.t AS z WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS q WHERE q.x = 9 UNION ALL SELECT 1 FROM s.vj.t AS z WHERE q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z WHERE q.m = 5 UNION ALL SELECT 1 FROM s.vj.t AS q WHERE q.x = 9)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z WHERE q.m = 5 UNION ALL SELECT 1 FROM s.vj.t AS q WHERE q.x = 9)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH z AS (SELECT q.m AS v) SELECT 1 FROM z WHERE v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH z AS (SELECT q.m AS v) SELECT 1 FROM z WHERE v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH y AS (SELECT p.id AS v), z AS (SELECT q.m AS v) SELECT 1 FROM z, y WHERE z.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH y AS (SELECT p.id AS v), z AS (SELECT q.m AS v) SELECT 1 FROM z, y WHERE z.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z, (SELECT p.id AS u, q.m AS v) AS w WHERE w.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z, (SELECT p.id AS u, q.m AS v) AS w WHERE w.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH RECURSIVE z AS (SELECT q.m AS v UNION SELECT z.v + 1 FROM z WHERE z.v < 3) SELECT 1 FROM z WHERE z.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH RECURSIVE z AS (SELECT q.m AS v UNION SELECT z.v + 1 FROM z WHERE z.v < 3) SELECT 1 FROM z WHERE z.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH RECURSIVE z AS (SELECT 1 AS v UNION SELECT z.v + q.m FROM z WHERE z.v < 3) SELECT 1 FROM z WHERE z.v = 6)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (WITH RECURSIVE z AS (SELECT 1 AS v UNION SELECT z.v + q.m FROM z WHERE z.v < 3) SELECT 1 FROM z WHERE z.v = 6)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT q.m AS v) AS w, s.vj.t AS z WHERE w.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT q.m AS v) AS w, s.vj.t AS z WHERE w.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z, (SELECT q.m AS v) AS w WHERE w.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z, (SELECT q.m AS v) AS w WHERE w.v = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z JOIN s.vj.a AS y ON q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z JOIN s.vj.a AS y ON q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT z.x FROM s.vj.t AS z GROUP BY z.x HAVING q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT z.x FROM s.vj.t AS z GROUP BY z.x HAVING q.m = 5)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT z.id FROM s.vj.a AS z ORDER BY z.id * (q.m - 6) LIMIT 1) AS y WHERE y.id = 2)) ON p.id = q.x) AS s FROM s.vj.o AS q ORDER BY 1
+----
+1	2
+3	2
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT z.id FROM s.vj.a AS z ORDER BY z.id * (q.m - 6) LIMIT 1) AS y WHERE y.id = 2)) ON p.id = q.x) AS s FROM s.vj.o AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT q.x FROM s.vj.o AS q WHERE q.m = 5) AS z WHERE z.x = p.id AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	0
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (SELECT q.x FROM s.vj.o AS q WHERE q.m = 5) AS z WHERE z.x = p.id AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+----
+1	0
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z JOIN s.vj.o AS q ON q.m = 5 AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	0
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.t AS z JOIN s.vj.o AS q ON q.m = 5 AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+----
+1	0
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.o AS q JOIN s.vj.t AS z ON q.m = 5 AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	0
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.o AS q JOIN s.vj.t AS z ON q.m = 5 AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+----
+1	0
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.o AS q, (SELECT q.m AS v) AS w WHERE w.v = 5 AND q.x = p.id AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	0
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM s.vj.o AS q, (SELECT q.m AS v) AS w WHERE w.v = 5 AND q.x = p.id AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+----
+1	0
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (WITH RECURSIVE z AS (SELECT q.x FROM s.vj.o AS q UNION SELECT z.x + 1 FROM z WHERE z.x < 3) SELECT x FROM z) AS w WHERE w.x = p.id AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	0
+3	2
+
+query II
+SELECT x, (SELECT count(*) FROM s.vj.o AS q JOIN (s.vj.a AS p JOIN s.vj.t AS r ON EXISTS (SELECT 1 FROM (WITH RECURSIVE z AS (SELECT q.x FROM s.vj.o AS q UNION SELECT z.x + 1 FROM z WHERE z.x < 3) SELECT x FROM z) AS w WHERE w.x = p.id AND e.x > 1)) ON p.id = q.x) AS s FROM s.vj.o AS e ORDER BY 1
+----
+1	0
+3	2
+
+query II
+SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT (SELECT o.m FROM (SELECT count(o.x) AS n FROM s.vj.o AS o) AS z) AS v) q) AS s FROM s.vj.o ORDER BY 1
+----
+1	10
+3	14
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(q.v) FROM s.vj.t AS o, (SELECT (SELECT o.m FROM (SELECT count(o.x) AS n FROM s.vj.o AS o) AS z) AS v) q) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+query II
+SELECT x, (WITH o AS (SELECT 1 AS x) SELECT sum(q.v) FROM o, LATERAL (SELECT o.m AS v) AS q) AS s FROM s.vj.o ORDER BY 1
+----
+1	5
+3	7
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (WITH o AS (SELECT 1 AS x) SELECT sum(q.v) FROM o, LATERAL (SELECT o.m AS v) AS q) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(o\.m of an outer query beside another table o\).*
+
+# the tables on the left read a column of the outer query that they have as well
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT t.x, (SELECT count(*) FROM (SELECT x AS q) AS q LEFT JOIN s.vj.t AS t ON true, s.vj.o AS a, s.vj.a AS o LEFT JOIN (SELECT id + 1 AS v, t.x AS w) AS p ON p.v = p.v) AS s FROM s.vj.t AS t ORDER BY 1
+
+query II
+SELECT * FROM s.vj.v
+----
+1	8
+7	8
+
+query II
+SELECT t.x, (SELECT count(*) FROM (SELECT x AS q) AS q LEFT JOIN s.vj.t AS t ON true, s.vj.o AS a, s.vj.a AS o LEFT JOIN (SELECT id + 1 AS v, t.x AS w) AS p ON p.v = p.v) AS s FROM s.vj.t AS t ORDER BY 1
+----
+1	8
+7	8
+
+query II
+SELECT x, (SELECT sum(e.id) FROM (SELECT x AS v) AS q, s.vj.t AS b, s.vj.o AS c, (s.vj.a AS e JOIN s.vj.a AS f ON e.id = q.v)) AS s FROM s.vj.o ORDER BY 1
+----
+1	8
+3	NULL
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(e.id) FROM (SELECT x AS v) AS q, s.vj.t AS b, s.vj.o AS c, (s.vj.a AS e JOIN s.vj.a AS f ON e.id = q.v)) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+query II
+SELECT x, (SELECT sum(w.z) FROM (SELECT x AS v) AS q, s.vj.t AS b, s.vj.o AS c, (s.vj.t AS d JOIN LATERAL (SELECT x AS z) AS w ON w.z = d.x)) AS s FROM s.vj.o ORDER BY 1
+----
+1	32
+3	32
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT x, (SELECT sum(w.z) FROM (SELECT x AS v) AS q, s.vj.t AS b, s.vj.o AS c, (s.vj.t AS d JOIN LATERAL (SELECT x AS z) AS w ON w.z = d.x)) AS s FROM s.vj.o
+----
+<REGEX>:.*cannot be translated to Postgres \(the column x of several tables on the left of a join\).*
+
+query II
+SELECT a.x, d.v FROM s.vj.o AS a JOIN (LATERAL (SELECT a.x + 1 AS y) AS b JOIN (LATERAL (SELECT a.x + 2 AS y) AS c JOIN LATERAL (SELECT y AS v) AS d ON true) ON true) ON true ORDER BY 1
+----
+1	3
+3	5
+
+statement error
+CREATE OR REPLACE VIEW s.vj.v AS SELECT a.x, d.v FROM s.vj.o AS a JOIN (LATERAL (SELECT a.x + 1 AS y) AS b JOIN (LATERAL (SELECT a.x + 2 AS y) AS c JOIN LATERAL (SELECT y AS v) AS d ON true) ON true) ON true
+----
+<REGEX>:.*cannot be translated to Postgres \(the column y of several tables on the left of a join\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vj.v AS SELECT o.x, q.m FROM s.vj.o, LATERAL (SELECT (SELECT s.k) AS m FROM (SELECT o.x AS k) AS s GROUP BY ROLLUP (s.k)) AS q ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vj.v
+----
+1	1
+1	NULL
+3	3
+3	NULL
+
+query II
+SELECT o.x, q.m FROM s.vj.o, LATERAL (SELECT (SELECT s.k) AS m FROM (SELECT o.x AS k) AS s GROUP BY ROLLUP (s.k)) AS q ORDER BY 1, 2
+----
+1	1
+1	NULL
+3	3
+3	NULL
+
+statement ok
+DROP SCHEMA s.vj CASCADE

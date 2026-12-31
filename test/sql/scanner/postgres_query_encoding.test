@@ -1,0 +1,56 @@
+# name: test/sql/scanner/postgres_query_encoding.test
+# description: Test running postgres_query in a database with another encoding than the client
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE IF EXISTS query_latin1 WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('s', 'CREATE DATABASE query_latin1 TEMPLATE template0 ENCODING ''LATIN1'' LC_COLLATE ''C'' LC_CTYPE ''C''', use_transaction = false)
+
+statement ok
+ATTACH 'dbname=query_latin1 client_encoding=UTF8' AS s1 (TYPE POSTGRES)
+
+# Postgres does not cut a name of 32 bytes that has 64 bytes for the client
+statement ok
+CALL postgres_execute('s1', replace('CREATE TABLE encoding_name (q INTEGER, c INTEGER)', 'q', repeat('é', 32)))
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO encoding_name VALUES (7, 5)')
+
+query I
+SELECT #1 FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM encoding_name AS t',
+preliminary_queries=['ALTER TABLE encoding_name DROP COLUMN c', 'ALTER TABLE encoding_name ADD COLUMN d INTEGER DEFAULT 9'])
+----
+7
+
+query I
+SELECT #1 FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM encoding_name AS t',
+preliminary_queries=['ALTER TABLE encoding_name DROP COLUMN d'])
+----
+7
+
+statement ok
+ALTER TABLE s1.encoding_name ADD COLUMN x INTEGER
+
+query II
+SELECT #1, #2 FROM postgres_query('s1', 'SELECT t.*, 1 AS x FROM encoding_name AS t',
+preliminary_queries=['ALTER TABLE encoding_name DROP COLUMN x'])
+----
+7	1
+
+statement ok
+DETACH s1
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE query_latin1 WITH (FORCE)', use_transaction = false)

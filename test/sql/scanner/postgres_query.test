@@ -356,6 +356,722 @@ SELECT column_name FROM (DESCRIBE FROM postgres_query('s1', 'SELECT 41, 42, 43')
 ?column?_1
 ?column?_2
 
+query I
+SELECT "?column?_1" FROM postgres_query('s1', 'SELECT 41, 42, 43')
+----
+42
+
+# the addresses are read with a cast
+query II
+FROM postgres_query('s1', 'SELECT ''10.0.0.1''::INET AS ip, ''10.0.0.2''::INET AS ip')
+----
+10.0.0.1/32	10.0.0.2/32
+
+# a result can have the name that DuckDB gives to another one
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS dup_orders, dup_customers')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE dup_orders (id INTEGER, customer INTEGER, id_1 INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO dup_orders VALUES (1, 10, 71), (2, 20, 72)')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE dup_customers (id INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO dup_customers VALUES (10), (20)')
+
+query I
+SELECT column_name FROM (DESCRIBE
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer'))
+----
+id
+id_1
+id_1_1
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+10
+20
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+WHERE id_1 = 10
+----
+10
+
+# also without the remote pushdown
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id, o.id_1 FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+10
+20
+
+statement ok
+RESET disabled_optimizers
+
+# and without a column of that name
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE dup_orders DROP COLUMN id_1')
+
+query I
+SELECT id
+FROM postgres_query('s1', 'SELECT o.id, c.id FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+1
+2
+
+query I
+SELECT id_1
+FROM postgres_query('s1', 'SELECT o.id, c.id FROM dup_customers c JOIN dup_orders o ON c.id = o.customer')
+ORDER BY ALL
+----
+10
+20
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE dup_orders, dup_customers')
+
+# Postgres cuts a name at 63 bytes, the one that DuckDB gives becomes the name of the third result
+query I
+SELECT #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+1
+
+query I
+SELECT #2 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+2
+
+query I
+SELECT #3 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+3
+
+query III
+SELECT #3, #2, #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x_', 'x', repeat('x', 62)))
+----
+3	2	1
+
+query III
+FROM postgres_query('s1', replace(
+'SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x, ''10.0.0.3''::INET AS x_', 'x', repeat('x', 62)))
+----
+10.0.0.1/32	10.0.0.2/32	10.0.0.3/32
+
+# or the names of the second and the third result become one
+query I
+SELECT #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+1
+
+query I
+SELECT #2 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+2
+
+query I
+SELECT #3 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+3
+
+query III
+SELECT #3, #2, #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x, 3 AS x', 'x', repeat('x', 62)))
+----
+3	2	1
+
+query III
+FROM postgres_query('s1', replace(
+'SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x, ''10.0.0.3''::INET AS x', 'x', repeat('x', 62)))
+----
+10.0.0.1/32	10.0.0.2/32	10.0.0.3/32
+
+# or the name of the second result becomes the name of the first
+query I
+SELECT #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x', 'x', repeat('x', 63)))
+----
+1
+
+query I
+SELECT #2 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x', 'x', repeat('x', 63)))
+----
+2
+
+query II
+SELECT #2, #1 FROM postgres_query('s1', replace('SELECT 1 AS x, 2 AS x', 'x', repeat('x', 63)))
+----
+2	1
+
+query II
+FROM postgres_query('s1', replace('SELECT ''10.0.0.1''::INET AS x, ''10.0.0.2''::INET AS x', 'x', repeat('x', 63)))
+----
+10.0.0.1/32	10.0.0.2/32
+
+# a prepared read of a part goes by the names after the result lost a column and gained one
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_swap')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_swap (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_swap VALUES (3, 4, 5)')
+
+statement ok
+PREPARE swap_default AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_swap AS t')
+
+statement ok
+PREPARE swap_binary AS
+SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_swap AS t', query_mode='PLAIN_QUERY_BINARY')
+
+statement ok
+PREPARE swap_text AS
+SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_swap AS t', query_mode='PLAIN_QUERY_TEXT')
+
+query I
+EXECUTE swap_default
+----
+5
+
+query I
+EXECUTE swap_binary
+----
+5
+
+query I
+EXECUTE swap_text
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_swap DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_swap ADD COLUMN d INTEGER DEFAULT 9')
+
+query I
+EXECUTE swap_default
+----
+5
+
+query I
+EXECUTE swap_binary
+----
+5
+
+query I
+EXECUTE swap_text
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_swap')
+
+# or after the column that it reads was dropped and added again
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_again')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_again (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_again VALUES (3, 4, 5)')
+
+statement ok
+PREPARE again_first AS SELECT a FROM postgres_query('s1', 'SELECT t.* FROM prepared_again AS t')
+
+query I
+EXECUTE again_first
+----
+3
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_again DROP COLUMN a')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_again ADD COLUMN a INTEGER DEFAULT 7')
+
+query I
+EXECUTE again_first
+----
+7
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_again')
+
+# or after the result gained a column of another type
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_type')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_type (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_type VALUES (3, 4, 5)')
+
+statement ok
+PREPARE type_last AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_type AS t')
+
+query I
+EXECUTE type_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_type DROP COLUMN b')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_type ADD COLUMN d TEXT DEFAULT ''x''')
+
+query I
+EXECUTE type_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_type')
+
+# or after the result only lost a column, behind or in front of the one read, or only gained one
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_lost')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_lost (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_lost VALUES (3, 4, 5)')
+
+statement ok
+PREPARE lost_first AS SELECT a FROM postgres_query('s1', 'SELECT t.* FROM prepared_lost AS t')
+
+statement ok
+PREPARE lost_last AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_lost AS t')
+
+query I
+EXECUTE lost_first
+----
+3
+
+query I
+EXECUTE lost_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_lost DROP COLUMN b')
+
+query I
+EXECUTE lost_first
+----
+3
+
+query I
+EXECUTE lost_last
+----
+5
+
+statement ok
+PREPARE gained_last AS SELECT c FROM postgres_query('s1', 'SELECT t.* FROM prepared_lost AS t')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_lost ADD COLUMN d INTEGER DEFAULT 9')
+
+query I
+EXECUTE gained_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_lost')
+
+# and a prepared INSERT stores the column that it names
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS prepared_rows')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE prepared_rows (id INTEGER, customer INTEGER, ref INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO prepared_rows VALUES (1, 10, 71), (2, 20, 72)')
+
+statement ok
+CREATE TABLE prepared_refs (ref INTEGER)
+
+statement ok
+PREPARE rows_select AS SELECT ref FROM postgres_query('s1', 'SELECT t.* FROM prepared_rows AS t') ORDER BY ALL
+
+statement ok
+PREPARE rows_insert AS INSERT INTO prepared_refs
+SELECT ref FROM postgres_query('s1', 'SELECT t.* FROM prepared_rows AS t')
+
+query I
+EXECUTE rows_select
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_rows DROP COLUMN customer')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE prepared_rows ADD COLUMN batch INTEGER DEFAULT 91')
+
+query I
+EXECUTE rows_select
+----
+71
+72
+
+statement ok
+EXECUTE rows_insert
+
+query I
+SELECT ref FROM prepared_refs ORDER BY ALL
+----
+71
+72
+
+statement ok
+DROP TABLE prepared_refs
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE prepared_rows')
+
+# with a repeated name the statement is bound again when it is executed
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS repeated_orders, repeated_customers')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE repeated_customers (id INTEGER, zone INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO repeated_customers VALUES (10, 5), (20, 6)')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE repeated_orders (id INTEGER, customer INTEGER, ref INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO repeated_orders VALUES (1, 10, 71), (2, 20, 72)')
+
+statement ok
+PREPARE repeated_name AS SELECT id_1 FROM postgres_query('s1',
+'SELECT c.*, o.* FROM repeated_customers c JOIN repeated_orders o ON c.id = o.customer') ORDER BY ALL
+
+statement ok
+PREPARE other_name AS SELECT ref FROM postgres_query('s1',
+'SELECT c.*, o.* FROM repeated_customers c JOIN repeated_orders o ON c.id = o.customer') ORDER BY ALL
+
+query I
+EXECUTE repeated_name
+----
+1
+2
+
+query I
+EXECUTE other_name
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE repeated_customers DROP COLUMN zone')
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE repeated_orders ADD COLUMN flag INTEGER DEFAULT 91')
+
+query I
+EXECUTE repeated_name
+----
+1
+2
+
+query I
+EXECUTE other_name
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'ALTER TABLE repeated_orders DROP COLUMN flag')
+
+query I
+EXECUTE repeated_name
+----
+1
+2
+
+query I
+EXECUTE other_name
+----
+71
+72
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE repeated_orders, repeated_customers')
+
+# the preliminary queries of a statement can change the results that its bind described
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_swap, early_prepared')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_swap (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_swap VALUES (3, 4, 5)')
+
+query I
+SELECT c FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_swap AS t', preliminary_queries=[
+'ALTER TABLE early_swap DROP COLUMN b', 'ALTER TABLE early_swap ADD COLUMN d INTEGER DEFAULT 9'])
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_prepared (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_prepared VALUES (3, 4, 5)')
+
+statement ok
+PREPARE early_last AS
+SELECT c FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_prepared AS t', preliminary_queries=[
+'ALTER TABLE early_prepared DROP COLUMN b', 'ALTER TABLE early_prepared ADD COLUMN d INTEGER DEFAULT 9'])
+
+query I
+EXECUTE early_last
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_swap, early_prepared')
+
+# also when the results have distinct names
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_distinct')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_distinct (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_distinct VALUES (3, 4, 5)')
+
+query I
+SELECT c FROM postgres_query('s1', 'SELECT t.* FROM early_distinct AS t', preliminary_queries=[
+'ALTER TABLE early_distinct DROP COLUMN b', 'ALTER TABLE early_distinct ADD COLUMN d INTEGER DEFAULT 9'])
+----
+5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_distinct')
+
+# or set a search path in which the table has other columns
+statement ok
+CALL postgres_execute('s1', 'DROP SCHEMA IF EXISTS early_other CASCADE')
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_path')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE SCHEMA early_other')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_path (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_path VALUES (3, 4, 5)')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_other.early_path (a INTEGER, c INTEGER, d INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_other.early_path VALUES (13, 15, 19)')
+
+query I
+SELECT c FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_path AS t',
+preliminary_queries=['SET LOCAL search_path = early_other, public'])
+----
+15
+
+statement ok
+CALL postgres_execute('s1', 'DROP SCHEMA early_other CASCADE')
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_path')
+
+# or remove the second of two results of one name
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_first')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_first (x INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_first VALUES (7, 5)')
+
+query I
+SELECT x FROM postgres_query('s1', 'SELECT 1 AS x, t.* FROM early_first AS t',
+preliminary_queries=['ALTER TABLE early_first DROP COLUMN x'])
+----
+1
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_first')
+
+# a read of a result that DuckDB named needs the results that the bind described
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_named')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_named (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_named VALUES (3, 4, 5)')
+
+query I
+SELECT x_1 FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_named AS t', preliminary_queries=[
+'ALTER TABLE early_named DROP COLUMN c', 'ALTER TABLE early_named ADD COLUMN c INTEGER DEFAULT 9'])
+----
+2
+
+statement error
+SELECT x_1 FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_named AS t',
+preliminary_queries=['ALTER TABLE early_named ADD COLUMN d INTEGER DEFAULT 9'])
+----
+The results of the Postgres query changed since the query was bound
+
+statement error
+SELECT x FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_named AS t', preliminary_queries=[
+'ALTER TABLE early_named DROP COLUMN b', 'ALTER TABLE early_named ADD COLUMN e INTEGER DEFAULT 9'])
+----
+The results of the Postgres query changed since the query was bound
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_named')
+
+# two columns are read by their names when the statement removed the repeated name
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_both')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_both (x INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_both VALUES (7, 5)')
+
+query II
+SELECT x, c FROM postgres_query('s1', 'SELECT 1 AS x, t.* FROM early_both AS t', preliminary_queries=[
+'ALTER TABLE early_both DROP COLUMN x', 'ALTER TABLE early_both ADD COLUMN d INTEGER DEFAULT 9'])
+----
+1	5
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_both')
+
+# another function of the statement can change the results as well
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_command, early_removed')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_command (a INTEGER, b INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_command VALUES (3, 4, 5)')
+
+query I
+SELECT c FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_command AS t')
+WHERE (SELECT count(*) FROM postgres_execute('s1',
+'ALTER TABLE early_command DROP COLUMN b, ADD COLUMN d INTEGER DEFAULT 9')) > 0
+----
+5
+
+statement error
+SELECT x_1 FROM postgres_query('s1', 'SELECT t.*, 1 AS x, 2 AS x FROM early_command AS t')
+WHERE (SELECT count(*) FROM postgres_execute('s1',
+'ALTER TABLE early_command ADD COLUMN e INTEGER DEFAULT 9')) > 0
+----
+The results of the Postgres query changed since the query was bound
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_removed (x INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_removed VALUES (7, 5)')
+
+query I
+SELECT x FROM postgres_query('s1', 'SELECT 1 AS x, t.* FROM early_removed AS t')
+WHERE (SELECT count(*) FROM postgres_execute('s1',
+'ALTER TABLE early_removed DROP COLUMN x')) > 0
+----
+1
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_command, early_removed')
+
+# without such a change the scan names the results as before
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query I
+SELECT id_1 FROM postgres_query('s1', 'SELECT 1 AS id, 2 AS id, 3 AS id_1', query_mode='PLAIN_QUERY_BINARY')
+----
+2
+
+query I
+SELECT COUNT(*)
+FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query = 'SELECT "id_1" FROM (SELECT 1 AS id, 2 AS id, 3 AS id_1) AS __unnamed_subquery("id", "id_1", "id_1_1") '
+----
+1
+
+statement ok
+CALL disable_logging()
+
+# a query that its statement made invalid fails with the error of Postgres
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_dropped')
+
+statement ok
+CALL postgres_execute('s1', 'CREATE TABLE early_dropped (i INTEGER)')
+
+statement error
+SELECT x FROM postgres_query('s1', 'SELECT 1 AS x, 2 AS x FROM early_dropped',
+preliminary_queries=['DROP TABLE early_dropped'])
+----
+relation "early_dropped" does not exist
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_dropped')
+
+# a read finds a result by the 63 bytes that Postgres keeps of a name
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE IF EXISTS early_cut')
+
+statement ok
+CALL postgres_execute('s1', replace('CREATE TABLE early_cut (q INTEGER, c INTEGER)', 'q', repeat('q', 63)))
+
+statement ok
+CALL postgres_execute('s1', 'INSERT INTO early_cut VALUES (7, 5)')
+
+query I
+SELECT #3 FROM postgres_query('s1', replace('SELECT t.*, 2 AS q FROM early_cut AS t', 'q', repeat('q', 63)),
+preliminary_queries=[replace('ALTER TABLE early_cut DROP COLUMN q', 'q', repeat('q', 63))])
+----
+2
+
+statement ok
+CALL postgres_execute('s1', 'DROP TABLE early_cut')
+
 # outer query reorders all the columns of the remote query
 
 statement ok

@@ -50,7 +50,8 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 	if (context.TryGetCurrentSetting("pg_enable_remote_pushdown", enabled_val) && !enabled_val.IsNull()) {
 		remote_pushdown_enabled = BooleanValue::Get(enabled_val);
 	}
-	if (!remote_pushdown_enabled || version.type_v == PostgresInstanceType::REDSHIFT) {
+	// the properties of the server are also read without the remote pushdown, to write the queries of views
+	if (version.type_v == PostgresInstanceType::REDSHIFT) {
 		remote_pushdown_enabled = false;
 		return;
 	}

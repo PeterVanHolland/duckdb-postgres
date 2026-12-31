@@ -1,0 +1,3379 @@
+# name: test/sql/storage/attach_view_query.test
+# description: Test that a view in Postgres returns what DuckDB returns for its query
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# newer versions of DuckDB have DECIMAL types with more digits
+statement maybe
+SET max_decimal_width = 38
+----
+max_decimal_width
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA IF EXISTS s.vq CASCADE
+
+statement ok
+DROP SCHEMA IF EXISTS s.vq_2 CASCADE
+
+statement ok
+CREATE SCHEMA s.vq
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.t (id INTEGER, i INTEGER, v VARCHAR, js JSONB, nu NUMERIC)')
+
+statement ok
+INSERT INTO s.vq.t VALUES (1, 2, 'a', '[1]', 1), (2, 3, 'B', '[2]', 2), (3, 4, 'c', '[3]', 3)
+
+# a division of integers has a fraction in DuckDB, in Postgres it has none
+statement ok
+CREATE VIEW s.vq.half AS SELECT id, i / 2 AS half FROM s.vq.t
+
+query II
+SELECT id, half FROM s.vq.half ORDER BY id
+----
+1	1.0
+2	1.5
+3	2.0
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vq.half)
+----
+id	INTEGER
+half	DOUBLE
+
+# UPDATE and DELETE through the view
+statement ok
+CREATE TABLE s.vq.target AS SELECT id, 0::DOUBLE AS half FROM s.vq.t
+
+statement ok
+UPDATE s.vq.target SET half = h.half FROM s.vq.half h WHERE h.id = target.id
+
+statement ok
+DELETE FROM s.vq.target WHERE id IN (SELECT id FROM s.vq.half WHERE half < 1.5)
+
+query II
+SELECT id, half FROM s.vq.target ORDER BY id
+----
+2	1.5
+3	2.0
+
+# a query that cannot be translated is refused, it does not replace the view
+statement ok
+CREATE VIEW IF NOT EXISTS s.vq.half AS SELECT upper(v) AS half FROM s.vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT upper(v) AS half, reverse(v) AS x FROM s.vq.t
+----
+Not implemented Error: Cannot create view "half" - its query cannot be translated to Postgres (upper(v)), use postgres_execute to create the view with a query in the SQL dialect of Postgres
+
+statement error
+CREATE VIEW s.vq.half AS SELECT i / 4 AS half FROM s.vq.t
+----
+already exists
+
+query I
+SELECT sum(half) FROM s.vq.half
+----
+4.5
+
+# computed numbers have the types of DuckDB
+statement ok
+CREATE OR REPLACE VIEW s.vq.half (a, "B b") AS
+SELECT CAST(avg(i) AS INTEGER), CAST(min(i) / 3 AS INTEGER), max(length(v)) AS "C ""c""", sum(i), min(v) FROM s.vq.t
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+3	1	1	9	B
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vq.half)
+----
+a	INTEGER
+B b	INTEGER
+C "c"	BIGINT
+sum(i)	DECIMAL(38,0)
+min(v)	VARCHAR
+
+# a cast decides in which type Postgres computes
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i / 2 AS half, 2147483647::BIGINT + i AS a, length(v)::BIGINT * 2147483647 * 2 AS b, ceil(i::REAL) AS c,
+       NULL::SMALLINT AS d
+FROM s.vq.t WHERE i = 3
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+1.5	2147483650	4294967294	3.0	NULL
+
+query I
+SELECT column_type FROM (DESCRIBE s.vq.half)
+----
+DOUBLE
+BIGINT
+BIGINT
+FLOAT
+SMALLINT
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT min(i) / 2 AS half, array_agg(1::SMALLINT) AS a, array_agg(length(v)) AS b, array_agg('x'::VARCHAR) AS c,
+       5::TINYINT AS d, 5::HUGEINT AS e
+FROM s.vq.t
+
+query IIIIII
+SELECT * FROM s.vq.half
+----
+1.0	[1, 1, 1]	[1, 1, 1]	[x, x, x]	5	5
+
+query I
+SELECT column_type FROM (DESCRIBE s.vq.half)
+----
+DOUBLE
+SMALLINT[]
+BIGINT[]
+VARCHAR[]
+SMALLINT
+DECIMAL(38,0)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT x, x / 2 AS half FROM (VALUES (1), (9223372036854775809)) v(x)
+
+query III
+SELECT x, typeof(x), half > 0.4 FROM s.vq.half ORDER BY x
+----
+1	DECIMAL(38,0)	true
+9223372036854775809	DECIMAL(38,0)	true
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 100000000000000000000000000000000000000 AS x
+----
+cannot be translated to Postgres (the number 100000000000000000000000000000000000000)
+
+foreach value 5::UHUGEINT NULL::UHUGEINT 170141183460469231731687303715884105728
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS half, {value} AS x FROM s.vq.t
+----
+cannot be translated to Postgres (unsupported type UHUGEINT)
+
+endloop
+
+# DuckDB computes a FLOAT and an exact number as FLOAT, Postgres as DOUBLE PRECISION
+statement ok
+CREATE TABLE s.vq.f (k INTEGER, i INTEGER, b BIGINT, d DECIMAL(18,3), f FLOAT)
+
+statement ok
+CREATE TEMP TABLE f AS SELECT * FROM (VALUES (1, 16777217, 12345678, 0.1, 0.1::FLOAT),
+(2, 7, 16777217, 1234567.891, 1234567.891::FLOAT), (3, 33554433, 3, 0.565, 0.565::FLOAT), (4, NULL, 9, NULL, NULL)) v(k, i, b, d, f)
+
+statement ok
+INSERT INTO s.vq.f SELECT * FROM f
+
+foreach value f+i i-f f*d f+i::DOUBLE f/i::DOUBLE sum(f/3)OVER() INTERVAL'1'DAY*f f/i b/f f/0.1 f-0.565 (f+i)*0.3 (f*i)::DOUBLE (i::FLOAT/i)::DOUBLE ceil(f)+i i+NULL::FLOAT f::DOUBLE*i f=d i<>i::FLOAT i::FLOAT<b (f)BETWEEN(d)AND(i) (i::FLOAT)IN(i,b) coalesce(f-i,0) nullif(0.1::FLOAT,0.1) f::DECIMAL(18,2) b::FLOAT::DECIMAL(38,10) (f+i)::DECIMAL(30,3) i::FLOAT=i::DOUBLE
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT k, {value} AS x FROM s.vq.f
+
+query I
+SELECT (SELECT list(typeof(x) || x::VARCHAR ORDER BY k) FROM s.vq.half) = (SELECT list(typeof(x) || x::VARCHAR ORDER BY k) FROM (SELECT k, {value} AS x FROM f))
+----
+true
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.k, count(*) AS n FROM s.vq.f a JOIN (SELECT i::FLOAT AS i FROM s.vq.f) b USING (i) GROUP BY a.k
+UNION ALL SELECT 6, count(*) FROM s.vq.f WHERE i IN (SELECT b FROM s.vq.f)
+UNION ALL SELECT 7, count(*) FROM s.vq.f WHERE f IN (SELECT f FROM s.vq.f)
+UNION ALL SELECT 8, count(*) FROM s.vq.f WHERE f::DOUBLE IN (SELECT f FROM s.vq.f)
+UNION ALL SELECT 9, count(*) FROM s.vq.f WHERE f IN (SELECT f::DOUBLE FROM s.vq.f)
+
+query II
+SELECT * FROM s.vq.half ORDER BY k
+----
+1	1
+2	1
+3	1
+6	1
+7	3
+8	3
+9	3
+
+# without a table that has a FLOAT column
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i::FLOAT = i AS x FROM (SELECT 16777217 AS i) q
+
+query I
+SELECT x FROM s.vq.half
+----
+true
+
+foreach columns f,d i,f
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT count(*) AS n FROM (SELECT {columns} FROM s.vq.f) q(x, y) WHERE x IN (SELECT y FROM (SELECT {columns} FROM s.vq.f) q(x, y))
+----
+cannot be translated to Postgres (a comparison of a FLOAT with a subquery)
+
+endloop
+
+# DuckDB compares DECIMAL values with a subquery in a type of at most 38 digits
+foreach width 38 37
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT k FROM s.vq.f WHERE d IN (SELECT d::DECIMAL({width},1) FROM s.vq.f)
+----
+cannot be translated to Postgres (a comparison of DECIMAL values with a subquery)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT k FROM s.vq.f WHERE d::DECIMAL({width},1) IN (SELECT d FROM s.vq.f)
+----
+cannot be translated to Postgres (a comparison of DECIMAL values with a subquery)
+
+endloop
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT d IN (SELECT 2::DECIMAL(38,0)) AS x FROM (SELECT 2.5 AS d) q
+----
+cannot be translated to Postgres (a comparison of DECIMAL values with a subquery)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT k FROM s.vq.f WHERE d IN (SELECT d::DECIMAL(36,1) FROM s.vq.f) OR d::DECIMAL(36,1) IN (SELECT d FROM s.vq.f)
+
+query I
+SELECT k FROM s.vq.half ORDER BY k
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT k FROM s.vq.f WHERE d * 1000 IN (SELECT 100) OR k IN (SELECT i::DECIMAL(38,0) - 5 FROM s.vq.f) OR d IN (SELECT 0.565::DOUBLE)
+
+query I
+SELECT k FROM s.vq.half ORDER BY k
+----
+1
+2
+3
+
+# only the constant of a branch is cast by DuckDB
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT *, 1 AS c FROM (SELECT i, b FROM s.vq.f) q UNION ALL SELECT 0.5, 2.5, 3
+
+query III
+SELECT * FROM s.vq.half ORDER BY b
+----
+0.5	2.5	3
+33554433.0	3.0	1
+NULL	9.0	1
+16777217.0	12345678.0	1
+7.0	16777217.0	1
+
+# DuckDB computes the remainder of these numbers as a DOUBLE
+foreach value i::DECIMAL(38,0)%0.7 f%2 2%f
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i, {value} AS x FROM s.vq.f
+----
+cannot be translated to Postgres
+
+endloop
+
+# a DECIMAL(1,1) has no digit before the point in DuckDB
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 0.5::DECIMAL(1,1)::VARCHAR AS x, (k / -8)::DECIMAL(3,3) || 'x' AS y, concat('x', (k * 0)::DECIMAL(2,2)) AS z FROM s.vq.f WHERE k < 3
+
+query III
+SELECT * FROM s.vq.half ORDER BY y
+----
+.5	-.125x	x.00
+.5	-.250x	x.00
+
+# DuckDB reads a NUMERIC without a width as DOUBLE
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.ids AS SELECT 1234567890123456::NUMERIC AS id')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT id::DECIMAL(38,0) AS a, q.id::DECIMAL(38,1) AS b FROM (SELECT * FROM s.vq.ids) q
+
+query II
+SELECT * FROM s.vq.half
+----
+1234567890123456	1234567890123456.0
+
+# DuckDB writes a DECIMAL with the scale of its type, Postgres with the one of the value
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT k, coalesce(d, 0) || 'x' AS a, concat('x', round(d, 5)) AS b, (CASE WHEN d > 1 THEN d ELSE 0 END)::VARCHAR AS c FROM s.vq.f
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY k
+----
+1	0.100x	x0.100	0.000
+2	1234567.891x	x1234567.891	1234567.891
+3	0.565x	x0.565	0.000
+4	0.000x	x	0.000
+
+# DuckDB adds the offset of a frame to the key, Postgres casts it to the type of the key
+foreach key,offset i,1.5 f,1 f,0.1 d,1e-1 d,0.0005
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT count(*) OVER (ORDER BY {key} RANGE BETWEEN {offset} PRECEDING AND CURRENT ROW) AS n FROM s.vq.f
+----
+cannot be translated to Postgres (unsupported RANGE frame offset)
+
+endloop
+
+foreach mode ROWS GROUPS RANGE
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT count(*) OVER (ORDER BY i {mode} BETWEEN NULL::INTEGER PRECEDING AND CURRENT ROW) AS n FROM s.vq.f
+----
+cannot be translated to Postgres (a frame with a NULL offset)
+
+endloop
+
+# a TIME with the months and days of an offset is another day for DuckDB, Postgres ignores them
+foreach unit DAY MONTH
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT count(*) OVER (ORDER BY t RANGE BETWEEN INTERVAL 1 {unit} PRECEDING AND CURRENT ROW) AS n FROM (SELECT TIME '10:30:00' AS t) q
+----
+cannot be translated to Postgres (unsupported RANGE frame offset)
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT k, count(*) OVER (ORDER BY (k || ':30')::TIME RANGE BETWEEN CURRENT ROW AND '100 minutes'::INTERVAL FOLLOWING) AS n FROM s.vq.f
+
+query II
+SELECT * FROM s.vq.half ORDER BY k
+----
+1	2
+2	2
+3	2
+4	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT k, count(*) OVER (ORDER BY i RANGE BETWEEN 16777210.0 PRECEDING AND CURRENT ROW) AS n,
+       count(*) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 0.465 FOLLOWING) AS m
+FROM s.vq.f WHERE k < 4
+
+query III
+SELECT * FROM s.vq.half ORDER BY k
+----
+1	2	2
+2	1	1
+3	1	1
+
+# these window functions have INTEGER arguments in Postgres
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT ntile(2::BIGINT) OVER (ORDER BY i) AS a, lag(i, 1::BIGINT) OVER (ORDER BY i) AS b,
+       lead(i, 1::UTINYINT, 0) OVER (ORDER BY i) AS c, nth_value(i, 2::BIGINT) OVER (ORDER BY i) AS d
+FROM s.vq.t
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY a, b NULLS FIRST
+----
+1	NULL	3	NULL
+1	2	4	3
+2	3	0	3
+
+# a string is no number next to a number
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT nullif('02', i) AS x, nullif('a', v) AS y FROM s.vq.t
+
+query II
+SELECT x || '!', y FROM s.vq.half ORDER BY ALL
+----
+02!	a
+02!	a
+NULL	NULL
+
+# nullif returns its first argument, not the value that it compares
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT nullif(b, f) AS b, nullif(i, 3.0) % 2 AS i
+FROM (SELECT i, i + 9007199254740991 AS b, i / 4 AS f FROM s.vq.t) q
+
+query II
+SELECT * FROM s.vq.half ORDER BY b
+----
+9007199254740993	0
+9007199254740994	NULL
+9007199254740995	0
+
+# the default of lag and lead has the type of the value
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i, lag(i, 1, 0.6) OVER (ORDER BY i) * 10 AS a, lead(v, 1, i) OVER (ORDER BY i) AS b,
+       lag(sum(i), 1, 0.5) OVER (ORDER BY i) AS c, lag(js, 1, NULL) OVER (ORDER BY i) AS d,
+       lag(sum(i), 1, 0.5::DOUBLE) OVER (ORDER BY i) AS e, lag(sum(i), 1, i + 0.5) OVER (ORDER BY i) AS f
+FROM s.vq.t GROUP BY i, v, js
+
+query IIIIIII
+SELECT * FROM s.vq.half ORDER BY i
+----
+2	10	B	1	NULL	0	3
+3	20	c	2	[1]	2	2
+4	30	4	3	[2]	3	3
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i, lag(sum(i), 1, i / 2) OVER (ORDER BY i) AS x FROM s.vq.t GROUP BY i
+----
+cannot be translated to Postgres (unsupported cast from DOUBLE to HUGEINT)
+
+# an aggregate over the columns of an outer query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i, (SELECT lag(sum(a.i), 1, 0) OVER ()) AS x, (SELECT sum(a.i) / 2) AS y FROM s.vq.t a GROUP BY i
+
+query ITI
+SELECT i, y::VARCHAR, x FROM s.vq.half ORDER BY i
+----
+2	1.0	0
+3	1.5	0
+4	2.0	0
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i, (SELECT lag(sum(a.i) + b.i, 1, 0) OVER () FROM s.vq.t b LIMIT 1) AS x FROM s.vq.t a GROUP BY i
+----
+cannot be translated to Postgres (cannot determine the type of a value)
+
+# a result with the name of a column of the table
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT max(nu) AS x FROM (SELECT v AS nu FROM s.vq.t) q
+
+query I
+SELECT * FROM s.vq.half
+----
+c
+
+# GROUP BY with the position or the name of a result
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT length(v) AS n, length(v) + 1 AS m, count(*) / 2 AS half FROM s.vq.t GROUP BY 1, m
+HAVING length(v) > 0 AND length(v) + 1 > 1
+
+query III
+SELECT * FROM s.vq.half
+----
+1	2	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT length(v) AS n, 7 AS x, count(*) / 2 AS half FROM s.vq.t
+GROUP BY ROLLUP (1), 2 HAVING length(v) > 0 OR length(v) IS NULL
+
+query III
+SELECT * FROM s.vq.half ORDER BY n
+----
+1	7	1.5
+NULL	7	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT *, count(*) / 2 AS half FROM (SELECT i FROM s.vq.t) t GROUP BY 1
+
+query II
+SELECT * FROM s.vq.half ORDER BY i
+----
+2	0.5
+3	0.5
+4	0.5
+
+# an aggregate beside a column of GROUP BY has the type of DuckDB
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i, CASE WHEN i > 3 THEN 1 ELSE count(*) END AS a, coalesce(NULL, sum(id), i) AS b, sum(id) + i AS c
+FROM s.vq.t GROUP BY i HAVING sum(id) + i > 4 AND grouping(i) = 0 AND sum(id) < i
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY i
+----
+3	1	2	5
+4	1	3	7
+
+query I
+SELECT string_agg(column_type, ' ') FROM (DESCRIBE s.vq.half)
+----
+INTEGER BIGINT DECIMAL(38,0) DECIMAL(38,0)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT i, sum(id) + i AS x, sum(sum(id)) OVER (ORDER BY i) AS y FROM s.vq.t GROUP BY i)
+SELECT x / 2 AS half, y FROM c UNION ALL SELECT 1, sum(id) + i FROM s.vq.t GROUP BY i
+
+query II
+SELECT * FROM s.vq.half ORDER BY half, y
+----
+1.0	3
+1.0	5
+1.0	7
+1.5	1
+2.5	3
+3.5	6
+
+query I
+SELECT string_agg(column_type, ' ') FROM (DESCRIBE s.vq.half)
+----
+DOUBLE DECIMAL(38,0)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x / 2 AS half, e FROM (
+	SELECT EXISTS (SELECT * FROM s.vq.t b WHERE b.nu = a.i) AS e, sum(id) + i AS x FROM s.vq.t a GROUP BY i
+) q
+
+query II
+SELECT * FROM s.vq.half ORDER BY half
+----
+1.5	true
+2.5	true
+3.5	false
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x / 2 AS half FROM (SELECT i % 2 AS k, sum(id) + i % 2 AS x FROM s.vq.t GROUP BY 1) q
+UNION ALL SELECT x / 4 FROM (SELECT sum(id) AS y, i % 2 AS k, sum(id) + i % 2 AS x FROM s.vq.t GROUP BY k) q
+
+query I
+SELECT * FROM s.vq.half ORDER BY half
+----
+0.75
+1.0
+1.5
+2.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i, (SELECT sum(a.i) + 1) AS x FROM s.vq.t a GROUP BY i
+
+query II
+SELECT * FROM s.vq.half ORDER BY i
+----
+2	3
+3	4
+4	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT CASE WHEN grouping(v) = 1 THEN 'all' ELSE v END AS l, sum(i) / 2 AS half FROM s.vq.t GROUP BY ROLLUP (v)
+
+query II
+SELECT * FROM s.vq.half ORDER BY l
+----
+B	1.5
+a	1.0
+all	4.5
+c	2.0
+
+# the name of a result that is also the name of a column
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i % 2 AS i, count(*) / 2 AS half FROM s.vq.t GROUP BY i
+
+query II
+SELECT * FROM s.vq.half ORDER BY i
+----
+0	0.5
+0	0.5
+1	0.5
+
+# Postgres has its own rules for the types of set operations, of VALUES and of joins with USING
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT 1.5 AS x, i / 2 AS half FROM s.vq.t UNION ALL SELECT i, 1 FROM s.vq.t
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT NULL AS x, i / 2 AS half FROM s.vq.t UNION ALL SELECT 1.5::DECIMAL(11, 1), 1
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i / 2 AS half, x FROM (SELECT 1.5 AS x, 1 AS i UNION ALL SELECT i, 1 FROM s.vq.t) q
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT q.* FROM (SELECT 1.5 AS x, i / 2 AS half FROM s.vq.t UNION ALL SELECT i, 1 FROM s.vq.t) q
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH q AS (SELECT 1.5 AS x, i / 2 AS half FROM s.vq.t UNION ALL SELECT i, 1 FROM s.vq.t)
+FROM q
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH p AS (SELECT 1 AS one),
+     q AS (SELECT 1.5 AS x, i / 2 AS half FROM s.vq.t UNION ALL SELECT i, 1 FROM s.vq.t)
+FROM q
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT b.x, a.id / 2 AS half FROM s.vq.t a JOIN (VALUES (1, 1.5), (2, 2000000000)) b(id, x) ON a.id = b.id
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT b.x, a.id / 2 AS half FROM (VALUES (1, 1.5), (2, 2000000000)) b(id, x) JOIN s.vq.t a ON a.id = b.id
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x, i / 2 AS half FROM (SELECT 1.5::DECIMAL(11, 1) AS x, i FROM s.vq.t) a JOIN (SELECT 1.5::DECIMAL(4, 2) AS x) b USING (x)
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x, i / 2 AS half FROM (SELECT 1.5::DECIMAL(11, 1) AS x, i FROM s.vq.t) a NATURAL JOIN (SELECT 1.5::DECIMAL(4, 2) AS x) b
+
+query III
+SELECT DISTINCT typeof(x), typeof(half), min(x) OVER () FROM s.vq.half
+----
+DECIMAL(11,1)	DOUBLE	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT sum(i) AS "Sum", length(max(v)) AS n FROM s.vq.t UNION ALL SELECT 9007199254740993, 5
+
+query II
+SELECT * FROM s.vq.half ORDER BY n
+----
+9	1
+9007199254740993	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i AS x FROM s.vq.t UNION ALL SELECT 9007199254740993::DECIMAL(38, 0)
+
+query II
+SELECT max(x), typeof(max(x)) FROM s.vq.half
+----
+9007199254740993	DECIMAL(38,0)
+
+# a DISTINCT removes duplicates before the results get the type of the set operation
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+(SELECT DISTINCT i + 16777214 AS x FROM s.vq.t) UNION ALL SELECT 0.5::REAL
+
+query II
+SELECT count(*), typeof(min(x)) FROM s.vq.half
+----
+4	FLOAT
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+((SELECT i + 16777214 AS x FROM s.vq.t INTERSECT SELECT i + 16777214 FROM s.vq.t) UNION SELECT 16777217)
+UNION ALL SELECT 0.5::REAL
+
+query II
+SELECT count(*), typeof(min(x)) FROM s.vq.half
+----
+4	FLOAT
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+(WITH r AS (SELECT i + 16777214 AS x FROM s.vq.t) SELECT x FROM r UNION SELECT x FROM r) UNION ALL SELECT 0.5::REAL
+
+query II
+SELECT count(*), typeof(min(x)) FROM s.vq.half
+----
+4	FLOAT
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i AS x FROM s.vq.t UNION ALL SELECT '01'
+
+query I
+SELECT x || '!' FROM s.vq.half ORDER BY x
+----
+01!
+2!
+3!
+4!
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS x FROM s.vq.t UNION ALL SELECT 'a'
+----
+cannot be translated to Postgres (unsupported cast from DOUBLE to VARCHAR)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT NULL AS x, NULL AS y, NULL AS z UNION ALL SELECT NULL, v, NULL FROM s.vq.t
+UNION ALL SELECT sum(i), NULL, DATE '2020-01-01' FROM s.vq.t
+
+query III
+SELECT * FROM s.vq.half ORDER BY ALL
+----
+9	NULL	2020-01-01
+NULL	B	NULL
+NULL	a	NULL
+NULL	c	NULL
+NULL	NULL	NULL
+
+# the values of a column of VALUES have the scale of its type
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x || '' AS x, y FROM (VALUES (1.50, NULL), (0, (SELECT sum(i) FROM s.vq.t)), (NULL, 5)) q(x, y)
+
+query II
+SELECT * FROM s.vq.half ORDER BY ALL
+----
+0.00	9
+1.50	NULL
+NULL	5
+
+# a computed value has the type of DuckDB
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT count(DISTINCT x) AS n FROM (VALUES (16777214::REAL + 2), (16777214::REAL + 3)) q(x)
+
+query I
+SELECT n FROM s.vq.half
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.o AS SELECT id, CAST(id + 4 AS OID) AS o, ARRAY[CAST(id AS OID)] AS os FROM vq.t')
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT max(o) AS m, coalesce(min(o), 1) AS c, max(CASE WHEN id > 1 THEN o ELSE 3 END) AS n FROM s.vq.o
+
+query IIIIII
+SELECT *, typeof(m), typeof(c), typeof(n) FROM s.vq.half
+----
+7	5	7	UINTEGER	UINTEGER	UINTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT coalesce(os, os) AS os FROM s.vq.o WHERE id = 1
+
+query II
+SELECT os, typeof(os) FROM s.vq.half
+----
+[1]	UINTEGER[]
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT max(o) AS o FROM s.vq.o UNION ALL SELECT -1
+
+query II
+SELECT o, typeof(o) FROM s.vq.half ORDER BY o
+----
+-1	BIGINT
+7	BIGINT
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT m, m = 7::UINTEGER AS e, 2000000000::UINTEGER * 2 AS x FROM (SELECT max(o) AS m FROM s.vq.o) q
+
+query IIII
+SELECT *, typeof(m) FROM s.vq.half
+----
+7	true	4000000000	UINTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT repeat('ab', 2::INTEGER) AS r, 9223372036854775807 + 1::HUGEINT AS x, 3 / 2 AS half
+
+query III
+SELECT * FROM s.vq.half
+----
+abab	9223372036854775808	1.5
+
+# an expression with a column of an outer query has the type of DuckDB
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, q.x, (SELECT max(a.i / 2 + b.i) FROM s.vq.t b) AS m,
+       (SELECT lag(r.x, 1, 0.6) OVER () FROM (SELECT a.i AS x) r) AS p
+FROM s.vq.t a, LATERAL (SELECT length(a.v) AS x) q
+
+query IIII
+SELECT typeof(x), x, m, p FROM s.vq.half ORDER BY id
+----
+BIGINT	1	5.0	1
+BIGINT	1	5.5	1
+BIGINT	1	6.0	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT (SELECT max(a.i + b.i + c.i) || '' FROM s.vq.t c) FROM s.vq.t b WHERE b.id = a.id) AS m FROM s.vq.t a
+
+query II
+SELECT id, m FROM s.vq.half ORDER BY id
+----
+1	8
+2	10
+3	12
+
+# DuckDB computes an aggregate over a subquery in its own query, Postgres in the innermost query whose columns it reads
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT sum((SELECT b.i + a.i)) FROM s.vq.t b) AS x,
+       (SELECT count(*) FILTER (WHERE (SELECT c.i > a.i FROM s.vq.t c WHERE c.id = b.id)) FROM s.vq.t b) AS y,
+       (SELECT count((SELECT max(c.i) FROM s.vq.t c)) FROM s.vq.t b) AS z,
+       (SELECT max((SELECT max(c.i) FROM s.vq.t c)) FROM (SELECT a.i) q) AS w
+FROM s.vq.t a
+
+query IIIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	15	2	3	4
+2	18	1	3	4
+3	21	0	3	4
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT (SELECT count((SELECT max(a.i))) FROM s.vq.t b) AS x FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.v, (SELECT max(n) FROM (SELECT count(a.v) AS n FROM s.vq.t b GROUP BY a.v) q) AS n FROM s.vq.t a GROUP BY a.v
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT b.i FROM s.vq.t b GROUP BY b.i HAVING max((SELECT a.i)) = b.i) AS n FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT b.i FROM s.vq.t b GROUP BY b.i ORDER BY max((SELECT a.i)), b.i LIMIT 1) AS n FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT max(b.i) FROM s.vq.t b ORDER BY max((SELECT a.i))) AS n FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, l.y FROM s.vq.t a, LATERAL (SELECT max(b.i) AS x, max((SELECT a.i)) AS y FROM s.vq.t b) l
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT DISTINCT ON (b.i) b.i FROM s.vq.t b GROUP BY b.i ORDER BY b.i, max((SELECT a.i)) LIMIT 1) AS n
+FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT DISTINCT ON (max((SELECT a.i))) b.i FROM s.vq.t b GROUP BY b.i LIMIT 1) AS n FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT DISTINCT ON (b.i, max((SELECT a.i))) b.i FROM s.vq.t b GROUP BY b.i LIMIT 1) AS n FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+foreach aggregate count((SELECT(a.i))) sum((SELECT(a.i))) count(*)FILTER((SELECT(a.i>2)))
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT (SELECT {aggregate} FROM s.vq.t b WHERE b.id = 1) AS x FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT a.i FROM s.vq.t b JOIN s.vq.t a ON b.id = (SELECT {aggregate} FROM s.vq.t c)
+----
+(aggregate over the columns of an outer query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT b.i FROM s.vq.t b SEMI JOIN (SELECT (SELECT {aggregate} FROM s.vq.t c) AS n FROM s.vq.t a) q ON b.i = q.n
+----
+(aggregate over the columns of an outer query)
+
+endloop
+
+# an aggregate over a column that the outer query has as well, a function over a column of the outer query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT max(i) FROM s.vq.t b WHERE b.id > 1 GROUP BY b.id HAVING max(i) < 4) AS x,
+       (SELECT abs((SELECT a.i)) + b.i FROM s.vq.t b WHERE b.id = a.id) AS y,
+       (SELECT max((SELECT i)) FROM s.vq.t b) AS z,
+       (SELECT max(i + a.i) FROM s.vq.t b GROUP BY b.id HAVING b.id = 1) AS w
+FROM s.vq.t a
+
+query IIIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	3	4	4	4
+2	3	6	4	5
+3	3	8	4	6
+
+# a query without a table of its own
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT a.id, (SELECT max(a.i) GROUP BY a.i) AS x FROM s.vq.t a
+----
+(aggregate over the columns of an outer query)
+
+# the argument is a column of the inner b, only the condition of the join reads the outer query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT max(b.i) FROM s.vq.t b JOIN s.vq.t c ON c.id = b.id AND c.id <> a.id GROUP BY b.i > 0) AS x
+FROM s.vq.t a JOIN s.vq.t b ON b.id = a.id
+
+query II
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	4
+2	4
+3	3
+
+# the inner table with the name of the schema does not have the column
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT (SELECT max(vq.t.i) FROM s.vq.t vq WHERE vq.id = 1 GROUP BY vq.id) AS x FROM s.vq.t
+----
+(aggregate over the columns of an outer query)
+
+# the condition of a join knows the tables of the join, not those of a join inside of it a second time
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.x, c.x AS y
+FROM (SELECT i + 1 AS x FROM s.vq.t) a JOIN (SELECT i AS x FROM s.vq.t) b ON a.x / 2 = b.x / 2
+     JOIN (SELECT i AS x FROM s.vq.t) c ON c.x / 2 = a.x / 2 + 0.5
+
+query II
+SELECT * FROM s.vq.half
+----
+3	4
+
+# a query in the FROM clause knows the tables on its left, i is not the column of the table on its right
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, (SELECT max(q.x) FROM (SELECT i + 1 AS x) q CROSS JOIN s.vq.t b) AS x,
+       (SELECT max(q.x) FROM s.vq.t b CROSS JOIN ((VALUES (a.i + 1)) q(x) CROSS JOIN s.vq.t a)) AS y,
+       (SELECT count(*) FROM s.vq.t b JOIN s.vq.t c ON b.i + a.i > c.i AND b.id = c.id) AS n
+FROM (SELECT id, i / 4 AS i FROM s.vq.t) a
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	1.5	1.5	3
+2	1.75	1.75	3
+3	2.0	2.0	3
+
+# the right side of a SEMI join does not know its own columns, ts is the column of the outer query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id,
+       (SELECT count(*) FROM s.vq.t b SEMI JOIN (SELECT CAST(ts AS DATE)) q(ts) ON q.ts = DATE '2020-01-01') AS n,
+       (SELECT count(*) FROM s.vq.t b ANTI JOIN (SELECT CAST(ts AS DATE)) q(ts) ON q.ts = DATE '2020-01-01') AS m
+FROM (SELECT id, TIMESTAMP '2020-01-01 10:00:00' AS ts FROM s.vq.t) a
+
+query III
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	3	0
+2	3	0
+3	3	0
+
+# a CTE can read those in front of it and those of the enclosing queries, also those with its name
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT id, i FROM s.vq.t), e AS (WITH d AS (SELECT i * 1.5 AS x FROM c) SELECT max(x) + 1 AS x FROM d)
+SELECT e.x, q.y FROM e, (WITH d AS (SELECT i FROM c WHERE i > 2) SELECT i AS y FROM d UNION SELECT 0.5) q
+
+query II
+SELECT * FROM s.vq.half ORDER BY ALL
+----
+7.0	0.5
+7.0	3.0
+7.0	4.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT 1.5 AS x), d AS (SELECT x FROM c)
+SELECT q.* FROM (WITH e AS (SELECT x + 1 AS x FROM c), c AS (SELECT x + 5 AS y, 2 AS x FROM c)
+                 SELECT d.x + 1 AS dx, e.x + 0 AS ex, c.x + 0 AS cx, c.y FROM c, d, e) q
+
+query IIII
+SELECT * FROM s.vq.half
+----
+2.5	2.5	2	6.5
+
+# a branch of a set operation has CTEs of its own, the other branches do not know them
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT DATE '2020-01-01' AS x)
+(WITH d AS (SELECT v AS x FROM s.vq.t), c AS (SELECT x FROM d) SELECT x FROM c UNION SELECT 'y') UNION ALL SELECT x FROM c
+
+query I
+SELECT x FROM s.vq.half ORDER BY x
+----
+2020-01-01
+B
+a
+c
+y
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT i FROM s.vq.t) (WITH d AS (SELECT i FROM c) SELECT i FROM d UNION SELECT 2) UNION ALL SELECT 0.5
+
+query I
+SELECT i FROM s.vq.half ORDER BY i
+----
+0.5
+2.0
+3.0
+4.0
+
+# lists of numbers of two types
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT list(id ORDER BY id) AS l FROM s.vq.t UNION ALL SELECT list(i / 2 ORDER BY id) FROM s.vq.t
+
+query I
+SELECT l FROM s.vq.half ORDER BY l
+----
+[1.0, 1.5, 2.0]
+[1.0, 2.0, 3.0]
+
+# the column of a CTE has the type of the CTE, not that of the outer column with its name that the CTE reads
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id, (WITH c AS (SELECT t.i / 4 AS i) SELECT CAST(i AS INTEGER) + 1 FROM c) AS x,
+       (WITH c AS (SELECT t.i * 1.5 AS i) SELECT i || '' FROM c) AS y
+FROM s.vq.t
+
+query III
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	1	3.0
+2	2	4.5
+3	2	6.0
+
+# set operations and VALUES with columns of the tables beside them and of an outer query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT q.i || '' AS x, r.y || '' AS y FROM s.vq.t a, LATERAL (SELECT i UNION ALL SELECT 2.5) q, (VALUES (a.i), (0.5)) r(y)
+WHERE EXISTS (SELECT 1 FROM s.vq.t b WHERE EXISTS (SELECT b.id UNION SELECT a.id + 0.5) AND a.id = 1)
+
+query II
+SELECT DISTINCT x, y FROM s.vq.half ORDER BY ALL
+----
+2.0	0.5
+2.0	2.0
+2.5	0.5
+2.5	2.0
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT v, (SELECT sum(a.i) UNION ALL SELECT 2.5 LIMIT 1) AS x FROM s.vq.t a GROUP BY v
+----
+cannot be translated to Postgres (set operation with a column of another query)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT v, (SELECT x FROM (VALUES (sum(a.i))) q(x)) AS x FROM s.vq.t a GROUP BY v
+----
+cannot be translated to Postgres (VALUES list with a column of another query)
+
+# a result has the name in the case that the query gives it, another query in it can have it in another case
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT (SELECT max(i) AS half FROM s.vq.t) AS m, "HALF" / 2 AS "Half", "HALF" + 1 AS x
+FROM (SELECT i AS "HALF" FROM s.vq.t UNION SELECT 0.5) q
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vq.half)
+----
+m	INTEGER
+Half	DOUBLE
+x	DECIMAL(12,1)
+
+query III
+SELECT * FROM s.vq.half ORDER BY 2
+----
+4	0.25	1.5
+4	1.0	3.0
+4	1.5	4.0
+4	2.0	5.0
+
+# a view of one table whose results need no cast can be updated
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id, i FROM s.vq.t WHERE i IN (SELECT 3 UNION ALL SELECT 2.5) AND i / 2 > 1
+
+query I
+FROM postgres_query('s', 'SELECT is_updatable FROM information_schema.views WHERE table_schema = ''vq''')
+----
+YES
+
+# columns are read as DuckDB reads them
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT nu * 0.1 AS n, js || '!' AS j, abs(-1.5::DOUBLE) AS a, row_number() OVER (ORDER BY id) AS r FROM s.vq.t
+
+query III
+SELECT n = 0.30000000000000004::DOUBLE, j, a FROM s.vq.half WHERE r = 3
+----
+true	[3]!	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT typlen / 8 AS half FROM s.pg_catalog.pg_type WHERE typname = 'int4'
+
+query I
+SELECT half FROM s.vq.half
+----
+0.5
+
+# the query is translated without the remote pushdown as well
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS p (TYPE POSTGRES, SCHEMA 'vq')
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+CREATE OR REPLACE VIEW p.half AS SELECT i / 2 AS half, max(v) OVER (ORDER BY id) AS m FROM p.t
+
+query II
+SELECT half, m FROM p.half ORDER BY half
+----
+1.0	a
+1.5	a
+2.0	c
+
+# a CTE with the name of a table, whose column has a name in another case
+statement ok
+CREATE TABLE p.other ("ID" INTEGER)
+
+statement ok
+CREATE VIEW IF NOT EXISTS p.from_cte AS WITH other AS (SELECT id FROM p.t) SELECT id / 2 AS half FROM other
+
+query I
+SELECT half FROM p.from_cte ORDER BY half
+----
+0.5
+1.0
+1.5
+
+statement ok
+CREATE VIEW IF NOT EXISTS p.from_join AS
+WITH other AS (SELECT id, i * 2 AS x FROM p.t WHERE id > 2)
+SELECT *, i / 2 AS half FROM p.t JOIN other USING (id)
+
+query IIIII
+SELECT id, i, v, x, half FROM p.from_join
+----
+3	4	c	8	2.0
+
+# only results whose types Postgres combines are cast around the query
+statement ok
+CREATE VIEW p.plain_1 AS SELECT v FROM p.t UNION ALL SELECT v FROM p.t
+
+statement ok
+CREATE VIEW p.plain_2 AS SELECT count(*) / 2 AS half FROM (SELECT id FROM p.t UNION ALL SELECT i FROM p.t) q
+
+statement ok
+CREATE VIEW p.plain_3 AS SELECT a.id, b.id / 2 AS half FROM p.t a JOIN p.t b USING (id)
+
+statement ok
+CREATE VIEW p.plain_4 AS SELECT half, "ID" FROM p.from_cte a JOIN p.other b ON a.half = b."ID"
+
+statement ok
+CREATE VIEW p.plain_5 AS WITH c AS (SELECT id FROM p.t) SELECT id FROM c
+
+query II
+SELECT count(*), count(*) FILTER (definition LIKE '%view_query%')
+FROM postgres_query('p', 'SELECT definition FROM pg_views WHERE schemaname = ''vq'' AND viewname LIKE ''plain%''')
+----
+5	0
+
+statement ok
+DETACH p
+
+# a pushed DISTINCT whose key repeats a result
+query I
+SELECT DISTINCT sum(i) FROM s.vq.t GROUP BY v ORDER BY sum(i)
+----
+2
+3
+4
+
+# the clauses of a query in parentheses come before those behind the parentheses
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS (SELECT id FROM s.vq.t ORDER BY id LIMIT 2) OFFSET 1
+----
+<REGEX>:.*cannot be translated to Postgres \(+SELECT id FROM vq.t ORDER BY id LIMIT 2.*
+
+query I
+(SELECT id FROM s.vq.t ORDER BY id LIMIT 2) OFFSET 1
+----
+2
+
+query I
+(SELECT id FROM s.vq.t ORDER BY id DESC LIMIT 2) ORDER BY id LIMIT 1
+----
+2
+
+query I
+(SELECT id FROM s.vq.t ORDER BY id) ORDER BY id DESC LIMIT 1
+----
+3
+
+query I
+DELETE FROM s.vq.target WHERE id IN ((SELECT id FROM s.vq.target ORDER BY id LIMIT 1) OFFSET 1)
+----
+0
+
+# a table without a schema is a table of the schema of the view, or of the schema of the session
+statement ok
+CREATE SCHEMA s.vq_2
+
+statement ok
+CREATE TABLE s.vq_2.t AS SELECT 7 AS i
+
+statement ok
+CREATE TABLE s.vq_2.t2 AS SELECT 9 AS i
+
+statement ok
+USE s.vq_2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT sum(t.i) / 2 AS half, max(t2.i) / 2 AS m FROM t, t2
+
+query II
+SELECT half, m FROM s.vq.half
+----
+4.5	4.5
+
+# a view without a schema is created in the schema of the session
+statement ok
+CREATE OR REPLACE VIEW s.public.vq_view AS SELECT 1 AS i
+
+foreach view vq_view s.vq_view
+
+statement ok
+CREATE OR REPLACE VIEW {view} AS SELECT i FROM t
+
+endloop
+
+query II
+SELECT a.i, b.i FROM s.vq_2.vq_view a, s.public.vq_view b
+----
+7	1
+
+# it is dropped there first, then in the default schema
+foreach rows 1 0
+
+statement ok
+DROP VIEW vq_view
+
+query I
+SELECT count(*) = {rows} FROM postgres_query('s', 'SELECT 1 FROM pg_views WHERE viewname = ''vq_view''')
+----
+true
+
+endloop
+
+statement error
+DROP VIEW vq_view
+----
+Catalog Error: View with name vq_view does not exist!
+
+# also a table
+statement ok
+CREATE OR REPLACE TABLE s.public.vq_table AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE s.vq_2.vq_table AS SELECT 2 AS i
+
+statement ok
+ALTER TABLE vq_table RENAME COLUMN i TO j
+
+query II
+SELECT a.i, b.j FROM s.public.vq_table a, s.vq_2.vq_table b
+----
+1	2
+
+statement ok
+DROP TABLE public.vq_table
+
+statement ok
+CREATE TABLE s.public.vq_table AS SELECT 1 AS i
+
+query II
+SELECT a.i, b.j FROM s.public.vq_table a, s.vq_2.vq_table b
+----
+1	2
+
+statement ok
+DROP TABLE vq_table
+
+query I
+SELECT i FROM s.public.vq_table
+----
+1
+
+statement ok
+CREATE TABLE s.vq.vq_table AS SELECT 3 AS i
+
+foreach schema public vq vq_2
+
+statement ok
+CALL postgres_execute('s', 'DROP SEQUENCE IF EXISTS {schema}.vq_sequence')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE {schema}.vq_sequence')
+
+endloop
+
+statement ok
+SET search_path = 's.vq_2,s.vq'
+
+statement ok
+DROP SEQUENCE IF EXISTS vq_sequence
+
+query I rowsort
+SELECT * FROM postgres_query('s', 'SELECT schemaname FROM pg_sequences WHERE sequencename = ''vq_sequence''')
+----
+public
+vq
+
+statement ok
+CREATE TABLE s.vq_2.vq_sequence AS SELECT 1 AS i
+
+statement ok
+DROP SEQUENCE IF EXISTS vq_sequence
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT schemaname FROM pg_sequences WHERE sequencename = ''vq_sequence''')
+----
+public
+
+statement ok
+DROP SEQUENCE IF EXISTS vq_sequence
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT schemaname FROM pg_sequences WHERE sequencename = ''vq_sequence''')
+----
+0
+
+statement ok
+DROP TABLE vq_table
+
+query I
+SELECT string_agg(schemaname, ',') FROM postgres_query('s', 'SELECT schemaname FROM pg_tables WHERE tablename = ''vq_table''')
+----
+public
+
+statement ok
+DROP TABLE s.public.vq_table
+
+statement ok
+USE s.vq_2
+
+# a temporary table with the same name is not meant
+statement ok
+CREATE TEMP TABLE t2 AS SELECT 5 AS i
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT max(i) / 2 AS half FROM s.t2
+
+query I
+SELECT half FROM s.vq.half
+----
+4.5
+
+statement ok
+DROP TABLE temp.t2
+
+statement ok
+USE memory
+
+statement ok
+DROP SCHEMA s.vq_2 CASCADE
+
+# nor is a local table with the name of a table in the default schema
+statement ok
+CREATE OR REPLACE TABLE s.vq_default AS SELECT 3 AS i
+
+statement ok
+CREATE TABLE vq_default AS SELECT 5 AS i
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT max(i) / 2 AS half FROM s.vq_default
+
+query I
+SELECT half FROM s.vq.half
+----
+1.5
+
+statement ok
+DROP VIEW s.vq.half
+
+statement ok
+DROP TABLE s.vq_default
+
+# all tables of a view have to be in the same database
+statement ok
+CREATE TABLE local_t AS SELECT 1 AS i
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS half FROM memory.main.local_t
+----
+Binder Error: Views in Postgres can only reference tables of the same database - table "local_t" is not a table of database "s"
+
+foreach name local_t nosuch
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS half FROM {name}
+----
+Catalog Error: Table with name
+
+endloop
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS WITH c AS (FROM missing) SELECT i / 2 AS half FROM s.vq.t
+----
+Binder Error: Views in Postgres can only reference tables of the same database - table "missing" is not a table of database "s"
+
+# intervals with a unit
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT INTERVAL 1 MILLENNIUM AS a, INTERVAL 1 CENTURY AS b, INTERVAL 1 DECADE AS c, INTERVAL 2 YEARS AS d,
+       INTERVAL 1 QUARTER AS e, INTERVAL 13 MONTHS AS f, INTERVAL 2 WEEKS AS g, INTERVAL 1.9 DAYS AS h
+
+query IIIIIIII
+SELECT * FROM s.vq.half
+----
+1000 years	100 years	10 years	2 years	3 months	1 year 1 month	14 days	1 day
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT min(i) / 2 AS half, INTERVAL '-1.9' HOURS AS a, INTERVAL 90 MINUTES AS b, INTERVAL 1.5 SECONDS AS c,
+       INTERVAL 1.5 MILLISECONDS AS d, INTERVAL 7 MICROSECONDS AS e, DATE '2020-01-31' + INTERVAL 1 DAY AS f
+FROM s.vq.t
+
+query IIIIIII
+SELECT * FROM s.vq.half
+----
+1.0	-01:00:00	01:30:00	00:00:01.5	00:00:00.0015	00:00:00.000007	2020-02-01 00:00:00
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i / 2 AS half, INTERVAL 40000000001 MINUTES AS x FROM s.vq.t WHERE i = 3
+
+query II
+SELECT half, epoch_us(x) FROM s.vq.half
+----
+1.5	2400000000060000000
+
+# a table with such an interval in its query is created by DuckDB
+statement ok
+CREATE TABLE s.vq.days AS
+WITH RECURSIVE r(d) AS (SELECT DATE '2024-01-31' UNION ALL SELECT d + INTERVAL 1 DAY FROM r WHERE d < DATE '2024-02-02') FROM r
+
+query I
+SELECT d FROM s.vq.days ORDER BY d
+----
+2024-01-31
+2024-02-01
+2024-02-02
+
+query II
+EXPLAIN CREATE TABLE s.vq.n AS
+SELECT count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) AS n FROM s.vq.days
+----
+physical_plan	<REGEX>:(?s).*Pg Create Table As.*
+
+# the offset of a frame is a constant in Postgres
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT sum(i) OVER (ORDER BY id ROWS BETWEEN i PRECEDING AND CURRENT ROW) / 2 AS half FROM s.vq.t
+----
+cannot be translated to Postgres (sum(i) OVER (
+
+query II
+SELECT id, sum(i) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 - id FOLLOWING) AS n FROM s.vq.t WHERE id < 3 ORDER BY id
+----
+1	5
+2	3
+
+foreach count (i) (NULL) 3000000000 1000000000
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT INTERVAL {count} YEARS AS x FROM s.vq.t
+----
+cannot be translated to Postgres (to_years(
+
+endloop
+
+foreach call to_days(3) to_days(ceil(1.5::DOUBLE)::INTEGER) to_days(trunc(15.5::DOUBLE,-1)::INTEGER) main.to_days(trunc(1::DOUBLE)::INTEGER) to_days(trunc(300::DOUBLE)::TINYINT) to_days(TRY_CAST(trunc(1::DOUBLE)AS"INTEGER")) to_seconds(trunc(16777217::DOUBLE)::FLOAT) to_seconds(1.5)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT {call} AS x FROM s.vq.t
+----
+cannot be translated to Postgres (
+
+endloop
+
+# epoch_ms rounds to the nearest millisecond
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT epoch_ms(ts) AS ms
+FROM (VALUES (TIMESTAMP '2020-01-10 00:00:00.0005'), (TIMESTAMP '1969-12-31 23:59:59.9995'), (TIMESTAMP '1969-12-31 23:59:59.9996')) v(ts)
+
+query I
+SELECT ms FROM s.vq.half ORDER BY ms
+----
+-1
+0
+1578614400001
+
+# round decides a half with the exact value of a DOUBLE
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT k, round(k + 0.675::DOUBLE, 2) AS r, round_even(k / 8, 2) AS e FROM s.vq.f
+
+query III
+SELECT k, r::VARCHAR, e::VARCHAR FROM s.vq.half ORDER BY k
+----
+1	1.68	0.12
+2	2.67	0.25
+3	3.67	0.38
+4	4.67	0.5
+
+# functions that a view evaluates when it is read
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i / 2 AS half, now() AS n, transaction_timestamp() AS t, random() AS r, gen_random_uuid() AS u FROM s.vq.t
+
+query IIII
+SELECT bool_and(n = t), bool_and(n > TIMESTAMPTZ '2020-01-01 00:00:00+00'), count(DISTINCT r), count(DISTINCT u)
+FROM (FROM s.vq.half UNION ALL FROM s.vq.half)
+----
+true	true	6	6
+
+# Postgres computes these operands more than once, each time with another random value
+foreach expr random()BETWEEN(0.4)AND(0.6) random()IN(0.5,i) random()IN((SELECT(i)),(SELECT(i+1))) i/random() sqrt(random()-0.5) CAST((i/random())AS"INTEGER") arg_min(random(),i) arg_min(gen_random_uuid(),i) round((SELECT(random()*i))) (SELECT(random()))BETWEEN(0.4)AND(0.6) ('"'||gen_random_uuid())BETWEEN('a')AND('b')
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT {expr} AS x FROM s.vq.t
+----
+cannot be translated to Postgres (a random value that Postgres computes more than once)
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT CAST(floor(random() + random()) AS INTEGER) AS x, 'random() random() ' || v AS y, count(*) / 2 AS half FROM s.vq.t GROUP BY x, y
+
+query II
+SELECT x BETWEEN 0 AND 1, half FROM s.vq.half WHERE y = 'random() random() a'
+----
+true	0.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT CAST(random() * 2 AS INTEGER) IN (0, 1, 2) AS x, random() IN (i) AS y, abs((SELECT random() - 2)) > 0 AS z,
+       abs((SELECT random() - random())) < 1 AS w, 3 / 2 AS half
+FROM s.vq.t
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+true	false	true	true	1.5
+
+# DISTINCT ON takes the first row of the ORDER BY
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON (i % 2) i % 2 AS k, i / 2 AS half FROM s.vq.t ORDER BY i % 2, i DESC LIMIT 2
+
+query II
+SELECT k, half FROM s.vq.half ORDER BY k
+----
+0	2.0
+1	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT DISTINCT ON (id, i) id, i / 2 AS half FROM s.vq.t ORDER BY i
+
+query I
+SELECT count(*) FROM s.vq.half
+----
+3
+
+# a key and an inner query read the CTE, not the table with its name
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH t AS (SELECT id, i / 2 AS i FROM s.vq.t)
+SELECT DISTINCT ON (i + 1) id, (SELECT t.i + 0) AS half FROM t
+
+query II
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	1.0
+2	1.5
+3	2.0
+
+# the ORDER BY and DISTINCT ON of a view can repeat a result
+foreach key i 1 k t.i i/2 half
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON ({key}) i/2 AS half, i AS k FROM s.vq.t ORDER BY {key} DESC LIMIT 2
+
+query II
+SELECT half, k FROM s.vq.half ORDER BY k
+----
+1.5	3
+2.0	4
+
+endloop
+
+foreach list (i*0.5)AS"h",i *,(i*0.5)AS"h" *,i*0.5 i,i*0.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON (i*0.5) {list} FROM (SELECT i, -i AS n FROM s.vq.t) t ORDER BY i*0.5, i LIMIT 2
+
+query I
+SELECT i FROM s.vq.half ORDER BY i
+----
+2
+3
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT {list} FROM (SELECT i, -i AS n FROM s.vq.t) t ORDER BY i*0.5 DESC LIMIT 2
+
+query I
+SELECT i FROM s.vq.half ORDER BY i
+----
+3
+4
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half (a, b) AS
+SELECT DISTINCT i * 0.5 AS k, id / 2 AS k FROM s.vq.t ORDER BY i * 0.5 DESC LIMIT 2
+
+query II
+SELECT * FROM s.vq.half ORDER BY a
+----
+1.5	1.0
+2.0	1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON (1) i / 2 AS half, 1 AS one FROM s.vq.t ORDER BY 1
+
+query II
+SELECT * FROM s.vq.half ORDER BY half
+----
+1.0	1
+1.5	1
+2.0	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON (i) i / 2 AS half, i AS k, i % 2 AS i FROM s.vq.t ORDER BY i, half
+
+query III
+SELECT * FROM s.vq.half ORDER BY i
+----
+1.0	2	0
+1.5	3	1
+
+foreach list * t.* t.i
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT {list} FROM (SELECT i FROM s.vq.t) t ORDER BY i DESC LIMIT 2
+
+query I
+SELECT i FROM s.vq.half ORDER BY i
+----
+3
+4
+
+endloop
+
+foreach list * t.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT {list} FROM (SELECT id, nu FROM s.vq.t) t ORDER BY nu DESC LIMIT 2
+
+query I
+SELECT id FROM s.vq.half ORDER BY id
+----
+2
+3
+
+endloop
+
+foreach key i 1 t.i
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON ({key}) *, i AS k FROM (SELECT i, v FROM s.vq.t) t ORDER BY {key} LIMIT 1
+
+query III
+SELECT * FROM s.vq.half
+----
+2	a	2
+
+endloop
+
+foreach key i 1 t.i
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON (i) *, i AS k FROM (SELECT i, v FROM s.vq.t) t ORDER BY {key} LIMIT 1
+
+query III
+SELECT * FROM s.vq.half
+----
+2	a	2
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT *, v AS k FROM (SELECT v FROM s.vq.t) t UNION SELECT 'b', 'A' ORDER BY v LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	B
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT length(v) AS n, sum(i) AS s FROM s.vq.t GROUP BY v ORDER BY sum(i) DESC, length(v)
+
+query II
+SELECT DISTINCT typeof(n), typeof(s) FROM s.vq.half
+----
+BIGINT	DECIMAL(38,0)
+
+# Postgres refuses a DISTINCT ON that the ORDER BY does not start with, the view is not replaced
+foreach keys i,v,id v
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT DISTINCT ON (id, i) i / 2 AS half FROM s.vq.t ORDER BY {keys}
+----
+SELECT DISTINCT ON expressions must match initial ORDER BY expressions
+
+endloop
+
+query I
+SELECT sum(s) FROM s.vq.half
+----
+9
+
+# strings have the order of DuckDB, also when the database has another one
+foreach key v 1 v,id 1,2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT v, id FROM s.vq.t ORDER BY {key} LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT * FROM (SELECT v, id FROM s.vq.t) t ORDER BY {key} LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT v, id FROM s.vq.t UNION SELECT i, 9 FROM (SELECT v AS i FROM s.vq.t) t ORDER BY {key} LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM (SELECT v, id FROM s.vq.t) t ORDER BY {key} LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT -id AS c1, v AS c0 FROM s.vq.t ORDER BY c1, c0 LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+-3	c
+
+foreach key v w 1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT ON ({key}) v AS w, id FROM s.vq.t ORDER BY {key} LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+endloop
+
+foreach list * t.*
+
+foreach key v t.v
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT {list} FROM (SELECT v, id FROM s.vq.t) t ORDER BY {key} LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+endloop
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT t.*, w FROM s.vq.t JOIN (SELECT 3 AS id, 5 AS w) c USING (id) ORDER BY t.v LIMIT 1
+
+query I
+SELECT w FROM s.vq.half
+----
+5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT v || '!' AS w FROM s.vq.t ORDER BY v || '!' LIMIT 1
+
+query I
+SELECT * FROM s.vq.half
+----
+B!
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT *, v || '!' AS w FROM (SELECT v FROM s.vq.t) t ORDER BY w LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	B!
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT *, v || '!' AS w FROM (SELECT v FROM s.vq.t) t ORDER BY w LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	B!
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT v, id FROM s.vq.t ORDER BY ALL LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+B	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT array_agg(v) AS w FROM (SELECT DISTINCT v FROM s.vq.t ORDER BY v LIMIT 1) t
+
+query I
+SELECT * FROM s.vq.half
+----
+[B]
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i FROM s.vq.t WHERE i < (SELECT sum(i) - 5 FROM s.vq.t)
+
+query I
+SELECT * FROM s.vq.half ORDER BY i
+----
+2
+3
+
+# the default collation of the session does not apply to the strings in a view
+statement ok
+SET default_collation = 'nocase'
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT v FROM s.vq.t WHERE v = 'A'
+----
+cannot be translated to Postgres (default_collation is set)
+
+statement ok
+RESET default_collation
+
+# the ORDER BY also chooses the rows of DISTINCT ON
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT DISTINCT ON (g) * FROM (SELECT id < 3 AS g, v FROM s.vq.t) t ORDER BY g, 2
+
+query II
+SELECT * FROM s.vq.half ORDER BY g
+----
+false	c
+true	B
+
+# a position into a star behind an expression
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT *, id AS half FROM (SELECT v, id FROM s.vq.t) t ORDER BY id % 1, 1 LIMIT 1
+
+query TII
+SELECT * FROM s.vq.half
+----
+B	2	2
+
+# the * of a join has the merged column, not those of the tables
+foreach join RIGHT FULL
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT * FROM (SELECT v, i FROM s.vq.t) a {join} JOIN (SELECT v FROM s.vq.t) b USING (v) ORDER BY a.v
+----
+<REGEX>:.*(must appear in select list|string ordering of the database).*
+
+endloop
+
+# a CTE with the name of the table, with columns that have the names of columns of the table
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH t AS (SELECT id, i AS js, CAST(i AS DECIMAL(4, 1)) AS nu FROM s.vq.t)
+SELECT id / 2 AS half, js + 1 AS js, nu FROM t
+
+query III
+SELECT half, js, nu FROM s.vq.half ORDER BY half
+----
+0.5	3	2.0
+1.0	4	3.0
+1.5	5	4.0
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vq.half)
+----
+half	DOUBLE
+js	INTEGER
+nu	DECIMAL(4,1)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT id AS k FROM s.vq.t)
+SELECT k / 2 AS half, (SELECT count(*) FROM s.vq.target t WHERE t.id = k) AS x FROM c
+
+query II
+SELECT half, x FROM s.vq.half ORDER BY half
+----
+0.5	0
+1.0	1
+1.5	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT id, i AS js FROM s.vq.t)
+SELECT id / 2 AS half, (SELECT count(*) FROM s.vq.target t WHERE t.id = js) AS x FROM c
+
+query II
+SELECT half, x FROM s.vq.half ORDER BY half
+----
+0.5	1
+1.0	1
+1.5	0
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT v, (SELECT js FROM (SELECT sum(a.i) AS js) q) AS x FROM s.vq.t a GROUP BY v
+----
+cannot be translated to Postgres (ambiguous column reference js)
+
+# Postgres puts the columns of USING first in a *
+statement ok
+CREATE TABLE s.vq.u AS FROM (VALUES (7, 3, 5), (8, 4, 3)) v(x, i, id)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT *, i / 2 AS half FROM s.vq.u JOIN (SELECT id, i, v FROM s.vq.t) t USING (id, i)
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+8	4	3	c	2.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT id, v FROM s.vq.t WHERE id > 1)
+SELECT * FROM s.vq.u NATURAL FULL JOIN c
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+NULL	NULL	2	B
+8	4	3	c
+7	3	5	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half (a, b, id, d, e) AS
+SELECT * FROM s.vq.u a RIGHT JOIN (SELECT v, id, i FROM s.vq.t) t USING (id)
+
+query IIIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+NULL	NULL	1	a	2
+NULL	NULL	2	B	3
+8	4	3	c	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM (SELECT x, id FROM s.vq.u) LEFT JOIN (SELECT id, v FROM s.vq.t) USING (id)
+
+query III
+SELECT * FROM s.vq.half ORDER BY id
+----
+8	3	c
+7	5	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM (s.vq.u SEMI JOIN s.vq.t b ON u.id = b.id) JOIN (SELECT 5 AS w, 3 AS id) c USING (id)
+
+query IIII
+SELECT * FROM s.vq.half
+----
+8	4	3	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM (s.vq.u ANTI JOIN s.vq.t b ON u.id = b.id) JOIN (SELECT 6 AS w, 5 AS id) c USING (id)
+
+query IIII
+SELECT * FROM s.vq.half
+----
+7	3	5	6
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM (s.vq.u a SEMI JOIN s.vq.t b ON a.id = b.id) JOIN (SELECT 7 AS w, 3 AS id) c USING (id)
+
+query IIII
+SELECT * FROM s.vq.half
+----
+8	4	3	7
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM s.vq.u FULL JOIN (SELECT id, i, v FROM s.vq.t) t USING (id, i)
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+NULL	2	1	a
+NULL	3	2	B
+8	4	3	c
+7	3	5	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM s.vq.u FULL JOIN (SELECT 3 AS id, 5 AS i) t USING (id, i)
+
+query III
+SELECT * FROM s.vq.half ORDER BY i
+----
+7	3	5
+8	4	3
+NULL	5	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT * FROM ((SELECT id, v FROM s.vq.t) a SEMI JOIN s.vq.u b ON a.id = b.id) JOIN (SELECT 3 AS id, 9 AS w) c USING (id)
+
+query III
+SELECT * FROM s.vq.half
+----
+3	c	9
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT *, grouping(x) AS g, count(*) / 2 AS half FROM s.vq.u JOIN (SELECT 3 AS id) c USING (id) GROUP BY 1, 2, 3
+
+query IIIIII
+SELECT *, typeof(g) FROM s.vq.half
+----
+8	4	3	0	0.5	BIGINT
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT array_agg(x) AS x FROM (
+  SELECT * FROM (SELECT 1.5::DECIMAL(11, 1) AS x) a FULL JOIN (SELECT 1.5::DECIMAL(4, 2) AS x) b USING (x)
+)
+
+query II
+SELECT x, typeof(x) FROM s.vq.half
+----
+[1.50]	DECIMAL(12,2)[]
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT j.w / 2 AS half, * FROM (s.vq.u JOIN (SELECT 5 AS w, 3 AS id) c USING (id)) AS j ORDER BY 3
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+2.5	8	4	3	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id / 2 AS half, w FROM (SELECT * FROM s.vq.u JOIN (SELECT 5 AS w, 3 AS id) c USING (id))
+
+query II
+SELECT * FROM s.vq.half
+----
+1.5	5
+
+statement ok
+CREATE SCHEMA s.vq_2
+
+statement ok
+CREATE TABLE s.vq_2.u AS SELECT 3 AS id, 5 AS x
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half (a, b, id, d) AS
+SELECT * FROM s.vq.u JOIN s.vq_2.u USING (id)
+
+query IIII
+SELECT * FROM s.vq.half
+----
+8	4	3	5
+
+statement ok
+DROP SCHEMA s.vq_2 CASCADE
+
+# a table with the name of its schema, two of its columns are rows and have the names of tables
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vq.pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.vq AS SELECT 3 AS id, 5 AS w, (6, 0)::vq.pair AS vq, (7, 0)::vq.pair AS u')
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT vq.vq.w / 2, vq.vq.x FROM s.vq.vq
+----
+2.5	6
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT *, vq.vq.w / 2 AS half FROM s.vq.vq JOIN s.vq.u USING (id)
+
+query IIIIIII
+SELECT * FROM s.vq.half
+----
+3	5	{'x': 6, 'y': 0}	{'x': 7, 'y': 0}	8	4	2.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT r.u.x, vq.u.x / 2 AS half, r.vq.x AS y FROM s.vq.vq r JOIN s.vq.u ON r.id = u.id
+
+query III
+SELECT * FROM s.vq.half
+----
+7	4.0	6
+
+# a field of a row is not the result that its name means
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT DISTINCT a.*, r.vq.x FROM (SELECT 3 AS id) a JOIN s.vq.vq r USING (id) JOIN s.vq.u USING (id) ORDER BY x
+----
+cannot be translated to Postgres (ORDER BY of a name that several results have)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT DISTINCT *, 1 AS x FROM s.vq.vq r ORDER BY r.vq.x
+----
+must appear in select list
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * FROM s.vq.u a JOIN LATERAL (SELECT a.id AS id, a.x / 2 AS y) b USING (id)
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+8	4	3	4.0
+7	3	5	3.5
+
+# DuckDB reads the column of USING from one side, behind a FULL JOIN from the first table that has a value, in the
+# type of all tables
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT (SELECT max(x || '') FROM (SELECT i AS x FROM s.vq.t) a JOIN (SELECT i::DECIMAL(5, 1) AS x FROM s.vq.t) b USING (x)) AS a,
+       (SELECT max(x || '') FROM (SELECT i AS x FROM s.vq.t) a LEFT JOIN (SELECT i::DECIMAL(5, 1) AS x FROM s.vq.t) b USING (x)) AS b,
+       (SELECT max(x || '') FROM (SELECT i AS x FROM s.vq.t) a RIGHT JOIN (SELECT i::DECIMAL(5, 1) AS x FROM s.vq.t) b USING (x)) AS c,
+       (SELECT max(x || '') FROM (SELECT i AS x FROM s.vq.t) a FULL JOIN (SELECT i::DECIMAL(5, 1) AS x FROM s.vq.t) b USING (x)) AS d,
+       (SELECT max(x || '') FROM (SELECT i AS x FROM s.vq.t) a NATURAL FULL JOIN (SELECT i::DECIMAL(5, 1) AS x FROM s.vq.t) b) AS e
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+4	4	4.0	4.0	4.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH a AS (SELECT i AS x FROM s.vq.t), b AS (SELECT i::DECIMAL(5, 1) AS x FROM s.vq.t), c AS (SELECT i::DECIMAL(5, 2) AS x FROM s.vq.t)
+SELECT (SELECT max(x || '') FROM a FULL JOIN b USING (x) LEFT JOIN c USING (x)) AS a,
+       (SELECT max(x || '') FROM a FULL JOIN c USING (x) RIGHT JOIN b USING (x)) AS b,
+       (SELECT max(x || '') FROM c RIGHT JOIN a USING (x) FULL JOIN b USING (x)) AS c,
+       (SELECT max(x || '') FROM c RIGHT JOIN (a FULL JOIN b USING (x)) USING (x)) AS d,
+       (SELECT max(x || '') FROM c JOIN (a FULL JOIN b USING (x)) USING (x)) AS e,
+       (SELECT max(x || '') FROM (a JOIN b USING (x)) FULL JOIN (a a2 JOIN c USING (x)) USING (x)) AS f
+
+query IIIIII
+SELECT * FROM s.vq.half
+----
+4.00	4.0	4.00	4.00	4.00	4.00
+
+# the columns of tables that DuckDB reads in another type
+statement ok
+CREATE TABLE s.vq.w AS SELECT 1 AS id
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE vq.w ADD nu NUMERIC DEFAULT 1.00000000000000000001, ADD js JSONB DEFAULT ''[1.0]''')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT (SELECT count(*) FROM s.vq.t JOIN s.vq.w USING (nu)) AS a, (SELECT count(*) FROM s.vq.t FULL JOIN s.vq.w USING (js)) AS b,
+       (SELECT max(js) FROM s.vq.t FULL JOIN s.vq.w USING (js)) AS c
+
+query III
+SELECT * FROM s.vq.half
+----
+1	4	[3]
+
+# the name in every clause, in an expression and in an inner query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id / 2 AS half, count(*) AS n
+FROM s.vq.u FULL JOIN (SELECT id, v FROM s.vq.t) c USING (id) WHERE id > 1 GROUP BY id HAVING id < 5 ORDER BY id DESC LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+1.5	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id, (SELECT id) AS a, (SELECT count(*) FROM s.vq.w b WHERE b.id < c.id) AS b, (SELECT sum(k + id) FROM (SELECT 1 AS k) d) AS c
+FROM s.vq.u FULL JOIN (SELECT id, v FROM s.vq.t) c USING (id)
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	1	0	2
+2	2	1	3
+3	3	1	4
+5	5	0	6
+
+# a name in an inner query that joins without a merged column
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id, (SELECT count(*) FROM s.vq.t a LEFT JOIN s.vq.t b ON a.id = b.id JOIN (SELECT id AS k, x FROM s.vq.u) c ON b.id < k AND x > 7) AS a,
+       (SELECT count(*) FROM s.vq.t a SEMI JOIN (SELECT id AS k, x FROM s.vq.u) c ON a.id < k AND x > 7) AS b
+FROM s.vq.u FULL JOIN (SELECT id, v FROM s.vq.t) c USING (id)
+
+query III
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	2	2
+2	2	2
+3	2	2
+5	2	2
+
+# a column of an outer query in a join whose other tables have a column of the same name
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id, (SELECT max(k) FROM (SELECT i AS k) a FULL JOIN (SELECT id AS k, v AS i FROM s.vq.t) b USING (k)
+            FULL JOIN (SELECT 1 AS k, 'a' AS i) c USING (k)) AS half
+FROM s.vq.t
+
+query II
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	3
+2	3
+3	4
+
+# a column with the same name beside the join
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x, y / 2 AS half, c.x AS z, d.x AS w
+FROM ((SELECT 1 AS x) c CROSS JOIN ((SELECT 5 AS x) a JOIN (SELECT 5 AS x, 6 AS y) b USING (x))) JOIN (SELECT 5 AS x) d USING (x)
+
+query IIII
+SELECT * FROM s.vq.half
+----
+5	3.0	1	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x, y / 2 AS half, c.x AS z, d.x AS w
+FROM (SELECT 5 AS x) d JOIN ((SELECT 1 AS x) c CROSS JOIN ((SELECT 5 AS x) a JOIN (SELECT 5 AS x, 6 AS y) b USING (x))) USING (x)
+
+query IIII
+SELECT * FROM s.vq.half
+----
+5	3.0	1	5
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.x FROM (SELECT 1 AS x) c JOIN ((SELECT 5 AS x) a JOIN (SELECT 5 AS x) b USING (x)) ON x = 5
+----
+cannot be translated to Postgres (the column x of two tables)
+
+# the type of the name is not that of the column in the table
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i || '' AS half FROM s.vq.t a RIGHT JOIN (SELECT 1.5::DOUBLE AS i) b USING (i)
+----
+cannot be translated to Postgres
+
+# the names of subqueries and of table functions without an alias
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT id, half, y FROM (SELECT id, x FROM s.vq.u) JOIN (SELECT id, i / 2 AS half FROM s.vq.t) USING (id)
+JOIN (SELECT range AS id, y FROM (SELECT i AS range, v AS y FROM s.vq.t) JOIN range(4) USING (range)) USING (id)
+
+query III
+SELECT * FROM s.vq.half
+----
+3	2.0	B
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c AS (SELECT unnamed_subquery2.a FROM (SELECT 1 AS a), (SELECT 2 AS a), (SELECT 3 AS a))
+SELECT (SELECT unnamed_subquery2.a FROM (SELECT 1 AS a), (SELECT 5 AS a), (SELECT 6 AS a)) AS x, unnamed_subquery.a / 2 AS half,
+       unnamed_subquery2.b, c.a AS y
+FROM (SELECT 3 AS a), (SELECT unnamed_subquery2.b FROM (SELECT 1 AS b), (SELECT 7 AS b), (SELECT 8 AS b)), c, (SELECT 9 AS b)
+UNION ALL SELECT unnamed_subquery2.a, 0, 0, 0 FROM (SELECT 1 AS a), (SELECT 4 AS a), (SELECT 6 AS a)
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY x
+----
+4	0.0	0	0
+5	1.5	7	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH RECURSIVE r AS (
+  SELECT unnamed_subquery2.a FROM (SELECT 1 AS a), (SELECT 2 AS a), (SELECT 3 AS a)
+  UNION ALL SELECT r.a + unnamed_subquery2.a FROM r, (SELECT 1 AS a), (SELECT 2 AS a), (SELECT 3 AS a) WHERE r.a < 5
+)
+SELECT a / 2 AS half FROM r
+
+query I
+SELECT * FROM s.vq.half ORDER BY half
+----
+1.0
+2.0
+3.0
+
+# a qualified name beside a table with a column of that name, the column of a table function in an inner query
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT a.id, length(o.i) AS n, (SELECT r.r FROM range(1) r) AS m FROM s.vq.t a CROSS JOIN (SELECT 'abc' AS i) o
+
+query III
+SELECT * FROM s.vq.half ORDER BY id
+----
+1	3	0
+2	3	0
+3	3	0
+
+# the values of a * have the types that DuckDB reads
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vq.w VALUES (2, 1, ''[1]''), (3, 10, ''10''), (4, 9, ''9'')')
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+WITH c(x, y, z) AS (FROM s.vq.w)
+SELECT (SELECT count(*) FROM (SELECT * FROM s.vq.w) a JOIN (SELECT b.* FROM s.vq.w b) b ON a.nu = b.nu) AS a,
+       (SELECT count(DISTINCT y) FROM c) AS b, (SELECT count(DISTINCT z) FROM c) AS c, (SELECT max(z || length(z)) FROM c) AS d
+
+query IIII
+SELECT * FROM s.vq.half
+----
+6	3	4	[1]3
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.nu (x NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vq.nu VALUES (1), (1.00000000000000000001), (10), (9)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT DISTINCT * FROM s.vq.nu
+
+query I
+SELECT * FROM s.vq.half ORDER BY x
+----
+1.0
+9.0
+10.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT count(*) AS n FROM (SELECT DISTINCT * FROM (FROM s.vq.target) a CROSS JOIN s.vq.u CROSS JOIN s.vq.nu)
+
+query I
+SELECT * FROM s.vq.half
+----
+12
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT DISTINCT ON (1) n.*, x / 2 AS half FROM s.vq.nu n
+
+query II
+SELECT * FROM s.vq.half ORDER BY x
+----
+1.0	0.5
+9.0	4.5
+10.0	5.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT *, count(*) AS n FROM s.vq.nu GROUP BY 1
+
+query II
+SELECT * FROM s.vq.half ORDER BY x
+----
+1.0	2
+9.0	1
+10.0	1
+
+# the columns that only the view returns keep their types in Postgres
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * FROM s.vq.w
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT pg_typeof(nu)::TEXT AS nu, pg_typeof(js)::TEXT AS js FROM vq.half LIMIT 1')
+----
+numeric	jsonb
+
+# the order of a * is that of the values which DuckDB reads
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * FROM s.vq.w ORDER BY 2, 1 LIMIT 1
+
+query III
+SELECT * FROM s.vq.half
+----
+1	1.0	[1.0]
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT w.* FROM s.vq.w ORDER BY 3 LIMIT 1
+
+query III
+SELECT * FROM s.vq.half
+----
+3	10.0	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * FROM s.vq.w UNION ALL SELECT * FROM s.vq.w ORDER BY 3 LIMIT 1
+
+query III
+SELECT * FROM s.vq.half
+----
+3	10.0	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS WITH c AS (SELECT id % 2 AS g, js FROM s.vq.w) SELECT * FROM c ORDER BY g DESC, 2 LIMIT 1
+
+query II
+SELECT * FROM s.vq.half
+----
+1	10
+
+# a literal beside a value of another type
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.iv (id INTEGER, iv INTERVAL, c CHAR(3))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vq.iv VALUES (1, NULL, ''a''), (2, ''1 month'', ''b'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT coalesce(iv, '3 days') AS a, CASE WHEN id > 1 THEN iv ELSE '3 days' END AS b, greatest(iv, '3 days') AS c, least('3 days', iv) AS d,
+       (CASE WHEN id > 1 THEN 100::TINYINT ELSE 1 END) + id AS e
+FROM s.vq.iv
+
+query IIIII
+SELECT * FROM s.vq.half ORDER BY e
+----
+3 days	3 days	3 days	3 days	2
+1 month	1 month	1 month	3 days	102
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT coalesce(id, 'a') AS x FROM s.vq.iv
+----
+invalid input syntax for type integer
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 'x ' AS x UNION ALL SELECT c FROM s.vq.iv
+
+query I
+SELECT '<' || x || '>' FROM s.vq.half ORDER BY 1
+----
+<a>
+<b>
+<x >
+
+# the values of coalesce, CASE, greatest and least have one type
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT coalesce(NULL, a, b) || '' AS p, CASE WHEN a > 1 THEN a WHEN a > 0 THEN b ELSE 1 END || '' AS q, CASE WHEN a > 2 THEN b ELSE a END || '' AS r,
+       greatest(1, a) || '' AS s, least(a, b) || '' AS t
+FROM (SELECT 1.5::DECIMAL(5, 1) AS a, 2.25::DECIMAL(5, 2) AS b)
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+1.50	1.50	1.50	1.5	1.50
+
+# with a DISTINCT the results of a query have no casts when it orders them by an expression
+query I
+SELECT DISTINCT a * 2 AS x FROM (SELECT i::DECIMAL(5, 1) AS a FROM s.vq.t) ORDER BY a * 2
+----
+4.0
+6.0
+8.0
+
+# table functions
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT g / 2 AS half FROM generate_series(1, 3) r(g)
+
+query I
+SELECT half FROM s.vq.half ORDER BY half
+----
+0.5
+1.0
+1.5
+
+# a construct without a translation at each place of a query
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i FROM s.vq.t LIMIT 50%
+----
+cannot be translated to Postgres (SELECT i FROM vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS FROM (SELECT i FROM s.vq.t LIMIT 50%)
+----
+cannot be translated to Postgres (SELECT i FROM vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS WITH c AS (SELECT i FROM s.vq.t LIMIT 50%) FROM c
+----
+cannot be translated to Postgres (SELECT i FROM vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT id FROM s.vq.t UNION ALL (SELECT i FROM s.vq.t LIMIT 50%)
+----
+cannot be translated to Postgres (SELECT i FROM vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS WITH RECURSIVE c(n) AS ((SELECT i FROM s.vq.t LIMIT 50%) UNION ALL SELECT n FROM c WHERE n < 2) FROM c
+----
+cannot be translated to Postgres (SELECT i FROM vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL (SELECT n + 1 FROM c WHERE n < 3 LIMIT 50%)) FROM c
+----
+cannot be translated to Postgres (SELECT (n + 1) FROM c
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT a.i FROM s.vq.t a POSITIONAL JOIN s.vq.t b
+----
+cannot be translated to Postgres ((vq.t AS a POSITIONAL JOIN vq.t
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS FROM repeat(1, 3)
+----
+cannot be translated to Postgres (repeat(1, 3)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT g FROM generate_series(1, length(upper('ab'))) r(g)
+----
+cannot be translated to Postgres (upper('ab')
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT (SELECT max(upper(v)) FROM s.vq.t) AS x
+----
+cannot be translated to Postgres (upper(v)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i FROM s.vq.t ORDER BY upper(v)
+----
+cannot be translated to Postgres (upper(v)
+
+# macros of DuckDB do not exist in Postgres
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT id, nullif(i, 3) / 2 AS half FROM s.vq.t
+
+query II
+SELECT id, half FROM s.vq.half ORDER BY id
+----
+1	1.0
+2	NULL
+3	2.0
+
+statement ok
+CREATE MACRO length(x) AS 42
+
+statement ok
+CREATE MACRO max(x) AS min(x)
+
+statement ok
+CREATE MACRO to_days(x) AS INTERVAL 2 HOURS
+
+statement ok
+CREATE MACRO generate_series(a, b) AS TABLE SELECT 42 AS g
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT length(v) AS x FROM s.vq.t
+----
+cannot be translated to Postgres (length(v)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS half, length(v) + 1 AS x FROM s.vq.t
+----
+cannot be translated to Postgres (length(v)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS half, max(i) OVER () AS x FROM s.vq.t
+----
+cannot be translated to Postgres (max(i) OVER ()
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT i / 2 AS half, (SELECT length(t.v)) AS x FROM s.vq.t t
+----
+cannot be translated to Postgres (length(t.v)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT INTERVAL 1 DAY AS x
+----
+cannot be translated to Postgres (to_days(
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT g / 2 AS half FROM generate_series(1, 2)
+----
+cannot be translated to Postgres (generate_series(1, 2)
+
+foreach macro length max to_days
+
+statement ok
+DROP MACRO {macro}
+
+endloop
+
+statement ok
+DROP MACRO TABLE generate_series
+
+statement ok
+CREATE MACRO generate_series(a, b) AS 42
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT g / 2 AS half FROM generate_series(3, 3) r(g)
+
+query I
+SELECT half FROM s.vq.half
+----
+1.5
+
+statement ok
+DROP MACRO generate_series
+
+# a query that is not bound is sent as it is when DuckDB cannot bind it
+statement ok
+CREATE OR REPLACE VIEW s.vq.half WITH (DEFER_BINDING) AS SELECT i / 2 AS half FROM s.vq.t WHERE i = 3
+
+query I
+SELECT half FROM s.vq.half
+----
+1.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half WITH (DEFER_BINDING) AS SELECT num_nonnulls(i, NULL) AS x FROM s.vq.t WHERE i = 3
+
+query I
+SELECT x FROM s.vq.half
+----
+1
+
+# the name of a type alone does not say which values it has
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 3 / 2 AS half, CAST(1 AS VARIANT) AS x
+----
+cannot be translated to Postgres (CAST(1 AS VARIANT)
+
+query II
+SELECT id, CAST(NULL AS VARIANT) AS x FROM s.vq.t WHERE id = 1
+----
+1	NULL
+
+# integers beyond BIGINT, a NULL beside numbers in a list
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT array_agg(a::DECIMAL(38, 1)) AS x, max(a) AS y, 3 / 2 AS half FROM (VALUES (9223372036854775809)) v(a)
+UNION ALL SELECT NULL, NULL, NULL
+
+query III
+SELECT x::VARCHAR, y::VARCHAR, half FROM s.vq.half ORDER BY half
+----
+[9223372036854775809.0]	9223372036854775809	1.5
+NULL	NULL	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * FROM (VALUES (9223372036854775809, CAST(1 AS BIGINT), 3 / 2)) v(x, y, half)
+
+query III
+SELECT x::VARCHAR, y, half FROM s.vq.half
+----
+9223372036854775809	1	1.5
+
+query I
+SELECT column_type FROM (DESCRIBE s.vq.half)
+----
+DECIMAL(38,0)
+BIGINT
+DOUBLE
+
+# the columns of a star have its alias
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT x / 2 AS half, y FROM (SELECT a.* AS x, b.* AS y FROM (SELECT 3 AS n) a, (SELECT count(*) AS n FROM s.vq.t) b) q
+
+query II
+SELECT half, y FROM s.vq.half
+----
+1.5	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * AS half FROM (SELECT 3 / 2 AS n) a
+
+query I
+SELECT half FROM s.vq.half
+----
+1.5
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT * AS half FROM s.vq.t
+----
+column "half" specified more than once
+
+# a star in LIKE stands for the columns with such a name, in count() for the row
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT t.* LIKE 'i%' FROM s.vq.t
+----
+cannot be translated to Postgres ((t.* ~~ 'i%')
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT count(t.*) / 2 AS half FROM s.vq.t
+
+query I
+SELECT half FROM s.vq.half
+----
+1.5
+
+# the name of a result with a subquery has the tables as the query names them
+statement ok
+USE s.vq
+
+statement ok
+CREATE OR REPLACE VIEW half AS SELECT (SELECT max(id) FROM t) / 2, (SELECT max(id) FROM t) / 2 + (SELECT max(id) FROM t) + (SELECT max(id) FROM t)
+
+statement ok
+USE memory
+
+foreach schema public vq
+
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE {schema}.vq_sequence')
+
+endloop
+
+statement ok
+DROP SEQUENCE IF EXISTS s.vq_sequence
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT schemaname FROM pg_sequences WHERE sequencename = ''vq_sequence''')
+----
+vq
+
+query I
+SELECT column_name FROM (DESCRIBE s.vq.half)
+----
+((SELECT max(id) FROM t) / 2)
+((((SELECT max(id) FROM t) / 2) + (SELECT max(id) FROM t)) + _1
+
+# a field of a row has the type that DuckDB reads
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vq.part AS (k INTEGER, n NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vq.numbers AS (x NUMERIC, y NUMERIC(8,2), j JSONB, z vq.part, tags TEXT[], nums NUMERIC[], k INTEGER, "K" INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vq.r AS SELECT i, (1 + i * 0.00000000000000000001, 1.5, (''1.0'' || repeat(''0'', i))::jsonb, (i, 0.5 + i * 0.00000000000000000001)::vq.part, ARRAY[''a'', i::TEXT], ARRAY[1.5, i], i + 5, i + 7)::vq.numbers AS c, i::TEXT AS js FROM generate_series(0, 1) g(i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT c.y, c.j, r.c.y / 2 AS half, max(c.z.k) AS k FROM s.vq.r GROUP BY c.y, c.j
+
+query IIII
+SELECT * FROM s.vq.half ORDER BY k
+----
+1.5	1.0	0.75	0
+1.5	1.00	0.75	1
+
+query I
+SELECT column_type FROM (DESCRIBE s.vq.half)
+----
+DOUBLE
+VARCHAR
+DOUBLE
+INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT count(DISTINCT c.x) AS x, count(DISTINCT c.j) AS j, count(DISTINCT c.z.n) AS n, 3 / 2 AS half FROM s.vq.r
+
+query IIII
+SELECT * FROM s.vq.half
+----
+1	2	1	1.5
+
+query III
+SELECT count(DISTINCT c.x), count(DISTINCT c.j), count(DISTINCT c.z.n) FROM s.vq.r
+----
+1	2	1
+
+foreach name c.j q.c.j
+
+query II
+SELECT i, (SELECT count(*) FROM s.vq.t WHERE {name} = '1.0') FROM s.vq.r q ORDER BY i
+----
+0	3
+1	0
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM s.vq.t WHERE v = {name}) FROM s.vq.r q
+----
+physical_plan	<REGEX>:(?s).*"v" = CAST\(\(("q"\.)?"c"\)\."j" AS TEXT\).*
+
+query II
+SELECT i, (SELECT count(*) FROM s.vq.t WHERE v = {name}) FROM (SELECT * FROM s.vq.r) q ORDER BY i
+----
+0	0
+1	0
+
+endloop
+
+query II
+EXPLAIN SELECT i, (SELECT count(*) FROM s.vq.t WHERE nu = c.x OR nu = c.z.n) FROM s.vq.r
+----
+physical_plan	<REGEX>:(?s).*= CAST\(\("c"\)\."x" AS DOUBLE PRECISION\).*= CAST\(\(\("c"\)\."z"\)\."n" AS DOUBLE PRECISION\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT c.z AS z, i / 2 AS half FROM s.vq.r
+
+query II
+SELECT * FROM s.vq.half ORDER BY half
+----
+{'k': 0, 'n': 0.5}	0.0
+{'k': 1, 'n': 0.5}	0.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT (c).y, ((c).z).n AS n, (r.c).tags, c.nums, (c).k AS k, count(*) / 2 AS half
+FROM s.vq.r WHERE (c).j = '1.0' GROUP BY (c).y, c.z.n, c.tags, (c).nums, c.k ORDER BY (c).y
+
+query IIIIII
+SELECT * FROM s.vq.half
+----
+1.5	0.5	[a, 0]	[1.5, 0.0]	5	0.5
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vq.half) LIMIT 4
+----
+(c).y	DOUBLE
+n	DOUBLE
+(r.c).tags	VARCHAR[]
+nums	DOUBLE[]
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT (i).k AS k FROM s.vq.r
+----
+Binder Error
+
+# a field has the letters of its type, another name of the query can have other letters
+query III
+SELECT c.J, c.k, 1 AS K FROM s.vq.r WHERE c.TAGS IS NOT NULL ORDER BY i
+----
+1.0	5	1
+1.00	6	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT c.J, c.k AS k, i / 2 AS half FROM s.vq.r, (SELECT 1 AS K) q
+
+query III
+SELECT * FROM s.vq.half ORDER BY half
+----
+1.0	5	0.0
+1.00	6	0.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT c.J, q.K / 2 AS half FROM (SELECT c, c.K FROM s.vq.r) q
+
+query II
+SELECT * FROM s.vq.half ORDER BY half
+----
+1.0	2.5
+1.00	3.0
+
+statement ok
+CREATE OR REPLACE TABLE s.vq.fields AS SELECT c.J, js FROM s.vq.r
+
+foreach entry half fields
+
+query I
+SELECT column_name FROM (DESCRIBE s.vq.{entry}) LIMIT 1
+----
+J
+
+endloop
+
+query IIII
+INSERT INTO s.vq.r SELECT i + 5, c, js FROM s.vq.r WHERE i = 1 RETURNING c.j, r.c.tags, c.j = '1.0', i / 4
+----
+1.00	[a, 1]	false	1.5
+
+query II
+DELETE FROM s.vq.r WHERE i > 1 RETURNING c.nums, c.k
+----
+[1.5, 1.0]	6
+
+statement ok
+CREATE OR REPLACE TABLE s.vq.fields (i INTEGER PRIMARY KEY, n INTEGER)
+
+query I
+INSERT INTO s.vq.fields AS q VALUES (1, 3) ON CONFLICT (i) DO UPDATE SET n = excluded.n RETURNING q.n / 2
+----
+1.5
+
+statement ok
+CREATE OR REPLACE TABLE s.vq.fields AS SELECT i, c.tags, c.nums FROM s.vq.r WHERE c.tags IS NOT NULL
+
+query III
+SELECT * FROM s.vq.fields ORDER BY i
+----
+0	[a, 0]	[1.5, 0.0]
+1	[a, 1]	[1.5, 1.0]
+
+# a field of a column of an enclosing query
+statement ok
+CREATE OR REPLACE TABLE s.vq.fields AS
+SELECT (SELECT q.c.k) AS k, w.j FROM (SELECT c FROM s.vq.r) q, LATERAL (SELECT q.c.j AS j) w
+
+query II
+SELECT * FROM s.vq.fields ORDER BY k
+----
+5	1.0
+6	1.00
+
+statement ok
+CREATE OR REPLACE TABLE s.vq.fields AS
+WITH q AS (SELECT c FROM s.vq.r) SELECT (SELECT max(i) FROM s.vq.r WHERE c.j = q.c.j) AS i, (SELECT q.c.j) AS j FROM q
+
+query II
+SELECT * FROM s.vq.fields ORDER BY i
+----
+0	1.0
+1	1.00
+
+statement ok
+DROP TABLE s.vq.fields
+
+statement ok
+DELETE FROM s.vq.r WHERE c.j = '1.00'
+
+query II
+SELECT i, c.j FROM s.vq.r
+----
+0	1.0
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vq.r SELECT 1, c, ''1'' FROM vq.r')
+
+# a column that DuckDB reads in another type from one of the tables
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT js || '' AS js, count(*) / 2 AS half FROM (SELECT js FROM s.vq.t UNION ALL SELECT js FROM s.vq.r) q GROUP BY js || ''
+
+query II
+SELECT js, half FROM s.vq.half ORDER BY js LIMIT 3
+----
+0	0.5
+1	0.5
+[1]	0.5
+
+query II
+SELECT js || '' AS js, count(*) AS n FROM (SELECT js FROM s.vq.t UNION ALL SELECT js FROM s.vq.r) q GROUP BY js || '' ORDER BY js LIMIT 3
+----
+0	1
+1	1
+[1]	1
+
+# a constant or a subquery that is not in every grouping set
+foreach keys ROLLUP(1+1) ROLLUP(label) CUBE(1,i) ROLLUP((SELECT(5))) ROLLUP((SELECT(5))+1,i)
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 'all' AS label, count(*) / 2 AS half FROM s.vq.t GROUP BY {keys}
+----
+cannot be translated to Postgres (a constant or a subquery in GROUPING SETS)
+
+endloop
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 'all' AS label, id, count(*) / 2 AS half FROM s.vq.t GROUP BY label, ROLLUP (id)
+
+query III
+SELECT * FROM s.vq.half ORDER BY half, id LIMIT 2
+----
+all	1	0.5
+all	2	0.5
+
+# a subquery in every grouping set that another result reads again
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT i IN (SELECT 1) AS m, (i IN (SELECT 1)) IS TRUE AS n, count(*) / 2 AS half FROM s.vq.t GROUP BY (i IN (SELECT 1)), ROLLUP (i)
+----
+cannot be translated to Postgres (a constant or a subquery in GROUPING SETS)
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT *, count(*) / 2 AS half FROM (SELECT id FROM s.vq.t WHERE id < 3) q GROUP BY ROLLUP (1)
+
+query II
+SELECT * FROM s.vq.half ORDER BY half, id
+----
+1	0.5
+2	0.5
+NULL	1.0
+
+# a column can have the name of a value function
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT q.current_date AS k, count(*) / 2 AS half FROM (SELECT 1 AS "current_date") q GROUP BY ROLLUP (q.current_date) HAVING half = 0.5
+
+query II
+SELECT * FROM s.vq.half ORDER BY k
+----
+1	0.5
+NULL	0.5
+
+# an expression that is written as an integer is no position
+query I
+SELECT id FROM s.vq.t ORDER BY round(1, 0), id DESC LIMIT 1
+----
+3
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT id, i / 2 AS half FROM s.vq.t ORDER BY round(-1, 0), id DESC LIMIT 1
+
+query II
+SELECT id, half FROM s.vq.half
+----
+3	2.0
+
+foreach key round(1,0) k 2
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT count(*) / 2 AS half, round(1, 0) AS k FROM s.vq.t GROUP BY {key}
+
+query II
+SELECT half, k FROM s.vq.half
+----
+1.5	1
+
+endloop
+
+# the results of functions that depend on the order of strings have the letters of the database
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT lower(max(x)) AS a, lower(least('Ö', max(x))) AS b, lower(quantile_disc(x, 1)) AS c, max(x) BETWEEN min(x) AND max(x) AS d,
+       max(x) > min(x) AS e, count(*) / 4 AS half
+FROM (VALUES ('Ö'), ('a')) v(x)
+
+query IIIIII
+SELECT * FROM s.vq.half
+----
+ö	ö	ö	true	true	0.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS
+SELECT lower(min(x)) AS a, lower(greatest('Ö', max(x))) AS b, lower(quantile(x, 1)) AS c, lower(median(x)) AS d, count(*) / 4 AS half
+FROM (VALUES ('Ö'), ('ÖA')) v(x)
+
+query IIIII
+SELECT * FROM s.vq.half
+----
+ö	öa	öa	ö	0.5
+
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT lower(max(x) OVER ()) AS a, count(*) OVER () / 4 AS half FROM (VALUES ('Ö'), ('a')) v(x)
+
+query II
+SELECT DISTINCT a, half FROM s.vq.half
+----
+ö	0.5
+
+# the query is translated for the types in the catalog, a view is not replaced when Postgres has other types
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT 3 / 2 AS half
+
+statement ok
+CREATE TABLE s.vq.changed AS SELECT 3 AS i
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = false
+
+foreach expr i i/2
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE vq.changed ALTER i TYPE INTEGER')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT i FROM s.vq.changed
+----
+3
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE vq.changed ALTER i TYPE DOUBLE PRECISION')
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT {expr} AS half FROM s.vq.changed
+----
+The type of the column "i" of the Postgres table "vq"."changed" was changed since the table was loaded into the catalog
+
+query I
+SELECT half FROM s.vq.half
+----
+1.5
+
+statement ok
+CREATE VIEW s.vq.changed_view AS SELECT {expr} AS half FROM s.vq.changed
+
+query I
+SELECT count(*) FROM s.vq.changed_view JOIN s.vq.changed ON half = {expr}
+----
+1
+
+statement ok
+DROP VIEW s.vq.changed_view
+
+endloop
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
+
+statement ok
+DETACH ext
+
+# COPY FROM DATABASE translates the queries of the views
+statement ok
+ATTACH ':memory:' AS src
+
+statement ok
+CREATE SCHEMA src.vq_2
+
+statement ok
+CREATE TABLE src.vq_2.t AS SELECT 3 AS i
+
+statement ok
+CREATE VIEW src.vq_2.half AS SELECT i / 2 AS half FROM src.vq_2.t
+
+statement ok
+COPY FROM DATABASE src TO s
+
+query I
+SELECT half FROM s.vq_2.half
+----
+1.5
+
+statement ok
+DROP SCHEMA s.vq_2 CASCADE
+
+statement ok
+DROP TABLE src.vq_2.t
+
+statement error
+COPY FROM DATABASE src TO s
+----
+Catalog Error: Table with name t does not exist!
+
+statement ok
+DROP SCHEMA s.vq CASCADE
+
+# a constant is read in the time zone of the session
+require icu
+
+statement ok
+CREATE SCHEMA s.vq
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CREATE VIEW s.vq.half AS
+SELECT DISTINCT g / 2 AS half, TIMESTAMPTZ '2020-01-10 00:00:00' AS x FROM generate_series(3, 3) r(g)
+ORDER BY TIMESTAMPTZ '2020-01-10 00:00:00'
+
+statement ok
+RESET TimeZone
+
+query II
+SELECT half, x = TIMESTAMPTZ '2020-01-10 05:00:00+00' FROM s.vq.half
+----
+1.5	true
+
+# a value function has no parentheses
+statement ok
+CREATE OR REPLACE VIEW s.vq.half AS SELECT current_date > DATE '2020-01-10' AS x, 3 / 2 AS half
+
+query II
+SELECT x, half FROM s.vq.half
+----
+true	1.5
+
+statement ok
+CREATE TABLE s.vq.t AS SELECT 1 AS id
+
+foreach name current_time localtime
+
+query II
+EXPLAIN SELECT max(id) FROM s.vq.t WHERE {name} IS NOT NULL
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+endloop
+
+statement error
+CREATE OR REPLACE VIEW s.vq.half AS SELECT count(*) / 2 AS half FROM generate_series(1, 3) r(g) GROUP BY ROLLUP (g > 1, current_date)
+----
+cannot be translated to Postgres (a constant or a subquery in GROUPING SETS)
+
+statement ok
+DROP SCHEMA s.vq CASCADE

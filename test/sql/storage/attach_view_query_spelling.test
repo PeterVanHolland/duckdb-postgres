@@ -1,0 +1,1166 @@
+# name: test/sql/storage/attach_view_query_spelling.test
+# description: Test that a view in Postgres finds the names of its query that are written in upper and lower case
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA IF EXISTS s.vl CASCADE
+
+statement ok
+CREATE SCHEMA s.vl
+
+statement ok
+CREATE TABLE s.vl.low (id INTEGER, a INTEGER)
+
+statement ok
+CREATE TABLE s.vl.caps ("ID" INTEGER, b INTEGER)
+
+statement ok
+CREATE TABLE s.vl.orders (id INTEGER)
+
+statement ok
+CREATE TABLE s.vl.customers (id INTEGER, orders INTEGER)
+
+statement ok
+CREATE TABLE s.vl."Id" (n INTEGER)
+
+statement ok
+CREATE TABLE s.vl.t (a INTEGER, k INTEGER)
+
+statement ok
+CREATE TABLE s.vl.u (i INTEGER, "K" INTEGER)
+
+statement ok
+INSERT INTO s.vl.low VALUES (1, 100), (200, 7)
+
+statement ok
+INSERT INTO s.vl.caps VALUES (1, 200), (5, 6)
+
+statement ok
+INSERT INTO s.vl.orders VALUES (1), (2), (3)
+
+statement ok
+INSERT INTO s.vl.customers VALUES (1, 9), (2, 0)
+
+statement ok
+INSERT INTO s.vl."Id" VALUES (1), (2)
+
+statement ok
+INSERT INTO s.vl.t VALUES (1, 10), (2, 1), (3, NULL)
+
+statement ok
+INSERT INTO s.vl.u VALUES (1, 100), (2, 200), (9, 900)
+
+# a CTE or an alias has the name of a table or a column in other letters
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH Orders AS (SELECT id FROM s.vl.customers WHERE id = 1) SELECT count(*) FROM orders
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH Orders AS (SELECT id FROM s.vl.customers WHERE id = 1) SELECT count(ORDERS.id) FROM orders
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT n FROM (WITH Orders AS (SELECT id FROM s.vl.customers WHERE id = 1) SELECT count(*) AS n FROM orders) q
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) FROM s.vl.customers AS Orders WHERE orders = 9
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) FROM s.vl.customers AS Orders WHERE orders.id = 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) FROM s.vl.customers AS Orders JOIN s.vl.orders AS o ON o.id = orders.id
+
+query I
+SELECT * FROM s.vl.v
+----
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE T(N) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 4) SELECT sum(n) FROM t
+
+query I
+SELECT * FROM s.vl.v
+----
+10
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT k.a FROM s.vl.t AS K ORDER BY k.a DESC
+
+query I
+SELECT * FROM s.vl.v
+----
+3
+2
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT w FROM (WITH o(k) AS (SELECT 2), c(K) AS (SELECT min(id) FROM s.vl.orders) SELECT (SELECT k FROM c) AS w FROM o) q
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+# two tables have a column in other letters, the innermost table or CTE has the name
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT "ID".b FROM (SELECT * FROM s.vl.caps c WHERE c.id = 1) id) FROM (SELECT 5 AS b FROM s.vl.low l WHERE l.id = 1) "ID"
+
+query I
+SELECT * FROM s.vl.v
+----
+200
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT "ID".a FROM s.vl.low id WHERE id.id = 1) FROM (SELECT 7 AS a FROM s.vl.caps c WHERE c."ID" = 1) "ID"
+
+query I
+SELECT * FROM s.vl.v
+----
+100
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH id AS (SELECT 200 AS b FROM s.vl.caps c WHERE c."ID" = 1) SELECT (WITH "ID" AS (SELECT 5 AS b FROM s.vl.low l WHERE l.id = 1) SELECT b FROM id)
+
+query I
+SELECT * FROM s.vl.v
+----
+5
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT sum(n) AS n FROM (WITH k AS (SELECT a AS n FROM s.vl.t) SELECT (WITH d AS (SELECT max(n) AS n FROM K), "K" AS (SELECT 50 AS n) SELECT max(d.n) FROM d) AS n FROM s.vl.u) AS q
+
+query I
+SELECT * FROM s.vl.v
+----
+9
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT "ID".b FROM (SELECT * FROM s.vl.caps) id, s.vl.low l ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+6
+6
+200
+200
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT K.a, u.i FROM s.vl.t AS k JOIN s.vl.u ON k.a = u.i ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+2	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH k AS (SELECT a FROM s.vl.t) SELECT K.a, u.i FROM k JOIN s.vl.u ON k.a = u.i ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+2	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT id.n FROM s.vl.id, s.vl.low l WHERE l.id = 1 ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT ID.n FROM s.vl.id SEMI JOIN s.vl.low l ON l.id = id.n
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT "ID".x FROM (VALUES (1), (2)) id(x), s.vl.low l, s.vl.caps WHERE l.id = caps.id ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT "ID".x FROM generate_series(1, 2) id(x), s.vl.low l, s.vl.caps WHERE l.id = caps.id ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT x.n FROM s.vl.id AS x, s.vl.low l WHERE l.id = 1 ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT q.K FROM (SELECT q.a AS K FROM s.vl.t AS q) AS q JOIN s.vl.u ON u.i = q.K ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH r(q, K) AS (SELECT * FROM s.vl.t) SELECT DISTINCT k FROM r, (SELECT max("K") AS m FROM s.vl.u) x ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+10
+NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT l.id, (SELECT count(*) FROM s.vl.orders o WHERE o.id < l.ID) AS n FROM (SELECT * FROM s.vl.caps) l, (SELECT max(id) AS m FROM s.vl.low) r ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	0
+5	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT o.a, q.v, (SELECT K) AS w FROM s.vl.t o, (SELECT K + 1 AS v) q, (SELECT max("K") AS m FROM s.vl.u) r ORDER BY 1
+
+query III
+SELECT * FROM s.vl.v
+----
+1	11	10
+2	2	1
+3	NULL	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH x(k) AS (SELECT a FROM s.vl.t), y(K) AS (SELECT i FROM s.vl.u) SELECT x.k, y.k AS z FROM x, y, s.vl.t, s.vl.u WHERE x.k = y.k AND t.a = u.i ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+1	1
+2	2
+2	2
+
+# a column has the letters of the query that it comes from
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT q.ID, r.id AS z FROM (SELECT * FROM s.vl.low) q JOIN (SELECT * FROM s.vl.caps) r ON q."Id" = r.id
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+id	INTEGER
+z	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT ID FROM (SELECT * FROM s.vl.caps) q WHERE id NOT IN (SELECT id FROM s.vl.low)
+
+query I
+SELECT * FROM s.vl.v
+----
+5
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+ID	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH c(Id) AS (SELECT a FROM s.vl.low) SELECT c.id, l.ID AS x, m.id AS y FROM c, s.vl.low l JOIN s.vl.caps m ON l.id = m.id ORDER BY 1
+
+query III
+SELECT * FROM s.vl.v
+----
+7	1	1
+100	1	1
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+Id	INTEGER
+x	INTEGER
+y	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT l.id, (SELECT max(b) FROM (SELECT * FROM s.vl.caps) q WHERE q.id = l.ID) FROM s.vl.low l ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	200
+200	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT q.id + 1) FROM (SELECT * FROM s.vl.caps) q, s.vl.low WHERE low.id = 1 ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+2
+6
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT max(x.K) FROM (SELECT a, k FROM s.vl.t) x JOIN s.vl.u y ON x.a = y.i
+
+query I
+SELECT * FROM s.vl.v
+----
+10
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT k.k FROM (SELECT a AS K FROM s.vl.t) k, s.vl.u, s.vl.t WHERE u.i = t.a ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+1
+2
+2
+3
+3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(k.k) FROM s.vl.t AS k WHERE k.a = q.i) FROM (SELECT i, "K" FROM s.vl.u) q WHERE k > 100 ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+NULL
+
+# the merged column of a join has the letters of the left table, or of the right one behind a RIGHT JOIN
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT K FROM s.vl.t LEFT JOIN s.vl.u USING (K) ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+10
+NULL
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+k	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT k FROM s.vl.t RIGHT JOIN s.vl.u USING (k) ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+100
+200
+900
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+K	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT K, count(*) AS n FROM s.vl.t FULL JOIN s.vl.u USING (k) GROUP BY k ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+10	1
+100	1
+200	1
+900	1
+NULL	1
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+K	INTEGER
+n	BIGINT
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT z.k FROM (SELECT k FROM s.vl.t RIGHT JOIN s.vl.u USING (k)) z ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+100
+200
+900
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+K	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT * FROM (SELECT a AS I, k FROM s.vl.t) q NATURAL JOIN (SELECT i, "K" AS m FROM s.vl.u) r ORDER BY 1
+
+query III
+SELECT * FROM s.vl.v
+----
+1	10	100
+2	1	200
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+I	INTEGER
+k	INTEGER
+m	INTEGER
+
+# a join has the names of its own tables first, then those of the tables on its left
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) AS n FROM s.vl.u, (SELECT 1 AS z) b JOIN s.vl.t c ON k = a * 10
+
+query I
+SELECT * FROM s.vl.v
+----
+3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, (SELECT count(*) FROM s.vl.u, (SELECT 1 AS z) b JOIN s.vl.t c ON k = a * 10) AS n FROM s.vl.u AS q ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	3
+2	3
+9	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, (SELECT sum(v) FROM s.vl.u AS x, (s.vl.t JOIN (SELECT k AS v) q ON q.v = t.k)) AS n FROM s.vl.u AS q ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	33
+2	33
+9	33
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, (SELECT max(v) FROM s.vl.t, (s.vl.u AS x CROSS JOIN (SELECT k + 1 AS v) q)) AS n FROM s.vl.u AS q ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	901
+2	901
+9	901
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, a FROM s.vl.u, s.vl.t c SEMI JOIN (SELECT 1 AS z) b ON k = a * 10 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+2	1
+9	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, a, id FROM s.vl.u, s.vl.t c JOIN s.vl.orders o ON EXISTS (SELECT 1 FROM s.vl.low l WHERE l.id = k) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vl.v
+----
+1	2	1
+1	2	2
+1	2	3
+2	2	1
+2	2	2
+2	2	3
+9	2	1
+9	2	2
+9	2	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, v FROM s.vl.u, (s.vl.t CROSS JOIN (WITH K AS (SELECT k + 1 AS v) SELECT v FROM k) q) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vl.v
+----
+1	2
+1	11
+1	NULL
+2	2
+2	11
+2	NULL
+9	2
+9	11
+9	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT i, v FROM s.vl.u, (s.vl.t CROSS JOIN (VALUES (k), (k + 1)) q(v)) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+1	2
+1	10
+1	11
+1	NULL
+1	NULL
+2	1
+2	2
+2	10
+2	11
+2	NULL
+2	NULL
+9	1
+9	2
+9	10
+9	11
+9	NULL
+9	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) AS n FROM (s.vl.t x JOIN s.vl.t y USING (k)), (SELECT 1 AS z) b JOIN s.vl.t c ON k = a * 10
+
+query I
+SELECT * FROM s.vl.v
+----
+2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) AS n FROM s.vl.t x, (s.vl.t c JOIN s.vl.t y USING (k)) JOIN s.vl.orders o ON k = o.id
+
+query I
+SELECT * FROM s.vl.v
+----
+3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT count(*) AS n FROM s.vl.t AS x, (s.vl.caps AS l JOIN (SELECT r."K", b + 1 AS v FROM s.vl.u AS r) AS q ON K > 100)
+
+query I
+SELECT * FROM s.vl.v
+----
+12
+
+# only the condition of a SEMI or ANTI join sees its right side
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vl.docs (id INTEGER, b JSONB)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.vl.docs VALUES (1, '1.0'), (2, '1.00')
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT q.b FROM s.vl.orders o ANTI JOIN s.vl.docs AS q ON q.id = o.id JOIN s.vl.caps AS q ON o.id = 3 ORDER BY q.b
+
+query I
+SELECT * FROM s.vl.v
+----
+6
+200
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+b	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT q.b FROM s.vl.orders o SEMI JOIN s.vl.docs AS q ON q.id = o.id AND q.b = '1.0' JOIN s.vl.caps AS q ON o.id > 0 ORDER BY q.b
+
+query I
+SELECT * FROM s.vl.v
+----
+6
+200
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+b	INTEGER
+
+# a name with a dot is a column of a table around the query when the column of that name has no fields
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT o.id, (SELECT count(*) FROM s.vl.low WHERE a.id = 2) FROM s.vl.orders o JOIN s.vl.orders a ON a.id = o.id ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	0
+2	2
+3	0
+
+# an alias of the select list can have the name of a column of a subquery
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT id AS x, (SELECT count(*) FROM (SELECT a AS x FROM s.vl.low) q WHERE x = 100) FROM s.vl.orders ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT DISTINCT id AS x, (SELECT count(*) FROM (SELECT a AS x FROM s.vl.low) q WHERE x = 100) AS n FROM s.vl.orders ORDER BY n, x DESC
+
+query II
+SELECT * FROM s.vl.v
+----
+3	1
+2	1
+1	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT id AS x, (SELECT count(*) FROM (SELECT a AS x FROM s.vl.low) q WHERE x = 100) AS n FROM s.vl.orders ORDER BY x DESC, n LIMIT 2
+
+query II
+SELECT * FROM s.vl.v
+----
+3	1
+2	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT id + 1 AS g, id AS x, (SELECT count(*) FROM (SELECT a AS x FROM s.vl.low) q WHERE x = 100) AS n FROM s.vl.orders GROUP BY g, id ORDER BY 1
+
+query III
+SELECT * FROM s.vl.v
+----
+2	1	1
+3	2	1
+4	3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT max(k) AS m, a + 1 AS id, (SELECT max(id) FROM s.vl.low WHERE id > 1) AS n FROM s.vl.t GROUP BY id ORDER BY id
+
+query III
+SELECT * FROM s.vl.v
+----
+10	2	200
+1	3	200
+NULL	4	200
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT id AS y, a AS x, (SELECT count(*) FROM (SELECT a AS x FROM s.vl.low) q WHERE x = 100) AS n FROM s.vl.low GROUP BY y, x ORDER BY 1
+
+query III
+SELECT * FROM s.vl.v
+----
+1	100	1
+200	7	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT a AS x, id, (SELECT count(*) FROM (SELECT a AS x FROM s.vl.low) q WHERE x = 100) AS n FROM s.vl.low GROUP BY a, id ORDER BY 1
+
+query III
+SELECT * FROM s.vl.v
+----
+7	200	1
+100	1	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT k AS a, a AS x, a + 1 AS y, (SELECT count(*) FROM (SELECT 1 AS x, 2 AS a) q WHERE x = 1 AND a = 2) AS n FROM s.vl.t GROUP BY a, k ORDER BY 2
+
+query IIII
+SELECT * FROM s.vl.v
+----
+10	1	2	1
+1	2	3	1
+NULL	3	4	1
+
+# a column without a name of its own can be read in other letters
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT COL0, count(*) AS n FROM (VALUES (1), (2)) GROUP BY col0 ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+2	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT RANGE FROM range(2) ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+0
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT r.r, r.ordinality AS n FROM generate_series(5, 6) WITH ORDINALITY AS r ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+5	1
+6	2
+
+# Postgres finds a CTE in front of its definition in a WITH RECURSIVE
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE a AS (SELECT * FROM s.vl.orders), b AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM b WHERE n < 3) SELECT count(*) FROM a, b
+
+query I
+SELECT * FROM s.vl.v
+----
+9
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE x AS (SELECT count(*) AS n FROM s.vl.t), t AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT x.n, t.n AS m FROM x, t ORDER BY 2
+
+query II
+SELECT * FROM s.vl.v
+----
+3	1
+3	2
+3	3
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS WITH b AS (SELECT 7 AS n) SELECT n FROM (WITH RECURSIVE a AS (SELECT n FROM b), b AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM b WHERE n < 3) SELECT n FROM a) q
+----
+<REGEX>:.*cannot be translated to Postgres \(the CTE b in front of its definition\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS WITH a AS (SELECT 7 AS n) SELECT n FROM (WITH RECURSIVE b AS (SELECT n FROM a UNION ALL SELECT n + 1 FROM b WHERE n < 9), a AS (SELECT 1 AS n) SELECT n FROM b) q
+----
+<REGEX>:.*cannot be translated to Postgres \(the CTE a in front of its definition\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH a AS (SELECT 1 AS n) SELECT sum(n) AS s FROM (WITH RECURSIVE b AS (SELECT n FROM a UNION ALL SELECT n + 1 FROM b WHERE n < 3) SELECT n FROM b) q
+
+query I
+SELECT * FROM s.vl.v
+----
+6
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH a AS (WITH a AS (SELECT 7 AS n) SELECT n + 1 AS n FROM a) SELECT n FROM a
+
+query I
+SELECT * FROM s.vl.v
+----
+8
+
+# a recursive CTE has the types of its first term
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE c(n, k) AS (SELECT CAST(1.5 AS DOUBLE), 1 UNION ALL SELECT '7.5', k + 1 FROM c WHERE k < 2) SELECT n, k FROM c ORDER BY 2
+
+query II
+SELECT * FROM s.vl.v
+----
+1.5	1
+7.5	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE c(n, k) AS (SELECT INTERVAL '1 day', 1 UNION ALL SELECT '2 days', k + 1 FROM c WHERE k < 2) SELECT n, k FROM c ORDER BY 2
+
+query II
+SELECT * FROM s.vl.v
+----
+1 day	1
+2 days	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE c(n) AS (SELECT 1 UNION SELECT n * 1.5 FROM c WHERE n < 4) SELECT n FROM c ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+2
+3
+5
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE c(d, k) AS (SELECT DATE '2024-01-31', 1 UNION ALL SELECT d + INTERVAL 1 DAY, k + 1 FROM c WHERE k < 3) SELECT d, k FROM c ORDER BY 2
+
+query II
+SELECT * FROM s.vl.v
+----
+2024-01-31	1
+2024-02-01	2
+2024-02-02	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE c(n, k) AS (SELECT 'a', 1 UNION ALL SELECT NULL, k + 1 FROM c WHERE k < 2) SELECT n, k FROM c ORDER BY 2
+
+query II
+SELECT * FROM s.vl.v
+----
+a	1
+NULL	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE c(n, k) AS (SELECT 'a', 1 UNION ALL SELECT k, k + 1 FROM c WHERE k < 3) SELECT n, k FROM c ORDER BY 2
+
+query II
+SELECT * FROM s.vl.v
+----
+a	1
+1	2
+2	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (WITH RECURSIVE c(n, k) AS (SELECT t.a, 1 UNION ALL SELECT n * 1.5, k + 1 FROM c WHERE k < 3) SELECT sum(n) FROM c) AS n FROM s.vl.t ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+6
+10
+16
+
+# DuckDB casts the constants of a branch
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT INTERVAL '1 day' AS n UNION ALL SELECT '2 days' ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1 day
+2 days
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT 'a' AS n UNION ALL SELECT 1e0 ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+1.0
+a
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS WITH RECURSIVE a AS (WITH a AS (SELECT 7 AS n) SELECT n FROM a UNION ALL SELECT n + 1 FROM a WHERE n < 9) SELECT n FROM a
+----
+<REGEX>:.*cannot be translated to Postgres \(the recursive CTE a with a CTE of its name\).*
+
+# a composite column of an inner table comes before a table around it
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vl.pair AS (x INTEGER, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vl.items (id INTEGER, payload vl.pair)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vl.items VALUES (1, (7, 8)), (2, (9, 1))')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT payload.x FROM s.vl.items ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+7
+9
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT payload.id, payload.payload.y FROM s.vl.items AS payload ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	8
+2	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(i.payload.x) FROM s.vl.items i) FROM (SELECT 99 AS x) payload
+
+query I
+SELECT * FROM s.vl.v
+----
+9
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(payload.x) FROM (SELECT 5 AS x) payload) FROM s.vl.items ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+5
+5
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT payload.x FROM s.vl.items i, (SELECT 99 AS x) payload ORDER BY 1
+
+query I
+SELECT * FROM s.vl.v
+----
+99
+99
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max((payload).x) FROM s.vl.items i) FROM (SELECT 99 AS x) payload
+
+query I
+SELECT * FROM s.vl.v
+----
+9
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(payload.x) FROM s.vl.items i) FROM (SELECT 99 AS y) x
+
+query I
+SELECT * FROM s.vl.v
+----
+9
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT count(*) FROM s.vl.items i WHERE id = o.x) FROM (SELECT 1 AS x) o
+
+query I
+SELECT * FROM s.vl.v
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT o.id, (SELECT count(*) FROM s.vl.low WHERE a.id = 2) FROM s.vl.items o JOIN s.vl.items a ON a.id = o.id ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	0
+2	2
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(payload.y) FROM s.vl.items i) FROM (SELECT 99 AS y) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT o.id, (SELECT max(payload.x) FROM (SELECT i.payload FROM s.vl.items i WHERE i.id = o.id) q) AS m FROM s.vl.orders o, (SELECT 99 AS x) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(payload.x) FROM s.vl.items i) FROM (SELECT 99 AS x) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT id, (SELECT count(*) FROM (SELECT 5 AS x) payload, s.vl.items i JOIN s.vl.orders c ON payload.x = c.id) AS n FROM (SELECT id, 1 AS x FROM s.vl.orders) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(payload.x) FROM s.vl.items i SEMI JOIN (SELECT 1 AS x) payload ON payload.x = i.id) AS m FROM (SELECT 99 AS x) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(payload.x) FROM s.vl.items i ANTI JOIN (SELECT 1 AS x) payload ON payload.x = i.id) AS m FROM (SELECT 99 AS x) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT o.id AS o, p.id AS p FROM s.vl.items i, s.vl.orders o JOIN s.vl.orders p ON p.id = o.id AND payload.x = 7
+----
+<REGEX>:.*cannot be translated to Postgres \(a join condition with a table on the left of the join\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT b, (SELECT count(*) FROM s.vl.t AS o, s.vl.low AS x JOIN s.vl.low AS y ON x.id = y.id AND o.id = 1) AS n FROM s.vl.caps AS o ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+6	0
+200	6
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT payload.x FROM s.vl.items, (WITH payload AS (SELECT 99 AS x) SELECT count(*) AS n FROM payload) q
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT EXISTS (SELECT payload.* FROM s.vl.items) FROM (SELECT 99 AS x) payload
+----
+<REGEX>:.*cannot be translated to Postgres \(the column payload with the name of a table\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vl.v AS SELECT (SELECT max(q.x) FROM (SELECT payload AS q FROM s.vl.items) i) FROM (SELECT 99 AS x) q
+----
+<REGEX>:.*cannot be translated to Postgres \(the column q with the name of a table\).*
+
+# DuckDB names a column of an outer query as the query writes it
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT t.a, (SELECT k FROM (SELECT u.k) AS q) AS m FROM s.vl.u, s.vl.t WHERE i = a ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	100
+2	200
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT t.a, (SELECT k FROM (SELECT u.k UNION ALL SELECT 900 ORDER BY 1 LIMIT 1) AS q) AS m FROM s.vl.u, s.vl.t WHERE i = a ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	100
+2	200
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT t.a, (WITH q AS (SELECT u.k) SELECT k FROM q) AS m FROM s.vl.u, s.vl.t WHERE i = a ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	100
+2	200
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT t.a, (SELECT count(*) FROM s.vl.low AS l WHERE EXISTS (SELECT 1 FROM (SELECT u.k) AS q WHERE k = l.a)) AS m FROM s.vl.u, s.vl.t WHERE i = a ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	1
+2	0
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT t.a, q.* FROM s.vl.u JOIN s.vl.t ON i = a CROSS JOIN LATERAL (SELECT u.k) AS q ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	100
+2	200
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+a	INTEGER
+k	INTEGER
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT t.a, q.* FROM s.vl.u JOIN s.vl.t ON i = a CROSS JOIN LATERAL (SELECT u."K") AS q ORDER BY 1
+
+query II
+SELECT * FROM s.vl.v
+----
+1	100
+2	200
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+a	INTEGER
+K	INTEGER
+
+# tables of two schemas have the same name
+statement ok
+DROP SCHEMA IF EXISTS s.vl2 CASCADE
+
+statement ok
+CREATE SCHEMA s.vl2
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vl2.low (id INTEGER, a JSONB)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.vl2.low VALUES (1, '1.0'), (200, '1.00')
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT max(vl.low.a) AS x, max(vl2.low.a) AS y FROM s.vl.low JOIN s.vl2.low ON vl.low.id = vl2.low.id
+
+query II
+SELECT * FROM s.vl.v
+----
+100	1.00
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+x	INTEGER
+y	VARCHAR
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT vl.low.a AS x, vl2.low.a AS y FROM s.vl2.low JOIN s.vl.low ON vl.low.id = vl2.low.id WHERE vl2.low.a > '1.0'
+
+query II
+SELECT * FROM s.vl.v
+----
+7	1.00
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE s.vl.v)
+----
+x	INTEGER
+y	VARCHAR
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT vl.low.a FROM s.vl.low WHERE EXISTS (SELECT 1 FROM s.vl2.low WHERE vl2.low.id = vl.low.id AND vl2.low.a > '1.0')
+
+query I
+SELECT * FROM s.vl.v
+----
+7
+
+statement ok
+CREATE OR REPLACE VIEW s.vl.v AS SELECT vl2.low.a FROM s.vl2.low WHERE EXISTS (SELECT 1 FROM s.vl.low WHERE vl2.low.id = vl.low.id AND vl2.low.a > '1.0')
+
+query I
+SELECT * FROM s.vl.v
+----
+1.00
+
+statement ok
+DROP SCHEMA s.vl2 CASCADE
+
+statement ok
+DROP SCHEMA s.vl CASCADE

@@ -1,0 +1,5656 @@
+# name: test/sql/storage/attach_view_query_grouping_sets.test
+# description: Test that a grouping key that a query reads again is the key in Postgres, in views and in the remote pushdown
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA IF EXISTS s.vg CASCADE
+
+statement ok
+CREATE SCHEMA s.vg
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vg.co AS (v VARCHAR(10), n NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg.t (i INTEGER, a INTEGER, f BOOLEAN, b TEXT, v VARCHAR(10), c vg.co)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE s.vg.u (a INTEGER)
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vg.t VALUES (1, 1, true, ''b'', ''a'', (''b'', 2.5)), (2, 2, false, ''a'', ''a'', (''a'', 1.5)), (3, 3, NULL, ''c'', ''C'', (''c'', 1.5)), (4, 1, true, NULL, ''B'', NULL)')
+
+statement ok
+INSERT INTO s.vg.u VALUES (1), (2)
+
+# a condition is the key also when Postgres can write it in another way
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (m) HAVING NOT m ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING NOT (a > 1) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+
+query II
+SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING NOT (a > 1) ORDER BY 1, 2
+----
+false	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING (a > 1) = FALSE ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+
+query II
+SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING (a > 1) = FALSE ORDER BY 1, 2
+----
+false	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING TRUE <> (a > 1) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+
+query II
+SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING TRUE <> (a > 1) ORDER BY 1, 2
+----
+false	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING (a > 1) IN (FALSE) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+
+query II
+SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING (a > 1) IN (FALSE) ORDER BY 1, 2
+----
+false	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING (a > 1) IS NOT TRUE ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+NULL	10
+
+query II
+SELECT a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 1) HAVING (a > 1) IS NOT TRUE ORDER BY 1, 2
+----
+false	5
+NULL	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, sum(i) AS s, NOT (a > 1) AS n FROM s.vg.t GROUP BY ROLLUP (a > 1) ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+false	5	true
+true	5	false
+NULL	10	NULL
+
+query III
+SELECT a > 1 AS m, sum(i) AS s, NOT (a > 1) AS n FROM s.vg.t GROUP BY ROLLUP (a > 1) ORDER BY 1, 2
+----
+false	5	true
+true	5	false
+NULL	10	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 0 AND i < 9 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 0 AND i < 9) HAVING a > 0 AND i < 9 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+true	10
+
+query II
+SELECT a > 0 AND i < 9 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a > 0 AND i < 9) HAVING a > 0 AND i < 9 ORDER BY 1, 2
+----
+true	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a BETWEEN 1 AND 9 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a BETWEEN 1 AND 9) HAVING a BETWEEN 1 AND 9 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+true	10
+
+query II
+SELECT a BETWEEN 1 AND 9 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a BETWEEN 1 AND 9) HAVING a BETWEEN 1 AND 9 ORDER BY 1, 2
+----
+true	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 0 OR i > 9 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (m) HAVING m AND count(*) > 0 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+true	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT f, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (f) HAVING NOT f ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	2
+
+query II
+SELECT f, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (f) HAVING NOT f ORDER BY 1, 2
+----
+false	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT CASE WHEN a > 1 THEN 1 END AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (CASE WHEN a > 1 THEN 1 END) HAVING CASE WHEN a > 1 THEN 1 END IS NULL ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+NULL	5
+NULL	10
+
+query II
+SELECT CASE WHEN a > 1 THEN 1 END AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (CASE WHEN a > 1 THEN 1 END) HAVING CASE WHEN a > 1 THEN 1 END IS NULL ORDER BY 1, 2
+----
+NULL	5
+NULL	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT NOT (x.i > 1) AS n, count(*) AS c FROM s.vg.t x JOIN s.vg.t y USING (i) GROUP BY CUBE ((i > 1), x.a) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	1
+false	1
+false	1
+false	3
+true	1
+true	1
+NULL	1
+NULL	1
+NULL	2
+NULL	4
+
+query II
+SELECT NOT (x.i > 1) AS n, count(*) AS c FROM s.vg.t x JOIN s.vg.t y USING (i) GROUP BY CUBE ((i > 1), x.a) ORDER BY 1, 2
+----
+false	1
+false	1
+false	1
+false	3
+true	1
+true	1
+NULL	1
+NULL	1
+NULL	2
+NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT (SELECT max(a) FROM s.vg.u) AS m, NOT (i > 1) AS n, count(*) AS c FROM s.vg.t GROUP BY CUBE ((i > 1), a) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+2	false	1
+2	false	1
+2	false	1
+2	false	3
+2	true	1
+2	true	1
+2	NULL	1
+2	NULL	1
+2	NULL	2
+2	NULL	4
+
+query III
+SELECT (SELECT max(a) FROM s.vg.u) AS m, NOT (i > 1) AS n, count(*) AS c FROM s.vg.t GROUP BY CUBE ((i > 1), a) ORDER BY 1, 2, 3
+----
+2	false	1
+2	false	1
+2	false	1
+2	false	3
+2	true	1
+2	true	1
+2	NULL	1
+2	NULL	1
+2	NULL	2
+2	NULL	4
+
+# a position names the key as well
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT i > 1 AS g, count(*) AS c FROM s.vg.t GROUP BY CUBE (1, a) HAVING NOT g ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	1
+false	1
+
+query II
+SELECT i > 1 AS g, count(*) AS c FROM s.vg.t GROUP BY CUBE (1, a) HAVING NOT g ORDER BY 1, 2
+----
+false	1
+false	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT i > 1 AS g, NOT (i > 1) AS n, count(*) AS c FROM s.vg.t GROUP BY CUBE (1, a) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+false	true	1
+false	true	1
+true	false	1
+true	false	1
+true	false	1
+true	false	3
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	2
+NULL	NULL	4
+
+query III
+SELECT i > 1 AS g, NOT (i > 1) AS n, count(*) AS c FROM s.vg.t GROUP BY CUBE (1, a) ORDER BY 1, 2, 3
+----
+false	true	1
+false	true	1
+true	false	1
+true	false	1
+true	false	1
+true	false	3
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	2
+NULL	NULL	4
+
+# a string is the key also when it has a collation
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.v, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (c.v) HAVING c.v > 'a' ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+b	1
+c	3
+
+query II
+SELECT c.v, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (c.v) HAVING c.v > 'a' ORDER BY 1, 2
+----
+b	1
+c	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.v, sum(i) AS s, c.v > 'a' AS x FROM s.vg.t GROUP BY ROLLUP (c.v) ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+a	2	false
+b	1	true
+c	3	true
+NULL	4	NULL
+NULL	10	NULL
+
+query III
+SELECT c.v, sum(i) AS s, c.v > 'a' AS x FROM s.vg.t GROUP BY ROLLUP (c.v) ORDER BY 1, 2
+----
+a	2	false
+b	1	true
+c	3	true
+NULL	4	NULL
+NULL	10	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.n, sum(i) AS s, c.n > 2 AS x FROM s.vg.t GROUP BY ROLLUP (c.n) ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1.5	5	false
+2.5	1	true
+NULL	4	NULL
+NULL	10	NULL
+
+query III
+SELECT c.n, sum(i) AS s, c.n > 2 AS x FROM s.vg.t GROUP BY ROLLUP (c.n) ORDER BY 1, 2
+----
+1.5	5	false
+2.5	1	true
+NULL	4	NULL
+NULL	10	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT DISTINCT c.v FROM s.vg.t GROUP BY ROLLUP (c.v) ORDER BY c.v
+
+query I
+SELECT * FROM s.vg.v
+----
+a
+b
+c
+NULL
+
+query I
+SELECT DISTINCT c.v FROM s.vg.t GROUP BY ROLLUP (c.v) ORDER BY c.v
+----
+a
+b
+c
+NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT greatest(b, v) AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (greatest(b, v)) HAVING greatest(b, v) > 'a' ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+b	1
+c	3
+
+query II
+SELECT greatest(b, v) AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (greatest(b, v)) HAVING greatest(b, v) > 'a' ORDER BY 1, 2
+----
+b	1
+c	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT v, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (v) HAVING v BETWEEN 'B' AND 'a' ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+B	4
+C	3
+a	3
+
+query II
+SELECT v, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (v) HAVING v BETWEEN 'B' AND 'a' ORDER BY 1, 2
+----
+B	4
+C	3
+a	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT v, sum(i) AS s, rank() OVER (ORDER BY v) AS r FROM s.vg.t GROUP BY ROLLUP (v) ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+B	4	1
+C	3	2
+a	3	3
+NULL	10	4
+
+query III
+SELECT v, sum(i) AS s, rank() OVER (ORDER BY v) AS r FROM s.vg.t GROUP BY ROLLUP (v) ORDER BY 1, 2
+----
+B	4	1
+C	3	2
+a	3	3
+NULL	10	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT v::VARCHAR AS m, max(b) AS x, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (v::VARCHAR) HAVING v::VARCHAR >= 'B' ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+B	NULL	4
+C	c	3
+a	b	3
+
+query III
+SELECT v::VARCHAR AS m, max(b) AS x, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (v::VARCHAR) HAVING v::VARCHAR >= 'B' ORDER BY 1, 2, 3
+----
+B	NULL	4
+C	c	3
+a	b	3
+
+# an alias in a condition is its result and not a part of another key
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, a AS k, count(*) AS n FROM s.vg.t GROUP BY CUBE ((a > 1), a) HAVING k > 1 ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+true	2	1
+true	3	1
+NULL	2	1
+NULL	3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 AS m, a, count(*) AS n FROM s.vg.t GROUP BY CUBE (m, a) HAVING NOT m ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+false	1	2
+false	NULL	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (k) HAVING n > 1 AND k + 1 = 2 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+
+# an expression is the key only where DuckDB takes it for the key, Postgres takes others for it
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT b = 'a' AS m, b AS k, nullif(b, 'a') AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE ((b = 'a'), b) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+false	b	b	1
+false	c	c	1
+false	NULL	NULL	2
+true	a	NULL	1
+true	NULL	NULL	1
+NULL	a	a	1
+NULL	b	b	1
+NULL	c	c	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	4
+
+query IIII
+SELECT b = 'a' AS m, b AS k, nullif(b, 'a') AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE ((b = 'a'), b) ORDER BY 1, 2, 3, 4
+----
+false	b	b	1
+false	c	c	1
+false	NULL	NULL	2
+true	a	NULL	1
+true	NULL	NULL	1
+NULL	a	a	1
+NULL	b	b	1
+NULL	c	c	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a = 1 AS m, a IN (1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a = 1)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	true	true	2
+1	NULL	true	2
+2	false	false	1
+2	NULL	false	1
+3	false	false	1
+3	NULL	false	1
+NULL	false	NULL	2
+NULL	true	NULL	2
+NULL	NULL	NULL	4
+
+query IIII
+SELECT a, a = 1 AS m, a IN (1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a = 1)) ORDER BY 1, 2, 3, 4
+----
+1	true	true	2
+1	NULL	true	2
+2	false	false	1
+2	NULL	false	1
+3	false	false	1
+3	NULL	false	1
+NULL	false	NULL	2
+NULL	true	NULL	2
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a IN (1) AS m, a = 1 AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a IN (1))) HAVING NOT (a = 1) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+2	false	false	1
+2	NULL	false	1
+3	false	false	1
+3	NULL	false	1
+
+query IIII
+SELECT a, a IN (1) AS m, a = 1 AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a IN (1))) HAVING NOT (a = 1) ORDER BY 1, 2, 3, 4
+----
+2	false	false	1
+2	NULL	false	1
+3	false	false	1
+3	NULL	false	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a >= 1 AS m, a BETWEEN 1 AND 2 AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a >= 1)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	true	true	2
+1	NULL	true	2
+2	true	true	1
+2	NULL	true	1
+3	true	false	1
+3	NULL	false	1
+NULL	true	NULL	4
+NULL	NULL	NULL	4
+
+query IIII
+SELECT a, a >= 1 AS m, a BETWEEN 1 AND 2 AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a >= 1)) ORDER BY 1, 2, 3, 4
+----
+1	true	true	2
+1	NULL	true	2
+2	true	true	1
+2	NULL	true	1
+3	true	false	1
+3	NULL	false	1
+NULL	true	NULL	4
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a IS DISTINCT FROM 1 AS m, NOT (a IS NOT DISTINCT FROM 1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a IS DISTINCT FROM 1)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	false	false	2
+1	NULL	false	2
+2	true	true	1
+2	NULL	true	1
+3	true	true	1
+3	NULL	true	1
+NULL	false	true	2
+NULL	true	true	2
+NULL	NULL	true	4
+
+query IIII
+SELECT a, a IS DISTINCT FROM 1 AS m, NOT (a IS NOT DISTINCT FROM 1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a IS DISTINCT FROM 1)) ORDER BY 1, 2, 3, 4
+----
+1	false	false	2
+1	NULL	false	2
+2	true	true	1
+2	NULL	true	1
+3	true	true	1
+3	NULL	true	1
+NULL	false	true	2
+NULL	true	true	2
+NULL	NULL	true	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a::INTEGER AS m, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a::INTEGER)) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	2
+1	NULL	2
+2	2	1
+2	NULL	1
+3	3	1
+3	NULL	1
+NULL	1	2
+NULL	2	1
+NULL	3	1
+NULL	NULL	4
+
+query III
+SELECT a, a::INTEGER AS m, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a::INTEGER)) ORDER BY 1, 2, 3
+----
+1	1	2
+1	NULL	2
+2	2	1
+2	NULL	1
+3	3	1
+3	NULL	1
+NULL	1	2
+NULL	2	1
+NULL	3	1
+NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a::BIGINT AS m, a::INT8 AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a::BIGINT)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	1	1	2
+1	NULL	1	2
+2	2	2	1
+2	NULL	2	1
+3	3	3	1
+3	NULL	3	1
+NULL	1	NULL	2
+NULL	2	NULL	1
+NULL	3	NULL	1
+NULL	NULL	NULL	4
+
+query IIII
+SELECT a, a::BIGINT AS m, a::INT8 AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a::BIGINT)) ORDER BY 1, 2, 3, 4
+----
+1	1	1	2
+1	NULL	1	2
+2	2	2	1
+2	NULL	2	1
+3	3	3	1
+3	NULL	3	1
+NULL	1	NULL	2
+NULL	2	NULL	1
+NULL	3	NULL	1
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT b, b::VARCHAR AS m, count(*) AS n FROM s.vg.t GROUP BY CUBE (b, (b::VARCHAR)) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+a	a	1
+a	NULL	1
+b	b	1
+b	NULL	1
+c	c	1
+c	NULL	1
+NULL	a	1
+NULL	b	1
+NULL	c	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	4
+
+query III
+SELECT b, b::VARCHAR AS m, count(*) AS n FROM s.vg.t GROUP BY CUBE (b, (b::VARCHAR)) ORDER BY 1, 2, 3
+----
+a	a	1
+a	NULL	1
+b	b	1
+b	NULL	1
+c	c	1
+c	NULL	1
+NULL	a	1
+NULL	b	1
+NULL	c	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT b, lower(b) AS m, lcase(b) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (b, lower(b)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+a	a	a	1
+a	NULL	a	1
+b	b	b	1
+b	NULL	b	1
+c	c	c	1
+c	NULL	c	1
+NULL	a	NULL	1
+NULL	b	NULL	1
+NULL	c	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	4
+
+query IIII
+SELECT b, lower(b) AS m, lcase(b) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (b, lower(b)) ORDER BY 1, 2, 3, 4
+----
+a	a	a	1
+a	NULL	a	1
+b	b	b	1
+b	NULL	b	1
+c	c	c	1
+c	NULL	c	1
+NULL	a	NULL	1
+NULL	b	NULL	1
+NULL	c	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + i AS k, (a + i) = 2 AS m, a + i IN (2) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE ((a + i), ((a + i) = 2)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+2	true	true	1
+2	NULL	true	1
+4	false	false	1
+4	NULL	false	1
+5	false	false	1
+5	NULL	false	1
+6	false	false	1
+6	NULL	false	1
+NULL	false	NULL	3
+NULL	true	NULL	1
+NULL	NULL	NULL	4
+
+query IIII
+SELECT a + i AS k, (a + i) = 2 AS m, a + i IN (2) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE ((a + i), ((a + i) = 2)) ORDER BY 1, 2, 3, 4
+----
+2	true	true	1
+2	NULL	true	1
+4	false	false	1
+4	NULL	false	1
+5	false	false	1
+5	NULL	false	1
+6	false	false	1
+6	NULL	false	1
+NULL	false	NULL	3
+NULL	true	NULL	1
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT f, NOT f AS m, f = FALSE AS e, count(*) AS n FROM s.vg.t GROUP BY GROUPING SETS ((f), ((NOT f)), ((f = FALSE)), ()) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+false	NULL	NULL	1
+true	NULL	NULL	2
+NULL	false	NULL	2
+NULL	true	NULL	1
+NULL	NULL	false	2
+NULL	NULL	true	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	4
+
+query IIII
+SELECT f, NOT f AS m, f = FALSE AS e, count(*) AS n FROM s.vg.t GROUP BY GROUPING SETS ((f), ((NOT f)), ((f = FALSE)), ()) ORDER BY 1, 2, 3, 4
+----
+false	NULL	NULL	1
+true	NULL	NULL	2
+NULL	false	NULL	2
+NULL	true	NULL	1
+NULL	NULL	false	2
+NULL	NULL	true	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	1
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a = 1 AS m, a IN (1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a = 1), (a IN (1))) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	true	true	2
+1	true	NULL	2
+1	NULL	true	2
+1	NULL	NULL	2
+2	false	false	1
+2	false	NULL	1
+2	NULL	false	1
+2	NULL	NULL	1
+3	false	false	1
+3	false	NULL	1
+3	NULL	false	1
+3	NULL	NULL	1
+NULL	false	false	2
+NULL	false	NULL	2
+NULL	true	true	2
+NULL	true	NULL	2
+NULL	NULL	false	2
+NULL	NULL	true	2
+NULL	NULL	NULL	4
+
+query IIII
+SELECT a, a = 1 AS m, a IN (1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a = 1), (a IN (1))) ORDER BY 1, 2, 3, 4
+----
+1	true	true	2
+1	true	NULL	2
+1	NULL	true	2
+1	NULL	NULL	2
+2	false	false	1
+2	false	NULL	1
+2	NULL	false	1
+2	NULL	NULL	1
+3	false	false	1
+3	false	NULL	1
+3	NULL	false	1
+3	NULL	NULL	1
+NULL	false	false	2
+NULL	false	NULL	2
+NULL	true	true	2
+NULL	true	NULL	2
+NULL	NULL	false	2
+NULL	NULL	true	2
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT b AS k, b::VARCHAR AS m, count(*) AS n FROM s.vg.t GROUP BY CUBE (b, (b::VARCHAR)) HAVING k IS NOT NULL ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+a	a	1
+a	NULL	1
+b	b	1
+b	NULL	1
+c	c	1
+c	NULL	1
+
+# the name of the table and the way to write a field make no other key
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, t.a > 1 AS m, NOT (A > 1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (t.a, (a > 1)) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	false	true	2
+1	NULL	NULL	2
+2	true	false	1
+2	NULL	NULL	1
+3	true	false	1
+3	NULL	NULL	1
+NULL	false	true	2
+NULL	true	false	2
+NULL	NULL	NULL	4
+
+query IIII
+SELECT a, t.a > 1 AS m, NOT (A > 1) AS e, count(*) AS n FROM s.vg.t GROUP BY CUBE (t.a, (a > 1)) ORDER BY 1, 2, 3, 4
+----
+1	false	true	2
+1	NULL	NULL	2
+2	true	false	1
+2	NULL	NULL	1
+3	true	false	1
+3	NULL	NULL	1
+NULL	false	true	2
+NULL	true	false	2
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.v || 'x' AS m, (t.c).v || 'x' = 'ax' AS e, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (c.v || 'x') ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+ax	true	1
+bx	false	1
+cx	false	1
+NULL	NULL	1
+NULL	NULL	4
+
+query III
+SELECT c.v || 'x' AS m, (t.c).v || 'x' = 'ax' AS e, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (c.v || 'x') ORDER BY 1, 2, 3
+----
+ax	true	1
+bx	false	1
+cx	false	1
+NULL	NULL	1
+NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.n, (c).n AS k, count(*) AS x FROM s.vg.t GROUP BY ROLLUP (c.n) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1.5	1.5	2
+2.5	2.5	1
+NULL	NULL	1
+NULL	NULL	4
+
+query III
+SELECT c.n, (c).n AS k, count(*) AS x FROM s.vg.t GROUP BY ROLLUP (c.n) ORDER BY 1, 2, 3
+----
+1.5	1.5	2
+2.5	2.5	1
+NULL	NULL	1
+NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, coalesce(t.a, u.a) AS k, a + 1 AS e, count(*) AS n FROM s.vg.t FULL JOIN s.vg.u USING (a) GROUP BY ROLLUP (a) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	1	2	2
+2	2	3	1
+3	3	4	1
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + 1 AS a, a = 2 AS m, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, (a = 2)) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+2	false	2
+2	NULL	2
+3	true	1
+3	NULL	1
+4	false	1
+4	NULL	1
+NULL	false	3
+NULL	true	1
+NULL	NULL	4
+
+# Postgres cannot tell these keys apart or finds their value without a column
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, i, count(*) FROM s.vg.t GROUP BY CUBE (a, i, t.i)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+SELECT a, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, i, t.i) ORDER BY 1, 2
+----
+1	1
+1	1
+1	1
+1	1
+1	1
+1	1
+1	2
+2	1
+2	1
+2	1
+2	1
+3	1
+3	1
+3	1
+3	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	1
+NULL	4
+
+query II
+EXPLAIN SELECT a, count(*) AS n FROM s.vg.t GROUP BY CUBE (a, i, t.i) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT count(*) AS n FROM s.vg.t GROUP BY CUBE (t.i::INT4, t.i::INTEGER)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a AS x, a AS y, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (x, y)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query III
+SELECT a AS x, a AS y, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (x, y) ORDER BY 1, 2, 3
+----
+1	1	5
+1	NULL	5
+2	2	2
+2	NULL	2
+3	3	3
+3	NULL	3
+NULL	NULL	10
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a AS x, t.a AS y, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (x, y)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT 'it''s "t"."' || t.v AS x, 'it''s "t"."' || v AS y, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (x, y)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a AS x, a AS y, sum(i) AS s FROM s.vg.t GROUP BY x, y ORDER BY 1
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	5
+2	2	2
+3	3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT t.a AS x, u.a AS y, sum(i) AS s FROM s.vg.t, s.vg.u GROUP BY ROLLUP (x, y) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	5
+1	2	5
+1	NULL	10
+2	1	2
+2	2	2
+2	NULL	4
+3	1	3
+3	2	3
+3	NULL	6
+NULL	NULL	20
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, coalesce('', b) AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (a, k) HAVING k IS NULL
+----
+<REGEX>:.*cannot be translated to Postgres \(a constant or a subquery in GROUPING SETS\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, CASE WHEN 1 < 2 THEN 5 ELSE a END AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (a, k) HAVING k IS NULL
+----
+<REGEX>:.*cannot be translated to Postgres \(a constant or a subquery in GROUPING SETS\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a > 1 OR TRUE AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (a, k) HAVING k IS NULL
+----
+<REGEX>:.*cannot be translated to Postgres \(a constant or a subquery in GROUPING SETS\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a + NULL::INTEGER AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (a, k) HAVING k IS NULL
+----
+<REGEX>:.*cannot be translated to Postgres \(a constant or a subquery in GROUPING SETS\).*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a IN (SELECT a FROM s.vg.u) AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (m) HAVING m
+----
+<REGEX>:.*cannot be translated to Postgres \(a constant or a subquery in GROUPING SETS\).*
+
+query III
+SELECT DISTINCT a, 7 AS k, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a, k) ORDER BY 1, 2, 3
+----
+1	7	5
+1	NULL	5
+2	7	2
+2	NULL	2
+3	7	3
+3	NULL	3
+NULL	NULL	10
+
+query III
+SELECT a, coalesce(7, i) AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (a, k) HAVING coalesce(7, i) IS NULL ORDER BY 1, 2, 3
+----
+1	NULL	2
+2	NULL	1
+3	NULL	1
+NULL	NULL	4
+
+query II
+SELECT DISTINCT (SELECT max(a) FROM s.vg.u) AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (k) ORDER BY 1, 2
+----
+2	4
+NULL	4
+
+query III
+SELECT a IN (SELECT a FROM s.vg.u) AS m, NOT (a IN (SELECT a FROM s.vg.u)) AS o, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (a IN (SELECT a FROM s.vg.u)) ORDER BY 1, 2, 3
+----
+false	true	3
+true	false	7
+NULL	NULL	10
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT coalesce(b, '') AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (k) HAVING k = '' OR k IS NULL ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+(empty)	1
+NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a > 1 OR TRUE AS k, count(*) AS n FROM s.vg.t GROUP BY k HAVING k
+
+query II
+SELECT * FROM s.vg.v
+----
+true	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a IN (SELECT a FROM s.vg.u) AS m, sum(i) AS s FROM s.vg.t GROUP BY m HAVING m
+
+query II
+SELECT * FROM s.vg.v
+----
+true	7
+
+# a subquery reads a key that is an expression, Postgres only finds keys that are columns there
+query III
+SELECT a, (SELECT t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2, 3
+----
+1	NULL	2
+2	NULL	1
+3	NULL	1
+NULL	2	2
+NULL	3	1
+NULL	4	1
+
+query II
+EXPLAIN SELECT a, (SELECT t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY GROUPING SETS ((a), (a + 1)) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, (SELECT t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY GROUPING SETS ((a), (a + 1))
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query III
+SELECT a, a + 1 AS k, (SELECT count(*) FROM s.vg.u WHERE EXISTS (SELECT 1 FROM s.vg.u AS w WHERE w.a = t.a + 1)) AS m FROM s.vg.t GROUP BY ROLLUP (a, k) ORDER BY 1, 2, 3
+----
+1	2	2
+1	NULL	0
+2	3	0
+2	NULL	0
+3	4	0
+3	NULL	0
+NULL	NULL	0
+
+query II
+EXPLAIN SELECT a, a + 1 AS k, (SELECT count(*) FROM s.vg.u WHERE EXISTS (SELECT 1 FROM s.vg.u AS w WHERE w.a = t.a + 1)) AS m FROM s.vg.t GROUP BY ROLLUP (a, k) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a + 1 AS k, (SELECT count(*) FROM s.vg.u WHERE EXISTS (SELECT 1 FROM s.vg.u AS w WHERE w.a = t.a + 1)) AS m FROM s.vg.t GROUP BY ROLLUP (a, k)
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT a + 1 AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (1) HAVING 3 IN (SELECT t.a + 1) ORDER BY 1
+----
+3	1
+
+query II
+EXPLAIN SELECT a + 1 AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (1) HAVING 3 IN (SELECT t.a + 1) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + 1 AS k, count(*) AS n FROM s.vg.t GROUP BY ROLLUP (1) HAVING 3 IN (SELECT t.a + 1)
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT a + 1 AS k, (SELECT max(u.a) FROM s.vg.u WHERE u.a < t.a + 1) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+----
+2	1
+3	2
+4	2
+
+query II
+EXPLAIN SELECT a + 1 AS k, (SELECT max(u.a) FROM s.vg.u WHERE u.a < t.a + 1) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + 1 AS k, (SELECT max(u.a) FROM s.vg.u WHERE u.a < t.a + 1) AS m FROM s.vg.t GROUP BY a + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query III
+SELECT a + i AS k, a, (SELECT t.a + t.i) AS m FROM s.vg.t GROUP BY a + i, a ORDER BY 1, 2
+----
+2	1	2
+4	2	4
+5	1	5
+6	3	6
+
+query II
+EXPLAIN SELECT a + i AS k, a, (SELECT t.a + t.i) AS m FROM s.vg.t GROUP BY a + i, a ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + i AS k, a, (SELECT t.a + t.i) AS m FROM s.vg.t GROUP BY a + i, a
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT c.n, (SELECT count(*) FROM s.vg.u WHERE u.a < t.c.n) AS m FROM s.vg.t GROUP BY c.n ORDER BY 1
+----
+1.5	1
+2.5	2
+NULL	0
+
+query II
+EXPLAIN SELECT c.n, (SELECT count(*) FROM s.vg.u WHERE u.a < t.c.n) AS m FROM s.vg.t GROUP BY c.n ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.n, (SELECT count(*) FROM s.vg.u WHERE u.a < t.c.n) AS m FROM s.vg.t GROUP BY c.n
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query III
+SELECT a + 1 AS k, max(i) AS n, abs((SELECT t.a + 1)) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+----
+2	4	2
+3	2	3
+4	3	4
+
+query II
+EXPLAIN SELECT a + 1 AS k, max(i) AS n, abs((SELECT t.a + 1)) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + 1 AS k, max(i) AS n, abs((SELECT t.a + 1)) AS m FROM s.vg.t GROUP BY a + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT a + 1 AS k, count(*) AS n FROM s.vg.t GROUP BY a + 1 ORDER BY (SELECT count(*) FROM s.vg.u WHERE u.a = t.a + 1), 1
+----
+3	1
+4	1
+2	2
+
+query II
+EXPLAIN SELECT a + 1 AS k, count(*) AS n FROM s.vg.t GROUP BY a + 1 ORDER BY (SELECT count(*) FROM s.vg.u WHERE u.a = t.a + 1), 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query I
+SELECT DISTINCT ON ((SELECT count(*) FROM s.vg.u WHERE u.a = t.a + 1)) count(*) AS n FROM s.vg.t GROUP BY a + 1, a + 1 > 2 HAVING a + 1 > 2
+----
+1
+
+query II
+EXPLAIN SELECT DISTINCT ON ((SELECT count(*) FROM s.vg.u WHERE u.a = t.a + 1)) count(*) AS n FROM s.vg.t GROUP BY a + 1, a + 1 > 2 HAVING a + 1 > 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+DELETE FROM s.vg.u WHERE a IN (SELECT a FROM s.vg.t GROUP BY GROUPING SETS ((a), (a + 1)) HAVING EXISTS (SELECT 1 FROM s.vg.u AS w WHERE w.a = t.a + 1))
+
+query I
+SELECT * FROM s.vg.u ORDER BY 1
+----
+1
+2
+
+# these are columns, columns of the subquery or read before the rows are grouped
+query II
+SELECT a, (SELECT t.a + 1) AS m FROM s.vg.t GROUP BY a ORDER BY 1
+----
+1	2
+2	3
+3	4
+
+query II
+EXPLAIN SELECT a, (SELECT t.a + 1) AS m FROM s.vg.t GROUP BY a ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT a, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t GROUP BY a, a + 1 ORDER BY 1
+----
+1	2	2
+2	3	3
+3	4	4
+
+query II
+EXPLAIN SELECT a, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t GROUP BY a, a + 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query IIII
+SELECT a + i AS k, a, i, (SELECT t.a + t.i) AS m FROM s.vg.t GROUP BY a + i, a, i ORDER BY 1, 2
+----
+2	1	1	2
+4	2	2	4
+5	1	4	5
+6	3	3	6
+
+query II
+EXPLAIN SELECT a + i AS k, a, i, (SELECT t.a + t.i) AS m FROM s.vg.t GROUP BY a + i, a, i ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.vg.t GROUP BY (SELECT t.a + 1), a + 1 ORDER BY 1
+----
+1
+1
+2
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.vg.t GROUP BY (SELECT t.a + 1), a + 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT a + 1 AS k, (SELECT count(x.a + 1) FROM s.vg.u AS x) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+----
+2	2
+3	2
+4	2
+
+query II
+EXPLAIN SELECT a + 1 AS k, (SELECT count(x.a + 1) FROM s.vg.u AS x) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT a, a + 1 AS k, count((SELECT t.a + 1)) AS m FROM s.vg.t GROUP BY ROLLUP (a, a + 1) ORDER BY 1, 2
+----
+1	2	2
+1	NULL	2
+2	3	1
+2	NULL	1
+3	4	1
+3	NULL	1
+NULL	NULL	4
+
+query II
+EXPLAIN SELECT a, a + 1 AS k, count((SELECT t.a + 1)) AS m FROM s.vg.t GROUP BY ROLLUP (a, a + 1) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT a, a + 1 AS k, count(*) FILTER ((SELECT t.a + 1) IS NOT NULL) AS m FROM s.vg.t WHERE (SELECT t.a + 1) IS NOT NULL GROUP BY ROLLUP (a, a + 1) ORDER BY 1, 2
+----
+1	2	2
+1	NULL	2
+2	3	1
+2	NULL	1
+3	4	1
+3	NULL	1
+NULL	NULL	4
+
+query II
+EXPLAIN SELECT a, a + 1 AS k, count(*) FILTER ((SELECT t.a + 1) IS NOT NULL) AS m FROM s.vg.t WHERE (SELECT t.a + 1) IS NOT NULL GROUP BY ROLLUP (a, a + 1) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, (SELECT t.a + 1) AS m FROM s.vg.t GROUP BY a ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	3
+3	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + 1 AS k, (SELECT count(x.a + 1) FROM s.vg.u AS x) AS m FROM s.vg.t GROUP BY a + 1 ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+2	2
+3	2
+4	2
+
+query II
+SELECT a, (SELECT max(g) FROM (SELECT GROUPING(t.a) AS g FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q) AS m FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1
+----
+1	1
+2	1
+3	1
+NULL	1
+
+query II
+EXPLAIN SELECT a, (SELECT max(g) FROM (SELECT GROUPING(t.a) AS g FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q) AS m FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, (SELECT max(g) FROM (SELECT GROUPING(t.a) AS g FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q) AS m FROM s.vg.t GROUP BY ROLLUP (a)
+----
+<REGEX>:.*cannot be translated to Postgres \(GROUPING of a key without a column of its query\).*
+
+query I
+SELECT a FROM s.vg.t GROUP BY a HAVING EXISTS (SELECT 1 FROM s.vg.u GROUP BY ROLLUP (u.a, t.a) HAVING GROUPING(u.a, t.a) = 1) ORDER BY 1
+----
+1
+2
+3
+
+query II
+EXPLAIN SELECT a FROM s.vg.t GROUP BY a HAVING EXISTS (SELECT 1 FROM s.vg.u GROUP BY ROLLUP (u.a, t.a) HAVING GROUPING(u.a, t.a) = 1) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a FROM s.vg.t GROUP BY a HAVING EXISTS (SELECT 1 FROM s.vg.u GROUP BY ROLLUP (u.a, t.a) HAVING GROUPING(u.a, t.a) = 1)
+----
+<REGEX>:.*cannot be translated to Postgres \(GROUPING of a key without a column of its query\).*
+
+query II
+SELECT GROUPING(k) AS g, a + 1 AS k FROM s.vg.t GROUP BY ROLLUP (k) ORDER BY 1, 2
+----
+0	2
+0	3
+0	4
+1	NULL
+
+query II
+EXPLAIN SELECT GROUPING(k) AS g, a + 1 AS k FROM s.vg.t GROUP BY ROLLUP (k) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT GROUPING(k) AS g, a + 1 AS k FROM s.vg.t GROUP BY ROLLUP (k)
+----
+<REGEX>:.*cannot be translated to Postgres \(GROUPING of a key without a column of its query\).*
+
+query II
+SELECT a, (SELECT GROUPING(t.a)) AS g FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+1	0
+2	0
+3	0
+NULL	1
+
+query II
+EXPLAIN SELECT a, (SELECT GROUPING(t.a)) AS g FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, (SELECT max(g) FROM (SELECT GROUPING(u.a) AS g FROM s.vg.u GROUP BY ROLLUP (u.a)) AS q) AS m FROM s.vg.t GROUP BY a ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+# a subquery that is a key itself reads the other keys before the rows are grouped
+query III
+SELECT a + 1 AS k, (SELECT max(w.i) FROM s.vg.t AS w WHERE w.a = t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY 1, 2 ORDER BY 1
+----
+2	2	2
+3	3	1
+4	NULL	1
+
+query II
+EXPLAIN SELECT a + 1 AS k, (SELECT max(w.i) FROM s.vg.t AS w WHERE w.a = t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY 1, 2 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT a + 1 AS k, coalesce((SELECT max(w.i) FROM s.vg.t AS w WHERE w.a = t.a + 1), 0) AS m, count(*) AS n FROM s.vg.t GROUP BY k, m ORDER BY 1
+----
+2	2	2
+3	3	1
+4	0	1
+
+query II
+EXPLAIN SELECT a + 1 AS k, coalesce((SELECT max(w.i) FROM s.vg.t AS w WHERE w.a = t.a + 1), 0) AS m, count(*) AS n FROM s.vg.t GROUP BY k, m ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query I
+SELECT count(*) AS n FROM s.vg.t GROUP BY a + 1, (SELECT t.a + 1) HAVING (SELECT t.a + 1) > 2 ORDER BY (SELECT t.a + 1)
+----
+1
+1
+
+query II
+EXPLAIN SELECT count(*) AS n FROM s.vg.t GROUP BY a + 1, (SELECT t.a + 1) HAVING (SELECT t.a + 1) > 2 ORDER BY (SELECT t.a + 1)
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a + 1 AS k, (SELECT max(w.i) FROM s.vg.t AS w WHERE w.a = t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY 1, 2 ORDER BY 1
+
+query III
+SELECT * FROM s.vg.v
+----
+2	2	2
+3	3	1
+4	NULL	1
+
+statement ok
+CREATE TABLE s.vg.r AS SELECT a + 1 AS k, (SELECT max(w.i) FROM s.vg.t AS w WHERE w.a = t.a + 1) AS m, count(*) AS n FROM s.vg.t GROUP BY 1, 2
+
+query III
+SELECT * FROM s.vg.r ORDER BY 1
+----
+2	2	2
+3	3	1
+4	NULL	1
+
+# the name i is a column before it is a result
+query III
+SELECT a + 1 AS k, (SELECT t.a + 1) AS i, count(*) AS n FROM s.vg.t GROUP BY k, i ORDER BY 1, 2
+----
+2	2	1
+2	2	1
+3	3	1
+4	4	1
+
+query II
+EXPLAIN SELECT a + 1 AS k, (SELECT t.a + 1) AS i, count(*) AS n FROM s.vg.t GROUP BY k, i ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+# the keys are columns of different tables
+query III
+SELECT t.i, u.a + 1 AS k, (SELECT u.a + 1) AS m FROM s.vg.t JOIN s.vg.u ON t.i = u.a GROUP BY t.i, t.a, u.a + 1 ORDER BY 1
+----
+1	2	2
+2	3	3
+
+query II
+EXPLAIN SELECT t.i, u.a + 1 AS k, (SELECT u.a + 1) AS m FROM s.vg.t JOIN s.vg.u ON t.i = u.a GROUP BY t.i, t.a, u.a + 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT t.i, u.a + 1 AS k, (SELECT u.a + 1) AS m FROM s.vg.t JOIN s.vg.u ON t.i = u.a GROUP BY t.i, t.a, u.a + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query III
+SELECT t.a, (SELECT t.a + 1) AS m, count(*) AS n FROM s.vg.t JOIN s.vg.u ON t.i = u.a GROUP BY ROLLUP (t.a, u.a + 1) ORDER BY 1, 2, 3
+----
+1	2	1
+1	2	1
+2	3	1
+2	3	1
+NULL	NULL	2
+
+query II
+EXPLAIN SELECT t.a, (SELECT t.a + 1) AS m, count(*) AS n FROM s.vg.t JOIN s.vg.u ON t.i = u.a GROUP BY ROLLUP (t.a, u.a + 1) ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT count(*) AS n, (SELECT t.c.n) AS m FROM s.vg.t JOIN (SELECT a AS n FROM s.vg.u) AS w ON t.i = w.n GROUP BY t.c, w.n ORDER BY 2
+----
+1	1.5
+1	2.5
+
+query II
+EXPLAIN SELECT count(*) AS n, (SELECT t.c.n) AS m FROM s.vg.t JOIN (SELECT a AS n FROM s.vg.u) AS w ON t.i = w.n GROUP BY t.c, w.n ORDER BY 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a cast to the type of a column is the column
+query II
+SELECT a::INTEGER AS k, (SELECT count(*) FROM s.vg.t AS w WHERE w.a = t.a::INTEGER) AS m FROM s.vg.t GROUP BY 1 ORDER BY 1
+----
+1	2
+2	1
+3	1
+
+query II
+EXPLAIN SELECT a::INTEGER AS k, (SELECT count(*) FROM s.vg.t AS w WHERE w.a = t.a::INTEGER) AS m FROM s.vg.t GROUP BY 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query II
+SELECT a::INTEGER AS k, (SELECT count(*) FROM s.vg.t AS w WHERE w.a = t.a::INTEGER) AS m FROM s.vg.t GROUP BY ROLLUP (1) ORDER BY 1, 2
+----
+1	2
+2	1
+3	1
+NULL	0
+
+query II
+EXPLAIN SELECT a::INTEGER AS k, (SELECT count(*) FROM s.vg.t AS w WHERE w.a = t.a::INTEGER) AS m FROM s.vg.t GROUP BY ROLLUP (1) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+# a key of several grouping sets is a column of a farther query
+query II
+SELECT t.i, q.m FROM s.vg.t, LATERAL (SELECT (SELECT t.a) AS m FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q ORDER BY 1, 2
+----
+1	1
+1	NULL
+2	2
+2	NULL
+3	3
+3	NULL
+4	1
+4	NULL
+
+query II
+EXPLAIN SELECT t.i, q.m FROM s.vg.t, LATERAL (SELECT (SELECT t.a) AS m FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT t.i, q.m FROM s.vg.t, LATERAL (SELECT (SELECT t.a) AS m FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT t.i, q.m, q.n FROM s.vg.t, LATERAL (SELECT t.a AS m, count(*) AS n FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	2
+1	NULL	2
+2	2	2
+2	NULL	2
+3	3	2
+3	NULL	2
+4	1	2
+4	NULL	2
+
+query III
+SELECT t.i, q.m, q.n FROM s.vg.t, LATERAL (SELECT t.a AS m, count(*) AS n FROM s.vg.u GROUP BY ROLLUP (t.a)) AS q ORDER BY 1, 2
+----
+1	1	2
+1	NULL	2
+2	2	2
+2	NULL	2
+3	3	2
+3	NULL	2
+4	1	2
+4	NULL	2
+
+query II
+SELECT t.i, q.m FROM s.vg.t, LATERAL (SELECT (SELECT t.a) AS m FROM s.vg.u GROUP BY t.a) AS q ORDER BY 1
+----
+1	1
+2	2
+3	3
+4	1
+
+query II
+EXPLAIN SELECT t.i, q.m FROM s.vg.t, LATERAL (SELECT (SELECT t.a) AS m FROM s.vg.u GROUP BY t.a) AS q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, (SELECT max(q.m) FROM (SELECT (SELECT u.a + t.a) AS m FROM s.vg.u GROUP BY u.a, u.a + t.a) AS q) AS m FROM s.vg.t GROUP BY a ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	3
+2	4
+3	5
+
+query II
+SELECT a, (SELECT max(q.m) FROM (SELECT (SELECT u.a + t.a) AS m FROM s.vg.u GROUP BY u.a, u.a + t.a) AS q) AS m FROM s.vg.t GROUP BY a ORDER BY 1
+----
+1	3
+2	4
+3	5
+
+# a key of the row that a grouped primary key names, an aggregate reads the rows as well
+statement ok
+CREATE TABLE s.vg.prices (id INTEGER PRIMARY KEY, name VARCHAR, price INTEGER)
+
+statement ok
+CREATE TABLE s.vg.lines (id INTEGER, line INTEGER, price INTEGER, PRIMARY KEY (id, line))
+
+statement ok
+INSERT INTO s.vg.prices VALUES (1, 'a', 10), (2, 'B', 30), (3, 'c', 20)
+
+statement ok
+INSERT INTO s.vg.lines VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE vg.prices ALTER COLUMN price TYPE NUMERIC')
+
+statement ok
+CALL postgres_clear_cache()
+
+query III
+SELECT p.id, p.price, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY p.id, p.price ORDER BY 1, 2
+----
+1	10.0	2
+2	30.0	0
+3	20.0	1
+
+query II
+EXPLAIN SELECT p.id, p.price, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY p.id, p.price ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, p.price, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY p.id, p.price ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	10.0	2
+2	30.0	0
+3	20.0	1
+
+query III
+SELECT id, price AS q, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY 1, q ORDER BY 1, 2
+----
+1	10.0	2
+2	30.0	0
+3	20.0	1
+
+query II
+EXPLAIN SELECT id, price AS q, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY 1, q ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, price AS q, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY 1, q ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	10.0	2
+2	30.0	0
+3	20.0	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, p.price + 1 AS q, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.prices AS p GROUP BY p.price + 1, p.id ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	11.0	2
+2	31.0	0
+3	21.0	1
+
+query III
+SELECT p.id, p.price + 1 AS q, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.prices AS p GROUP BY p.price + 1, p.id ORDER BY 1, 2
+----
+1	11.0	2
+2	31.0	0
+3	21.0	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, p.line, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, p.line, p.price + 1 ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	2
+1	2	1
+2	1	0
+
+query III
+SELECT p.id, p.line, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, p.line, p.price + 1 ORDER BY 1, 2
+----
+1	1	2
+1	2	1
+2	1	0
+
+query II
+SELECT p.price + 1 AS k, (SELECT count(p.price + 1)) AS n FROM s.vg.lines AS p GROUP BY p.price + 1 ORDER BY 1, 2
+----
+11	1
+21	1
+31	1
+
+query II
+EXPLAIN SELECT p.price + 1 AS k, (SELECT count(p.price + 1)) AS n FROM s.vg.lines AS p GROUP BY p.price + 1 ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.price + 1 AS k, (SELECT count(p.price + 1)) AS n FROM s.vg.lines AS p GROUP BY p.price + 1 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+11	1
+21	1
+31	1
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, p.price + 1 ORDER BY 1, 2
+----
+1	1
+1	2
+2	0
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, p.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, p.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT p.line, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > r.k + 1) AS n FROM s.vg.lines AS p, s.vg.r GROUP BY p.id, p.line, r.k + 1 ORDER BY 1, 2
+----
+1	3
+1	3
+1	3
+1	3
+1	3
+1	3
+2	3
+2	3
+2	3
+
+query II
+EXPLAIN SELECT p.line, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > r.k + 1) AS n FROM s.vg.lines AS p, s.vg.r GROUP BY p.id, p.line, r.k + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.line, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > r.k + 1) AS n FROM s.vg.lines AS p, s.vg.r GROUP BY p.id, p.line, r.k + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY GROUPING SETS ((p.id, p.line, p.price + 1), (p.id, p.line)) ORDER BY 1, 2
+----
+1	0
+1	0
+1	1
+1	2
+2	0
+2	0
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY GROUPING SETS ((p.id, p.line, p.price + 1), (p.id, p.line)) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY GROUPING SETS ((p.id, p.line, p.price + 1), (p.id, p.line))
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, (SELECT p.line), p.price + 1 ORDER BY 1, 2
+----
+1	1
+1	2
+2	0
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, (SELECT p.line), p.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.lines AS p GROUP BY p.id, (SELECT p.line), p.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+CREATE TABLE s.vg.codes (id INTEGER UNIQUE, price INTEGER)
+
+statement ok
+INSERT INTO s.vg.codes VALUES (1, 10), (2, 20), (3, 30)
+
+query II
+SELECT c.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > c.price + 1) AS n FROM s.vg.codes AS c GROUP BY c.id, c.price + 1 ORDER BY 1, 2
+----
+1	2
+2	1
+3	0
+
+query II
+EXPLAIN SELECT c.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > c.price + 1) AS n FROM s.vg.codes AS c GROUP BY c.id, c.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > c.price + 1) AS n FROM s.vg.codes AS c GROUP BY c.id, c.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT p.id + 1 AS k, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.codes AS c JOIN s.vg.prices AS p ON p.id = c.id GROUP BY p.id + 1, p.price + 1 ORDER BY 1, 2
+----
+2	2
+3	0
+4	1
+
+query II
+EXPLAIN SELECT p.id + 1 AS k, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.codes AS c JOIN s.vg.prices AS p ON p.id = c.id GROUP BY p.id + 1, p.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id + 1 AS k, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.codes AS c JOIN s.vg.prices AS p ON p.id = c.id GROUP BY p.id + 1, p.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT c.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.codes AS c JOIN s.vg.prices AS p ON p.id = c.id GROUP BY c.id, p.price + 1 ORDER BY 1, 2
+----
+1	2
+2	0
+3	1
+
+query II
+EXPLAIN SELECT c.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.codes AS c JOIN s.vg.prices AS p ON p.id = c.id GROUP BY c.id, p.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT c.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.codes AS c JOIN s.vg.prices AS p ON p.id = c.id GROUP BY c.id, p.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT q.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > q.price + 1) AS n FROM (SELECT id, price FROM s.vg.codes) AS q GROUP BY q.id, q.price + 1 ORDER BY 1, 2
+----
+1	2
+2	1
+3	0
+
+query II
+EXPLAIN SELECT q.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > q.price + 1) AS n FROM (SELECT id, price FROM s.vg.codes) AS q GROUP BY q.id, q.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > q.price + 1) AS n FROM (SELECT id, price FROM s.vg.codes) AS q GROUP BY q.id, q.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+WITH q AS (SELECT id, price FROM s.vg.codes) SELECT q.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > q.price + 1) AS n FROM q GROUP BY q.id, q.price + 1 ORDER BY 1, 2
+----
+1	2
+2	1
+3	0
+
+query II
+EXPLAIN WITH q AS (SELECT id, price FROM s.vg.codes) SELECT q.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > q.price + 1) AS n FROM q GROUP BY q.id, q.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS WITH q AS (SELECT id, price FROM s.vg.codes) SELECT q.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > q.price + 1) AS n FROM q GROUP BY q.id, q.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.prices AS p(name, id, price) GROUP BY p.id, p.price + 1 ORDER BY 1, 2
+----
+B	0
+a	2
+c	1
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM s.vg.lines AS z WHERE z.price > p.price + 1) AS n FROM s.vg.prices AS p(name, id, price) GROUP BY p.id, p.price + 1 ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT p.price + 1 AS k, (SELECT p.price + 1) AS m FROM s.vg.lines AS w JOIN s.vg.lines AS p USING (id, line, price) GROUP BY price, p.price + 1 ORDER BY 1
+----
+11	11
+21	21
+31	31
+
+query II
+EXPLAIN SELECT p.price + 1 AS k, (SELECT p.price + 1) AS m FROM s.vg.lines AS w JOIN s.vg.lines AS p USING (id, line, price) GROUP BY price, p.price + 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.price + 1 AS k, (SELECT p.price + 1) AS m FROM s.vg.lines AS w JOIN s.vg.lines AS p USING (id, line, price) GROUP BY price, p.price + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.price + 1 AS k, (SELECT p.price + 1) AS m FROM s.vg.lines AS p JOIN s.vg.lines AS w USING (id, line, price) GROUP BY price, p.price + 1 ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+11	11
+21	21
+31	31
+
+query II
+SELECT p.price + 1 AS k, (SELECT p.price + 1) AS m FROM s.vg.lines AS p JOIN s.vg.lines AS w USING (id, line, price) GROUP BY price, p.price + 1 ORDER BY 1
+----
+11	11
+21	21
+31	31
+
+query II
+SELECT price, (SELECT price) AS m FROM s.vg.lines AS p FULL JOIN s.vg.lines AS w USING (id, line, price) GROUP BY price ORDER BY 1
+----
+10	10
+20	20
+30	30
+
+query II
+EXPLAIN SELECT price, (SELECT price) AS m FROM s.vg.lines AS p FULL JOIN s.vg.lines AS w USING (id, line, price) GROUP BY price ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT price, (SELECT price) AS m FROM s.vg.lines AS p FULL JOIN s.vg.lines AS w USING (id, line, price) GROUP BY price
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+CREATE TABLE s.vg.report AS SELECT id, price, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY id, price
+
+query II
+SELECT id, n FROM s.vg.report ORDER BY 1
+----
+1	2
+2	0
+3	1
+
+# GROUPING without a key, and in a subquery with keys of its own
+query II
+SELECT a, GROUPING() AS g FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+1	0
+2	0
+3	0
+NULL	1
+
+query II
+EXPLAIN SELECT a, GROUPING() AS g FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, GROUPING() AS g FROM s.vg.t GROUP BY ROLLUP (a)
+----
+<REGEX>:.*cannot be translated to Postgres \(GROUPING without a key\).*
+
+query II
+SELECT a, (SELECT GROUPING(t.a) FROM s.vg.r WHERE r.k = 2 GROUP BY r.k) AS g FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+1	0
+2	0
+3	0
+NULL	1
+
+query II
+EXPLAIN SELECT a, (SELECT GROUPING(t.a) FROM s.vg.r WHERE r.k = 2 GROUP BY r.k) AS g FROM s.vg.t GROUP BY ROLLUP (a) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# a position behind a star
+query IIIII
+SELECT q.*, a, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY ROLLUP (1, 2, 3, 4) ORDER BY 1, 2, 3, 4, 5
+----
+1	2	1	2	2
+1	2	1	NULL	NULL
+1	2	2	3	3
+1	2	2	NULL	NULL
+1	2	3	4	4
+1	2	3	NULL	NULL
+1	2	NULL	NULL	NULL
+1	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL
+
+query II
+EXPLAIN SELECT q.*, a, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY ROLLUP (1, 2, 3, 4) ORDER BY 1, 2, 3, 4, 5
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.*, a, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY ROLLUP (1, 2, 3, 4)
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query IIII
+SELECT q.*, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY 1, 2, 3 ORDER BY 3
+----
+1	2	2	2
+1	2	3	3
+1	2	4	4
+
+query II
+EXPLAIN SELECT q.*, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY 1, 2, 3 ORDER BY 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.*, a + 1 AS k, (SELECT t.a + 1) AS m FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY 1, 2, 3
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.*, a + 1 AS k, count(*) AS n FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY ROLLUP (1, 2, 3) ORDER BY 1, 2, 3
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	2	2	2
+1	2	3	1
+1	2	4	1
+1	2	NULL	4
+1	NULL	NULL	4
+NULL	NULL	NULL	4
+
+query IIII
+SELECT q.*, a + 1 AS k, count(*) AS n FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY ROLLUP (1, 2, 3) ORDER BY 1, 2, 3
+----
+1	2	2	2
+1	2	3	1
+1	2	4	1
+1	2	NULL	4
+1	NULL	NULL	4
+NULL	NULL	NULL	4
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, r.k + r.n AS o, (SELECT r.k + r.n) AS p FROM s.vg.r GROUP BY 1, 2, 3, 4 ORDER BY 1
+
+query IIIII
+SELECT * FROM s.vg.v
+----
+2	2	2	4	4
+3	3	1	4	4
+4	NULL	1	5	5
+
+query IIIII
+SELECT *, r.k + r.n AS o, (SELECT r.k + r.n) AS p FROM s.vg.r GROUP BY 1, 2, 3, 4 ORDER BY 1
+----
+2	2	2	4	4
+3	3	1	4	4
+4	NULL	1	5	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT r.*, r.k + r.n AS o, (SELECT r.k + r.n) AS p FROM s.vg.r GROUP BY 1, 2, 3, 4 ORDER BY 1
+
+query IIIII
+SELECT * FROM s.vg.v
+----
+2	2	2	4	4
+3	3	1	4	4
+4	NULL	1	5	5
+
+query IIIII
+SELECT r.*, r.k + r.n AS o, (SELECT r.k + r.n) AS p FROM s.vg.r GROUP BY 1, 2, 3, 4 ORDER BY 1
+----
+2	2	2	4	4
+3	3	1	4	4
+4	NULL	1	5	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT r.k + r.n AS o, r.*, (SELECT r.k + r.n) AS p FROM s.vg.r GROUP BY 1, 2, 3, 4 ORDER BY 1, 2
+
+query IIIII
+SELECT * FROM s.vg.v
+----
+4	2	2	2	4
+4	3	3	1	4
+5	4	NULL	1	5
+
+query IIIII
+SELECT r.k + r.n AS o, r.*, (SELECT r.k + r.n) AS p FROM s.vg.r GROUP BY 1, 2, 3, 4 ORDER BY 1, 2
+----
+4	2	2	2	4
+4	3	3	1	4
+5	4	NULL	1	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT r.k + r.n AS o, (SELECT r.k + r.n) AS p, r.* FROM s.vg.r GROUP BY 1, 3, 4, 5 ORDER BY 1, 3
+
+query IIIII
+SELECT * FROM s.vg.v
+----
+4	4	2	2	2
+4	4	3	3	1
+5	5	4	NULL	1
+
+query IIIII
+SELECT r.k + r.n AS o, (SELECT r.k + r.n) AS p, r.* FROM s.vg.r GROUP BY 1, 3, 4, 5 ORDER BY 1, 3
+----
+4	4	2	2	2
+4	4	3	3	1
+5	5	4	NULL	1
+
+query IIII
+SELECT q.*, a AS i, count(*) AS n FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY 1, 2, 3 HAVING i > 1 ORDER BY 3
+----
+1	2	2	1
+1	2	3	1
+
+query II
+EXPLAIN SELECT q.*, a AS i, count(*) AS n FROM s.vg.t, (SELECT 1 AS o, 2 AS p) AS q GROUP BY 1, 2, 3 HAVING i > 1 ORDER BY 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+# DuckDB takes a column in the HAVING clause that is no key from an outer query
+statement ok
+CREATE TABLE s.vg.p (id INTEGER PRIMARY KEY, g INTEGER)
+
+statement ok
+INSERT INTO s.vg.p VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+CREATE TABLE s.vg.status (id INTEGER PRIMARY KEY, status INTEGER, g INTEGER)
+
+statement ok
+INSERT INTO s.vg.status VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vg.part AS (k INTEGER, c INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg.parts (id INTEGER PRIMARY KEY, k INTEGER, c vg.part)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vg.parts VALUES (1, 3, (1, 3)), (2, 3, (2, 2)), (3, 1, (3, 1))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vg.crate AS (part vg.part, n INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg.crates (id INTEGER PRIMARY KEY, k INTEGER, b vg.crate)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vg.crates VALUES (1, 3, ((1, 3), 5)), (2, 3, ((2, 2), 5)), (3, 1, ((3, 1), 5))')
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.p GROUP BY id HAVING g > 12) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.p GROUP BY id HAVING g > 12) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.p GROUP BY id HAVING g > 12) AS q) AS m FROM s.vg.p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT r.k FROM s.vg.r GROUP BY r.k HAVING r.k + p.g > 12 AND max(r.n) > 0) AS q) AS m FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	3
+3	3
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT r.k FROM s.vg.r GROUP BY r.k HAVING r.k + p.g > 12 AND max(r.n) > 0) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	2
+2	3
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT t.c FROM s.vg.t GROUP BY t.c HAVING t.c.n > 2) AS q) AS m FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT t.c FROM s.vg.t GROUP BY t.c HAVING t.c.n > 2) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT 1 FROM s.vg.r GROUP BY r.n, r.k HAVING r.k > 2) AS q) AS m FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 FROM s.vg.r GROUP BY r.n, r.k HAVING r.k > 2) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT t.a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (t.a > 1) HAVING NOT (a > 1) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+false	5
+
+query II
+SELECT t.a > 1 AS m, sum(i) AS s FROM s.vg.t GROUP BY ROLLUP (t.a > 1) HAVING NOT (a > 1) ORDER BY 1, 2
+----
+false	5
+
+# the key is a column of another table or an expression
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p, (SELECT 5 AS g) AS w GROUP BY p.id, w.g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p, (SELECT 5 AS g) AS w GROUP BY p.id, w.g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p, (SELECT 5 AS g) AS w GROUP BY p.id, w.g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, abs(p.g) HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, abs(p.g) HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, abs(p.g) HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING p.g + 2 > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING p.g + 2 > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING p.g + 2 > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g::INTEGER HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g::INTEGER HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g::INTEGER HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+# the column is read in a subquery
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE r.k * 10 = p.g)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE r.k * 10 = p.g)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE r.k * 10 = p.g)) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING 20 IN (SELECT p.g FROM s.vg.r)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	0
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING 20 IN (SELECT p.g FROM s.vg.r)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING 20 IN (SELECT p.g FROM s.vg.r)) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT g) > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(r.k + p.g) FROM s.vg.r) > 20) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(r.k + p.g) FROM s.vg.r) > 20) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(r.k + p.g) FROM s.vg.r) > 20) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(p.g + r.k) FROM s.vg.r) > 20) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(p.g + r.k) FROM s.vg.r) > 20) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(p.g + r.k) FROM s.vg.r) > 20) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING p.g > (SELECT min(r.k) * 7 FROM s.vg.r)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING p.g > (SELECT min(r.k) * 7 FROM s.vg.r)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING p.g > (SELECT min(r.k) * 7 FROM s.vg.r)) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING sum(p.g) > 0 AND (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING sum(p.g) > 0 AND (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING sum(p.g) > 0 AND (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING 20 IN (SELECT 1 UNION ALL SELECT p.g)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	0
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING 20 IN (SELECT 1 UNION ALL SELECT p.g)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING 20 IN (SELECT 1 UNION ALL SELECT p.g)) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT r.k FROM s.vg.r GROUP BY r.k HAVING EXISTS (SELECT 1 FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12 AND p.id = r.k)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT r.k FROM s.vg.r GROUP BY r.k HAVING EXISTS (SELECT 1 FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12 AND p.id = r.k)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT r.k FROM s.vg.r GROUP BY r.k HAVING EXISTS (SELECT 1 FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12 AND p.id = r.k)) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT count((SELECT 1 WHERE r.k * 7 < p.g)) FROM s.vg.r) > 1) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT count((SELECT 1 WHERE r.k * 7 < p.g)) FROM s.vg.r) > 1) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT count((SELECT 1 WHERE r.k * 7 < p.g)) FROM s.vg.r) > 1) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+# the subquery with the HAVING clause is in an aggregate
+query I
+SELECT count(*) FILTER (WHERE EXISTS (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12)) AS n FROM s.vg.p AS p
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FILTER (WHERE EXISTS (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12)) AS n FROM s.vg.p AS p
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT count(*) FILTER (WHERE EXISTS (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT p.g) > 12)) AS n FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+# the join decides which table the key belongs to
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k * 10 AS g FROM s.vg.r) AS w LEFT JOIN s.vg.p AS p USING (g) GROUP BY p.id, g HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k * 10 AS g FROM s.vg.r) AS w LEFT JOIN s.vg.p AS p USING (g) GROUP BY p.id, g HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k * 10 AS g FROM s.vg.r) AS w LEFT JOIN s.vg.p AS p USING (g) GROUP BY p.id, g HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p RIGHT JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p RIGHT JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p RIGHT JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT z.id FROM s.vg.p AS z GROUP BY z.id, p.g HAVING (SELECT g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT z.id FROM s.vg.p AS z GROUP BY z.id, p.g HAVING (SELECT g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT z.id FROM s.vg.p AS z GROUP BY z.id, p.g HAVING (SELECT g) > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+# the star has the column of the other table
+query II
+SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.* FROM s.vg.p AS p GROUP BY 1, 2 HAVING p IS NOT NULL) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.* FROM s.vg.p AS p GROUP BY 1, 2 HAVING p IS NOT NULL) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.* FROM s.vg.p AS p GROUP BY 1, 2 HAVING p IS NOT NULL) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT w.* FROM s.vg.p AS p FULL JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY 1 HAVING g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	4
+3	4
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT w.* FROM s.vg.p AS p FULL JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY 1 HAVING g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT w.* FROM s.vg.p AS p FULL JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY 1 HAVING g > 12) AS q) AS m FROM s.vg.p AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+# a column is no field of the row of its table
+query II
+SELECT id, (SELECT count(*) FROM (SELECT count(*) AS n FROM s.vg.p AS p GROUP BY p.id, p HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT count(*) AS n FROM s.vg.p AS p GROUP BY p.id, p HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT count(*) AS n FROM s.vg.p AS p GROUP BY p HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT count(*) AS n FROM s.vg.p AS p GROUP BY p HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT count(*) AS n, count((SELECT p)) AS m FROM s.vg.p AS p GROUP BY p.g > 12, p ORDER BY 1, 2
+----
+1	1
+1	1
+1	1
+
+query II
+EXPLAIN SELECT count(*) AS n, count((SELECT p)) AS m FROM s.vg.p AS p GROUP BY p.g > 12, p ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+# the name of a key is the name of its table or of a field
+query II
+SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.status GROUP BY id, status HAVING status.g > 12) AS q) AS m FROM s.vg.status ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.status GROUP BY id, status HAVING status.g > 12) AS q) AS m FROM s.vg.status ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.status GROUP BY id, status HAVING status.g > 12) AS q) AS m FROM s.vg.status
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.status GROUP BY id, status.status HAVING (SELECT status.g) > 12) AS q) AS m FROM s.vg.status ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.status GROUP BY id, status.status HAVING (SELECT status.g) > 12) AS q) AS m FROM s.vg.status ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT id FROM s.vg.status GROUP BY id, status.status HAVING (SELECT status.g) > 12) AS q) AS m FROM s.vg.status
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING c.k > 2) AS q) AS m FROM s.vg.parts AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, k HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).k HAVING (p.c).c > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	3
+2	0
+3	0
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).k HAVING (p.c).c > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).k HAVING (p.c).c > 2) AS q) AS m FROM s.vg.parts AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).c HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).c HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).c HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c.k HAVING p.c IS NOT NULL) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c.k HAVING p.c IS NOT NULL) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c.k HAVING p.c IS NOT NULL) AS q) AS m FROM s.vg.parts AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.crates AS p GROUP BY p.id, k HAVING ((p.b).part).k > 2) AS q) AS m FROM s.vg.crates AS p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.crates AS p GROUP BY p.id, k HAVING ((p.b).part).k > 2) AS q) AS m FROM s.vg.crates AS p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.crates AS p GROUP BY p.id, k HAVING ((p.b).part).k > 2) AS q) AS m FROM s.vg.crates AS p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+# keys, aggregates and columns of the subquery
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING p.g + 1 > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING p.g + 1 > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING max(p.g) IN (SELECT q.g FROM s.vg.p AS q WHERE q.id = p.id)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING max(p.g) IN (SELECT q.g FROM s.vg.p AS q WHERE q.id = p.id)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING sum(g) > (SELECT avg(g) FROM s.vg.p)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING sum(g) > (SELECT avg(g) FROM s.vg.p)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, (SELECT p.g) HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, (SELECT p.g) HAVING (SELECT p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE r.k = p.id AND r.k * 7 < sum(p.g))) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE r.k = p.id AND r.k * 7 < sum(p.g))) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(p.g)) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING (SELECT max(p.g)) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT 1 FROM s.vg.p AS p GROUP BY abs(p.g) HAVING abs(p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 FROM s.vg.p AS p GROUP BY abs(p.g) HAVING abs(p.g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT 1 FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE (SELECT r.k) = p.id)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT 1 FROM s.vg.p AS p GROUP BY p.id HAVING EXISTS (SELECT 1 FROM s.vg.r WHERE (SELECT r.k) = p.id)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING (SELECT p.g + 1) > 12 AND EXISTS (SELECT 1 FROM s.vg.r WHERE r.k * 7 < g + 1)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id, p.g + 1 HAVING (SELECT p.g + 1) > 12 AND EXISTS (SELECT 1 FROM s.vg.r WHERE r.k * 7 < g + 1)) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.g IN (SELECT r.k * 10 FROM s.vg.r) AS h FROM s.vg.p AS p GROUP BY h HAVING h) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.g IN (SELECT r.k * 10 FROM s.vg.r) AS h FROM s.vg.p AS p GROUP BY h HAVING h) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p LEFT JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p LEFT JOIN (SELECT k * 10 AS g FROM s.vg.r) AS w USING (g) GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p RIGHT JOIN s.vg.r AS r ON r.k = p.id GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p RIGHT JOIN s.vg.r AS r ON r.k = p.id GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p FULL JOIN s.vg.r AS r ON r.k = p.id GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p FULL JOIN s.vg.r AS r ON r.k = p.id GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p JOIN s.vg.r AS r ON r.k = p.id GROUP BY p.id, n HAVING r.n > 1) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p JOIN s.vg.r AS r ON r.k = p.id GROUP BY p.id, n HAVING r.n > 1) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p JOIN s.vg.r AS r ON r.k = p.id JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id, line HAVING l.line > 0) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p JOIN s.vg.r AS r ON r.k = p.id JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id, line HAVING l.line > 0) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p, LATERAL (SELECT p.g + 1 AS h) AS w GROUP BY p.id, h HAVING w.h > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p AS p, LATERAL (SELECT p.g + 1 AS h) AS w GROUP BY p.id, h HAVING w.h > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (s.vg.p AS p SEMI JOIN s.vg.lines AS l ON l.id = p.id) JOIN (SELECT k, n AS line FROM s.vg.r) AS w ON w.k = p.id GROUP BY p.id, line HAVING w.line > 1) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (s.vg.p AS p SEMI JOIN s.vg.lines AS l ON l.id = p.id) JOIN (SELECT k, n AS line FROM s.vg.r) AS w ON w.k = p.id GROUP BY p.id, line HAVING w.line > 1) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k AS i, n FROM s.vg.r) JOIN s.vg.p AS p ON p.id = i GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT p.id FROM (SELECT k AS i, n FROM s.vg.r) JOIN s.vg.p AS p ON p.id = i GROUP BY p.id, g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING w.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT * FROM (SELECT k * 10 AS g FROM s.vg.r) AS w JOIN s.vg.p AS p USING (g) GROUP BY 1, 2 HAVING w.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT * FROM s.vg.p AS p JOIN s.vg.status AS w ON w.id = p.id GROUP BY 1, 2, 3, 4, 5 HAVING w.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT * FROM s.vg.p AS p JOIN s.vg.status AS w ON w.id = p.id GROUP BY 1, 2, 3, 4, 5 HAVING w.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT count(*) AS g FROM s.vg.p AS p GROUP BY g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT count(*) AS g FROM s.vg.p AS p GROUP BY g HAVING p.g > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.prices AS p GROUP BY p.id, p.price HAVING p.price > 15) AS q) AS m FROM s.vg.prices AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.prices AS p GROUP BY p.id, p.price HAVING p.price > 15) AS q) AS m FROM s.vg.prices AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT c.id FROM s.vg.parts AS c GROUP BY c.id, c.k HAVING k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT c.id FROM s.vg.parts AS c GROUP BY c.id, c.k HAVING k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.crates AS p GROUP BY p.id, b.part.k HAVING ((p.b).part).k > 2) AS q) AS m FROM s.vg.crates AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c.k HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c.k HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).k HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, (p.c).k HAVING p.c.k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.parts AS p GROUP BY p.id, p.c HAVING (p.c).k > 2) AS q) AS m FROM s.vg.parts AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT p.id, (SELECT sum(p.g) / 2) AS h FROM s.vg.p AS p GROUP BY p.id) AS q WHERE h > 7) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT p.id, (SELECT sum(p.g) / 2) AS h FROM s.vg.p AS p GROUP BY p.id) AS q WHERE h > 7) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT w.v, (SELECT sum(w.v) / 2 FROM s.vg.r WHERE r.k = 2) AS h FROM (SELECT p.id AS v) AS w GROUP BY w.v) AS q WHERE h > 0.7) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	0
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT w.v, (SELECT sum(w.v) / 2 FROM s.vg.r WHERE r.k = 2) AS h FROM (SELECT p.id AS v) AS w GROUP BY w.v) AS q WHERE h > 0.7) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	0
+2	1
+3	1
+
+# the query is written to its end behind the subquery
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.id, p.g FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING p.id > (SELECT 1)) AS q JOIN s.vg.p AS p ON p.id = q.id WHERE p.g > 12 ORDER BY p.g
+
+query II
+SELECT * FROM s.vg.v
+----
+2	20
+3	30
+
+query II
+SELECT q.id, p.g FROM (SELECT p.id FROM s.vg.p AS p GROUP BY p.id HAVING p.id > (SELECT 1)) AS q JOIN s.vg.p AS p ON p.id = q.id WHERE p.g > 12 ORDER BY p.g
+----
+2	20
+3	30
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT r.* FROM s.vg.r GROUP BY 1, 2, 3 HAVING r.k > 2) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT r.* FROM s.vg.r GROUP BY 1, 2, 3 HAVING r.k > 2) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT r.* FROM s.vg.r GROUP BY 1, 2, 3 HAVING k > 2) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT r.* FROM s.vg.r GROUP BY 1, 2, 3 HAVING k > 2) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT max(g) AS g FROM s.vg.p HAVING max(g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT max(g) AS g FROM s.vg.p HAVING max(g) > 12) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+# a CTE has the name of the table of the outer query
+statement ok
+DROP TABLE IF EXISTS s.public.vg_p
+
+statement ok
+CREATE TABLE s.public.vg_p AS SELECT a, i FROM s.vg.t
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, (SELECT count(*) FROM (WITH vg_p AS (SELECT 1 AS k) SELECT 1 FROM vg_p GROUP BY vg_p.k HAVING public.vg_p.a > 1) AS q) AS m FROM s.public.vg_p ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1	0
+1	0
+2	1
+3	1
+
+query II
+SELECT a, (SELECT count(*) FROM (WITH vg_p AS (SELECT 1 AS k) SELECT 1 FROM vg_p GROUP BY vg_p.k HAVING public.vg_p.a > 1) AS q) AS m FROM s.public.vg_p ORDER BY 1, 2
+----
+1	0
+1	0
+2	1
+3	1
+
+query III
+SELECT a, a + 1 AS k, (WITH vg_p AS (SELECT 1 AS k) SELECT public.vg_p.a + 1 FROM vg_p) AS m FROM s.public.vg_p GROUP BY ROLLUP (a, a + 1) ORDER BY 1, 2
+----
+1	2	2
+1	NULL	NULL
+2	3	3
+2	NULL	NULL
+3	4	4
+3	NULL	NULL
+NULL	NULL	NULL
+
+query II
+EXPLAIN SELECT a, a + 1 AS k, (WITH vg_p AS (SELECT 1 AS k) SELECT public.vg_p.a + 1 FROM vg_p) AS m FROM s.public.vg_p GROUP BY ROLLUP (a, a + 1) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, a + 1 AS k, (WITH vg_p AS (SELECT 1 AS k) SELECT public.vg_p.a + 1 FROM vg_p) AS m FROM s.public.vg_p GROUP BY ROLLUP (a, a + 1)
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+DROP TABLE s.public.vg_p CASCADE
+
+statement ok
+DROP TABLE IF EXISTS s.public.vg_k
+
+statement ok
+CREATE TABLE s.public.vg_k (id INTEGER PRIMARY KEY, g INTEGER)
+
+query II
+WITH vg_k AS (SELECT k AS id, n AS g FROM s.vg.r) SELECT vg_k.g + 1 AS k, (SELECT vg_k.g + 1) AS m FROM vg_k GROUP BY vg_k.id, vg_k.g + 1 ORDER BY 1
+----
+2	2
+2	2
+3	3
+
+query II
+EXPLAIN WITH vg_k AS (SELECT k AS id, n AS g FROM s.vg.r) SELECT vg_k.g + 1 AS k, (SELECT vg_k.g + 1) AS m FROM vg_k GROUP BY vg_k.id, vg_k.g + 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS WITH vg_k AS (SELECT k AS id, n AS g FROM s.vg.r) SELECT vg_k.g + 1 AS k, (SELECT vg_k.g + 1) AS m FROM vg_k GROUP BY vg_k.id, vg_k.g + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+statement ok
+DROP TABLE s.public.vg_k
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT k + 1 AS x, (SELECT count(*) FROM s.vg.r AS a FULL JOIN (SELECT id AS k FROM s.vg.p) AS b USING (k) WHERE k + 1 > 2) AS n FROM s.vg.r AS a FULL JOIN (SELECT id AS k FROM s.vg.p) AS b USING (k) GROUP BY k + 1 ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+2	3
+3	3
+4	3
+5	3
+
+query II
+SELECT k + 1 AS x, (SELECT count(*) FROM s.vg.r AS a FULL JOIN (SELECT id AS k FROM s.vg.p) AS b USING (k) WHERE k + 1 > 2) AS n FROM s.vg.r AS a FULL JOIN (SELECT id AS k FROM s.vg.p) AS b USING (k) GROUP BY k + 1 ORDER BY 1
+----
+2	3
+3	3
+4	3
+5	3
+
+statement ok
+DELETE FROM s.vg.u USING s.vg.r WHERE u.a < r.k AND EXISTS (SELECT 1 FROM (SELECT (SELECT r.k + 1) AS m FROM s.vg.t GROUP BY ROLLUP (k + 1)) AS q WHERE m IS NULL)
+
+query I
+SELECT * FROM s.vg.u ORDER BY 1
+----
+1
+2
+
+statement ok
+DELETE FROM s.vg.p WHERE EXISTS (SELECT 1 FROM s.vg.p AS p WHERE id = 1 GROUP BY id HAVING g > 12)
+
+query II
+SELECT * FROM s.vg.p ORDER BY 1
+----
+1	10
+
+statement ok
+DELETE FROM s.vg.r WHERE EXISTS (SELECT 1 FROM (SELECT (SELECT r.k) AS m FROM s.vg.t GROUP BY ROLLUP (r.k)) AS q WHERE m IS NULL)
+
+query III
+SELECT * FROM s.vg.r ORDER BY 1
+----
+
+statement ok
+INSERT INTO s.vg.r VALUES (5, 5, 5)
+
+statement ok
+INSERT INTO s.vg.u VALUES (1)
+
+statement ok
+DELETE FROM s.vg.r USING s.vg.u WHERE u.a < r.k AND EXISTS (SELECT 1 FROM (SELECT (SELECT r.k + 1) AS m FROM s.vg.t GROUP BY ROLLUP (k + 1)) AS q WHERE m IS NULL)
+
+query III
+SELECT * FROM s.vg.r ORDER BY 1
+----
+5	5	5
+
+statement ok
+DROP SCHEMA IF EXISTS s.vg2 CASCADE
+
+statement ok
+CREATE SCHEMA s.vg2
+
+statement ok
+CREATE TABLE s.vg2.p (id INTEGER PRIMARY KEY, h INTEGER)
+
+statement ok
+INSERT INTO s.vg2.p VALUES (1, 100), (2, 50), (3, 60)
+
+statement ok
+CREATE TABLE s.vg2.l (id BIGINT, v INTEGER)
+
+statement ok
+INSERT INTO s.vg2.l VALUES (1, 5), (2, 6), (4, 7)
+
+statement ok
+DELETE FROM s.vg.p
+
+statement ok
+INSERT INTO s.vg.p VALUES (1, 10), (2, 20), (3, 30)
+
+statement ok
+DELETE FROM s.vg.r
+
+statement ok
+INSERT INTO s.vg.r VALUES (2, 2, 2), (3, 3, 1), (4, NULL, 1)
+
+# the left table of a SEMI or ANTI join is named with its schema
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE vg.p.id >= 2) AS n FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE vg.p.id >= 2) AS n FROM s.vg.p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.p ANTI JOIN s.vg.lines AS l ON l.id = p.id WHERE vg.p.id >= 3) AS n FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.p ANTI JOIN s.vg.lines AS l ON l.id = p.id WHERE vg.p.id >= 3) AS n FROM s.vg.p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM (s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id) JOIN s.vg2.l AS w ON w.id = vg.p.id) AS n FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT p.id, (SELECT count(*) FROM (s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id) JOIN s.vg2.l AS w ON w.id = vg.p.id) AS n FROM s.vg.p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id, LATERAL (SELECT vg.p.id + 1 AS k) AS w WHERE w.k > 2) AS n FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+2	1
+3	1
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id, LATERAL (SELECT vg.p.id + 1 AS k) AS w WHERE w.k > 2) AS n FROM s.vg.p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg2.p ON vg.p.id = vg2.p.id AND vg.p.g < vg2.p.h WHERE vg.p.g > 15) AS n FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg2.p ON vg.p.id = vg2.p.id AND vg.p.g < vg2.p.h WHERE vg.p.g > 15) AS n FROM s.vg.p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM (s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id AND vg.p.g > 15) CROSS JOIN s.vg2.l) AS n FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	3
+2	3
+3	3
+
+query II
+SELECT p.id, (SELECT count(*) FROM (s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id AND vg.p.g > 15) CROSS JOIN s.vg2.l) AS n FROM s.vg.p ORDER BY 1
+----
+1	3
+2	3
+3	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT vg.p.id, max(vg.p.g) AS m FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY vg.p.id HAVING max(vg.p.g) > 5 ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	10
+2	20
+
+query II
+SELECT vg.p.id, max(vg.p.g) AS m FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY vg.p.id HAVING max(vg.p.g) > 5 ORDER BY 1
+----
+1	10
+2	20
+
+# the key of such a table is no primary key in Postgres
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg.r WHERE r.k * 7 > abs(p.g)) AS n FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id, abs(p.g) ORDER BY 1, 2
+----
+1	3
+2	2
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM s.vg.r WHERE r.k * 7 > abs(p.g)) AS n FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id, abs(p.g) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg.r WHERE r.k * 7 > abs(p.g)) AS n FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id, abs(p.g)
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT p.id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id HAVING p.g > 12) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	0
+2	2
+3	2
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id HAVING p.g > 12) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM (SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id GROUP BY p.id HAVING p.g > 12) AS q) AS m FROM s.vg.p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+statement ok
+UPDATE s.vg.p SET g = (SELECT count(*) FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE vg.p.id >= 2)
+
+query II
+SELECT * FROM s.vg.p ORDER BY 1
+----
+1	1
+2	1
+3	1
+
+statement ok
+DELETE FROM s.vg.p WHERE EXISTS (SELECT 1 FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE vg.p.id >= 2)
+
+query II
+SELECT * FROM s.vg.p ORDER BY 1
+----
+
+statement ok
+INSERT INTO s.vg.p VALUES (1, 10), (2, 20), (3, 30)
+
+# two keys are the same column
+query II
+EXPLAIN SELECT vg.p.id AS a, p.id AS b, count(*) AS n FROM s.vg.p GROUP BY ROLLUP (vg.p.id, p.id) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT vg.p.id AS a, p.id AS b, count(*) AS n FROM s.vg.p GROUP BY ROLLUP (vg.p.id, p.id)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+EXPLAIN SELECT *, id AS i2, count(*) AS n FROM s.vg.p GROUP BY ROLLUP (1, 2, 3) ORDER BY 1, 2, 3, 4
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, id AS i2, count(*) AS n FROM s.vg.p GROUP BY ROLLUP (1, 2, 3)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+EXPLAIN SELECT p.*, count(*) AS n FROM s.vg.p AS p GROUP BY CUBE (1, 2, p.id) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.*, count(*) AS n FROM s.vg.p AS p GROUP BY CUBE (1, 2, p.id)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+EXPLAIN SELECT id AS a, id AS b, count(*) AS n FROM s.vg.p GROUP BY GROUPING SETS ((1), (2)) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id AS a, id AS b, count(*) AS n FROM s.vg.p GROUP BY GROUPING SETS ((1), (2))
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+EXPLAIN SELECT id, p.id AS i2, count(*) AS n FROM s.vg.p AS p LEFT JOIN s.vg2.p AS l USING (id) GROUP BY ROLLUP (id, p.id) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, p.id AS i2, count(*) AS n FROM s.vg.p AS p LEFT JOIN s.vg2.p AS l USING (id) GROUP BY ROLLUP (id, p.id)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+# columns of one name from two tables are two keys
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id AS a, w.id AS b, count(*) AS n FROM s.vg.p AS p JOIN s.vg.status AS w ON w.status = p.id GROUP BY ROLLUP (p.id, w.id) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	1
+1	2	1
+1	NULL	2
+2	3	1
+2	NULL	1
+NULL	NULL	3
+
+query III
+SELECT p.id AS a, w.id AS b, count(*) AS n FROM s.vg.p AS p JOIN s.vg.status AS w ON w.status = p.id GROUP BY ROLLUP (p.id, w.id) ORDER BY 1, 2, 3
+----
+1	1	1
+1	2	1
+1	NULL	2
+2	3	1
+2	NULL	1
+NULL	NULL	3
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT vg.p.id AS a, vg2.p.id AS b, count(*) AS n FROM s.vg.p JOIN s.vg2.p ON vg.p.id < vg2.p.id GROUP BY CUBE (vg.p.id, vg2.p.id) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	2	1
+1	3	1
+1	NULL	2
+2	3	1
+2	NULL	1
+NULL	2	1
+NULL	3	2
+NULL	NULL	3
+
+query III
+SELECT vg.p.id AS a, vg2.p.id AS b, count(*) AS n FROM s.vg.p JOIN s.vg2.p ON vg.p.id < vg2.p.id GROUP BY CUBE (vg.p.id, vg2.p.id) ORDER BY 1, 2, 3
+----
+1	2	1
+1	3	1
+1	NULL	2
+2	3	1
+2	NULL	1
+NULL	2	1
+NULL	3	2
+NULL	NULL	3
+
+query IIIIII
+SELECT *, count(*) AS n FROM s.vg.p AS p JOIN s.vg.status AS w ON w.status = p.id GROUP BY ROLLUP (1, 2, 3, 4, 5) ORDER BY 1, 2, 3, 4, 5, 6
+----
+1	10	1	1	10	1
+1	10	1	1	NULL	1
+1	10	1	NULL	NULL	1
+1	10	2	1	20	1
+1	10	2	1	NULL	1
+1	10	2	NULL	NULL	1
+1	10	NULL	NULL	NULL	2
+1	NULL	NULL	NULL	NULL	2
+2	20	3	2	30	1
+2	20	3	2	NULL	1
+2	20	3	NULL	NULL	1
+2	20	NULL	NULL	NULL	1
+2	NULL	NULL	NULL	NULL	1
+NULL	NULL	NULL	NULL	NULL	3
+
+query II
+EXPLAIN SELECT *, count(*) AS n FROM s.vg.p AS p JOIN s.vg.status AS w ON w.status = p.id GROUP BY ROLLUP (1, 2, 3, 4, 5) ORDER BY 1, 2, 3, 4, 5, 6
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, count(*) AS n FROM s.vg.p GROUP BY ROLLUP (1, 2) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	10	1
+1	NULL	1
+2	20	1
+2	NULL	1
+3	30	1
+3	NULL	1
+NULL	NULL	3
+
+query III
+SELECT *, count(*) AS n FROM s.vg.p GROUP BY ROLLUP (1, 2) ORDER BY 1, 2, 3
+----
+1	10	1
+1	NULL	1
+2	20	1
+2	NULL	1
+3	30	1
+3	NULL	1
+NULL	NULL	3
+
+# a position is a column of a star
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY 1, 2, 3 ORDER BY 1
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	a	10.0	2
+2	B	30.0	0
+3	c	20.0	1
+
+query IIII
+SELECT *, (SELECT count(*) FROM s.vg.prices AS z WHERE z.price > p.price) AS n FROM s.vg.prices AS p GROUP BY 1, 2, 3 ORDER BY 1
+----
+1	a	10.0	2
+2	B	30.0	0
+3	c	20.0	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, count(*) AS n, (SELECT max(l.line) FROM s.vg.lines AS l WHERE l.id = p.id) AS m FROM s.vg.p AS p GROUP BY 1, 2 ORDER BY 1
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	10	1	2
+2	20	1	1
+3	30	1	NULL
+
+query IIII
+SELECT *, count(*) AS n, (SELECT max(l.line) FROM s.vg.lines AS l WHERE l.id = p.id) AS m FROM s.vg.p AS p GROUP BY 1, 2 ORDER BY 1
+----
+1	10	1	2
+2	20	1	1
+3	30	1	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT *, count(*) AS n FROM s.vg.p AS p GROUP BY 1, 2 HAVING p.g > 12) AS q) AS m FROM s.vg.p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT *, count(*) AS n FROM s.vg.p AS p GROUP BY 1, 2 HAVING p.g > 12) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+# tables of two schemas have one name
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT vg2.p.h FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.h HAVING h > 55) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT vg2.p.h FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.h HAVING h > 55) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT vg2.p.h FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.h HAVING vg2.p.h > 55) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT vg2.p.h FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.h HAVING vg2.p.h > 55) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, (SELECT count(*) FROM (SELECT vg2.p.h FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY h, vg.p.id HAVING vg2.p.h > 55) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT id, (SELECT count(*) FROM (SELECT vg2.p.h FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY h, vg.p.id HAVING vg2.p.h > 55) AS q) AS m FROM s.vg.p AS p ORDER BY 1
+----
+1	2
+2	2
+3	2
+
+query II
+SELECT p.id, (SELECT count(*) FROM (SELECT vg2.p.id FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.id HAVING vg.p.id > 2) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+1	0
+2	0
+3	3
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM (SELECT vg2.p.id FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.id HAVING vg.p.id > 2) AS q) AS m FROM s.vg.p ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM (SELECT vg2.p.id FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.id HAVING vg.p.id > 2) AS q) AS m FROM s.vg.p
+----
+<REGEX>:.*cannot be translated to Postgres \(HAVING of a column that is not grouped\).*
+
+statement ok
+CREATE TABLE s.vg2.report AS SELECT vg2.p.h, count(*) AS n FROM s.vg.p JOIN s.vg2.p ON vg.p.id = vg2.p.id GROUP BY vg2.p.h HAVING h > 55
+
+query II
+SELECT * FROM s.vg2.report ORDER BY 1
+----
+60	1
+100	1
+
+# the merged column of a join is the one with the name
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT w.v, id, count(*) AS n, (SELECT count(*) FROM s.vg2.l AS z WHERE z.id = p.id) AS m FROM s.vg.p AS p JOIN s.vg2.p AS q USING (id) RIGHT JOIN (SELECT id AS i, v FROM s.vg2.l) AS w ON w.i = p.id GROUP BY w.v, id ORDER BY 1, 2
+
+query IIII
+SELECT * FROM s.vg.v
+----
+5	1	1	1
+6	2	1	1
+7	NULL	1	0
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT w.v, id, count(*) AS n, (SELECT count(*) FROM s.vg2.l AS z WHERE z.id = p.id) AS m FROM s.vg.p AS p JOIN s.vg2.p AS q USING (id) FULL JOIN (SELECT id AS i, v FROM s.vg2.l) AS w ON w.i = p.id GROUP BY w.v, id ORDER BY 1, 2
+
+query IIII
+SELECT * FROM s.vg.v
+----
+5	1	1	1
+6	2	1	1
+7	NULL	1	0
+NULL	3	1	0
+
+# the merged column of two types is a column in Postgres when the wider type is on one side of an inner join
+query III
+SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = id) AS m FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+1	1	0
+2	1	1
+
+query II
+EXPLAIN SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = id) AS m FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT p.id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = p.id) AS m FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY p.id ORDER BY 1
+----
+1	1	0
+2	1	1
+
+query II
+EXPLAIN SELECT p.id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = p.id) AS m FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY p.id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = p.id) AS m FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+1	1	0
+2	1	1
+
+query II
+EXPLAIN SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = p.id) AS m FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query III
+SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = id) AS m FROM s.vg.p AS p LEFT JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+1	1	0
+2	1	1
+3	1	1
+
+query II
+EXPLAIN SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = id) AS m FROM s.vg.p AS p LEFT JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query III
+SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = id) AS m FROM s.vg.p AS p RIGHT JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+1	1	0
+2	1	1
+4	1	1
+
+query II
+EXPLAIN SELECT id, count(*) AS n, (SELECT count(*) FROM s.vg.r WHERE r.k = id) AS m FROM s.vg.p AS p RIGHT JOIN s.vg2.l AS l USING (id) GROUP BY id ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query III
+SELECT id, l.id AS i2, count(*) AS n FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY ROLLUP (id, l.id) ORDER BY 1, 2, 3
+----
+1	1	1
+1	NULL	1
+2	2	1
+2	NULL	1
+NULL	NULL	2
+
+query II
+EXPLAIN SELECT id, l.id AS i2, count(*) AS n FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY ROLLUP (id, l.id) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT id, l.id AS i2, count(*) AS n FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY ROLLUP (id, l.id) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1	1
+1	NULL	1
+2	2	1
+2	NULL	1
+NULL	NULL	2
+
+# the row of a table has no columns
+statement ok
+DELETE FROM s.vg.p WHERE EXISTS (SELECT 1 FROM s.vg.p GROUP BY p, id HAVING g > 25)
+
+query II
+SELECT * FROM s.vg.p ORDER BY 1
+----
+1	10
+2	20
+
+# a CTE of a subquery has the name of the table
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.g AS x, (WITH p AS (SELECT 15 AS q) SELECT max(q) FROM p WHERE q < g + 1) AS y FROM s.vg.p AS p GROUP BY p.g ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+10	NULL
+20	15
+
+query II
+SELECT p.g AS x, (WITH p AS (SELECT 15 AS q) SELECT max(q) FROM p WHERE q < g + 1) AS y FROM s.vg.p AS p GROUP BY p.g ORDER BY 1
+----
+10	NULL
+20	15
+
+query II
+SELECT p.g + 1 AS x, (WITH p AS (SELECT 15 AS q) SELECT max(q) FROM p WHERE q < g + 1) AS y FROM s.vg.p AS p GROUP BY p.g + 1 ORDER BY 1
+----
+11	NULL
+21	15
+
+query II
+EXPLAIN SELECT p.g + 1 AS x, (WITH p AS (SELECT 15 AS q) SELECT max(q) FROM p WHERE q < g + 1) AS y FROM s.vg.p AS p GROUP BY p.g + 1 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.g + 1 AS x, (WITH p AS (SELECT 15 AS q) SELECT max(q) FROM p WHERE q < g + 1) AS y FROM s.vg.p AS p GROUP BY p.g + 1
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+# Postgres does not find a key with a cast in a star
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg2.n (id INTEGER PRIMARY KEY, n NUMERIC)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.vg2.n VALUES (1, 1.5), (2, 2.5), (3, 2.5)
+
+query II
+SELECT * FROM s.vg2.n GROUP BY GROUPING SETS ((id), (id, n)) ORDER BY 1, 2
+----
+1	1.5
+1	NULL
+2	2.5
+2	NULL
+3	2.5
+3	NULL
+
+query II
+EXPLAIN SELECT * FROM s.vg2.n GROUP BY GROUPING SETS ((id), (id, n)) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT * FROM s.vg2.n GROUP BY GROUPING SETS ((id), (id, n)) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1.5
+1	NULL
+2	2.5
+2	NULL
+3	2.5
+3	NULL
+
+query III
+SELECT n.*, count(*) AS m FROM s.vg2.n JOIN s.vg2.p AS p ON p.id = n.id GROUP BY GROUPING SETS ((n.id, n.n), (n.id)) HAVING count(*) > 0 ORDER BY 1, 2, 3
+----
+1	1.5	1
+1	NULL	1
+2	2.5	1
+2	NULL	1
+3	2.5	1
+3	NULL	1
+
+query II
+EXPLAIN SELECT n.*, count(*) AS m FROM s.vg2.n JOIN s.vg2.p AS p ON p.id = n.id GROUP BY GROUPING SETS ((n.id, n.n), (n.id)) HAVING count(*) > 0 ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT n.*, count(*) AS m FROM s.vg2.n JOIN s.vg2.p AS p ON p.id = n.id GROUP BY GROUPING SETS ((n.id, n.n), (n.id)) HAVING count(*) > 0 ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	1
+1	NULL	1
+2	2.5	1
+2	NULL	1
+3	2.5	1
+3	NULL	1
+
+query III
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY ROLLUP (id, n) ORDER BY 1, 2, 3
+----
+1	1.5	1
+1	NULL	1
+2	2.5	1
+2	NULL	1
+3	2.5	1
+3	NULL	1
+NULL	NULL	3
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY ROLLUP (id, n) ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY ROLLUP (id, n) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	1
+1	NULL	1
+2	2.5	1
+2	NULL	1
+3	2.5	1
+3	NULL	1
+NULL	NULL	3
+
+query III
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.*, count(*) AS m FROM c GROUP BY ROLLUP (id, n) HAVING c.n > 2 ORDER BY 1, 2, 3
+----
+2	2.5	1
+3	2.5	1
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.*, count(*) AS m FROM c GROUP BY ROLLUP (id, n) HAVING c.n > 2 ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.*, count(*) AS m FROM c GROUP BY ROLLUP (id, n) HAVING c.n > 2 ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+2	2.5	1
+3	2.5	1
+
+query III
+WITH c AS (SELECT * FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY id, n ORDER BY 1
+----
+1	1.5	1
+2	2.5	1
+3	2.5	1
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY id, n ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT * FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY id, n ORDER BY 1
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	1
+2	2.5	1
+3	2.5	1
+
+query III
+WITH c AS (SELECT * FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY ROLLUP (id, c.n) ORDER BY 1, 2, 3
+----
+1	1.5	1
+1	NULL	1
+2	2.5	1
+2	NULL	1
+3	2.5	1
+3	NULL	1
+NULL	NULL	3
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY ROLLUP (id, c.n) ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT * FROM s.vg2.n) SELECT *, count(*) AS m FROM c GROUP BY ROLLUP (id, c.n) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	1
+1	NULL	1
+2	2.5	1
+2	NULL	1
+3	2.5	1
+3	NULL	1
+NULL	NULL	3
+
+query IIII
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT *, n AS k, count(*) AS m FROM c GROUP BY ROLLUP (id, k) ORDER BY 1, 2, 3, 4
+----
+1	1.5	1.5	1
+1	NULL	NULL	1
+2	2.5	2.5	1
+2	NULL	NULL	1
+3	2.5	2.5	1
+3	NULL	NULL	1
+NULL	NULL	NULL	3
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT *, n AS k, count(*) AS m FROM c GROUP BY ROLLUP (id, k) ORDER BY 1, 2, 3, 4
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT *, n AS k, count(*) AS m FROM c GROUP BY ROLLUP (id, k) ORDER BY 1, 2, 3, 4
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	1.5	1.5	1
+1	NULL	NULL	1
+2	2.5	2.5	1
+2	NULL	NULL	1
+3	2.5	2.5	1
+3	NULL	NULL	1
+NULL	NULL	NULL	3
+
+query II
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT * FROM c GROUP BY 1, 2 HAVING n > 2 ORDER BY 1
+----
+2	2.5
+3	2.5
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT * FROM c GROUP BY 1, 2 HAVING n > 2 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT * FROM c GROUP BY 1, 2 HAVING n > 2 ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+2	2.5
+3	2.5
+
+# a column of a subquery has a cast only when it is written without its table
+query II
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.n, count(*) AS m FROM c GROUP BY ROLLUP (n) ORDER BY 1, 2
+----
+1.5	1
+2.5	2
+NULL	3
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.n, count(*) AS m FROM c GROUP BY ROLLUP (n) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.n, count(*) AS m FROM c GROUP BY ROLLUP (n) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1.5	1
+2.5	2
+NULL	3
+
+query III
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT n, c.n + 1 AS k, count(*) AS m FROM c GROUP BY ROLLUP (c.n) HAVING n > 1 OR c.n IS NULL ORDER BY 1, 3
+----
+1.5	2.5	1
+2.5	3.5	2
+NULL	NULL	3
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT n, c.n + 1 AS k, count(*) AS m FROM c GROUP BY ROLLUP (c.n) HAVING n > 1 OR c.n IS NULL ORDER BY 1, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT n, c.n + 1 AS k, count(*) AS m FROM c GROUP BY ROLLUP (c.n) HAVING n > 1 OR c.n IS NULL ORDER BY 1, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1.5	2.5	1
+2.5	3.5	2
+NULL	NULL	3
+
+query II
+WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.id, sum(c.n) AS k FROM c GROUP BY ROLLUP (id, n) HAVING c.n IS NULL OR n > 2 ORDER BY 1, 2
+----
+1	1.5
+2	2.5
+2	2.5
+3	2.5
+3	2.5
+NULL	6.5
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.id, sum(c.n) AS k FROM c GROUP BY ROLLUP (id, n) HAVING c.n IS NULL OR n > 2 ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT c.id, sum(c.n) AS k FROM c GROUP BY ROLLUP (id, n) HAVING c.n IS NULL OR n > 2 ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1.5
+2	2.5
+2	2.5
+3	2.5
+3	2.5
+NULL	6.5
+
+query II
+EXPLAIN WITH c AS (SELECT id, n FROM s.vg2.n) SELECT n, count(*) AS m FROM c GROUP BY GROUPING SETS ((n), (c.n)) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT id, n FROM s.vg2.n) SELECT n, count(*) AS m FROM c GROUP BY GROUPING SETS ((n), (c.n))
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT n, a.n AS k, count(*) AS m FROM (SELECT n FROM s.vg2.n) AS a FULL JOIN (SELECT n + 1 AS n FROM s.vg2.n) AS b USING (n) GROUP BY ROLLUP (n, a.n) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1.5	1.5	1
+1.5	NULL	1
+2.5	2.5	2
+2.5	NULL	2
+3.5	NULL	2
+3.5	NULL	2
+NULL	NULL	5
+
+query III
+SELECT n, a.n AS k, count(*) AS m FROM (SELECT n FROM s.vg2.n) AS a FULL JOIN (SELECT n + 1 AS n FROM s.vg2.n) AS b USING (n) GROUP BY ROLLUP (n, a.n) ORDER BY 1, 2, 3
+----
+1.5	1.5	1
+1.5	NULL	1
+2.5	2.5	2
+2.5	NULL	2
+3.5	NULL	2
+3.5	NULL	2
+NULL	NULL	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT o.id, (SELECT count(*) FROM (SELECT o.n AS k FROM (SELECT n FROM s.vg2.n) AS c GROUP BY ROLLUP (n)) AS q WHERE k > 2) AS m FROM (SELECT id, n FROM s.vg2.n) AS o ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	0
+2	3
+3	3
+
+query II
+SELECT o.id, (SELECT count(*) FROM (SELECT o.n AS k FROM (SELECT n FROM s.vg2.n) AS c GROUP BY ROLLUP (n)) AS q WHERE k > 2) AS m FROM (SELECT id, n FROM s.vg2.n) AS o ORDER BY 1
+----
+1	0
+2	3
+3	3
+
+# a column of a star is written like its key, the cast of a column with this name in another table is not its own
+statement ok
+CREATE TABLE s.vg2.u (i INTEGER, b BIGINT, w VARCHAR)
+
+statement ok
+INSERT INTO s.vg2.u VALUES (1, 9007199254740993, '08'), (2, 5, 'x'), (3, 5, '8')
+
+statement ok
+CREATE TABLE s.vg2.items (id INTEGER PRIMARY KEY, m DECIMAL(10, 2))
+
+statement ok
+INSERT INTO s.vg2.items VALUES (1, 1.25), (2, 2.5), (3, 2.5)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vg2.pt AS (a INTEGER, b TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg2.z (i INTEGER, m NUMERIC, a INTEGER, b TEXT, j JSONB, p vg2.pt)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.vg2.z VALUES (1, 7, 70, 'x', '1', {a: 7, b: 'y'}), (2, 8.5, 80, 'y', '2', {a: 8, b: 'z'}), (3, 8.5, 80, 'y', NULL, NULL)
+
+query II
+SELECT q.* FROM (SELECT i, b AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY q.i, q.m, z.m ORDER BY 1
+----
+1	9007199254740993
+2	5
+3	5
+
+query II
+EXPLAIN SELECT q.* FROM (SELECT i, b AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY q.i, q.m, z.m ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.* FROM (SELECT i, b AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY q.i, q.m, z.m ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	9007199254740993
+2	5
+3	5
+
+query III
+SELECT q.*, count(*) AS n FROM (SELECT i, w AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY q.i, q.m, z.m ORDER BY 1
+----
+1	08	1
+2	x	1
+3	8	1
+
+query II
+EXPLAIN SELECT q.*, count(*) AS n FROM (SELECT i, w AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY q.i, q.m, z.m ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.*, count(*) AS n FROM (SELECT i, w AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY q.i, q.m, z.m ORDER BY 1
+
+query III
+SELECT * FROM s.vg.v
+----
+1	08	1
+2	x	1
+3	8	1
+
+query III
+SELECT q.*, count(*) AS n FROM (SELECT i, b AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY ROLLUP (q.i, q.m, z.m) ORDER BY 1, 2, 3
+----
+1	9007199254740993	1
+1	9007199254740993	1
+1	NULL	1
+2	5	1
+2	5	1
+2	NULL	1
+3	5	1
+3	5	1
+3	NULL	1
+NULL	NULL	3
+
+query II
+EXPLAIN SELECT q.*, count(*) AS n FROM (SELECT i, b AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY ROLLUP (q.i, q.m, z.m) ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.*, count(*) AS n FROM (SELECT i, b AS m FROM s.vg2.u) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY ROLLUP (q.i, q.m, z.m) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	9007199254740993	1
+1	9007199254740993	1
+1	NULL	1
+2	5	1
+2	5	1
+2	NULL	1
+3	5	1
+3	5	1
+3	NULL	1
+NULL	NULL	3
+
+query III
+SELECT i.*, count(*) AS n FROM s.vg2.items AS i JOIN s.vg2.z AS z ON z.i = i.id WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE w.i = i.id AND w.m > 8) GROUP BY i.id, i.m, z.m ORDER BY 1
+----
+2	2.50	1
+3	2.50	1
+
+query II
+EXPLAIN SELECT i.*, count(*) AS n FROM s.vg2.items AS i JOIN s.vg2.z AS z ON z.i = i.id WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE w.i = i.id AND w.m > 8) GROUP BY i.id, i.m, z.m ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT i.*, count(*) AS n FROM s.vg2.items AS i JOIN s.vg2.z AS z ON z.i = i.id WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE w.i = i.id AND w.m > 8) GROUP BY i.id, i.m, z.m ORDER BY 1
+
+query III
+SELECT * FROM s.vg.v
+----
+2	2.50	1
+3	2.50	1
+
+query II
+SELECT q.* FROM (SELECT i, j FROM s.vg2.z) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY q.i, q.j, z.m UNION ALL SELECT * FROM (SELECT i, j FROM s.vg2.z) AS w ORDER BY 1
+----
+1	1
+1	1
+2	2
+2	2
+3	NULL
+3	NULL
+
+query II
+EXPLAIN SELECT q.* FROM (SELECT i, j FROM s.vg2.z) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY q.i, q.j, z.m UNION ALL SELECT * FROM (SELECT i, j FROM s.vg2.z) AS w ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT q.* FROM (SELECT i, j FROM s.vg2.z) AS q JOIN s.vg2.z AS z ON z.i = q.i GROUP BY q.i, q.j, z.m UNION ALL SELECT * FROM (SELECT i, j FROM s.vg2.z) AS w ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	1
+1	1
+2	2
+2	2
+3	NULL
+3	NULL
+
+query II
+SELECT * FROM (SELECT i, b AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY i, m ORDER BY 1
+----
+1	9007199254740993
+2	5
+3	5
+
+query II
+EXPLAIN SELECT * FROM (SELECT i, b AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY i, m ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT * FROM (SELECT i, b AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY i, m ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	9007199254740993
+2	5
+3	5
+
+query II
+SELECT * FROM (SELECT i, w AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY i, m ORDER BY 1
+----
+1	08
+2	x
+3	8
+
+query II
+EXPLAIN SELECT * FROM (SELECT i, w AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY i, m ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT * FROM (SELECT i, w AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY i, m ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+1	08
+2	x
+3	8
+
+statement ok
+UPDATE s.vg2.u SET b = q.m - 1 FROM (SELECT p.*, z.m AS o FROM (SELECT i, b AS m FROM s.vg2.u) AS p JOIN s.vg2.z AS z ON z.i = p.i WHERE EXISTS (SELECT 1 FROM s.vg2.z AS w WHERE m > 8) GROUP BY p.i, p.m, z.m) AS q WHERE q.i = u.i
+
+query II
+SELECT i, b FROM s.vg2.u ORDER BY 1
+----
+1	9007199254740992
+2	4
+3	4
+
+# a field in the star of a composite column is not a column of the table with its name
+query II
+SELECT p.* FROM s.vg2.z GROUP BY p, a, b, m ORDER BY 1
+----
+7	y
+8	z
+NULL	NULL
+
+query II
+EXPLAIN SELECT p.* FROM s.vg2.z GROUP BY p, a, b, m ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.* FROM s.vg2.z GROUP BY p, a, b, m ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+7	y
+8	z
+NULL	NULL
+
+query III
+SELECT p.*, count(*) AS n FROM s.vg2.z GROUP BY p.a, p.b, a, b, m ORDER BY 1
+----
+7	y	1
+8	z	1
+NULL	NULL	1
+
+query II
+EXPLAIN SELECT p.*, count(*) AS n FROM s.vg2.z GROUP BY p.a, p.b, a, b, m ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.*, count(*) AS n FROM s.vg2.z GROUP BY p.a, p.b, a, b, m ORDER BY 1
+
+query III
+SELECT * FROM s.vg.v
+----
+7	y	1
+8	z	1
+NULL	NULL	1
+
+query III
+SELECT p.*, count(*) AS n FROM s.vg2.z GROUP BY ROLLUP (p, a, m) ORDER BY 1, 3
+----
+7	y	1
+7	y	1
+7	y	1
+8	z	1
+8	z	1
+8	z	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	3
+
+query II
+EXPLAIN SELECT p.*, count(*) AS n FROM s.vg2.z GROUP BY ROLLUP (p, a, m) ORDER BY 1, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.*, count(*) AS n FROM s.vg2.z GROUP BY ROLLUP (p, a, m) ORDER BY 1, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+7	y	1
+7	y	1
+7	y	1
+8	z	1
+8	z	1
+8	z	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	3
+
+statement ok
+CREATE TABLE s.vg2.fields (a INTEGER, b VARCHAR)
+
+statement ok
+INSERT INTO s.vg2.fields SELECT p.* FROM s.vg2.z GROUP BY p, a, b, m
+
+query II
+SELECT * FROM s.vg2.fields ORDER BY 1
+----
+7	y
+8	z
+NULL	NULL
+
+statement ok
+DELETE FROM s.vg2.fields WHERE a IN (SELECT q.a FROM (SELECT p.* FROM s.vg2.z GROUP BY p, a, b, m) AS q WHERE q.a > 7)
+
+query II
+SELECT * FROM s.vg2.fields ORDER BY 1
+----
+7	y
+NULL	NULL
+
+# the left table of a SEMI or ANTI join has no schema outside of the join, a table with its name hides it
+statement ok
+INSERT INTO s.vg.p VALUES (3, 30)
+
+query I
+SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE EXISTS (SELECT 1 FROM s.vg2.p WHERE vg2.p.id = vg.p.id AND vg2.p.h > 55) ORDER BY 1
+----
+1
+
+query II
+EXPLAIN SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE EXISTS (SELECT 1 FROM s.vg2.p WHERE vg2.p.id = vg.p.id AND vg2.p.h > 55) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE EXISTS (SELECT 1 FROM s.vg2.p WHERE vg2.p.id = vg.p.id AND vg2.p.h > 55) ORDER BY 1
+----
+<REGEX>:.*cannot be translated to Postgres \(two tables with the name p\).*
+
+query II
+SELECT p.id, (SELECT count(*) FROM s.vg2.p WHERE vg2.p.id = vg.p.id) AS n FROM s.vg.p ANTI JOIN s.vg.lines AS l ON l.id = p.id ORDER BY 1
+----
+3	1
+
+query II
+EXPLAIN SELECT p.id, (SELECT count(*) FROM s.vg2.p WHERE vg2.p.id = vg.p.id) AS n FROM s.vg.p ANTI JOIN s.vg.lines AS l ON l.id = p.id ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id, (SELECT count(*) FROM s.vg2.p WHERE vg2.p.id = vg.p.id) AS n FROM s.vg.p ANTI JOIN s.vg.lines AS l ON l.id = p.id ORDER BY 1
+----
+<REGEX>:.*cannot be translated to Postgres \(two tables with the name p\).*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE EXISTS (SELECT 1 FROM s.vg2.p AS w WHERE w.id = vg.p.id AND w.h > 55) ORDER BY 1
+
+query I
+SELECT * FROM s.vg.v
+----
+1
+
+query I
+SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE EXISTS (SELECT 1 FROM s.vg2.p AS w WHERE w.id = vg.p.id AND w.h > 55) ORDER BY 1
+----
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id FROM s.vg.p WHERE EXISTS (SELECT 1 FROM s.vg2.p WHERE vg2.p.id = vg.p.id AND vg2.p.h > 55) ORDER BY 1
+
+query I
+SELECT * FROM s.vg.v
+----
+1
+3
+
+query I
+SELECT p.id FROM s.vg.p WHERE EXISTS (SELECT 1 FROM s.vg2.p WHERE vg2.p.id = vg.p.id AND vg2.p.h > 55) ORDER BY 1
+----
+1
+3
+
+statement ok
+DELETE FROM s.vg2.l WHERE id IN (SELECT p.id FROM s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id WHERE EXISTS (SELECT 1 FROM s.vg2.p WHERE vg2.p.id = vg.p.id AND vg2.p.h > 55))
+
+query II
+SELECT * FROM s.vg2.l ORDER BY 1
+----
+2	6
+4	7
+
+# two tables with one alias have columns of other types, a subquery without a FROM clause reads them
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vg2.pair AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE vg2.words AS (a TEXT, b TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg2.y (i INTEGER, m NUMERIC, g INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg2.pairs (i INTEGER, p vg2.pair, q vg2.words)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE vg2.notes (i INTEGER, p vg2.words)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+INSERT INTO s.vg2.y VALUES (1, 1.5, 10), (2, 2.5, 20), (2, 2.5, 20), (3, NULL, 30), (NULL, 7, 40)
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vg2.pairs VALUES (1, (9, 10), (''x'', ''y'')), (2, (9, 2), (''y'', ''x'')), (3, NULL, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO vg2.notes VALUES (1, (''a'', ''b'')), (2, (''z'', ''y''))')
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT x.i FROM s.vg2.notes AS x WHERE (SELECT x.p.a < x.p.b) UNION ALL SELECT x.i FROM s.vg2.pairs AS x WHERE (SELECT x.p.a < x.p.b) ORDER BY 1
+
+query I
+SELECT * FROM s.vg.v
+----
+1
+1
+
+query I
+SELECT x.i FROM s.vg2.notes AS x WHERE (SELECT x.p.a < x.p.b) UNION ALL SELECT x.i FROM s.vg2.pairs AS x WHERE (SELECT x.p.a < x.p.b) ORDER BY 1
+----
+1
+1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT x.i, w.r FROM (SELECT i, g AS m FROM s.vg2.y) AS x, LATERAL (SELECT round(x.m) AS r) AS w UNION ALL SELECT x.i, w.r FROM s.vg2.y AS x, LATERAL (SELECT round(x.m) AS r) AS w ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1	2.0
+1	10.0
+2	3.0
+2	3.0
+2	20.0
+2	20.0
+3	30.0
+3	NULL
+NULL	7.0
+NULL	40.0
+
+query II
+SELECT x.i, w.r FROM (SELECT i, g AS m FROM s.vg2.y) AS x, LATERAL (SELECT round(x.m) AS r) AS w UNION ALL SELECT x.i, w.r FROM s.vg2.y AS x, LATERAL (SELECT round(x.m) AS r) AS w ORDER BY 1, 2
+----
+1	2.0
+1	10.0
+2	3.0
+2	3.0
+2	20.0
+2	20.0
+3	30.0
+3	NULL
+NULL	7.0
+NULL	40.0
+
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM s.vg2.pairs AS x WHERE EXISTS (SELECT 1 FROM s.vg2.notes AS x WHERE (SELECT x.p.a < x.p.b)) AND (SELECT x.p.a > x.p.b)
+
+query I
+SELECT i FROM s.vg2.pairs ORDER BY 1
+----
+1
+3
+
+statement ok
+ROLLBACK
+
+# a column with the name of a key can belong to another table
+query II
+SELECT o.m, sum(p.m) AS s FROM s.vg2.y AS o JOIN (SELECT i, m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY ROLLUP (o.m) ORDER BY 1, 2
+----
+1.5	1.5
+2.5	10.0
+NULL	11.5
+NULL	NULL
+
+query II
+EXPLAIN SELECT o.m, sum(p.m) AS s FROM s.vg2.y AS o JOIN (SELECT i, m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY ROLLUP (o.m) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT o.m, sum(p.m) AS s FROM s.vg2.y AS o JOIN (SELECT i, m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY ROLLUP (o.m) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1.5	1.5
+2.5	10.0
+NULL	11.5
+NULL	NULL
+
+query II
+SELECT o.m, sum(r.m) AS s FROM s.vg2.y AS o JOIN s.vg2.items AS r ON o.i = r.id GROUP BY ROLLUP (o.m) ORDER BY 1, 2
+----
+1.5	1.25
+2.5	5.00
+NULL	2.50
+NULL	8.75
+
+query II
+EXPLAIN SELECT o.m, sum(r.m) AS s FROM s.vg2.y AS o JOIN s.vg2.items AS r ON o.i = r.id GROUP BY ROLLUP (o.m) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT o.m, sum(r.m) AS s FROM s.vg2.y AS o JOIN s.vg2.items AS r ON o.i = r.id GROUP BY ROLLUP (o.m) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1.5	1.25
+2.5	5.00
+NULL	2.50
+NULL	8.75
+
+query III
+SELECT o.m, p.m AS k, count(*) AS n FROM s.vg2.y AS o JOIN (SELECT i, m + 1 AS m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY CUBE (p.m, o.m) HAVING max(p.m) > 2.5 ORDER BY 1, 2, 3
+----
+2.5	3.5	4
+2.5	NULL	4
+NULL	3.5	4
+NULL	NULL	6
+
+query II
+EXPLAIN SELECT o.m, p.m AS k, count(*) AS n FROM s.vg2.y AS o JOIN (SELECT i, m + 1 AS m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY CUBE (p.m, o.m) HAVING max(p.m) > 2.5 ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT o.m, p.m AS k, count(*) AS n FROM s.vg2.y AS o JOIN (SELECT i, m + 1 AS m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY CUBE (p.m, o.m) HAVING max(p.m) > 2.5 ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+2.5	3.5	4
+2.5	NULL	4
+NULL	3.5	4
+NULL	NULL	6
+
+query III
+SELECT a, p.a AS k, count(*) AS n FROM s.vg2.z GROUP BY CUBE (a, p.a) ORDER BY 1, 2, 3
+----
+70	7	1
+70	NULL	1
+80	8	1
+80	NULL	1
+80	NULL	2
+NULL	7	1
+NULL	8	1
+NULL	NULL	1
+NULL	NULL	3
+
+query II
+EXPLAIN SELECT a, p.a AS k, count(*) AS n FROM s.vg2.z GROUP BY CUBE (a, p.a) ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a, p.a AS k, count(*) AS n FROM s.vg2.z GROUP BY CUBE (a, p.a) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+70	7	1
+70	NULL	1
+80	8	1
+80	NULL	1
+80	NULL	2
+NULL	7	1
+NULL	8	1
+NULL	NULL	1
+NULL	NULL	3
+
+query I
+SELECT count(*) AS n FROM (SELECT p.a, q.a AS k, count(*) AS n FROM s.vg2.pairs GROUP BY ROLLUP (p.a, q.a)) AS w
+----
+6
+
+query II
+EXPLAIN SELECT count(*) AS n FROM (SELECT p.a, q.a AS k, count(*) AS n FROM s.vg2.pairs GROUP BY ROLLUP (p.a, q.a)) AS w
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.a, q.a AS k, count(*) AS n FROM s.vg2.pairs GROUP BY ROLLUP (p.a, q.a) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+9	x	1
+9	y	1
+9	NULL	2
+NULL	NULL	1
+NULL	NULL	1
+NULL	NULL	3
+
+statement ok
+CREATE TABLE s.vg2.sums AS SELECT o.m, sum(p.m) AS s FROM s.vg2.y AS o JOIN (SELECT i, m FROM s.vg2.y) AS p ON o.i = p.i GROUP BY ROLLUP (o.m)
+
+query II
+SELECT * FROM s.vg2.sums ORDER BY 1, 2
+----
+1.5	1.5
+2.5	10.0
+NULL	11.5
+NULL	NULL
+
+# the columns of a subquery without a name are found by their names alone
+query II
+SELECT * FROM (SELECT i, m FROM s.vg2.y) GROUP BY i, m ORDER BY 1, 2
+----
+1	1.5
+2	2.5
+3	NULL
+NULL	7.0
+
+query II
+EXPLAIN SELECT * FROM (SELECT i, m FROM s.vg2.y) GROUP BY i, m ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+query IIII
+SELECT * FROM (SELECT i, m FROM s.vg2.y) JOIN (SELECT i, g FROM s.vg2.y) ON m > 2 GROUP BY 1, m, 3, 4 ORDER BY 1, 2, 3, 4
+----
+2	2.5	1	10
+2	2.5	2	20
+2	2.5	3	30
+2	2.5	NULL	40
+NULL	7.0	1	10
+NULL	7.0	2	20
+NULL	7.0	3	30
+NULL	7.0	NULL	40
+
+query II
+EXPLAIN SELECT * FROM (SELECT i, m FROM s.vg2.y) JOIN (SELECT i, g FROM s.vg2.y) ON m > 2 GROUP BY 1, m, 3, 4 ORDER BY 1, 2, 3, 4
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+# a key can have the name of a function in Postgres
+statement ok
+CREATE TABLE s.vg2.visits (i INTEGER, "user" VARCHAR)
+
+statement ok
+INSERT INTO s.vg2.visits VALUES (1, 'a'), (2, 'b'), (2, 'b'), (NULL, NULL)
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT * FROM (SELECT i, "user" FROM s.vg2.visits) AS q GROUP BY i, "user" ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1	a
+2	b
+NULL	NULL
+
+query II
+SELECT * FROM (SELECT i, "user" FROM s.vg2.visits) AS q GROUP BY i, "user" ORDER BY 1, 2
+----
+1	a
+2	b
+NULL	NULL
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, count(*) AS n FROM s.vg2.visits AS x JOIN (SELECT i AS k, m FROM s.vg2.y) AS y ON x.i = y.k GROUP BY i, "user", k, m ORDER BY 1, 4
+
+query IIIII
+SELECT * FROM s.vg.v
+----
+1	a	1	1.5	1
+2	b	2	2.5	4
+
+query IIIII
+SELECT *, count(*) AS n FROM s.vg2.visits AS x JOIN (SELECT i AS k, m FROM s.vg2.y) AS y ON x.i = y.k GROUP BY i, "user", k, m ORDER BY 1, 4
+----
+1	a	1	1.5	1
+2	b	2	2.5	4
+
+# the types of the keys of several queries
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT q.m, count(*) AS n FROM (SELECT w AS m FROM s.vg2.u) AS q GROUP BY ROLLUP (m)), d AS (SELECT *, round(e) AS r, e / 4 AS h FROM (SELECT g AS e, m FROM s.vg2.y) AS z GROUP BY e, m) SELECT d.* FROM d WHERE EXISTS (SELECT 1 FROM c) ORDER BY 1
+
+query IIII
+SELECT * FROM s.vg.v
+----
+10	1.5	10	2.5
+20	2.5	20	5.0
+30	NULL	30	7.5
+40	7.0	40	10.0
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT a.*, b.*, c.* FROM (SELECT q.*, count(*) AS n FROM (SELECT i AS m FROM s.vg2.y) AS q GROUP BY ROLLUP (m) HAVING q.m IS NOT NULL) AS a(k, l), (SELECT q.*, count(*) AS n FROM (SELECT w AS m FROM s.vg2.u) AS q GROUP BY ROLLUP (m) HAVING q.m IS NOT NULL) AS b(o, p), (SELECT q.*, count(*) AS n FROM (SELECT m FROM s.vg2.y) AS q GROUP BY ROLLUP (m) HAVING q.m IS NOT NULL) AS c(r, s) ORDER BY 1, 3, 5
+
+query IIIIII
+SELECT * FROM s.vg.v
+----
+1	1	08	1	1.5	1
+1	1	08	1	2.5	2
+1	1	08	1	7.0	1
+1	1	8	1	1.5	1
+1	1	8	1	2.5	2
+1	1	8	1	7.0	1
+1	1	x	1	1.5	1
+1	1	x	1	2.5	2
+1	1	x	1	7.0	1
+2	2	08	1	1.5	1
+2	2	08	1	2.5	2
+2	2	08	1	7.0	1
+2	2	8	1	1.5	1
+2	2	8	1	2.5	2
+2	2	8	1	7.0	1
+2	2	x	1	1.5	1
+2	2	x	1	2.5	2
+2	2	x	1	7.0	1
+3	1	08	1	1.5	1
+3	1	08	1	2.5	2
+3	1	08	1	7.0	1
+3	1	8	1	1.5	1
+3	1	8	1	2.5	2
+3	1	8	1	7.0	1
+3	1	x	1	1.5	1
+3	1	x	1	2.5	2
+3	1	x	1	7.0	1
+
+# a star over the columns of another star
+query II
+WITH c AS (SELECT * FROM s.vg2.y) SELECT c.m, count(*) AS n FROM c GROUP BY ROLLUP (m) ORDER BY 1, 2
+----
+1.5	1
+2.5	2
+7.0	1
+NULL	1
+NULL	5
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.vg2.y) SELECT c.m, count(*) AS n FROM c GROUP BY ROLLUP (m) ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT * FROM s.vg2.y) SELECT c.m, count(*) AS n FROM c GROUP BY ROLLUP (m) ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+1.5	1
+2.5	2
+7.0	1
+NULL	1
+NULL	5
+
+query IIIII
+WITH c AS (SELECT * FROM s.vg2.y) SELECT *, m AS k, count(*) AS n FROM c GROUP BY i, g, k ORDER BY 1, 2
+----
+1	1.5	10	1.5	1
+2	2.5	20	2.5	2
+3	NULL	30	NULL	1
+NULL	7.0	40	7.0	1
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.vg2.y) SELECT *, m AS k, count(*) AS n FROM c GROUP BY i, g, k ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT * FROM s.vg2.y) SELECT *, m AS k, count(*) AS n FROM c GROUP BY i, g, k ORDER BY 1, 2
+
+query IIIII
+SELECT * FROM s.vg.v
+----
+1	1.5	10	1.5	1
+2	2.5	20	2.5	2
+3	NULL	30	NULL	1
+NULL	7.0	40	7.0	1
+
+query IIII
+WITH c AS (SELECT * FROM s.vg2.y) SELECT c.*, count(*) AS n FROM c GROUP BY m, i, g ORDER BY 1, 2
+----
+1	1.5	10	1
+2	2.5	20	2
+3	NULL	30	1
+NULL	7.0	40	1
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.vg2.y) SELECT c.*, count(*) AS n FROM c GROUP BY m, i, g ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT * FROM s.vg2.y) SELECT c.*, count(*) AS n FROM c GROUP BY m, i, g ORDER BY 1, 2
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	1.5	10	1
+2	2.5	20	2
+3	NULL	30	1
+NULL	7.0	40	1
+
+query IIII
+WITH c AS (SELECT * FROM s.vg2.y) SELECT c.*, count(*) AS n FROM c GROUP BY c.i, m, g ORDER BY 1, 2
+----
+1	1.5	10	1
+2	2.5	20	2
+3	NULL	30	1
+NULL	7.0	40	1
+
+query II
+EXPLAIN WITH c AS (SELECT * FROM s.vg2.y) SELECT c.*, count(*) AS n FROM c GROUP BY c.i, m, g ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH c AS (SELECT * FROM s.vg2.y) SELECT c.*, count(*) AS n FROM c GROUP BY c.i, m, g ORDER BY 1, 2
+
+query IIII
+SELECT * FROM s.vg.v
+----
+1	1.5	10	1
+2	2.5	20	2
+3	NULL	30	1
+NULL	7.0	40	1
+
+query III
+SELECT * FROM s.vg2.y GROUP BY m, i, g ORDER BY 1, 2
+----
+1	1.5	10
+2	2.5	20
+3	NULL	30
+NULL	7.0	40
+
+query II
+EXPLAIN SELECT * FROM s.vg2.y GROUP BY m, i, g ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT * FROM s.vg2.y GROUP BY m, i, g ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	10
+2	2.5	20
+3	NULL	30
+NULL	7.0	40
+
+query III
+SELECT * FROM s.vg2.y GROUP BY ROLLUP (1, 2, 3) ORDER BY 1, 2, 3
+----
+1	1.5	10
+1	1.5	NULL
+1	NULL	NULL
+2	2.5	20
+2	2.5	NULL
+2	NULL	NULL
+3	NULL	30
+3	NULL	NULL
+3	NULL	NULL
+NULL	7.0	40
+NULL	7.0	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query II
+EXPLAIN SELECT * FROM s.vg2.y GROUP BY ROLLUP (1, 2, 3) ORDER BY 1, 2, 3
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT * FROM s.vg2.y GROUP BY ROLLUP (1, 2, 3) ORDER BY 1, 2, 3
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	10
+1	1.5	NULL
+1	NULL	NULL
+2	2.5	20
+2	2.5	NULL
+2	NULL	NULL
+3	NULL	30
+3	NULL	NULL
+3	NULL	NULL
+NULL	7.0	40
+NULL	7.0	NULL
+NULL	NULL	NULL
+NULL	NULL	NULL
+
+query II
+EXPLAIN SELECT m, c.m AS k, count(*) AS n FROM (SELECT * FROM s.vg2.y) AS c GROUP BY ROLLUP (c.m, m) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT m, c.m AS k, count(*) AS n FROM (SELECT * FROM s.vg2.y) AS c GROUP BY ROLLUP (c.m, m)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+SELECT q.m, count(*) AS n FROM (SELECT i, b AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.y AS y WHERE y.m > 5) GROUP BY ROLLUP (m) ORDER BY 1, 2
+----
+4	2
+9007199254740992	1
+NULL	3
+
+query II
+EXPLAIN SELECT q.m, count(*) AS n FROM (SELECT i, b AS m FROM s.vg2.u) AS q WHERE EXISTS (SELECT 1 FROM s.vg2.y AS y WHERE y.m > 5) GROUP BY ROLLUP (m) ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT o.i, w.* FROM s.vg2.y AS o, LATERAL (SELECT * FROM (SELECT o.m AS m, 1 AS e) AS x GROUP BY m, e) AS w ORDER BY 1, 2
+
+query III
+SELECT * FROM s.vg.v
+----
+1	1.5	1
+2	2.5	1
+2	2.5	1
+3	NULL	1
+NULL	7.0	1
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS WITH u AS (SELECT i, b FROM s.vg2.u) SELECT max(q.b) AS k, (WITH u AS (SELECT 5 AS o) SELECT max(o) FROM u WHERE o < max(q.b)) AS m FROM u AS q GROUP BY q.i ORDER BY 1
+
+query II
+SELECT * FROM s.vg.v
+----
+4	NULL
+4	NULL
+9007199254740992	5
+
+statement ok
+CREATE OR REPLACE VIEW s.vg.v AS SELECT vg.p.id, w.v FROM s.vg2.l AS w JOIN (s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id) ON w.id = vg.p.id ORDER BY 1, 2
+
+query II
+SELECT * FROM s.vg.v
+----
+2	6
+
+query II
+SELECT vg.p.id, w.v FROM s.vg2.l AS w JOIN (s.vg.p SEMI JOIN s.vg.lines AS l ON l.id = p.id) ON w.id = vg.p.id ORDER BY 1, 2
+----
+2	6
+
+query IIII
+SELECT *, (SELECT count(*) FROM s.vg2.y AS w WHERE w.m > p.m) AS n FROM s.vg2.y AS p GROUP BY 1, 2, 3 ORDER BY 1, 2
+----
+1	1.5	10	3
+2	2.5	20	1
+3	NULL	30	0
+NULL	7.0	40	0
+
+query II
+EXPLAIN SELECT *, (SELECT count(*) FROM s.vg2.y AS w WHERE w.m > p.m) AS n FROM s.vg2.y AS p GROUP BY 1, 2, 3 ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT *, (SELECT count(*) FROM s.vg2.y AS w WHERE w.m > p.m) AS n FROM s.vg2.y AS p GROUP BY 1, 2, 3
+----
+<REGEX>:.*cannot be translated to Postgres \(a GROUP BY expression of an outer query\).*
+
+query II
+SELECT id AS k, (SELECT count(*) FROM s.vg2.y AS w WHERE w.i < id) AS n FROM (s.vg.p AS p SEMI JOIN s.vg2.p AS l ON l.id = p.id) LEFT JOIN s.vg2.l AS w USING (id) GROUP BY id ORDER BY 1
+----
+1	0
+2	1
+3	3
+
+query II
+EXPLAIN SELECT id AS k, (SELECT count(*) FROM s.vg2.y AS w WHERE w.i < id) AS n FROM (s.vg.p AS p SEMI JOIN s.vg2.p AS l ON l.id = p.id) LEFT JOIN s.vg2.l AS w USING (id) GROUP BY id ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+SELECT id AS k, (SELECT count(*) FROM s.vg2.y AS w WHERE w.i < id) AS n FROM s.vg.p AS o RIGHT JOIN (s.vg2.p AS q LEFT JOIN s.vg2.l AS r USING (id)) USING (id) GROUP BY id ORDER BY 1
+----
+1	0
+2	1
+3	3
+
+query II
+EXPLAIN SELECT id AS k, (SELECT count(*) FROM s.vg2.y AS w WHERE w.i < id) AS n FROM s.vg.p AS o RIGHT JOIN (s.vg2.p AS q LEFT JOIN s.vg2.l AS r USING (id)) USING (id) GROUP BY id ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+query II
+EXPLAIN SELECT p.id AS a, id AS b, count(*) AS n FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY ROLLUP (p.id, id) ORDER BY 1, 2, 3
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement error
+CREATE OR REPLACE VIEW s.vg.v AS SELECT p.id AS a, id AS b, count(*) AS n FROM s.vg.p AS p JOIN s.vg2.l AS l USING (id) GROUP BY ROLLUP (p.id, id)
+----
+<REGEX>:.*cannot be translated to Postgres \(two equal keys in GROUPING SETS\).*
+
+query II
+EXPLAIN SELECT g, (SELECT count(b) FROM (SELECT q.x AS a, x AS b, count(*) AS n FROM (VALUES (sum(o.id))) AS q(x) GROUP BY ROLLUP (q.x, x)) AS w) AS m FROM s.vg.p AS o GROUP BY g ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*SQL:.*
+
+statement ok
+DROP SCHEMA s.vg2 CASCADE
+
+statement ok
+DROP SCHEMA s.vg CASCADE
