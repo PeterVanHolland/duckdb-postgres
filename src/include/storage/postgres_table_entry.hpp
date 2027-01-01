@@ -57,7 +57,7 @@ struct PostgresTableInfo {
 	int64_t approx_num_pages = 0;
 	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
 	bool has_children = false;
-	//! Whether the relation is a view, false when that is not known (information_schema)
+	//! Whether the relation is a view
 	bool is_view = false;
 	unordered_map<int64_t, idx_t> attnum_to_logical;
 };
@@ -121,7 +121,7 @@ public:
 	//! Whether the rows of the table can be stored in other tables: a partitioned table, or a table that has (or
 	//! had) inheritance children. A ctid does not identify a row of such a table
 	bool has_children = false;
-	//! Whether the relation is a view, false when that is not known (information_schema)
+	//! Whether the relation is a view
 	bool is_view = false;
 };
 
