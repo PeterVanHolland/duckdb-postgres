@@ -94,7 +94,16 @@ SELECT id, n FROM s.view_dml_local.base ORDER BY id
 2	20
 4	40
 
-# the kind of a relation is not known with information_schema
+# information_schema tells which relations are views, a view of another schema has the name of the table
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA IF EXISTS view_dml_other CASCADE')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE SCHEMA view_dml_other')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE VIEW view_dml_other.base AS SELECT id, n FROM view_dml_local.base')
+
 statement ok
 SET pg_use_information_schema_introspection = true
 
@@ -107,7 +116,17 @@ UPDATE si.view_dml_local.base SET n = 41 WHERE id = 4
 statement error
 UPDATE si.view_dml_local.plain_view SET n = 0 WHERE id = 1
 ----
-<REGEX>:.*column "ctid" does not exist.*
+UPDATE of the Postgres view "view_dml_local"."plain_view" is only supported when the statement is pushed down
+
+statement error
+DELETE FROM si.view_dml_local.plain_view WHERE id = 1
+----
+DELETE of the Postgres view "view_dml_local"."plain_view" is only supported when the statement is pushed down
+
+statement error
+MERGE INTO si.view_dml_local.plain_view v USING src ON v.id = src.id WHEN MATCHED THEN UPDATE SET n = src.n
+----
+MERGE of the Postgres view "view_dml_local"."plain_view" is only supported when the statement is pushed down
 
 query II
 SELECT id, n FROM s.view_dml_local.base ORDER BY id
@@ -115,6 +134,9 @@ SELECT id, n FROM s.view_dml_local.base ORDER BY id
 1	10
 2	20
 4	41
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA view_dml_other CASCADE')
 
 statement ok
 CALL postgres_execute('pg', 'DROP SCHEMA view_dml_local CASCADE')

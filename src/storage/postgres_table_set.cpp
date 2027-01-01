@@ -142,8 +142,9 @@ SELECT table_schema AS namespace_id, table_name AS relname, 0 AS relpages, colum
     NULL AS constraint_id, NULL AS constraint_type, NULL AS constraint_key,
     NULL AS type_schema, NULL AS column_comment, NULL AS table_comment,
     CASE WHEN column_default IS NOT NULL THEN 'd' END AS column_default, NULL AS has_children,
-    NULL AS type_oid, NULL AS is_view
+    NULL AS type_oid, v.table_name IS NOT NULL AS is_view
 FROM information_schema.columns
+LEFT JOIN information_schema.views v USING (table_schema, table_name)
 WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'pg_toast') ${CONDITION}
 ORDER BY table_schema, table_name, ordinal_position;
 )";
