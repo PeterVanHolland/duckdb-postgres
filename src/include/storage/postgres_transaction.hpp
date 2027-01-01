@@ -75,6 +75,10 @@ public:
 
 	//! Remembers an entry that the active statement has looked up by name
 	void RecordLookup(ClientContext &context, PostgresCatalogSet &catalog_set, const string &name);
+	//! Remembers a type that the active statement has looked up, a type is not loaded again on its own
+	void RecordTypeLookup(ClientContext &context, const string &name);
+	//! The types that the active statement has looked up
+	vector<string> GetTypeLookups(ClientContext &context);
 	//! Removes the entries that the active statement has looked up from the cache - it has failed with an error
 	//! that an entry that is not the same in Postgres any more can cause. Returns the number of removed entries
 	idx_t InvalidateStatementLookups(ClientContext &context);
@@ -115,6 +119,10 @@ private:
 	//! Protects reconciled and statement_lookups
 	mutex staleness_lock;
 	map<pair<const PostgresCatalogSet *, string>, ReconciledEntry> reconciled;
+	//! The types that the statement with the query number statement_lookups_query has looked up
+	vector<string> statement_type_lookups;
+	//! Forgets the lookups of an earlier statement, the caller holds staleness_lock
+	void StartStatementLookups(idx_t query_number);
 	//! The entries that the statement with the query number statement_lookups_query has looked up
 	vector<pair<reference<PostgresCatalogSet>, string>> statement_lookups;
 	idx_t statement_lookups_query = 0;

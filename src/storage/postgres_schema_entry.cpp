@@ -201,8 +201,12 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::LookupEntry(CatalogTransaction t
 		return nullptr;
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
-	return GetCatalogSet(catalog_type)
-	    .GetEntry(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
+	auto entry = GetCatalogSet(catalog_type)
+	                 .GetEntry(transaction.GetContext(), postgres_transaction, lookup_info.GetEntryName());
+	if (entry && catalog_type == CatalogType::TYPE_ENTRY) {
+		postgres_transaction.RecordTypeLookup(transaction.GetContext(), entry->name.GetIdentifierName());
+	}
+	return entry;
 }
 
 void PostgresSchemaEntry::InvalidateEntry(CatalogType type, const string &name) {

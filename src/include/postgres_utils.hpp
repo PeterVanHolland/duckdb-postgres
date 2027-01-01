@@ -127,6 +127,8 @@ public:
 	[[noreturn]] static void ThrowUnknownEnumLabel(const string &label);
 	//! True for the error above and for a cast of DuckDB to an enum that fails
 	static bool IsUnknownEnumLabel(ErrorData &error);
+	//! Whether a cast of DuckDB to the named type has failed
+	static bool IsFailedCastTo(ErrorData &error, const string &type_name);
 	static string GetCustomStalenessQuery(ClientContext &context);
 	static string DataTypeToTypeName(const string &data_type);
 	static LogicalType ToPostgresType(const LogicalType &input);

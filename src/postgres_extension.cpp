@@ -38,10 +38,10 @@ public:
 		return true;
 	}
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override {
-		if (PostgresUtils::IsUnknownEnumLabel(error)) {
+		if (PostgresUtils::IsUnknownEnumLabel(error) || error.Type() == ExceptionType::CONVERSION) {
 			// an enum of an attached database may have got the label since it was cached
-			return InvalidateStatementLookups(context, true) ? RebindQueryInfo::ATTEMPT_TO_REBIND
-			                                                 : RebindQueryInfo::DO_NOT_REBIND;
+			return InvalidateStatementLookups(context, error, false) ? RebindQueryInfo::ATTEMPT_TO_REBIND
+			                                                         : RebindQueryInfo::DO_NOT_REBIND;
 		}
 		if (error.Type() != ExceptionType::BINDER) {
 			return RebindQueryInfo::DO_NOT_REBIND;
@@ -62,16 +62,17 @@ public:
 		if (!error) {
 			return;
 		}
-		bool stale_type = PostgresUtils::IsUnknownEnumLabel(*error);
-		if (!stale_type && !IsStaleCatalogError(*error)) {
+		bool stale_tables = IsStaleCatalogError(*error);
+		if (!stale_tables && !PostgresUtils::IsUnknownEnumLabel(*error) && error->Type() != ExceptionType::CONVERSION) {
 			return;
 		}
-		InvalidateStatementLookups(context, stale_type);
+		InvalidateStatementLookups(context, *error, stale_tables);
 	}
 
 private:
-	//! Returns whether a table of the statement was removed from the cache
-	static bool InvalidateStatementLookups(ClientContext &context, bool stale_type) {
+	//! Returns whether a cache lost an entry that the statement looked up
+	static bool InvalidateStatementLookups(ClientContext &context, ErrorData &error, bool stale_tables) {
+		bool stale_type = PostgresUtils::IsUnknownEnumLabel(error);
 		bool invalidated = false;
 		// Postgres does not know a table or a column that the statement has used, or the type of a column is not the
 		// cached one: a table was changed there since it was cached. The tables that the statement has looked up are
@@ -86,11 +87,22 @@ private:
 					continue;
 				}
 				auto transaction = Transaction::TryGet(context, *db);
-				if (!transaction || transaction->Cast<PostgresTransaction>().InvalidateStatementLookups(context) == 0) {
+				if (!transaction) {
+					continue;
+				}
+				auto &postgres_transaction = transaction->Cast<PostgresTransaction>();
+				// a cast to a named type of the database prints the name of the type and not its labels
+				bool named_type = false;
+				for (auto &type_name : postgres_transaction.GetTypeLookups(context)) {
+					named_type = named_type || PostgresUtils::IsFailedCastTo(error, type_name);
+				}
+				bool has_tables =
+				    (stale_type || stale_tables) && postgres_transaction.InvalidateStatementLookups(context) > 0;
+				if (!named_type && !has_tables) {
 					continue;
 				}
 				invalidated = true;
-				if (stale_type) {
+				if (named_type || stale_type) {
 					// a type is not loaded on its own
 					db->GetCatalog().Cast<PostgresCatalog>().ClearCache();
 				}
