@@ -253,19 +253,40 @@ void PostgresTransaction::SetOwnChange(PostgresCatalogSet &catalog_set, const st
 	entry.checked_at = MAXIMUM_QUERY_ID;
 }
 
+void PostgresTransaction::StartStatementLookups(idx_t query_number) {
+	if (statement_lookups_query != query_number) {
+		statement_lookups.clear();
+		statement_type_lookups.clear();
+		statement_lookups_query = query_number;
+	}
+}
+
 void PostgresTransaction::RecordLookup(ClientContext &context, PostgresCatalogSet &catalog_set, const string &name) {
 	idx_t query_number = GetActiveQuery(context);
 	lock_guard<mutex> l(staleness_lock);
-	if (statement_lookups_query != query_number) {
-		statement_lookups.clear();
-		statement_lookups_query = query_number;
-	}
+	StartStatementLookups(query_number);
 	for (auto &lookup : statement_lookups) {
 		if (&lookup.first.get() == &catalog_set && lookup.second == name) {
 			return;
 		}
 	}
 	statement_lookups.emplace_back(catalog_set, name);
+}
+
+void PostgresTransaction::RecordTypeLookup(ClientContext &context, const string &name) {
+	idx_t query_number = GetActiveQuery(context);
+	lock_guard<mutex> l(staleness_lock);
+	StartStatementLookups(query_number);
+	if (std::find(statement_type_lookups.begin(), statement_type_lookups.end(), name) == statement_type_lookups.end()) {
+		statement_type_lookups.push_back(name);
+	}
+}
+
+vector<string> PostgresTransaction::GetTypeLookups(ClientContext &context) {
+	idx_t query_number = GetActiveQuery(context);
+	lock_guard<mutex> l(staleness_lock);
+	StartStatementLookups(query_number);
+	return statement_type_lookups;
 }
 
 idx_t PostgresTransaction::InvalidateStatementLookups(ClientContext &context) {

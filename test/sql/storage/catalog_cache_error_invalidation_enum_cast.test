@@ -1,0 +1,222 @@
+# name: test/sql/storage/catalog_cache_error_invalidation_enum_cast.test
+# description: A cast to a named enum that fails on a label that the cached type lacks clears the cache
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the cache of s does not know what the second attachment of the database executes
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+# the remote pushdown folds such a cast to a type name without its database
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS ext_enum_cast')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS ext_enum_cast_mood')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE ext_enum_cast_mood AS ENUM (''sad'', ''ok'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE ext_enum_cast (id INTEGER, m ext_enum_cast_mood)')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS my_ext_enum_cast_mood')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE my_ext_enum_cast_mood AS ENUM (''a'')')
+
+query I
+SELECT 'ok'::s.ext_enum_cast_mood
+----
+ok
+
+# a cast alone fails while it runs, the next statement reads the type again
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''happy''')
+
+statement error
+SELECT 'happy'::s.ext_enum_cast_mood
+----
+Could not convert string 'happy' to ext_enum_cast_mood
+
+query I
+SELECT 'happy'::s.ext_enum_cast_mood
+----
+happy
+
+# a write fails while it is planned and is bound again
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''glad''')
+
+statement ok
+INSERT INTO s.ext_enum_cast VALUES (1, 'glad'::s.ext_enum_cast_mood)
+
+query IT
+SELECT * FROM s.ext_enum_cast
+----
+1	glad
+
+# the other messages of DuckDB for a cast to the type
+statement ok
+CREATE TABLE enum_cast_labels AS SELECT 'keen' AS label
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''keen''')
+
+statement error
+SELECT label::s.ext_enum_cast_mood FROM enum_cast_labels
+----
+Could not convert string 'keen' to ext_enum_cast_mood when casting from source column label
+
+query I
+SELECT label::s.ext_enum_cast_mood FROM enum_cast_labels
+----
+keen
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''bold''')
+
+statement error
+SELECT 'bold'::ENUM('bold')::s.ext_enum_cast_mood
+----
+can't be cast to the destination type ext_enum_cast_mood
+
+query I
+SELECT 'bold'::ENUM('bold')::s.ext_enum_cast_mood
+----
+bold
+
+statement ok
+COPY (SELECT '[wise]' AS label) TO '{TEST_DIR}/enum_cast_labels.csv'
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''wise''')
+
+statement error
+SELECT label::s.ext_enum_cast_mood[] FROM read_csv('{TEST_DIR}/enum_cast_labels.csv')
+----
+Could not convert string "[wise]" to 'ext_enum_cast_mood[]'
+
+query I
+SELECT label::s.ext_enum_cast_mood[] FROM read_csv('{TEST_DIR}/enum_cast_labels.csv')
+----
+[wise]
+
+# the message as JSON
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''mild''')
+
+statement ok
+SET errors_as_json = true
+
+statement error
+SELECT 'mild'::s.ext_enum_cast_mood
+----
+Could not convert string 'mild' to ext_enum_cast_mood"
+
+statement ok
+SET errors_as_json = false
+
+query I
+SELECT 'mild'::s.ext_enum_cast_mood
+----
+mild
+
+# a failed cast to another type leaves the cache alone
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''calm''')
+
+statement error
+SELECT 'ok'::s.ext_enum_cast_mood, ' to ext_enum_cast_mood now'::INTEGER
+----
+Could not convert string ' to ext_enum_cast_mood now' to INT32
+
+statement error
+SELECT 'ok'::s.ext_enum_cast_mood, E'go to ext_enum_cast_mood\nnow'::INTEGER
+----
+to INT32
+
+statement error
+SELECT label::ext.my_ext_enum_cast_mood[] FROM read_csv('{TEST_DIR}/enum_cast_labels.csv')
+WHERE 'ok'::s.ext_enum_cast_mood IS NOT NULL
+----
+to 'my_ext_enum_cast_mood[]'
+
+statement error
+SELECT label::STRUCT(ext_enum_cast_mood INTEGER) FROM read_csv('{TEST_DIR}/enum_cast_labels.csv')
+WHERE 'ok'::s.ext_enum_cast_mood IS NOT NULL
+----
+to 'STRUCT(ext_enum_cast_mood INTEGER)'
+
+statement error
+SELECT 'calm'::s.ext_enum_cast_mood
+----
+Could not convert string 'calm' to ext_enum_cast_mood
+
+query I
+SELECT 'calm'::s.ext_enum_cast_mood
+----
+calm
+
+# the types that an earlier statement of the transaction looked up do not count
+statement ok
+CALL postgres_execute('ext', 'ALTER TYPE ext_enum_cast_mood ADD VALUE ''deep''')
+
+statement ok
+BEGIN
+
+query I
+SELECT 'ok'::s.ext_enum_cast_mood
+----
+ok
+
+statement error
+SELECT 'zzz'::ext.ext_enum_cast_mood
+----
+Could not convert string 'zzz' to ext_enum_cast_mood
+
+statement ok
+ROLLBACK
+
+statement error
+SELECT 'deep'::s.ext_enum_cast_mood
+----
+Could not convert string 'deep' to ext_enum_cast_mood
+
+query I
+SELECT 'deep'::s.ext_enum_cast_mood
+----
+deep
+
+# a label that Postgres does not have fails each time
+statement error
+SELECT 'none'::s.ext_enum_cast_mood
+----
+Could not convert string 'none' to ext_enum_cast_mood
+
+statement error
+SELECT 'none'::s.ext_enum_cast_mood
+----
+Could not convert string 'none' to ext_enum_cast_mood
+
+statement ok
+DROP TABLE s.ext_enum_cast
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE ext_enum_cast_mood')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE my_ext_enum_cast_mood')

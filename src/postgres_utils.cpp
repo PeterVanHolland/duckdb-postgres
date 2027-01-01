@@ -207,6 +207,48 @@ bool PostgresUtils::IsUnknownEnumLabel(ErrorData &error) {
 	return error.Type() == ExceptionType::CONVERSION && StringUtil::Contains(error.RawMessage(), "ENUM(");
 }
 
+//! Whether the text of a type holds the name where DuckDB prints a type
+static bool PostgresNamesType(const string &text, const string &name) {
+	const string starts = " (";
+	const string ends = "'[,)";
+	for (auto pos = text.find(name); pos != string::npos; pos = text.find(name, pos + 1)) {
+		auto end = pos + name.size();
+		if ((pos == 0 || starts.find(text[pos - 1]) != string::npos) && end < text.size() &&
+		    ends.find(text[end]) != string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PostgresUtils::IsFailedCastTo(ErrorData &error, const string &type_name) {
+	if (error.Type() != ExceptionType::CONVERSION) {
+		return false;
+	}
+	// with errors_as_json the message arrives as JSON
+	auto message = ErrorData(error.RawMessage()).RawMessage();
+	// DuckDB names the target behind the value, at the end of a line or in front of the column of the value
+	const string source_column = " when casting from source column ";
+	for (auto &target : {"' to " + type_name, " to the destination type " + type_name}) {
+		for (auto pos = message.find(target); pos != string::npos; pos = message.find(target, pos + 1)) {
+			auto end = pos + target.size();
+			if (end == message.size() || message[end] == '\n' ||
+			    message.compare(end, source_column.size(), source_column) == 0) {
+				return true;
+			}
+		}
+	}
+	// the reader of a CSV file prints the type of its column in quotes at the end of a line
+	const string csv_target = "\" to '";
+	for (auto pos = message.find(csv_target); pos != string::npos; pos = message.find(csv_target, pos + 1)) {
+		auto start = pos + csv_target.size();
+		if (PostgresNamesType(message.substr(start, message.find('\n', start) - start), type_name)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 string PostgresUtils::GetCustomStalenessQuery(ClientContext &context) {
 	Value value;
 	if (context.TryGetCurrentSetting("pg_staleness_query", value) && !value.IsNull()) {
