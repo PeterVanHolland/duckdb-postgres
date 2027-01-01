@@ -138,6 +138,14 @@ private:
 	LogicalType InferOuterColumnType(const ColumnRefExpression &column_ref);
 	//! The result types of a query (empty if they cannot be determined)
 	vector<LogicalType> InferQueryTypes(const QueryNode &node);
+	//! Whether DuckDB types an expression as an untyped NULL, or may do so
+	bool HasNullType(const ParsedExpression &expr);
+	//! Whether the result cast types the entry of a branch
+	bool HasResultCast(const QueryNode &branch, idx_t index);
+	//! Refuse a query whose untyped NULLs Postgres would read as TEXT
+	void VerifySelectNulls(const SelectNode &node);
+	void VerifySetOperationNulls(const SetOperationNode &node);
+	void VerifyValuesNulls(const ExpressionListRef &values);
 	void CollectScopeTables(const TableRef &ref, vector<reference<const BaseTableRef>> &tables, bool &only_base_tables);
 	//! The table a (base table) binding refers to at the current position in the query
 	optional_ptr<TableCatalogEntry> FindBindingTable(const Identifier &binding);
@@ -243,6 +251,8 @@ private:
 	bool requires_time_zone = false;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
+	//! Whether DuckDB computes the query itself when the writer refuses it
+	bool can_execute_locally = false;
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
@@ -253,6 +263,10 @@ private:
 	optional_ptr<TableCatalogEntry> on_conflict_target;
 	idx_t on_conflict_depth = 0;
 	string on_conflict_binding;
+	//! The queries whose untyped NULLs need no type
+	unordered_set<const QueryNode *> untyped_null_nodes;
+	//! The branches of set operations, which verify their NULL constants
+	unordered_set<const QueryNode *> branch_nodes;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
 };

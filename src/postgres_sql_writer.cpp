@@ -73,6 +73,7 @@ PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, Postg
 	writer.CollectNames(node);
 	writer.CollectResultNodes(node);
 	writer.result_types = result_types;
+	writer.can_execute_locally = catalog.CanExecuteLocally(node);
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
 	result.requires_time_zone = writer.requires_time_zone;
@@ -2405,9 +2406,12 @@ string PostgresSQLWriter::WriteSubquery(const SubqueryExpression &subquery) {
 	auto &node = *subquery.Subquery()->node;
 	switch (subquery.GetSubqueryType()) {
 	case SubqueryType::EXISTS:
-		return "EXISTS(" + WriteQueryNode(node) + ")";
-	case SubqueryType::NOT_EXISTS:
-		return "NOT EXISTS(" + WriteQueryNode(node) + ")";
+	case SubqueryType::NOT_EXISTS: {
+		// the columns of the query are not read
+		untyped_null_nodes.insert(&node);
+		string prefix = subquery.GetSubqueryType() == SubqueryType::EXISTS ? "EXISTS(" : "NOT EXISTS(";
+		return prefix + WriteQueryNode(node) + ")";
+	}
 	case SubqueryType::SCALAR:
 		return "(" + WriteQueryNode(node) + ")";
 	case SubqueryType::ANY: {
@@ -2627,6 +2631,7 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		return result + WriteTableAlias(ref);
 	}
 	case TableReferenceType::EXPRESSION_LIST: {
+		VerifyValuesNulls(ref.Cast<ExpressionListRef>());
 		auto &expression_list = ref.Cast<ExpressionListRef>();
 		string result = "(VALUES ";
 		for (idx_t row = 0; row < expression_list.values.size(); row++) {
@@ -2918,6 +2923,177 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		}
 	}
 	return result;
+}
+
+static bool PostgresIsUntypedNull(const ParsedExpression &expr) {
+	Value value;
+	return PostgresCapabilities::TryGetConstantValue(expr, value) && value.type().id() == LogicalTypeId::SQLNULL;
+}
+
+static bool PostgresHoldsUntypedNull(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		// a cast gives a NULL a type
+		return false;
+	}
+	bool result = PostgresIsUntypedNull(expr);
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || PostgresHoldsUntypedNull(child); });
+	return result;
+}
+
+static void PostgresCountBranchEntries(const QueryNode &node, idx_t &entries, idx_t &nulls) {
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			PostgresCountBranchEntries(*child, entries, nulls);
+		}
+	} else if (node.type == QueryNodeType::SELECT_NODE) {
+		for (auto &entry : node.Cast<SelectNode>().select_list) {
+			entries++;
+			nulls += PostgresIsUntypedNull(*entry) ? 1 : 0;
+		}
+	}
+}
+
+//! Whether Postgres types a NULL constant of a SELECT as TEXT itself, for DISTINCT, ORDER BY or a GROUP BY key over it
+static bool PostgresTypesNull(const SelectNode &node, idx_t index) {
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER ||
+		    modifier->type == ResultModifierType::ORDER_MODIFIER) {
+			return true;
+		}
+	}
+	for (auto &key : node.groups.group_expressions) {
+		PostgresOrderedColumn column;
+		// a key behind a star has no position
+		if (PostgresTryGetOrderedColumn(*key, node.select_list, column) &&
+		    (!column.position.IsValid() || column.position.GetIndex() == index + 1)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::HasResultCast(const QueryNode &branch, idx_t index) {
+	if (branch.type == QueryNodeType::SET_OPERATION_NODE) {
+		for (auto &child : branch.Cast<SetOperationNode>().children) {
+			if (HasResultCast(*child, index)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	// the writer casts the entries of a SELECT of the result without a star, with DISTINCT and ORDER BY not always
+	bool has_distinct = false;
+	bool has_order = false;
+	for (auto &modifier : branch.modifiers) {
+		has_distinct = has_distinct || modifier->type == ResultModifierType::DISTINCT_MODIFIER;
+		has_order = has_order || modifier->type == ResultModifierType::ORDER_MODIFIER;
+	}
+	return result_nodes.count(&branch) > 0 && !(has_distinct && has_order) &&
+	       PostgresFirstStar(branch.Cast<SelectNode>().select_list) == branch.Cast<SelectNode>().select_list.size() &&
+	       WriteResultCast("NULL", index) != "NULL";
+}
+
+bool PostgresSQLWriter::HasNullType(const ParsedExpression &expr) {
+	if (!PostgresHoldsUntypedNull(expr)) {
+		return false;
+	}
+	// an expression without a type, e.g. with a column of an outer query, can be one
+	auto type_id = InferType(expr).id();
+	return type_id == LogicalTypeId::SQLNULL || type_id == LogicalTypeId::INVALID;
+}
+
+void PostgresSQLWriter::VerifySelectNulls(const SelectNode &node) {
+	// the NULLs of the result of the statement need no type
+	if (!can_execute_locally || query_depth == 1 || untyped_null_nodes.count(&node) > 0) {
+		return;
+	}
+	bool is_branch = branch_nodes.count(&node) > 0;
+	for (idx_t i = 0; i < node.select_list.size(); i++) {
+		auto &entry = *node.select_list[i];
+		// the set operation has verified the NULL constants of its branches
+		if (!(is_branch && PostgresIsUntypedNull(entry)) && HasNullType(entry) && !HasResultCast(node, i)) {
+			throw PostgresPushdownNotSupported("a column of untyped NULLs below the result of the statement");
+		}
+	}
+}
+
+void PostgresSQLWriter::VerifySetOperationNulls(const SetOperationNode &node) {
+	if (!can_execute_locally) {
+		return;
+	}
+	for (auto &child : node.children) {
+		(child->type == QueryNodeType::SELECT_NODE ? branch_nodes : untyped_null_nodes).insert(child.get());
+	}
+	idx_t entries = 0;
+	idx_t nulls = 0;
+	PostgresCountBranchEntries(node, entries, nulls);
+	if (nulls == 0) {
+		return;
+	}
+	bool needs_type = query_depth > 1 && untyped_null_nodes.count(&node) == 0;
+	vector<vector<LogicalType>> branch_types;
+	for (auto &child : node.children) {
+		branch_types.push_back(InferQueryTypes(*child));
+		if (!branch_types.back().empty()) {
+			continue;
+		}
+		// a branch with a column of an outer query has no types of its own
+		if (needs_type || nulls < entries) {
+			throw PostgresPushdownNotSupported("untyped NULLs of a set operation with a branch of unknown types");
+		}
+		return;
+	}
+	for (idx_t col = 0; col < branch_types[0].size(); col++) {
+		// Postgres types the branches pair by pair, a NULL takes the type of the other branch and two NULLs are TEXT
+		idx_t leading_nulls = 0;
+		bool has_text = false;
+		bool has_type = false;
+		bool has_other_type = false;
+		for (idx_t i = 0; i < node.children.size(); i++) {
+			auto type_id = branch_types[i][col].id();
+			if (type_id == LogicalTypeId::SQLNULL && HasResultCast(*node.children[i], col)) {
+				// the cast gives the NULLs an exact numeric type
+				type_id = LogicalTypeId::DECIMAL;
+			}
+			if (type_id != LogicalTypeId::SQLNULL) {
+				has_type = true;
+				has_other_type = has_other_type || type_id != LogicalTypeId::VARCHAR;
+			} else if (node.children[i]->type != QueryNodeType::SELECT_NODE ||
+			           PostgresTypesNull(node.children[i]->Cast<SelectNode>(), col)) {
+				// Postgres has typed these NULLs as TEXT already
+				has_text = true;
+			} else if (!has_type) {
+				leading_nulls++;
+			}
+		}
+		if ((has_text || leading_nulls > 1) && has_other_type) {
+			throw PostgresPushdownNotSupported("untyped NULLs of a set operation beside another type");
+		}
+		if (!has_type && needs_type) {
+			throw PostgresPushdownNotSupported("a column of untyped NULLs below the result of the statement");
+		}
+	}
+}
+
+void PostgresSQLWriter::VerifyValuesNulls(const ExpressionListRef &values) {
+	if (!can_execute_locally) {
+		return;
+	}
+	for (idx_t col = 0; col < values.values[0].size(); col++) {
+		bool has_type = false;
+		bool has_null_type = false;
+		for (auto &row : values.values) {
+			// a NULL constant takes the type of the other rows, an expression with a NULL can be TEXT
+			if (!PostgresIsUntypedNull(*row[col])) {
+				has_type = true;
+				has_null_type = has_null_type || PostgresHoldsUntypedNull(*row[col]);
+			}
+		}
+		if (!has_type || has_null_type) {
+			throw PostgresPushdownNotSupported("a VALUES list with a column of untyped NULLs");
+		}
+	}
 }
 
 string PostgresSQLWriter::WriteResultModifiers(const QueryNode &node,
@@ -4009,6 +4185,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		table_scopes.back().push_back(node.from_table);
 	}
 	result += "SELECT ";
+	VerifySelectNulls(node);
 	bool has_distinct = false;
 	for (auto &modifier : node.modifiers) {
 		if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
@@ -4179,6 +4356,7 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 		result = WriteSelectNode(node.Cast<SelectNode>());
 		break;
 	case QueryNodeType::SET_OPERATION_NODE:
+		VerifySetOperationNulls(node.Cast<SetOperationNode>());
 		result = WriteSetOperationNode(node.Cast<SetOperationNode>());
 		break;
 	case QueryNodeType::RECURSIVE_CTE_NODE:

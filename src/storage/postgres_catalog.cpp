@@ -260,6 +260,19 @@ static bool PostgresIsDMLWithoutReturning(const QueryNode &node) {
 	}
 }
 
+static bool PostgresHasDMLCTE(const QueryNode &node) {
+	for (auto &cte : node.cte_map.map) {
+		if (PostgresIsDML(*cte.second->query_node)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PostgresCatalog::CanExecuteLocally(const QueryNode &node) {
+	return !PostgresIsDML(node) && !PostgresHasDMLCTE(node);
+}
+
 static unique_ptr<TableRef> PostgresExecuteLocally(unique_ptr<QueryNode> node) {
 	auto select = make_uniq<SelectStatement>();
 	select->node = std::move(node);
