@@ -468,7 +468,7 @@ SELECT sum(g) OVER (ORDER BY sm + 1 ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING) FR
 query II
 EXPLAIN SELECT sum(g) OVER (PARTITION BY sm + 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_smallint_places
 ----
-physical_plan	<REGEX>:(?s).*PARTITION BY \("sm" \+ 1\) ROWS.*
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
 
 # the keys of a frame of several rows take the cast
 statement error
@@ -498,7 +498,7 @@ out of range
 query II
 EXPLAIN SELECT row_number() OVER (PARTITION BY sm, sm + 1 ORDER BY i, sm - 1) FROM s.rp_smallint_places
 ----
-physical_plan	<REGEX>:(?s).*BY "sm", \("sm" \+ 1\) ORDER BY "i" ASC NULLS LAST, \("sm" - CAST\(1 AS SMALLINT\)\).*
+physical_plan	<REGEX>:(?s).*PARTITION BY "sm" ORDER BY "i" ASC NULLS LAST, \("sm" - CAST\(1 AS SMALLINT\)\).*
 
 # the keys of a DISTINCT are among its results and written like them
 query I

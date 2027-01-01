@@ -1,0 +1,529 @@
+# name: test/sql/remote_pushdown/remote_pushdown_window_keys_not_computed.test
+# description: A window is sent without the keys that other keys determine, DuckDB runs a frame of the current row
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_window_keys_v1, rp_window_keys_v3, rp_window_keys_v4')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_window_keys_t, rp_window_keys_t2, rp_window_keys_t3')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_window_keys')
+
+statement ok
+CREATE TABLE s.rp_window_keys (sm SMALLINT, i INTEGER, g INTEGER)
+
+statement ok
+INSERT INTO s.rp_window_keys VALUES (32767, 2147483647, 1), (1, 6, 2)
+
+# an ORDER BY key that the keys before it determine
+query II
+SELECT sm, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+32767	2
+1	1
+
+query II
+EXPLAIN SELECT sm, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*row_number\(\) OVER \(ORDER BY "sm" ASC NULLS LAST, "i" ASC NULLS LAST\).*
+
+query I
+SELECT rank() OVER (ORDER BY sm, sm + 1, i DESC) FROM s.rp_window_keys ORDER BY g
+----
+2
+1
+
+query II
+EXPLAIN SELECT rank() OVER (ORDER BY sm, sm + 1, i DESC) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*rank\(\) OVER \(ORDER BY "sm" ASC NULLS LAST, "i" DESC NULLS LAST\).*
+
+# DuckDB rewrites the second key to the first one
+query I
+SELECT rank() OVER (ORDER BY i, (i + 1) + (-1)) FROM s.rp_window_keys ORDER BY g
+----
+2
+1
+
+query II
+EXPLAIN SELECT rank() OVER (ORDER BY i, (i + 1) + (-1)) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*rank\(\) OVER \(ORDER BY "i" ASC NULLS LAST\).*
+
+# a single ORDER BY key that the PARTITION BY keys determine
+query II
+SELECT sm, row_number() OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+32767	1
+1	1
+
+query II
+EXPLAIN SELECT sm, row_number() OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*row_number\(\) OVER \(PARTITION BY "sm", "i"\).*
+
+# a PARTITION BY key that the other keys determine
+query I
+SELECT sum(g) OVER (PARTITION BY sm, (sm + 1) + i, i) FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY sm, (sm + 1) + i, i) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*sum\("g"\) OVER \(PARTITION BY "sm", "i"\).*
+
+# DuckDB rewrites the first key to the second one and drops the first
+query I
+SELECT sum(g) OVER (PARTITION BY (i + 1) + (-1), i) FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY (i + 1) + (-1), i) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*sum\("g"\) OVER \(PARTITION BY "i"\).*
+
+# a single PARTITION BY key without a column is one partition
+query I
+SELECT sum(g) OVER (PARTITION BY (CASE WHEN TRUE THEN 2147483647 ELSE i END) + 1) FROM s.rp_window_keys ORDER BY g
+----
+3
+3
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY (CASE WHEN TRUE THEN 2147483647 ELSE i END) + 1)
+FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*sum\("g"\) OVER \(\).*
+
+# a GROUPS frame needs an ORDER BY key in Postgres, DuckDB runs the statement
+query I
+SELECT sum(g) OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT sum(g) OVER (PARTITION BY sm GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY sm GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s.rp_window_keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# DuckDB computes no key of an aggregate over a frame of the current row and reads their columns, it runs the query
+query I
+SELECT sum(g) OVER (ORDER BY (i * i) * 2 * 0 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (ORDER BY (i * i) * 2 * 0 ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT sum(g) OVER (PARTITION BY i * i ORDER BY i * i ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING)
+FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY i * i ORDER BY i * i ROWS BETWEEN 0 PRECEDING AND 0 FOLLOWING)
+FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT first_value(g) OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+# the peers of a row without its ties are the row
+query I
+SELECT sum(g) OVER (ORDER BY i * i RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES)
+FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+query II
+EXPLAIN SELECT sum(g) OVER (ORDER BY i * i GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES)
+FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# DuckDB reads a column of such a key, here one of a view that fails, and can drop one of a derived table
+statement ok
+CREATE VIEW s.rp_window_keys_v3 AS SELECT g, i * i AS x FROM s.rp_window_keys
+
+statement error
+SELECT count(*) OVER (ORDER BY x + 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys_v3
+----
+out of range
+
+query I
+SELECT count(*) OVER (ORDER BY coalesce(k, x) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM (SELECT 1 AS k, i * i AS x FROM s.rp_window_keys) q
+----
+1
+1
+
+# the probe of the writer does not bind behind a GROUP BY, DuckDB runs a frame that can be the current row
+query I
+SELECT count(*) OVER (PARTITION BY g ORDER BY max(i) * max(i) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys GROUP BY g
+----
+1
+1
+
+query II
+EXPLAIN SELECT count(*) OVER (PARTITION BY g ORDER BY max(i) * max(i) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys GROUP BY g
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# such a frame over keys that are columns or constants is sent
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY sm ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+physical_plan	<REGEX>:(?s).*OVER \(PARTITION BY "sm" ORDER BY "i" ASC NULLS LAST ROWS BETWEEN CURRENT ROW AND.*
+
+query II
+EXPLAIN SELECT sum(g) OVER (ORDER BY 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# DuckDB computes an aggregate and a subquery of a key below the window, such a key is sent
+query I
+SELECT count(*) OVER (PARTITION BY g ORDER BY sum(i) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys GROUP BY g
+----
+1
+1
+
+query II
+EXPLAIN SELECT count(*) OVER (PARTITION BY g ORDER BY sum(i) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys GROUP BY g
+----
+physical_plan	<REGEX>:(?s).*OVER \(PARTITION BY "g" ORDER BY sum\("i"\) ASC NULLS LAST ROWS BETWEEN CURRENT ROW.*
+
+statement error
+SELECT sum(g) OVER (ORDER BY (SELECT i FROM s.rp_window_keys) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys
+----
+more than one row returned by a subquery
+
+query II
+EXPLAIN SELECT sum(g) OVER (PARTITION BY g ORDER BY (SELECT 1) ROWS BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM s.rp_window_keys
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*OVER \(PARTITION BY "g" ORDER BY \(SELECT 1.*ROWS BETWEEN CURRENT ROW.*
+
+# an operation around an aggregate is not computed, DuckDB runs the statement
+query I
+SELECT row_number() OVER (ORDER BY max(i), max(i) * max(i)) FROM s.rp_window_keys
+----
+1
+
+query II
+EXPLAIN SELECT row_number() OVER (ORDER BY max(i), max(i) * max(i)) FROM s.rp_window_keys
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# behind a GROUP BY a key is a column of its own, with grouping sets it is NULL where the other key is not
+query I
+SELECT count(*) OVER (PARTITION BY i, i - 1) FROM s.rp_window_keys GROUP BY GROUPING SETS ((i), (i - 1))
+----
+1
+1
+1
+1
+
+# Postgres computes a view again later, it keeps every key
+statement ok
+CREATE VIEW s.rp_window_keys_v1 AS
+SELECT g, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) AS r FROM s.rp_window_keys
+
+statement error
+SELECT * FROM s.rp_window_keys_v1
+----
+out of range
+
+# a CREATE TABLE AS is written without the keys that other keys determine
+statement ok
+CREATE TABLE s.rp_window_keys_t2 AS
+SELECT g, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) AS r FROM s.rp_window_keys
+
+query II
+SELECT * FROM s.rp_window_keys_t2 ORDER BY g
+----
+1	2
+2	1
+
+# DuckDB cannot run a CREATE TABLE AS or a CREATE VIEW instead, they keep the keys that cannot be left out
+statement ok
+CREATE TABLE s.rp_window_keys_t3 AS
+SELECT row_number() OVER (ORDER BY count(*), count(*) + 1) AS r FROM s.rp_window_keys
+
+query I
+SELECT * FROM s.rp_window_keys_t3
+----
+1
+
+statement ok
+CREATE TABLE s.rp_window_keys_t AS
+SELECT g, sum(g) OVER (PARTITION BY sm, i ORDER BY sm - i GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS r
+FROM s.rp_window_keys
+
+query II
+SELECT * FROM s.rp_window_keys_t ORDER BY g
+----
+1	1
+2	2
+
+statement ok
+CREATE VIEW s.rp_window_keys_v4 AS
+SELECT g, sum(g) OVER (ORDER BY i - 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS r FROM s.rp_window_keys
+
+query II
+SELECT * FROM s.rp_window_keys_v4 ORDER BY g
+----
+1	1
+2	2
+
+# DuckDB cannot run an INSERT with a RETURNING list either
+query I rowsort
+INSERT INTO s.rp_window_keys_t
+SELECT g, sum(g) OVER (ORDER BY i - 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys RETURNING g
+----
+1
+2
+
+# a column is sent as it is written
+query II
+EXPLAIN SELECT row_number() OVER (ORDER BY sm, sm) FROM s.rp_window_keys ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*row_number\(\) OVER \(ORDER BY "sm" ASC NULLS LAST, "sm" ASC NULLS LAST\).*
+
+# the keys that DuckDB computes fail in Postgres as in DuckDB
+statement error
+SELECT row_number() OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT lag(g) OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT rank() OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (ORDER BY i * i ROWS BETWEEN 0 PRECEDING AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (ORDER BY i * i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (PARTITION BY g ORDER BY i * i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (ORDER BY i * i RANGE BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT row_number() OVER (ORDER BY sm, i * i) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (PARTITION BY i * i) FROM s.rp_window_keys
+----
+out of range
+
+statement error
+SELECT sum(g) OVER (ORDER BY (CASE WHEN TRUE THEN 2147483647 ELSE i END) + 1) FROM s.rp_window_keys
+----
+<REGEX>:(?i).*out of range.*
+
+# the writer does not compute an offset that is out of range
+statement error
+SELECT sum(g) OVER (PARTITION BY g + 1 ROWS BETWEEN 9223372036854775808 PRECEDING AND 0 FOLLOWING)
+FROM s.rp_window_keys
+----
+bigint out of range
+
+# DuckDB computes the key of a ranking function over a frame of the current row, it keeps the type of its number
+statement error
+SELECT row_number() OVER (ORDER BY sm + 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+# of two equal keys DuckDB computes one, which keeps the type of its number
+statement error
+SELECT sum(g) OVER (PARTITION BY sm + 1, sm + 1) FROM s.rp_window_keys
+----
+out of range
+
+# without its pass that drops keys DuckDB computes them
+statement ok
+SET disabled_optimizers = 'redundant_order_keys'
+
+statement error
+SELECT sm, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+out of range
+
+statement error
+SELECT row_number() OVER (ORDER BY sm, sm + 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+out of range
+
+statement ok
+SET disabled_optimizers = 'redundant_order_keys,remote_pushdown'
+
+statement error
+SELECT row_number() OVER (ORDER BY sm, sm + 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+Overflow in addition of INT16
+
+statement error
+SELECT sm, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+Overflow in addition of INT16
+
+# DuckDB itself returns the rows and raises the errors
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+query II
+SELECT sm, row_number() OVER (ORDER BY sm, i, (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+32767	2
+1	1
+
+query II
+SELECT sm, row_number() OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i) FROM s.rp_window_keys ORDER BY g
+----
+32767	1
+1	1
+
+query I
+SELECT sum(g) OVER (PARTITION BY (CASE WHEN TRUE THEN 2147483647 ELSE i END) + 1) FROM s.rp_window_keys ORDER BY g
+----
+3
+3
+
+statement error
+SELECT sum(g) OVER (ORDER BY (CASE WHEN TRUE THEN 2147483647 ELSE i END) + 1) FROM s.rp_window_keys
+----
+Overflow in addition of INT32
+
+statement error
+SELECT row_number() OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+Overflow in multiplication of INT32
+
+statement error
+SELECT lag(g) OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+Overflow in multiplication of INT32
+
+statement error
+SELECT rank() OVER (ORDER BY i * i ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+Overflow in multiplication of INT32
+
+statement error
+SELECT row_number() OVER (ORDER BY sm + 1 ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM s.rp_window_keys
+----
+Overflow in addition of INT16
+
+statement error
+SELECT sum(g) OVER (PARTITION BY g ORDER BY i * i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM s.rp_window_keys
+----
+Overflow in multiplication of INT32
+
+statement error
+SELECT sum(g) OVER (ORDER BY i * i ROWS BETWEEN 0 PRECEDING AND CURRENT ROW) FROM s.rp_window_keys
+----
+Overflow in multiplication of INT32
+
+query I
+SELECT sum(g) OVER (PARTITION BY sm, (sm + 1) + i, i) FROM s.rp_window_keys ORDER BY g
+----
+1
+2
+
+statement error
+SELECT sum(g) OVER (PARTITION BY sm, i ORDER BY (sm + 1) + i RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)
+FROM s.rp_window_keys
+----
+Overflow in addition of INT16
+
+statement ok
+RESET disabled_optimizers
+
+statement ok
+DROP VIEW s.rp_window_keys_v1
+
+statement ok
+DROP TABLE s.rp_window_keys_t2
+
+statement ok
+DROP TABLE s.rp_window_keys_t3
+
+statement ok
+DROP VIEW s.rp_window_keys_v3
+
+statement ok
+DROP VIEW s.rp_window_keys_v4
+
+statement ok
+DROP TABLE s.rp_window_keys_t
+
+statement ok
+DROP TABLE s.rp_window_keys

@@ -6,8 +6,11 @@
 #include "duckdb/catalog/entry_lookup_info.hpp"
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/function/window_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/apply_functional_dependencies.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/remove_redundant_order_keys.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
@@ -96,6 +99,7 @@ static bool PostgresComputesAggregates(const QueryNode &node) {
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
                                                    optional_ptr<const vector<LogicalType>> result_types) {
 	PostgresSQLWriter writer(context, catalog);
+	writer.has_fallback = true;
 	writer.CollectStatement(node);
 	writer.CollectResultNodes(node);
 	if (PostgresComputesAggregates(node)) {
@@ -124,6 +128,7 @@ struct PostgresTableEnumeration {
 	const std::function<void(BaseTableRef &ref)> &callback;
 	bool has_uhugeint_constant = false;
 	bool has_smallint_cast = false;
+	bool changes_data = false;
 	identifier_set_t table_names;
 	vector<reference<const CommonTableExpressionMap>> cte_scopes;
 	//! The recursive CTEs, each with the CTEs that its terms can read
@@ -264,6 +269,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	}
 	case QueryNodeType::UPDATE_QUERY_NODE: {
 		auto &update = node.Cast<UpdateQueryNode>();
+		enumeration.changes_data = true;
 		ref_callback(update.table);
 		ref_callback(update.from_table);
 		set_info_callback(update.set_info);
@@ -274,6 +280,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	}
 	case QueryNodeType::DELETE_QUERY_NODE: {
 		auto &del = node.Cast<DeleteQueryNode>();
+		enumeration.changes_data = true;
 		ref_callback(del.table);
 		for (auto &using_clause : del.using_clauses) {
 			ref_callback(using_clause);
@@ -288,6 +295,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	}
 	case QueryNodeType::INSERT_QUERY_NODE: {
 		auto &insert = node.Cast<InsertQueryNode>();
+		enumeration.changes_data = true;
 		if (insert.select_statement) {
 			PostgresEnumerateTablesNode(*insert.select_statement->node, ctes, enumeration);
 		}
@@ -305,6 +313,7 @@ static void PostgresEnumerateTablesNode(QueryNode &node, const identifier_set_t 
 	}
 	case QueryNodeType::MERGE_QUERY_NODE: {
 		auto &merge = node.Cast<MergeQueryNode>();
+		enumeration.changes_data = true;
 		ref_callback(merge.target);
 		ref_callback(merge.source);
 		if (merge.join_condition) {
@@ -560,7 +569,68 @@ bool PostgresSQLWriter::IsOrderedAggregate(const FunctionExpression &func) {
 	return aggregate.Function().GetOrderDependent() == AggregateOrderDependent::ORDER_DEPENDENT;
 }
 
-void PostgresSQLWriter::CollectDependentKeys(const WindowExpression &window, bool every_key) {
+//! Whether a frame with these boundaries is the current row, or its peers without the ties
+static bool PostgresIsRowItself(WindowBoundary start, WindowBoundary end, WindowExcludeMode exclude) {
+	if (start == WindowBoundary::CURRENT_ROW_ROWS && end == WindowBoundary::CURRENT_ROW_ROWS) {
+		return true;
+	}
+	bool is_peers = (start == WindowBoundary::CURRENT_ROW_RANGE || start == WindowBoundary::CURRENT_ROW_GROUPS) &&
+	                (end == WindowBoundary::CURRENT_ROW_RANGE || end == WindowBoundary::CURRENT_ROW_GROUPS);
+	return is_peers && exclude == WindowExcludeMode::TIES;
+}
+
+//! Whether DuckDB plans a window without its keys, cases 1 and 2 of HasDegenerateFrame in its plan_window.cpp
+static bool PostgresIsDegenerateFrame(ClientContext &context, const BoundWindowExpression &window) {
+	if (!window.AggregateFunction()) {
+		const BoundWindowFunction function(*window.WindowFunction());
+		if (function.IsRanking() || !function.HasBoundsCallback()) {
+			return false;
+		}
+		WindowBoundsSet bounds;
+		function.GetBoundsCallback()(bounds, window);
+		auto partition_bounds = bounds.count(WindowBounds::PARTITION_BEGIN) + bounds.count(WindowBounds::PARTITION_END);
+		if (partition_bounds == bounds.size()) {
+			return false;
+		}
+	}
+	auto start = window.WindowStart();
+	auto end = window.WindowEnd();
+	if (PostgresIsRowItself(start, end, window.WindowExclude())) {
+		return true;
+	}
+	if (start != WindowBoundary::EXPR_PRECEDING_ROWS && end != WindowBoundary::EXPR_FOLLOWING_ROWS) {
+		return false;
+	}
+	auto is_zero = [&](const unique_ptr<Expression> &offset) {
+		Value value;
+		if (!offset || !offset->IsFoldable() || !ExpressionExecutor::TryEvaluateScalar(context, *offset, value)) {
+			return false;
+		}
+		return !value.IsNull() && value.GetValue<int64_t>() == 0;
+	};
+	return is_zero(window.StartExpr()) && is_zero(window.EndExpr());
+}
+
+//! Whether DuckDB computes an expression below a window that has it in a key, an aggregate of the SELECT or a subquery
+static bool PostgresIsAggregateOrSubquery(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		return true;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
+		return false;
+	}
+	auto name = StringUtil::Lower(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName());
+	return PostgresCapabilities::IsAggregateFunction(name);
+}
+
+static bool PostgresHasAggregateOrSubquery(const ParsedExpression &expr) {
+	bool result = PostgresIsAggregateOrSubquery(expr);
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { result = result || PostgresHasAggregateOrSubquery(child); });
+	return result;
+}
+
+void PostgresSQLWriter::CollectWindowKeys(const WindowExpression &window, bool current_row) {
 	vector<const ParsedExpression *> keys;
 	for (auto &partition : window.Partitions()) {
 		keys.push_back(partition.get());
@@ -568,50 +638,108 @@ void PostgresSQLWriter::CollectDependentKeys(const WindowExpression &window, boo
 	for (auto &order : window.OrderBy()) {
 		keys.push_back(order.expression.get());
 	}
-	if (every_key) {
+	bool drops_keys = !Optimizer::OptimizerDisabled(context, OptimizerType::REDUNDANT_ORDER_KEYS);
+	// DuckDB may skip every key of such a frame or behind unique rows, else the probe shows the keys it computes
+	bool every_key = unique_rows || current_row;
+	bool has_numbers = (smallint_numbers || aggregate_numbers) && (every_key || (drops_keys && keys.size() >= 2));
+	if (has_numbers) {
 		dependent_keys.insert(keys.begin(), keys.end());
+	}
+	// a column is sent as it is written, and DuckDB computes a single ORDER BY key of a frame of several rows
+	bool has_operation = false;
+	for (auto key : keys) {
+		has_operation = has_operation || key->GetExpressionClass() != ExpressionClass::COLUMN_REF;
+	}
+	bool is_single_order = keys.size() == 1 && window.Partitions().empty();
+	has_operation = has_operation && (current_row || (drops_keys && !is_single_order));
+	if (!(has_operation || (has_numbers && !every_key))) {
 		return;
 	}
-	if (keys.size() < 2 || Optimizer::OptimizerDisabled(context, OptimizerType::REDUNDANT_ORDER_KEYS)) {
-		return;
-	}
-	// a key keeps its numbers unless the probe shows that DuckDB computes it
-	dependent_keys.insert(keys.begin(), keys.end());
 	BoundStatement bound;
-	if (!TryBindProbe(window, bound)) {
+	// the window of the probe with its keys, the probe does not bind behind a GROUP BY
+	auto find_window = [&]() -> optional_ptr<BoundWindowExpression> {
+		if (!TryBindProbe(window, bound)) {
+			return nullptr;
+		}
+		if (!Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER)) {
+			auto binder = Binder::CreateBinder(context);
+			Optimizer optimizer(*binder, context);
+			optimizer.rewriter.VisitOperator(*bound.plan);
+		}
+		auto op = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_WINDOW);
+		if (!op) {
+			return nullptr;
+		}
+		auto &probe_window = op->expressions[0]->Cast<BoundWindowExpression>();
+		if (probe_window.Partitions().size() != window.Partitions().size() ||
+		    probe_window.OrderBy().size() != window.OrderBy().size()) {
+			return nullptr;
+		}
+		return &probe_window;
+	};
+	auto probe_window = find_window();
+	// without the probe a frame that can be the current row counts as one
+	bool is_row_frame = probe_window ? PostgresIsDegenerateFrame(context, *probe_window) : current_row;
+	if (has_operation && is_row_frame) {
+		// DuckDB computes no key of such a frame but reads the columns of the keys, a sent statement cannot do that
+		for (auto key : keys) {
+			auto key_class = key->GetExpressionClass();
+			bool is_plain = key_class == ExpressionClass::COLUMN_REF || key_class == ExpressionClass::CONSTANT;
+			if (has_fallback && !is_plain && !PostgresIsAggregateOrSubquery(*key)) {
+				throw PostgresPushdownNotSupported("frame of the current row with a key that DuckDB does not compute");
+			}
+		}
 		return;
 	}
-	if (!Optimizer::OptimizerDisabled(context, OptimizerType::EXPRESSION_REWRITER)) {
-		auto binder = Binder::CreateBinder(context);
-		Optimizer optimizer(*binder, context);
-		optimizer.rewriter.VisitOperator(*bound.plan);
-	}
-	auto op = PostgresFindProbeOperator(*bound.plan, LogicalOperatorType::LOGICAL_WINDOW);
-	if (!op) {
+	if (!probe_window) {
 		return;
 	}
-	auto &bound_window = op->expressions[0]->Cast<BoundWindowExpression>();
-	vector<unique_ptr<Expression>> bound_keys;
-	for (auto &partition : bound_window.Partitions()) {
-		bound_keys.push_back(partition->Copy());
+	auto &bound_window = *probe_window;
+	auto bound_keys = [](const Expression &bound) {
+		vector<const Expression *> result;
+		for (auto &partition : bound.Cast<BoundWindowExpression>().Partitions()) {
+			result.push_back(partition.get());
+		}
+		for (auto &order : bound.Cast<BoundWindowExpression>().OrderBy()) {
+			result.push_back(order.expression.get());
+		}
+		return result;
+	};
+	if (drops_keys && has_operation && !unique_rows && !view_result) {
+		// DuckDB drops the keys that other keys determine, a view keeps them and a GROUP BY has columns of its own
+		auto reduced = bound_window.Copy();
+		auto reduced_keys = bound_keys(*reduced);
+		ApplyFunctionalDependencies().VisitExpression(&reduced);
+		auto left_keys = bound_keys(*reduced);
+		for (idx_t i = 0; i < keys.size(); i++) {
+			if (std::find(left_keys.begin(), left_keys.end(), reduced_keys[i]) != left_keys.end()) {
+				continue;
+			}
+			// DuckDB computes an aggregate and a subquery of a key below the window, but no operation around them
+			if (!PostgresHasAggregateOrSubquery(*keys[i])) {
+				skipped_keys.insert(keys[i]);
+			} else if (has_fallback && !PostgresIsAggregateOrSubquery(*keys[i])) {
+				throw PostgresPushdownNotSupported("window key that DuckDB computes in part");
+			}
+		}
 	}
-	for (auto &order : bound_window.OrderBy()) {
-		bound_keys.push_back(order.expression->Copy());
-	}
-	if (bound_keys.size() != keys.size()) {
+	if (!has_numbers || unique_rows) {
 		return;
 	}
-	RemoveRedundantOrderKeys().Optimize(*bound.plan);
+	// the frame has several rows for its function, DuckDB computes the keys that its pass leaves
+	vector<unique_ptr<Expression>> probe_keys;
+	for (auto key : bound_keys(bound_window)) {
+		probe_keys.push_back(key->Copy());
+	}
+	if (drops_keys) {
+		RemoveRedundantOrderKeys().Optimize(*bound.plan);
+	}
+	auto kept_keys = bound_keys(bound_window);
 	for (idx_t i = 0; i < keys.size(); i++) {
-		bool kept = false;
-		for (auto &partition : bound_window.Partitions()) {
-			kept = kept || partition->Equals(*bound_keys[i]);
-		}
-		for (auto &order : bound_window.OrderBy()) {
-			kept = kept || order.expression->Equals(*bound_keys[i]);
-		}
-		if (kept) {
-			dependent_keys.erase(keys[i]);
+		for (auto kept_key : kept_keys) {
+			if (kept_key->Equals(*probe_keys[i])) {
+				dependent_keys.erase(keys[i]);
+			}
 		}
 	}
 }
@@ -896,6 +1024,8 @@ void PostgresSQLWriter::CollectStatement(QueryNode &node) {
 	PostgresTableEnumeration enumeration {[](BaseTableRef &) {
 	}};
 	PostgresEnumerateTablesNode(node, identifier_set_t(), enumeration);
+	// DuckDB cannot run every statement that changes data itself, none with a RETURNING list
+	has_fallback = has_fallback && !enumeration.changes_data;
 	// DuckDB computes with an UHUGEINT as a DOUBLE beside a signed integer, a statement with one keeps no types
 	typed_statement = !enumeration.has_uhugeint_constant;
 	typed_constants = typed_statement;
@@ -2669,23 +2799,15 @@ static bool PostgresIsZeroOffset(const ParsedExpression &offset) {
 static bool PostgresIsCurrentRowFrame(const WindowExpression &window) {
 	auto start = window.WindowStart();
 	auto end = window.WindowEnd();
-	if (start == WindowBoundary::CURRENT_ROW_ROWS && end == WindowBoundary::CURRENT_ROW_ROWS) {
-		return true;
-	}
 	if (PostgresIsRowsBoundary(start) && PostgresIsRowsBoundary(end) && window.StartExpr() && window.EndExpr()) {
 		return PostgresIsZeroOffset(*window.StartExpr()) && PostgresIsZeroOffset(*window.EndExpr());
 	}
-	bool is_peers = (start == WindowBoundary::CURRENT_ROW_RANGE || start == WindowBoundary::CURRENT_ROW_GROUPS) &&
-	                (end == WindowBoundary::CURRENT_ROW_RANGE || end == WindowBoundary::CURRENT_ROW_GROUPS);
-	return is_peers && window.WindowExclude() == WindowExcludeMode::TIES;
+	return PostgresIsRowItself(start, end, window.WindowExclude());
 }
 
 string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	auto &name = window.FunctionName().GetIdentifierName();
-	if (smallint_numbers || aggregate_numbers) {
-		// DuckDB may skip every key of such a frame and every key behind unique rows
-		CollectDependentKeys(window, unique_rows || PostgresIsCurrentRowFrame(window));
-	}
+	CollectWindowKeys(window, PostgresIsCurrentRowFrame(window));
 	string result;
 	{
 		// DuckDB counts the rows of a frame as well when the argument is never NULL
@@ -2699,24 +2821,40 @@ string PostgresSQLWriter::WriteWindow(const WindowExpression &window) {
 	}
 	result += " OVER (";
 	string sep;
-	if (!window.Partitions().empty()) {
-		result += "PARTITION BY ";
-		for (idx_t i = 0; i < window.Partitions().size(); i++) {
-			auto &partition = *window.Partitions()[i];
-			// a key that DuckDB drops keeps its numbers
-			bool kept = dependent_keys.count(&partition) == 0;
-			PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
-			PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
-			result += (i > 0 ? ", " : "") + WriteExpression(partition);
+	vector<string> partitions;
+	for (auto &partition_key : window.Partitions()) {
+		auto &partition = *partition_key;
+		if (skipped_keys.count(&partition) > 0) {
+			continue;
 		}
-		sep = " ";
+		// a key that DuckDB drops keeps its numbers
+		bool kept = dependent_keys.count(&partition) == 0;
+		PostgresFlagScope number_scope(smallint_numbers, smallint_numbers && kept);
+		PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
+		partitions.push_back(WriteExpression(partition));
 	}
-	if (!window.OrderBy().empty()) {
-		result += sep + "ORDER BY " + WriteOrderList(window.OrderBy());
+	if (!partitions.empty()) {
+		result += "PARTITION BY " + StringUtil::Join(partitions, ", ");
 		sep = " ";
 	}
 	auto window_start = window.WindowStart();
 	auto window_end = window.WindowEnd();
+	bool is_groups = PostgresIsGroupsBoundary(window_start) || PostgresIsGroupsBoundary(window_end);
+	auto orders = WriteOrderList(window.OrderBy());
+	if (orders.empty() && is_groups) {
+		// Postgres requires an ORDER BY key for such a frame, a statement that it alone can run keeps its keys
+		if (has_fallback) {
+			throw PostgresPushdownNotSupported("GROUPS frame without an ORDER BY key");
+		}
+		for (auto &order : window.OrderBy()) {
+			skipped_keys.erase(order.expression.get());
+		}
+		orders = WriteOrderList(window.OrderBy());
+	}
+	if (!orders.empty()) {
+		result += sep + "ORDER BY " + orders;
+		sep = " ";
+	}
 	if (!(window_start == WindowBoundary::UNBOUNDED_PRECEDING && window_end == WindowBoundary::CURRENT_ROW_RANGE &&
 	      window.WindowExclude() == WindowExcludeMode::NO_OTHER)) {
 		// non-default frame
@@ -3455,6 +3593,9 @@ string PostgresSQLWriter::WriteOrderList(const vector<OrderByNode> &orders, opti
 		PostgresFlagScope aggregate_scope(aggregate_numbers, aggregate_numbers && kept);
 		Value constant;
 		if (skip_constants && PostgresCapabilities::TryGetConstantValue(expr, constant)) {
+			continue;
+		}
+		if (skipped_keys.count(&expr) > 0) {
 			continue;
 		}
 		vector<string> keys;
