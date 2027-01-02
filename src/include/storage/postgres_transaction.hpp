@@ -114,6 +114,10 @@ public:
 	//! Removes the entries that the active statement has looked up from the cache - it has failed with an error
 	//! that an entry that is not the same in Postgres any more can cause. Returns the number of removed entries
 	idx_t InvalidateStatementLookups(ClientContext &context);
+	//! Notes that the active statement drops a cached table that has partitions or children
+	void NoteDroppedParent(ClientContext &context) {
+		dropped_parent_query = GetActiveQuery(context);
+	}
 
 	//! Passes the check of the columns of a query that is pushed down to the bind of its postgres_query: they are
 	//! described in the same round trip as the query
@@ -185,6 +189,8 @@ private:
 	//! The entries that the statement with the query number statement_lookups_query has looked up
 	vector<pair<reference<PostgresCatalogSet>, string>> statement_lookups;
 	idx_t statement_lookups_query = 0;
+	//! The query number of the statement that NoteDroppedParent has noted
+	atomic<idx_t> dropped_parent_query {0};
 	mutex column_checks_lock;
 	unordered_map<string, unique_ptr<PostgresColumnCheck>> column_checks;
 

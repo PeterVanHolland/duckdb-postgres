@@ -71,6 +71,10 @@ public:
 	string GetEntryName(ClientContext &context, CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
+	//! Takes the tables that Postgres has dropped with their parent out of the cache, the indexes are read again
+	void InvalidateDroppedTables(ClientContext &context, const unordered_set<string> &table_names);
+	//! Whether the cached table has partitions or inheritance children
+	bool TableHasChildren(const string &table_name);
 	//! Whether the schema has types or indexes that the connection does not read from Postgres, in the cache or
 	//! dropped by a transaction that has not ended or did not commit
 	bool HasUnreadEntries(ClientContext &context);
@@ -106,8 +110,6 @@ private:
 	                bool removed = false);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
-	//! Whether the cached table has partitions or inheritance children
-	bool TableHasChildren(const string &table_name);
 
 private:
 	PostgresTableSet tables;

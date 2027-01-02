@@ -857,6 +857,30 @@ void PostgresCatalog::IndexedColumnsChanged(ClientContext &context,
 	}
 }
 
+//! Reads the descendants of a table at any depth, with the columns of their schema and of their table
+static string PostgresDescendantsQuery(const string &schema_name, const string &table_name, const string &columns) {
+	return "WITH RECURSIVE children AS (SELECT inhrelid FROM pg_inherits "
+	       "JOIN pg_class ON pg_class.oid = inhparent JOIN pg_namespace ON pg_namespace.oid = relnamespace "
+	       "WHERE nspname = " +
+	       PostgresUtils::WriteLiteral(schema_name) + " AND relname = " + PostgresUtils::WriteLiteral(table_name) +
+	       " UNION SELECT pg_inherits.inhrelid FROM pg_inherits JOIN children ON inhparent = children.inhrelid) "
+	       "SELECT " +
+	       columns +
+	       " FROM children JOIN pg_class ON pg_class.oid = inhrelid "
+	       "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
+}
+
+optional_ptr<PostgresSchemaEntry> PostgresCatalog::GetCachedSchema(ClientContext &context, const string &schema_name) {
+	// the name of a schema that is not cached can find one in another case
+	auto schema = schemas.GetCachedEntry(schema_name);
+	if (!schema || schema->name.GetIdentifierName() != schema_name) {
+		return nullptr;
+	}
+	// a transaction that reloads a set of the schema at its end keeps the schema until then
+	PostgresTransaction::Get(context, *this).ReferenceEntry(schema);
+	return schema->Cast<PostgresSchemaEntry>();
+}
+
 void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const string &schema_name,
                                               const string &table_name) {
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
@@ -866,25 +890,51 @@ void PostgresCatalog::ReloadIndexesOfChildren(ClientContext &context, const stri
 		}
 		return;
 	}
-	auto query = "WITH RECURSIVE children AS (SELECT inhrelid FROM pg_inherits "
-	             "JOIN pg_class ON pg_class.oid = inhparent JOIN pg_namespace ON pg_namespace.oid = relnamespace "
-	             "WHERE nspname = " +
-	             PostgresUtils::WriteLiteral(schema_name) +
-	             " AND relname = " + PostgresUtils::WriteLiteral(table_name) +
-	             " UNION SELECT pg_inherits.inhrelid FROM pg_inherits JOIN children ON inhparent = children.inhrelid) "
-	             "SELECT DISTINCT nspname FROM children JOIN pg_class ON pg_class.oid = inhrelid "
-	             "JOIN pg_namespace ON pg_namespace.oid = relnamespace";
-	auto &transaction = PostgresTransaction::Get(context, *this);
-	auto result = transaction.Query(context, query);
+	auto query = PostgresDescendantsQuery(schema_name, table_name, "DISTINCT nspname");
+	auto result = PostgresTransaction::Get(context, *this).Query(context, query);
 	for (idx_t row = 0; row < result->Count(); row++) {
-		auto child_schema = result->GetString(row, 0);
-		// the name of a schema that is not cached can find one in another case
-		auto schema = schemas.GetCachedEntry(child_schema);
-		if (schema && schema->name.GetIdentifierName() == child_schema) {
-			// the transaction reloads the set at its end, so it keeps the schema until then
-			transaction.ReferenceEntry(schema);
-			schema->Cast<PostgresSchemaEntry>().ReloadIndexes(context);
+		auto schema = GetCachedSchema(context, result->GetString(row, 0));
+		if (schema) {
+			schema->ReloadIndexes(context);
 		}
+	}
+}
+
+PostgresDescendants PostgresCatalog::GetDescendants(ClientContext &context, const string &schema_name,
+                                                    const string &table_name) {
+	PostgresDescendants descendants;
+	auto schema = GetCachedSchema(context, schema_name);
+	if (!schema || !schema->TableHasChildren(table_name)) {
+		return descendants;
+	}
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the information schema has no children
+		descendants.incomplete = true;
+		return descendants;
+	}
+	// others can have created a descendant since the snapshot of the transaction
+	bool current;
+	auto query = PostgresDescendantsQuery(schema_name, table_name, "nspname, relname") + ";\n";
+	auto results = PostgresTransaction::Get(context, *this).QueryCatalog(context, query, current);
+	descendants.incomplete = !current;
+	for (auto &result : results) {
+		for (idx_t row = 0; row < result->Count(); row++) {
+			descendants.tables[result->GetString(row, 0)].insert(result->GetString(row, 1));
+		}
+	}
+	return descendants;
+}
+
+void PostgresCatalog::InvalidateDescendants(ClientContext &context, const PostgresDescendants &descendants) {
+	for (auto &tables : descendants.tables) {
+		auto schema = GetCachedSchema(context, tables.first);
+		if (schema) {
+			schema->InvalidateDroppedTables(context, tables.second);
+		}
+	}
+	if (descendants.incomplete) {
+		// the cache cannot name what else Postgres has dropped
+		InvalidateDependents(context);
 	}
 }
 
@@ -895,6 +945,15 @@ void PostgresCatalog::PrepareInvalidation(ClientContext &context, PostgresCacheI
 		invalidation.indexed_columns = GetIndexedColumns(
 		    context, invalidation.renames_column || invalidation.drops_columns || invalidation.cascade);
 	}
+	if (changes_table && !invalidation.renames_column && !invalidation.drops_columns) {
+		invalidation.descendants = GetDescendants(context, invalidation.schema, invalidation.name);
+	}
+	if (invalidation.dropped && invalidation.type == CatalogType::TABLE_ENTRY) {
+		auto schema = GetCachedSchema(context, invalidation.schema);
+		if (schema && schema->TableHasChildren(invalidation.name)) {
+			PostgresTransaction::Get(context, *this).NoteDroppedParent(context);
+		}
+	}
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
@@ -902,6 +961,7 @@ void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const Postgre
 		InvalidateEntry(context, invalidation);
 	}
 	IndexedColumnsChanged(context, invalidation.indexed_columns, invalidation.renames_column);
+	InvalidateDescendants(context, invalidation.descendants);
 	if (invalidation.cascade) {
 		// the entry first, its name is found among the cached entries
 		InvalidateDependents(context);
@@ -973,6 +1033,13 @@ vector<reference<PostgresSchemaEntry>> PostgresCatalog::GetSchemaEntries(ClientC
 void PostgresCatalog::InvalidateDependents(ClientContext &context) {
 	for (auto &schema : GetSchemaEntries(context)) {
 		schema.get().InvalidateDependents(context);
+	}
+}
+
+void PostgresCatalog::InvalidateCachedDependents(ClientContext &context) {
+	for (auto &schema : schemas.GetCachedEntries()) {
+		PostgresTransaction::Get(context, *this).ReferenceEntry(schema);
+		schema->Cast<PostgresSchemaEntry>().InvalidateDependents(context);
 	}
 }
 
