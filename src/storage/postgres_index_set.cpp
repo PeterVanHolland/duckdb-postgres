@@ -79,6 +79,16 @@ void PostgresIndexSet::CreateEntries(PostgresTransaction &transaction, PostgresR
 	}
 }
 
+bool PostgresIndexSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+                                   string &only_name) {
+	// Postgres narrows the names down by their length, they are compared as the cache compares them
+	auto query = "SELECT relname, pg_class.oid FROM pg_class JOIN pg_namespace ON relnamespace = pg_namespace.oid "
+	             "WHERE relkind IN ('i', 'I') AND nspname = " +
+	             PostgresUtils::WriteLiteral(schema.name.GetIdentifierName()) + " AND length(relname) = length(" +
+	             PostgresUtils::WriteLiteral(index_name) + ")";
+	return GetOnlyCaseOfNames(context, transaction, query, "to_regclass", index_name, only_name);
+}
+
 void PGUnqualifyColumnReferences(ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::COLUMN_REF) {
 		auto &colref = expr.Cast<ColumnRefExpression>();
