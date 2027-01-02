@@ -375,6 +375,9 @@ LogicalType PostgresSQLWriter::InferType(const ParsedExpression &expr) {
 }
 
 LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && IsMergeAction(expr.Cast<ColumnRefExpression>())) {
+		return LogicalType::VARCHAR;
+	}
 	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
 		return expr.Cast<ConstantExpression>().GetLiteral().ToValue().type();
 	}
@@ -445,6 +448,9 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 		for (auto &cte : cte_scopes[i - 1].get().map) {
 			probe->cte_map.map.insert(cte.first, cte.second->Copy());
 		}
+	}
+	if (merge_returning_target) {
+		ReplaceMergeActions(probe->select_list[0]);
 	}
 	QualifyTables(*probe, catalog.GetName());
 	LogicalType result = LogicalType::INVALID;
@@ -1613,6 +1619,9 @@ string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpr
 
 string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
 	auto &names = column_ref.ColumnNames();
+	if (IsMergeAction(column_ref)) {
+		return "merge_action()";
+	}
 	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
 		// SQL value functions without parentheses are parsed as column references - they are evaluated by Postgres
 		// (at the start of the Postgres transaction, in the DuckDB time zone)
@@ -3487,6 +3496,41 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 	return result;
 }
 
+bool PostgresSQLWriter::IsMergeAction(const ColumnRefExpression &column_ref) {
+	if (!merge_returning_target) {
+		return false;
+	}
+	// DuckDB exposes the action as a virtual column of the target, unless the target has a column of that name
+	auto &names = column_ref.ColumnNames();
+	if (!(names.back() == Identifier("merge_action")) || merge_returning_target->ColumnExists(names.back())) {
+		return false;
+	}
+	// accept the target alias or the table name optionally qualified by schema
+	auto &table_name = merge_returning_target->name;
+	switch (names.size()) {
+	case 1:
+		return true;
+	case 2:
+		return names[0] == (merge_returning_alias.empty() ? table_name : merge_returning_alias);
+	case 3:
+		return merge_returning_alias.empty() && names[0] == merge_returning_target->ParentSchema().name &&
+		       names[1] == table_name;
+	default:
+		return false;
+	}
+}
+
+void PostgresSQLWriter::ReplaceMergeActions(unique_ptr<ParsedExpression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		if (IsMergeAction(expr->Cast<ColumnRefExpression>())) {
+			expr = make_uniq<CastExpression>(LogicalType::VARCHAR, ConstantExpression::Null());
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { ReplaceMergeActions(child); });
+}
+
 string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 	auto &table = GetTargetTable(*node.target);
 	string result = WriteCTEMap(node.cte_map);
@@ -3604,7 +3648,10 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 			}
 		}
 	}
+	merge_returning_target = &table;
+	merge_returning_alias = node.target->alias;
 	result += WriteReturningList(node.returning_list);
+	merge_returning_target = nullptr;
 	table_scopes.pop_back();
 	return result;
 }
