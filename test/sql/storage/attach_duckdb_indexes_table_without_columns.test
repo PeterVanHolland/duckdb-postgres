@@ -1,0 +1,263 @@
+# name: test/sql/storage/attach_duckdb_indexes_table_without_columns.test
+# description: duckdb_indexes() leaves out the indexes of a table without columns and lists the other indexes
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW IF EXISTS noentry_view')
+
+statement ok
+CALL postgres_execute('ext',
+    'DROP TABLE IF EXISTS noentry_empty, noentry_last, noentry_gone, noentry_kept, noentry_snap')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS noentry_case, "NOENTRY_CASE"')
+
+# the pushdown setting is read when the database is attached
+foreach pushdown true false
+
+foreach staleness true false
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_kept (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_kept_i ON noentry_kept (i)')
+
+# Postgres takes a table without columns and an index on it, such a table has no entry
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_empty ()')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_empty_one ON noentry_empty ((abs(1)))')
+
+# and a materialized view without columns
+statement ok
+CALL postgres_execute('ext', 'CREATE MATERIALIZED VIEW noentry_view AS SELECT FROM noentry_kept')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_view_one ON noentry_view ((abs(1)))')
+
+# and a table without columns beside a table whose name differs in case
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_case ()')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_case_one ON noentry_case ((abs(1)))')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "NOENTRY_CASE" (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_upper_i ON "NOENTRY_CASE" (i)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_last (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_snap (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_snap_one ON noentry_snap ((abs(1)))')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_gone (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX noentry_gone_i ON noentry_gone (i)')
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+SET pg_staleness_query_enabled = {staleness}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%' ORDER BY 1
+----
+noentry_gone_i	noentry_gone
+noentry_kept_i	noentry_kept
+noentry_snap_one	noentry_snap
+noentry_upper_i	NOENTRY_CASE
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'noentry_kept'
+----
+1
+
+# a listing of another database reads the indexes of this one as well
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 'memory'
+----
+0
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name IN ('noentry_empty', 'noentry_view')
+----
+0
+
+# the index keeps its name, another index cannot take it
+statement error
+CREATE INDEX noentry_empty_one ON s.public.noentry_kept (i)
+----
+already exists
+
+# and it can be dropped
+statement ok
+DROP INDEX s.public.noentry_empty_one
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''noentry_empty_one''')
+----
+0
+
+# a transaction with an older snapshot, with the staleness check it gets the tables as they are now
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.public.noentry_kept
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE noentry_snap DROP COLUMN i')
+
+query I con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name IN ('noentry_kept_i', 'noentry_gone_i')
+----
+2
+
+statement ok con1
+COMMIT
+
+statement ok
+CALL postgres_clear_cache()
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%' ORDER BY 1
+----
+noentry_gone_i	noentry_gone
+noentry_kept_i	noentry_kept
+noentry_upper_i	NOENTRY_CASE
+
+# a table that loses its last column has no entry either, a rollback brings the column back
+statement ok
+CREATE INDEX noentry_last_one ON s.public.noentry_last ((abs(1)))
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.public.noentry_last DROP COLUMN i
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%' ORDER BY 1
+----
+noentry_gone_i	noentry_gone
+noentry_kept_i	noentry_kept
+noentry_upper_i	NOENTRY_CASE
+
+statement ok
+ROLLBACK
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%' ORDER BY 1
+----
+noentry_gone_i	noentry_gone
+noentry_kept_i	noentry_kept
+noentry_last_one	noentry_last
+noentry_upper_i	NOENTRY_CASE
+
+statement ok
+ALTER TABLE s.public.noentry_last DROP COLUMN i
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%' ORDER BY 1
+----
+noentry_gone_i	noentry_gone
+noentry_kept_i	noentry_kept
+noentry_upper_i	NOENTRY_CASE
+
+# only a table without columns hides its indexes, the index of a table that is gone is not left out
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE noentry_gone')
+
+statement error
+SELECT count(*) FROM s.public.noentry_gone
+----
+does not exist
+
+statement error
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%'
+----
+Table with name noentry_gone does not exist
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP MATERIALIZED VIEW noentry_view')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE noentry_empty, noentry_last, noentry_kept, noentry_snap')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE noentry_case, "NOENTRY_CASE"')
+
+endloop
+
+endloop
+
+statement ok
+RESET pg_staleness_query_enabled
+
+# with the information schema no index is read from Postgres, the indexes of the session are listed
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_kept (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE noentry_last (i INTEGER)')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE INDEX noentry_kept_i ON s.public.noentry_kept (i)
+
+statement ok
+CREATE INDEX noentry_last_one ON s.public.noentry_last ((abs(1)))
+
+statement ok
+ALTER TABLE s.public.noentry_last DROP COLUMN i
+
+query II
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name LIKE 'noentry_%' ORDER BY 1
+----
+noentry_kept_i	noentry_kept
+
+statement ok
+DROP INDEX s.public.noentry_last_one
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''noentry_last_one''')
+----
+0
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE noentry_last, noentry_kept')
