@@ -1,0 +1,156 @@
+# name: test/sql/storage/postgres_query_command_beside_scan.test
+# description: A scan beside a command of postgres_query in the same statement does not wait for the lock of the command
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS command_beside_scan')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE command_beside_scan AS SELECT 1::REAL AS f FROM generate_series(1, 20000)')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE command_beside_scan')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a scan of this table has several tasks and threads, from Postgres 14 on
+statement ok
+SET pg_pages_per_task = 10
+
+statement ok
+SET VARIABLE ranges = (SELECT * FROM postgres_query('s',
+    'SELECT current_setting(''server_version_num'')::INTEGER >= 140000'))
+
+statement ok
+SET threads = 4
+
+# a reader of another connection that waits for the lock is stopped, it would wait for the end of its own statement
+statement ok
+SET pg_statement_timeout_millis = 5000
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query I
+SELECT count(*) FROM s.command_beside_scan,
+     (SELECT * FROM postgres_query('s', 'LOCK TABLE command_beside_scan IN ACCESS EXCLUSIVE MODE')) AS w
+----
+20000
+
+# one statement reads the table
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"command_beside_scan"%'
+----
+1
+
+query I
+SELECT count(*) FROM s.command_beside_scan
+WHERE (SELECT count(*) FROM postgres_query('s', 'LOCK TABLE command_beside_scan IN ACCESS EXCLUSIVE MODE')) = 1
+----
+20000
+
+# the command is the input of another table function
+query I
+SELECT count(*) FROM s.command_beside_scan,
+     summary((SELECT * FROM postgres_query('s', 'LOCK TABLE command_beside_scan IN ACCESS EXCLUSIVE MODE'))) AS w
+----
+20000
+
+statement ok
+SET threads = 1
+
+query I
+SELECT count(*) FROM s.command_beside_scan,
+     (SELECT * FROM postgres_query('s', 'LOCK TABLE command_beside_scan IN ACCESS EXCLUSIVE MODE')) AS w
+----
+20000
+
+statement ok
+SET threads = 4
+
+# a postgres_query that returns rows leaves the scan its readers
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.command_beside_scan, (SELECT * FROM postgres_query('s', 'SELECT 1')) AS w
+----
+20000
+
+query I
+SELECT (count(*) > 1) = getvariable('ranges') FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"command_beside_scan"%'
+----
+true
+
+# a postgres_execute counts as a command whatever it returns
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.command_beside_scan, (SELECT * FROM postgres_execute('s', 'SELECT 1')) AS w
+----
+20000
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"command_beside_scan"%'
+----
+1
+
+# a command on a pinned connection leaves the scan its readers as well
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT count(*) FROM s.command_beside_scan,
+     (SELECT * FROM postgres_query('s', 'SET application_name = ''pinned''', connection=getvariable('conn'))) AS w
+----
+20000
+
+query I
+SELECT (count(*) > 1) = getvariable('ranges') FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"command_beside_scan"%'
+----
+true
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+statement ok
+CALL disable_logging()
+
+# all rows come from one state of the table
+query I
+SELECT count(*) = 20000 AND sum(f % 3) IN (20000, 40000)
+FROM s.command_beside_scan, (SELECT * FROM postgres_query('s', 'UPDATE command_beside_scan SET f = 3 - f')) AS w
+----
+true
+
+# the scan reads the table before or after the command
+query I
+SELECT count(*) IN (0, 20000)
+FROM s.command_beside_scan, (SELECT * FROM postgres_query('s', 'TRUNCATE command_beside_scan')) AS w
+----
+true
+
+statement ok
+RESET pg_statement_timeout_millis
+
+statement ok
+DROP TABLE s.command_beside_scan
+
+statement ok
+DETACH s
