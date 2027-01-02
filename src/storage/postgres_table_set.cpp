@@ -189,6 +189,8 @@ void PostgresTableSet::AddColumn(optional_ptr<ClientContext> context, optional_p
 	PostgresType postgres_type;
 	auto column_type = PostgresUtils::TypeToLogicalType(context, schema, type_config, type_info, postgres_type);
 	table_info.postgres_types.push_back(std::move(postgres_type));
+	// the information schema does not have the OID of the type
+	table_info.postgres_type_oids.push_back(result.IsNull(row, 17) ? 0 : result.GetInt64(row, 17));
 	table_info.postgres_names.push_back(column_name);
 	string type_name =
 	    type_info.type_schema.empty() ? string() : PostgresUtils::WriteIdentifier(type_info.type_schema) + ".";
