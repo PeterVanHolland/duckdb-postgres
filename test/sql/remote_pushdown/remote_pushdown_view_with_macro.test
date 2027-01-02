@@ -1,0 +1,105 @@
+# name: test/sql/remote_pushdown/remote_pushdown_view_with_macro.test
+# description: A view whose query has a macro in a WITH clause is not pushed down without the macro
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+DROP VIEW IF EXISTS s.rp_with_macro_view
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_with_macro AS SELECT 5 AS i
+
+# the macro has the name of a function that the pushdown knows
+query I
+WITH MACRO abs(x) AS x + 100 SELECT abs(i) AS a FROM s.rp_with_macro
+----
+105
+
+# Postgres has no such macro, the view is not created with a call of its own abs
+statement error
+CREATE VIEW s.rp_with_macro_view AS WITH MACRO abs(x) AS x + 100 SELECT abs(i) AS a FROM s.rp_with_macro
+----
+syntax error
+
+# in a subquery, in a CTE, beside a CTE, in a scalar subquery and in a branch of a set operation
+statement error
+CREATE VIEW s.rp_with_macro_view AS SELECT a FROM (WITH MACRO abs(x) AS x + 100 SELECT abs(i) AS a FROM s.rp_with_macro)
+----
+syntax error
+
+statement error
+CREATE VIEW s.rp_with_macro_view AS
+WITH c AS (WITH MACRO abs(x) AS x + 100 SELECT abs(i) AS a FROM s.rp_with_macro) SELECT a FROM c
+----
+syntax error
+
+statement error
+CREATE VIEW s.rp_with_macro_view AS
+WITH MACRO abs(x) AS x + 100, c AS (SELECT abs(i) AS a FROM s.rp_with_macro) SELECT a FROM c
+----
+syntax error
+
+statement error
+CREATE VIEW s.rp_with_macro_view AS SELECT (WITH MACRO abs(x) AS x + 100 SELECT abs(i)) AS a FROM s.rp_with_macro
+----
+syntax error
+
+statement error
+CREATE VIEW s.rp_with_macro_view AS
+SELECT i AS a FROM s.rp_with_macro UNION ALL (WITH MACRO abs(x) AS x + 100 SELECT abs(i) FROM s.rp_with_macro)
+----
+syntax error
+
+statement error
+CREATE OR REPLACE VIEW s.rp_with_macro_view AS WITH MACRO abs(x) AS x + 100 SELECT abs(i) AS a FROM s.rp_with_macro
+----
+syntax error
+
+# a macro that the query never calls keeps the statement out as well, as without the pushdown
+statement error
+CREATE VIEW s.rp_with_macro_view AS WITH MACRO plus_hundred(x) AS x + 100 SELECT i AS a FROM s.rp_with_macro
+----
+syntax error
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT viewname FROM pg_views WHERE viewname = ''rp_with_macro_view''')
+----
+0
+
+# a CREATE TABLE AS keeps the macro, DuckDB computes its query
+statement ok
+CREATE OR REPLACE TABLE s.rp_with_macro_copy AS WITH MACRO abs(x) AS x + 100 SELECT abs(i) AS a FROM s.rp_with_macro
+
+query I
+SELECT a FROM s.rp_with_macro_copy
+----
+105
+
+# a view with a CTE and no macro is pushed down
+query II
+EXPLAIN CREATE VIEW s.rp_with_macro_view AS WITH c AS (SELECT abs(i - 10) AS a FROM s.rp_with_macro) SELECT a FROM c
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*CREATE VIEW "public"."rp_with_macro_view" AS WITH "c" AS .*
+
+statement ok
+CREATE VIEW s.rp_with_macro_view AS WITH c AS (SELECT abs(i - 10) AS a FROM s.rp_with_macro) SELECT a FROM c
+
+query I
+SELECT a FROM s.rp_with_macro_view
+----
+5
+
+statement ok
+DROP VIEW s.rp_with_macro_view
+
+statement ok
+DROP TABLE s.rp_with_macro_copy
+
+statement ok
+DROP TABLE s.rp_with_macro

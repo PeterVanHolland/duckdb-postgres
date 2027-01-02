@@ -847,6 +847,10 @@ bool PostgresCapabilities::SupportsResultModifiers(
 }
 
 bool PostgresCapabilities::SupportsCTEMap(const CommonTableExpressionMap &cte_map) {
+	if (!cte_map.macros.empty()) {
+		// a macro of the WITH clause is not written, Postgres would call a function of its own with that name
+		return false;
+	}
 	for (auto &cte_pair : cte_map.map) {
 		auto &cte_info = *cte_pair.second;
 		if (!cte_info.key_targets.empty()) {

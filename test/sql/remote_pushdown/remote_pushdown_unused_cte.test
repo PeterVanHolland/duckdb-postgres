@@ -1,0 +1,335 @@
+# name: test/sql/remote_pushdown/remote_pushdown_unused_cte.test
+# description: A CTE that nothing reads is not sent to Postgres, DuckDB does not check it either
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+DROP VIEW IF EXISTS s.rp_unused_cte_view
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_unused_cte AS SELECT i, i % 3 AS g FROM range(6) t(i)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_unused_cte_other AS SELECT i FROM range(3) t(i)
+
+# a column that does not exist, and an operator that Postgres does not have
+query I
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT count(*) FROM s.rp_unused_cte
+----
+6
+
+query I
+WITH unused AS (SELECT i::VARCHAR + 1 FROM s.rp_unused_cte) SELECT count(*) FROM s.rp_unused_cte
+----
+6
+
+# the query is still pushed down
+query II
+EXPLAIN WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT count(*) FROM s.rp_unused_cte
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT count\(\*\) AS "count_star\(\)" FROM "public"\."rp_unused_cte".*
+
+query II
+EXPLAIN WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT count(*) FROM s.rp_unused_cte
+----
+physical_plan	<!REGEX>:(?s).*WITH.*
+
+# used and unused CTEs
+query I
+WITH used AS (SELECT g, sum(i) AS s FROM s.rp_unused_cte GROUP BY g), unused AS (SELECT no_such_column FROM used)
+SELECT count(*) FROM used
+----
+3
+
+query II
+EXPLAIN WITH used AS (SELECT g, sum(i) AS s FROM s.rp_unused_cte GROUP BY g),
+unused AS (SELECT no_such_column FROM used) SELECT count(*) FROM used
+----
+physical_plan	<REGEX>:(?s).*WITH "used" AS \(SELECT.*\) SELECT count\(\*\) AS "count_star\(\)" FROM "used".*
+
+query II
+EXPLAIN WITH used AS (SELECT g, sum(i) AS s FROM s.rp_unused_cte GROUP BY g),
+unused AS (SELECT no_such_column FROM used) SELECT count(*) FROM used
+----
+physical_plan	<!REGEX>:(?s).*"unused".*
+
+# unused CTE dependencies
+query I
+WITH u1 AS (SELECT no_such_column FROM s.rp_unused_cte), u2 AS (SELECT * FROM u1) SELECT count(*) FROM s.rp_unused_cte
+----
+6
+
+# CTEs read through another CTE and in a subquery
+query I
+WITH a AS (SELECT i FROM s.rp_unused_cte WHERE i > 1), b AS (SELECT i FROM a WHERE i < 5) SELECT count(*) FROM b
+----
+3
+
+query II
+EXPLAIN WITH a AS (SELECT i FROM s.rp_unused_cte WHERE i > 1), b AS (SELECT i FROM a WHERE i < 5)
+SELECT count(*) FROM b
+----
+physical_plan	<REGEX>:(?s).*WITH "a" AS \(SELECT.*\), "b" AS \(SELECT.*FROM "a".*\) SELECT count.*FROM "b".*
+
+query I
+WITH c AS (SELECT max(i) AS m FROM s.rp_unused_cte), unused AS (SELECT no_such_column FROM c)
+SELECT count(*) FROM s.rp_unused_cte WHERE i < (SELECT m FROM c)
+----
+5
+
+# an unused CTE with the name of a CTE of a subquery
+query I
+WITH c AS (SELECT no_such_column FROM s.rp_unused_cte)
+SELECT count(*) FROM (WITH c AS (SELECT i FROM s.rp_unused_cte) SELECT * FROM c) t
+----
+6
+
+query II
+EXPLAIN WITH c AS (SELECT no_such_column FROM s.rp_unused_cte)
+SELECT count(*) FROM (WITH c AS (SELECT i FROM s.rp_unused_cte) SELECT * FROM c) t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# an unused CTE of a subquery reads a CTE of the query
+query I
+WITH bad AS (SELECT no_such_column FROM s.rp_unused_cte)
+SELECT count(*) FROM (WITH unused AS (SELECT * FROM bad) SELECT * FROM s.rp_unused_cte) q
+----
+6
+
+# a CTE of a subquery reads the CTE of the query, the unused one with that name comes after it
+query I
+WITH c AS (SELECT i FROM s.rp_unused_cte) SELECT count(*)
+FROM (WITH d AS (SELECT i FROM c), c AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT * FROM d) q
+----
+6
+
+# a CTE with its own CTE in front of another CTE
+query I
+WITH a AS (WITH x AS (SELECT i FROM s.rp_unused_cte) SELECT i FROM x), b AS (SELECT i FROM a WHERE i > 0),
+c AS (SELECT i FROM b WHERE i < 5) SELECT count(*) FROM c
+----
+4
+
+# a CTE name in another case
+query I
+WITH MyCte AS (SELECT i FROM s.rp_unused_cte) SELECT sum(I) FROM mycte
+----
+15
+
+# a CTE with a subquery without an alias in front of a query with one
+query I
+WITH c AS (SELECT unnamed_subquery.* FROM (SELECT i FROM s.rp_unused_cte))
+SELECT count(*) FROM c, (SELECT i FROM s.rp_unused_cte_other)
+----
+18
+
+# Postgres gets a name for each subquery without an alias, a CTE with one cannot be removed and DuckDB runs the query
+query I
+WITH unused AS (SELECT * FROM (SELECT 1)) SELECT count(unnamed_subquery2.i)
+FROM (SELECT i FROM s.rp_unused_cte), (SELECT i FROM s.rp_unused_cte_other)
+----
+18
+
+query I
+WITH unused AS (SELECT no_such_column FROM (SELECT i FROM s.rp_unused_cte)) SELECT count(*) FROM s.rp_unused_cte
+----
+6
+
+# the same for an unused CTE inside of an expression, whose text can be the name of a column
+query I
+SELECT (WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT count(*) FROM s.rp_unused_cte)
+----
+6
+
+# recursive CTEs
+query I
+WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3),
+unused AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT count(*) FROM s.rp_unused_cte, r
+----
+18
+
+query I
+WITH RECURSIVE r(n) AS (SELECT no_such_column FROM s.rp_unused_cte UNION ALL SELECT n FROM r),
+c AS (SELECT i FROM s.rp_unused_cte) SELECT count(*) FROM c
+----
+6
+
+query II
+EXPLAIN WITH RECURSIVE r(n) AS (SELECT no_such_column FROM s.rp_unused_cte UNION ALL SELECT n FROM r),
+c AS (SELECT i FROM s.rp_unused_cte) SELECT count(*) FROM c
+----
+physical_plan	<REGEX>:(?s).*WITH "c" AS \(SELECT.*\) SELECT count.*FROM "c".*
+
+query II
+EXPLAIN WITH RECURSIVE r(n) AS (SELECT no_such_column FROM s.rp_unused_cte UNION ALL SELECT n FROM r),
+c AS (SELECT i FROM s.rp_unused_cte) SELECT count(*) FROM c
+----
+physical_plan	<!REGEX>:(?s).*RECURSIVE.*
+
+# the first term of a recursive CTE of a subquery reads the CTE of that name of the query
+query I
+WITH c AS (SELECT i FROM s.rp_unused_cte WHERE i < 2) SELECT count(*)
+FROM (WITH RECURSIVE c AS (SELECT i FROM c UNION ALL SELECT i + 10 FROM c WHERE i < 10) SELECT * FROM c) q
+----
+4
+
+query I
+WITH c AS (SELECT i FROM s.rp_unused_cte WHERE i < 2) SELECT count(*)
+FROM (WITH RECURSIVE c AS (SELECT i FROM c UNION SELECT 5 FROM c) SELECT * FROM c) q
+----
+3
+
+# a CTE of a recursive CTE of a subquery reads the CTE of that name of the query
+query I
+WITH c AS (SELECT i FROM s.rp_unused_cte WHERE i < 2) SELECT count(*) FROM (WITH RECURSIVE c AS (
+WITH seed AS (SELECT i FROM c) SELECT i FROM seed UNION ALL SELECT i + 10 FROM c WHERE i < 10) SELECT * FROM c) q
+----
+4
+
+# an unused CTE with the name of a recursive CTE of a subquery
+query I
+WITH r AS (SELECT no_such_column FROM s.rp_unused_cte), o AS (SELECT min(i) AS n FROM s.rp_unused_cte)
+SELECT count(*) FROM (WITH RECURSIVE r(n) AS (SELECT n FROM o UNION SELECT 5 FROM r) SELECT * FROM r) q
+----
+2
+
+# CREATE TABLE AS and CREATE VIEW. The views have no comparison, a database with another collation than C gets a
+# view with one as it is written
+statement ok
+CREATE OR REPLACE TABLE s.rp_unused_cte_made AS
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) SELECT i FROM s.rp_unused_cte WHERE i > 2
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte), used AS (SELECT i FROM s.rp_unused_cte)
+SELECT i FROM used
+
+query II
+SELECT (SELECT count(*) FROM s.rp_unused_cte_made), (SELECT count(*) FROM s.rp_unused_cte_view)
+----
+3	6
+
+# the unused CTE does not decide whether the statement is pushed down
+query II
+EXPLAIN CREATE OR REPLACE TABLE s.rp_unused_cte_made AS
+WITH unused AS (SELECT i::VARCHAR + 1 FROM s.rp_unused_cte_made) SELECT i FROM s.rp_unused_cte
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*INSERT INTO.*
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
+WITH unused AS (SELECT i::VARCHAR + 1 FROM s.rp_unused_cte) SELECT g FROM s.rp_unused_cte
+
+query I
+SELECT count(g) FROM s.rp_unused_cte_view
+----
+6
+
+# DuckDB runs a CREATE TABLE AS with a CTE that cannot be removed, a CREATE VIEW keeps the CTE
+statement ok
+CREATE OR REPLACE TABLE s.rp_unused_cte_made AS
+WITH unused AS (SELECT no_such_column FROM (SELECT i FROM s.rp_unused_cte)) SELECT i FROM s.rp_unused_cte WHERE i > 3
+
+query I
+SELECT count(*) FROM s.rp_unused_cte_made
+----
+2
+
+query II
+EXPLAIN CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
+WITH unused AS (SELECT * FROM (SELECT 1 AS x)) SELECT i FROM s.rp_unused_cte
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WITH "unused" AS.*
+
+# the text of an expression without an alias is the name of its column, a CTE in it stays
+statement ok
+CREATE OR REPLACE TABLE s.rp_unused_cte_made AS
+SELECT (WITH unused AS (SELECT 1) SELECT count(*) FROM s.rp_unused_cte)
+
+query I
+SELECT column_name LIKE '(WITH unused AS%' FROM duckdb_columns() WHERE table_name = 'rp_unused_cte_made'
+----
+true
+
+# DuckDB drops the catalog name of a table in a view, a CTE of that name stays and the view is not pushed down
+query II
+EXPLAIN CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
+WITH rp_unused_cte_other AS (SELECT 99 AS i) SELECT i FROM s.rp_unused_cte_other
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a view with a macro in its WITH clause is not pushed down, Postgres refuses the macro
+statement error
+CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
+WITH c AS (SELECT 0 AS zero), MACRO abs(x) AS (SELECT CASE WHEN x < 0 THEN -x ELSE x END + zero FROM c)
+SELECT abs(-3) AS result
+----
+syntax error
+
+# a statement with a COPY in a CTE stays as it is
+statement error
+CREATE OR REPLACE VIEW s.rp_unused_cte_view AS
+WITH c AS (COPY (SELECT i FROM s.rp_unused_cte) TO '{TEST_DIR}/rp_unused_cte.csv') SELECT i FROM s.rp_unused_cte
+----
+COPY statements are not allowed as CTE bodies inside a VIEW
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_unused_cte_made AS
+WITH c AS (COPY (SELECT i FROM s.rp_unused_cte) TO '{TEST_DIR}/rp_unused_cte.csv') SELECT * FROM c
+
+query I
+SELECT * FROM s.rp_unused_cte_made
+----
+6
+
+statement ok
+DROP VIEW s.rp_unused_cte_view
+
+statement ok
+DROP TABLE s.rp_unused_cte_made
+
+# statements that change data
+statement ok
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) DELETE FROM s.rp_unused_cte WHERE i = 5
+
+statement ok
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) UPDATE s.rp_unused_cte SET g = g + 10 WHERE i = 0
+
+statement ok
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte) INSERT INTO s.rp_unused_cte VALUES (7, 1)
+
+query II
+SELECT i, g FROM s.rp_unused_cte ORDER BY i
+----
+0	10
+1	1
+2	2
+3	0
+4	1
+7	1
+
+# an unused CTE that changes data runs, with the CTE that it reads
+query I
+WITH unused AS (SELECT no_such_column FROM s.rp_unused_cte), gone AS (SELECT 7 AS i),
+d AS (DELETE FROM s.rp_unused_cte WHERE i IN (SELECT i FROM gone) RETURNING i)
+SELECT count(*) FROM s.rp_unused_cte_other
+----
+3
+
+query I
+SELECT count(*) FROM s.rp_unused_cte
+----
+5
+
+statement ok
+DROP TABLE s.rp_unused_cte
+
+statement ok
+DROP TABLE s.rp_unused_cte_other
