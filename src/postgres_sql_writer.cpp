@@ -772,16 +772,20 @@ static string PostgresExactNumericType(const LogicalType &type) {
 	}
 }
 
-string PostgresSQLWriter::WriteResultCast(const string &expr, const LogicalType &type) {
+string PostgresSQLWriter::WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant) {
 	auto exact_type = PostgresExactNumericType(type);
+	if (exact_type.empty() && integer_constant && type.IsIntegral()) {
+		// the constant is written as a number, for which Postgres infers INTEGER, BIGINT or NUMERIC
+		exact_type = PostgresUtils::TypeToString(PostgresUtils::ToPostgresType(type));
+	}
 	return exact_type.empty() ? expr : "CAST(" + expr + " AS " + exact_type + ")";
 }
 
-string PostgresSQLWriter::WriteResultCast(const string &expr, idx_t column_index) {
+string PostgresSQLWriter::WriteResultCast(const string &expr, idx_t column_index, bool integer_constant) {
 	if (!result_types || column_index >= result_types->size()) {
 		return expr;
 	}
-	return WriteResultCast(expr, (*result_types)[column_index]);
+	return WriteResultCast(expr, (*result_types)[column_index], integer_constant);
 }
 
 //===--------------------------------------------------------------------===//
@@ -3770,6 +3774,7 @@ void PostgresSQLWriter::WriteCreateView(CreateViewInfo &info, PostgresWriterResu
 	});
 	CollectResultNodes(query);
 	this->result_types = &result_types;
+	this->view_result = true;
 	auto entry_name = ResolveEntryName(info.GetQualifiedName());
 	auto view_name =
 	    PostgresUtils::WriteIdentifier(entry_name.first) + "." + PostgresUtils::WriteIdentifier(entry_name.second);
@@ -3789,6 +3794,7 @@ void PostgresSQLWriter::WriteCreateView(CreateViewInfo &info, PostgresWriterResu
 	}
 	result.sql += " AS " + WriteQueryNode(query);
 	this->result_types = nullptr;
+	this->view_result = false;
 }
 
 pair<string, string> PostgresSQLWriter::ResolveEntryName(const QualifiedName &name) {
@@ -4050,7 +4056,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	}
 	// the types DuckDB binds the result to are known for the result nodes - if the select-list entries map
 	// one-to-one to the result columns
-	bool use_result_types = result_nodes.count(&node) > 0;
+	bool result_node = result_nodes.count(&node) > 0;
+	bool use_result_types = result_node;
 	for (auto &select_expr : node.select_list) {
 		if (select_expr->GetExpressionClass() == ExpressionClass::STAR) {
 			use_result_types = false;
@@ -4063,13 +4070,18 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		auto &select_expr = *node.select_list[i];
 		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
+		Value constant;
+		// nothing casts the columns of a view to the types that DuckDB binds
+		bool integer_constant = view_result && result_node &&
+		                        PostgresCapabilities::TryGetConstantValue(select_expr, constant) && !constant.IsNull();
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
 		} else if (use_result_types) {
-			result += WriteResultCast(expr_str, i);
+			result += WriteResultCast(expr_str, i, integer_constant);
 		} else {
 			auto type = InferType(select_expr);
-			result += type.id() == LogicalTypeId::INVALID ? expr_str : WriteResultCast(expr_str, type);
+			result +=
+			    type.id() == LogicalTypeId::INVALID ? expr_str : WriteResultCast(expr_str, type, integer_constant);
 		}
 		if (!select_expr.GetAlias().empty()) {
 			result += " AS " + WriteIdentifier(select_expr.GetAlias());

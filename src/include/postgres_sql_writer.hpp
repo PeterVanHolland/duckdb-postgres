@@ -129,8 +129,8 @@ private:
 	bool IsCTEReference(const BaseTableRef &ref);
 
 	void CollectResultNodes(const QueryNode &node);
-	string WriteResultCast(const string &expr, idx_t column_index);
-	string WriteResultCast(const string &expr, const LogicalType &type);
+	string WriteResultCast(const string &expr, idx_t column_index, bool integer_constant = false);
+	string WriteResultCast(const string &expr, const LogicalType &type, bool integer_constant = false);
 	//! The type DuckDB binds an expression at the current position in the query to - INVALID if unknown
 	LogicalType InferType(const ParsedExpression &expr);
 	LogicalType InferTypeInternal(const ParsedExpression &expr);
@@ -247,6 +247,8 @@ private:
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
 	optional_ptr<const vector<LogicalType>> result_types;
+	//! Whether the result is the columns of a view, which have the types that Postgres infers
+	bool view_result = false;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
