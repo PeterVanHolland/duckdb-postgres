@@ -53,6 +53,9 @@ public:
 	//! The types of the columns within Postgres when the table was loaded, see PostgresTableEntry, or when the query
 	//! was described
 	vector<PostgresColumnType> postgres_column_types;
+	//! The types that Postgres describes for the columns that are written with a type modifier of the catalog, see
+	//! PostgresTableEntry - empty for a query
+	vector<PostgresColumnType> postgres_input_types;
 	vector<string> names;
 	vector<LogicalType> types;
 
