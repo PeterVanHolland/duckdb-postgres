@@ -211,6 +211,7 @@ private:
 	string WriteSubquery(const SubqueryExpression &subquery);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
 	string WriteConstant(const Value &value);
+	string WriteComparison(ExpressionType type, const ParsedExpression &left, const ParsedExpression &right);
 	string WriteType(const LogicalType &type);
 	string WriteIdentifier(const Identifier &identifier);
 	string WriteIdentifier(const string &identifier);

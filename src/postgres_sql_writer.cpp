@@ -2242,6 +2242,15 @@ string PostgresSQLWriter::WriteOperator(const OperatorExpression &op) {
 
 string PostgresSQLWriter::WriteCase(const CaseExpression &case_expr) {
 	string result = "CASE";
+	for (auto &check : case_expr.SimpleChecks()) {
+		vector<string> conditions;
+		for (auto &alternative : check.when) {
+			conditions.push_back(
+			    WriteComparison(alternative.comparison_type, *case_expr.CaseOperand(), *alternative.expression));
+		}
+		auto condition = conditions.size() == 1 ? conditions[0] : "(" + StringUtil::Join(conditions, " OR ") + ")";
+		result += " WHEN " + condition + " THEN " + WriteExpression(*check.then_expr);
+	}
 	for (auto &check : case_expr.CaseChecks()) {
 		result += " WHEN " + WriteExpression(*check.when_expr);
 		result += " THEN " + WriteExpression(*check.then_expr);
@@ -2374,6 +2383,15 @@ string PostgresSQLWriter::WriteStringOperand(const ParsedExpression &expr) {
 	return WriteCast(expr_str, type, LogicalType::VARCHAR);
 }
 
+string PostgresSQLWriter::WriteComparison(ExpressionType type, const ParsedExpression &left,
+                                          const ParsedExpression &right) {
+	vector<reference<const ParsedExpression>> operands {left, right};
+	bool ordering = type != ExpressionType::COMPARE_EQUAL && type != ExpressionType::COMPARE_NOTEQUAL &&
+	                type != ExpressionType::COMPARE_DISTINCT_FROM && type != ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+	auto written = WriteComparisonOperands(operands, ordering);
+	return "(" + written[0] + " " + PostgresComparisonOperator(type) + " " + written[1] + ")";
+}
+
 string PostgresSQLWriter::WriteOrderedOperand(const string &expr_str, const LogicalType &type) {
 	if (catalog.HasBinaryCollation()) {
 		// the database orders strings like DuckDB
@@ -2448,13 +2466,7 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		return WriteWindow(expr.Cast<WindowExpression>());
 	case ExpressionClass::COMPARISON: {
 		auto &comparison = expr.Cast<ComparisonExpression>();
-		vector<reference<const ParsedExpression>> operands {comparison.Left(), comparison.Right()};
-		bool ordering = expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
-		                expr.GetExpressionType() != ExpressionType::COMPARE_NOTEQUAL &&
-		                expr.GetExpressionType() != ExpressionType::COMPARE_DISTINCT_FROM &&
-		                expr.GetExpressionType() != ExpressionType::COMPARE_NOT_DISTINCT_FROM;
-		auto written = WriteComparisonOperands(operands, ordering);
-		return "(" + written[0] + " " + PostgresComparisonOperator(expr.GetExpressionType()) + " " + written[1] + ")";
+		return WriteComparison(expr.GetExpressionType(), comparison.Left(), comparison.Right());
 	}
 	case ExpressionClass::CONJUNCTION: {
 		auto &conjunction = expr.Cast<ConjunctionExpression>();
@@ -4077,7 +4089,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		           select_expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
 			// name the column the way DuckDB does - Postgres names e.g. CAST(x AS INTEGER) after "x", which can
 			// make references to "x" (e.g. in the ORDER BY) ambiguous, or break references to the column by name
-			result += " AS " + PostgresUtils::WriteIdentifier(PostgresColumnAlias(select_expr.ToString(), i));
+			auto name = select_expr.GetName().GetIdentifierName();
+			result += " AS " + PostgresUtils::WriteIdentifier(PostgresColumnAlias(name, i));
 		}
 	}
 	if (node.from_table && node.from_table->type != TableReferenceType::EMPTY_FROM) {
