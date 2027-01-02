@@ -25,6 +25,12 @@ struct Param {
 
 static Param CreateVarcharParam(Value &value) {
 	const string &str = StringValue::Get(value);
+	if (str.find('\0') != string::npos) {
+		// libpq reads a parameter in text format up to its first NULL byte
+		throw InvalidInputException("Attempting to send a VARCHAR parameter with a NULL-byte. Postgres does not "
+		                            "support NULL-bytes in VARCHAR values.\n* SET pg_null_byte_replacement='' "
+		                            "to remove NULL bytes or replace them with another character");
+	}
 	return Param(str.c_str(), static_cast<int>(str.length()), FORMAT_TEXT);
 }
 
