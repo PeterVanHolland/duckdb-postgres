@@ -345,7 +345,7 @@ bool PostgresCapabilities::SupportsFunction(const FunctionExpression &func) {
 	auto &function_name = func.FunctionName().GetIdentifierName();
 	// Scalar functions that can be pushed into Postgres - either because name and semantics are
 	// identical, or because PostgresSQLWriter rewrites them during serialization:
-	//   "/"            - DuckDB's division always yields a DOUBLE, serialized with a float8 cast
+	//   "/"            - serialized with a float8 cast, a division with a FLOAT result is not pushed in a query
 	//   "~~"/"!~~"     - [NOT] LIKE, serialized with an empty ESCAPE clause (Postgres' default escape
 	//                    character is backslash, DuckDB's LIKE has no default escape character)
 	//   "len"          - serialized as length

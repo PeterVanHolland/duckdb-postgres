@@ -1,0 +1,40 @@
+# name: test/sql/remote_pushdown/remote_pushdown_float_arithmetic_time_zone.test
+# description: Test that the check of FLOAT arithmetic does not add a time zone request to a statement that is pushed
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+SET TimeZone = 'UTC'
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_float_arith_tz (i INTEGER, f REAL)
+
+statement ok
+INSERT INTO s.rp_float_arith_tz VALUES (1, 0.5)
+
+# the difference of two TIMESTAMP WITH TIME ZONE values does not depend on the time zone
+query II
+EXPLAIN (FORMAT JSON) SELECT first_value(to_timestamp(i)) OVER () - first_value(to_timestamp(i)) OVER () FROM s.rp_float_arith_tz
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*first_value.* - first_value.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT first_value(to_timestamp(i)) OVER () - first_value(to_timestamp(i)) OVER () FROM s.rp_float_arith_tz
+----
+physical_plan	<!REGEX>:(?s).*Preliminary Queries.*
+
+query I
+SELECT first_value(to_timestamp(i)) OVER () - first_value(to_timestamp(i)) OVER () FROM s.rp_float_arith_tz
+----
+00:00:00
+
+statement ok
+DROP TABLE s.rp_float_arith_tz

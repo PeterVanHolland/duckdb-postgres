@@ -1,0 +1,658 @@
+# name: test/sql/remote_pushdown/remote_pushdown_float_arithmetic.test
+# description: Test that arithmetic which DuckDB computes with FLOAT values and Postgres with DOUBLE PRECISION is not pushed
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_float_arith (id INTEGER, sm SMALLINT, i INTEGER, b BIGINT, dec DECIMAL(9,2), f REAL, f2 REAL, d DOUBLE, note VARCHAR, target DECIMAL(18,4), n INTEGER)
+
+statement ok
+INSERT INTO s.rp_float_arith VALUES (1, 3, 16777217, 16777217, 0.10, 0.5, 0.1, 0.5, 'keep', 0, 0), (2, 3, 3, 3, 0.30, 0.1, 0.7, 0.1, 'keep', 0, 0), (3, -7, -7, 33554435, 2.50, 1234.5677, 3.0, 1e10, 'keep', 0, 0), (4, 2, 2, 2, 1.00, 2.5, 1.5, 2.5, 'keep', 0, 0), (5, 7, 16777219, 5, 123456.25, 0.5, 0.3, 0.3, 'keep', 0, 0), (6, 1, 16777217, 16777217, 0.01, 16777216, 16777216, 1, 'keep', 0, 0)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_float_arith_int (id INTEGER, i INTEGER)
+
+statement ok
+INSERT INTO s.rp_float_arith_int VALUES (1, 16777217), (2, 3)
+
+# the test runner compares floating point results with a tolerance: the results are stored in a table of DuckDB and
+# read as text
+
+# arithmetic of two REAL values, with a DOUBLE and of integers is pushed down as it is written
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, f + f2 AS c0, f - f2 AS c1, f * f2 AS c2, f * CAST(0.5 AS FLOAT) AS c3, f + d AS c4, i * d AS c5, i / 2 AS c6, i + b AS c7, f + NULL AS c8, f + '1' AS c9 FROM s.rp_float_arith
+
+query ITTTTTTTTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR), CAST(c4 AS VARCHAR), CAST(c5 AS VARCHAR), CAST(c6 AS VARCHAR), CAST(c7 AS VARCHAR), CAST(c8 AS VARCHAR), CAST(c9 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	0.6	0.4	0.05	0.25	1.0	8388608.5	8388608.5	33554434	NULL	1.5
+2	0.8	-0.59999996	0.07	0.05	0.20000000149011612	0.30000000000000004	1.5	6	NULL	1.1
+3	1237.5677	1231.5677	3703.7031	617.2839	10000001234.567749	-70000000000.0	-3.5	33554428	NULL	1235.5677
+4	4.0	1.0	3.75	1.25	5.0	5.0	1.0	4	NULL	3.5
+5	0.8	0.19999999	0.15	0.25	0.8	5033165.7	8388609.5	16777224	NULL	1.5
+6	33554432.0	0.0	281474980000000.0	8388608.0	16777217.0	16777217.0	8388608.5	33554434	NULL	16777216.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f + f2 AS c0, f - f2 AS c1, f * f2 AS c2, f * CAST(0.5 AS FLOAT) AS c3, f + d AS c4, i * d AS c5, i / 2 AS c6, i + b AS c7, f + NULL AS c8, f + '1' AS c9 FROM s.rp_float_arith
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(\\"f\\" \+ \\"f2\\"\).*\(\\"f\\" - \\"f2\\"\).*\(\\"f\\" \* \\"f2\\"\).*\(\\"f\\" \* CAST\('0\.5' AS REAL\)\).*\(\\"f\\" \+ \\"d\\"\).*\(\\"i\\" \* \\"d\\"\).*\(CAST\(\\"i\\" AS DOUBLE PRECISION\) / 2\).*\(\\"i\\" \+ \\"b\\"\).*\(\\"f\\" \+ NULL\).*\(\\"f\\" \+ '1'\).*
+
+query II
+EXPLAIN (FORMAT JSON) CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, f + f2 AS c0, f - f2 AS c1, f * f2 AS c2, f * CAST(0.5 AS FLOAT) AS c3, f + d AS c4, i * d AS c5, i / 2 AS c6, i + b AS c7, f + NULL AS c8, f + '1' AS c9 FROM s.rp_float_arith
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(\\"f\\" \+ \\"f2\\"\).*
+
+# DuckDB computes with FLOAT values when the other operand is an integer or a decimal, Postgres with DOUBLE PRECISION
+# values: such a statement is not pushed down
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, i + f AS c0, f - b AS c1, sm * f AS c2, b * f2 AS c3 FROM s.rp_float_arith
+
+query ITTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0	-16777216.0	1.5	1677721.6
+2	3.1	-2.9	0.3	2.1
+3	1227.5677	-33553202.0	-8641.975	100663310.0
+4	4.5	0.5	5.0	3.0
+5	16777220.0	-4.5	3.5	1.5
+6	33554432.0	0.0	16777216.0	281474980000000.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, i + f AS c0, f - b AS c1, sm * f AS c2, b * f2 AS c3 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, f * 3 AS c0, f + 1 AS c1, 16777217 * f2 AS c2, f + 0.5 AS c3, f - 16777216.5 AS c4, f * dec AS c5 FROM s.rp_float_arith
+
+query ITTTTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR), CAST(c4 AS VARCHAR), CAST(c5 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	1.5	1.5	1677721.6	1.0	-16777216.0	0.05
+2	0.3	1.1	11744051.0	0.6	-16777216.0	0.030000001
+3	3703.7031	1235.5677	50331648.0	1235.0677	-16775981.0	3086.4194
+4	7.5	3.5	25165824.0	3.0	-16777214.0	2.5
+5	1.5	1.5	5033165.0	1.0	-16777216.0	61728.125
+6	50331648.0	16777216.0	281474980000000.0	16777216.0	0.0	167772.16
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f * 3 AS c0, f + 1 AS c1, 16777217 * f2 AS c2, f + 0.5 AS c3, f - 16777216.5 AS c4, f * dec AS c5 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a division with a FLOAT result is written with DOUBLE PRECISION values
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, f / i AS c0, i / f AS c1, f / 3 AS c2, f / f2 AS c3, f / dec AS c4, f / 0 AS c5, i / (f - f) AS c6 FROM s.rp_float_arith
+
+query ITTTTTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR), CAST(c4 AS VARCHAR), CAST(c5 AS VARCHAR), CAST(c6 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	2.9802322e-08	33554432.0	0.16666667	5.0	5.0	inf	inf
+2	0.033333335	30.0	0.033333335	0.14285715	0.3333333	inf	inf
+3	-176.36682	-0.005670001	411.52258	411.52258	493.8271	inf	-inf
+4	1.25	0.8	0.8333333	1.6666666	2.5	inf	inf
+5	2.9802315e-08	33554440.0	0.16666667	1.6666666	4.0500177e-06	inf	inf
+6	1.0	1.0	5592405.5	1.0	1677721600.0	inf	inf
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f / i AS c0, i / f AS c1, f / 3 AS c2, f / f2 AS c3, f / dec AS c4, f / 0 AS c5, i / (f - f) AS c6 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f - 1 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, 2 * f FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f / f2 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f + CAST(NULL AS INTEGER) FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (f + f2) * i FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, abs(f * 2) FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, CASE WHEN f + i > 0 THEN 1 ELSE 0 END FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f * dec FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f + 0.5 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, b * f FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, sm - f FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, f + CAST(i AS BIGINT) FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# also inside a filter, an aggregate, a cast, a GROUP BY, a window, a subquery and a join condition
+query I
+SELECT id FROM s.rp_float_arith WHERE i + f > 16777217 ORDER BY id
+----
+5
+6
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM s.rp_float_arith WHERE i + f > 16777217 ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT id FROM s.rp_float_arith WHERE f * 3 = 0.3::FLOAT ORDER BY id
+----
+2
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT sum(f * 3) AS c0, avg(f * 3) AS c1, sum(i + f) AS c2, avg(f / 3) AS c3, max(i + f) AS c4, min(f / i) AS c5 FROM s.rp_float_arith WHERE id < 5
+
+query TTTTTT
+SELECT CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR), CAST(c4 AS VARCHAR), CAST(c5 AS VARCHAR) FROM rp_float_result
+----
+3713.003125011921	928.2507812529802	16778451.167748928	103.13897908199579	16777216.0	-176.36682
+
+query II
+EXPLAIN (FORMAT JSON) SELECT sum(f * 3) AS c0, avg(f * 3) AS c1, sum(i + f) AS c2, avg(f / 3) AS c3, max(i + f) AS c4, min(f / i) AS c5 FROM s.rp_float_arith WHERE id < 5
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, CAST(i + f AS INTEGER) AS c0, CAST(f * 3 AS DOUBLE) AS c1, CAST(i + f AS DOUBLE) AS c2, CAST(f * 3 AS DECIMAL(18,10)) AS c3, CAST(i + f AS BIGINT) AS c4 FROM s.rp_float_arith
+
+query ITTTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR), CAST(c4 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216	1.5	16777216.0	1.5000000000	16777216
+2	3	0.30000001192092896	3.0999999046325684	0.3000000119	3
+3	1228	3703.703125	1227.5677490234375	3703.7031250000	1228
+4	4	7.5	4.5	7.5000000000	4
+5	16777220	1.5	16777220.0	1.5000000000	16777220
+6	33554432	50331648.0	33554432.0	50331648.0000000000	33554432
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (i + f) + f2 AS c0, (f * 3) * 3 AS c1, f * i / 3 AS c2, i * f + b * f2 AS c3 FROM s.rp_float_arith
+
+query ITTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0	4.5	2796202.75	10066330.0
+2	3.8	0.90000004	0.1	2.3999999
+3	1230.5677	11111.109	-2880.6582	100654670.0
+4	6.0	22.5	1.6666666	8.0
+5	16777220.0	4.5	2796203.25	8388612.0
+6	50331648.0	150994940.0	93824995000000.0	562949950000000.0
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT i + f AS c0, count(*) AS c1, sum(f * 3) AS c2 FROM s.rp_float_arith GROUP BY i + f
+
+query TTT
+SELECT CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR) FROM rp_float_result ORDER BY 1
+----
+1227.5677	1	3703.703125
+16777216.0	1	1.5
+16777220.0	1	1.5
+3.1	1	0.30000001192092896
+33554432.0	1	50331648.0
+4.5	1	7.5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT i + f AS c0, count(*) AS c1, sum(f * 3) AS c2 FROM s.rp_float_arith GROUP BY i + f
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, sum(i + f) OVER (ORDER BY id) AS c0, rank() OVER (ORDER BY i + f, id) AS c1 FROM s.rp_float_arith
+
+query ITT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0	4
+2	16777219.099999905	1
+3	16778446.667748928	3
+4	16778451.167748928	2
+5	33555671.16774893	5
+6	67110103.16774893	6
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, sum(i + f) OVER (ORDER BY id) AS c0, rank() OVER (ORDER BY i + f, id) AS c1 FROM s.rp_float_arith
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query I
+SELECT id FROM s.rp_float_arith WHERE i = f + 16777216.5 ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.rp_float_arith WHERE id IN (SELECT id FROM s.rp_float_arith WHERE i + f > 16777217) ORDER BY id
+----
+5
+6
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id FROM s.rp_float_arith WHERE id IN (SELECT id FROM s.rp_float_arith WHERE i + f > 16777217) ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+SELECT x.id, y.id FROM s.rp_float_arith x JOIN s.rp_float_arith y ON x.i + x.f = y.f2 + y.f ORDER BY 1, 2
+----
+6	6
+
+query II
+EXPLAIN (FORMAT JSON) SELECT x.id, y.id FROM s.rp_float_arith x JOIN s.rp_float_arith y ON x.i + x.f = y.f2 + y.f ORDER BY 1, 2
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# also with a column of the outer query and with a cast to FLOAT in a statement on a table without a FLOAT column
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT o.i + o.f) AS c0, (SELECT o.f * 3) AS c1 FROM s.rp_float_arith o
+
+query ITT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0	1.5
+2	3.1	0.3
+3	1227.5677	3703.7031
+4	4.5	7.5
+5	16777220.0	1.5
+6	33554432.0	50331648.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT o.i + o.f) AS c0, (SELECT o.f * 3) AS c1 FROM s.rp_float_arith o
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, CAST(0.5 AS FLOAT) + i AS c0, FLOAT '0.5' + i AS c1, i + 0.5::REAL AS c2, TRY_CAST(0.5 AS REAL) + i AS c3, (CAST([0.5] AS FLOAT[]))[1] + i AS c4 FROM s.rp_float_arith_int
+
+query ITTTTT
+SELECT id, CAST(c0 AS VARCHAR), CAST(c1 AS VARCHAR), CAST(c2 AS VARCHAR), CAST(c3 AS VARCHAR), CAST(c4 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0	16777216.0	16777216.0	16777216.0	16777216.0
+2	3.5	3.5	3.5	3.5	3.5
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, CAST(0.5 AS FLOAT) + i AS c0, FLOAT '0.5' + i AS c1, i + 0.5::REAL AS c2, TRY_CAST(0.5 AS REAL) + i AS c3, (CAST([0.5] AS FLOAT[]))[1] + i AS c4 FROM s.rp_float_arith_int
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, CAST(0.5 AS FLOAT) + i FROM s.rp_float_arith_int
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, i + 0.5::REAL FROM s.rp_float_arith_int
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, TRY_CAST(0.5 AS REAL) + i FROM s.rp_float_arith_int
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (CAST([0.5] AS FLOAT[]))[1] + i FROM s.rp_float_arith_int
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# and with a REAL field of a composite column
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_float_arith_comp')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_float_arith_ct')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_float_arith_ct AS (x REAL, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_float_arith_comp (id INTEGER, i INTEGER, c rp_float_arith_ct)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_float_arith_comp VALUES (1, 16777217, ROW(0.5, 1))')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, c.x + i AS c0 FROM s.rp_float_arith_comp
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, c.x + i AS c0 FROM s.rp_float_arith_comp
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DROP TABLE s.rp_float_arith_comp
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_float_arith_ct')
+
+# an operand whose type the writer does not know (a function of a column of the outer query) can be a FLOAT
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT abs(o.f) + o.i) AS c0 FROM s.rp_float_arith o
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0
+2	3.1
+3	1227.5677
+4	4.5
+5	16777220.0
+6	33554432.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT abs(o.f) + o.i) AS c0 FROM s.rp_float_arith o
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT o.i - abs(o.f)) AS c0 FROM s.rp_float_arith o
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0
+2	2.9
+3	-1241.5677
+4	-0.5
+5	16777220.0
+6	0.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT o.i - abs(o.f)) AS c0 FROM s.rp_float_arith o
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT abs(CAST(o.d AS FLOAT)) + o.i) AS c0 FROM s.rp_float_arith o WHERE id = 1
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT abs(CAST(o.d AS FLOAT)) + o.i) AS c0 FROM s.rp_float_arith o WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a column of a subquery in the FROM clause of the outer query has no type for the writer either
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT q.f + q.i) AS c0 FROM (SELECT id, f, i FROM s.rp_float_arith WHERE id = 1) q
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777216.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT q.f + q.i) AS c0 FROM (SELECT id, f, i FROM s.rp_float_arith WHERE id = 1) q
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, CASE WHEN i > 0 THEN max(f) ELSE i END * 2 FROM s.rp_float_arith GROUP BY id, i ORDER BY id
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# without a FLOAT column or cast in the values of the operand, or with a DOUBLE as the other operand, the statement is
+# pushed down as before
+query II
+SELECT id, (SELECT abs(o.i) + o.i) FROM s.rp_float_arith o ORDER BY id
+----
+1	33554434
+2	6
+3	0
+4	4
+5	33554438
+6	33554434
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT abs(o.i) + o.i) FROM s.rp_float_arith o ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(abs\(\\"o\\"\.\\"i\\"\) \+ \\"o\\"\.\\"i\\"\).*
+
+query II
+SELECT id, CASE WHEN f > 0 THEN sum(n) ELSE i END * 2 FROM s.rp_float_arith GROUP BY id, i, f ORDER BY id
+----
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, CASE WHEN f > 0 THEN sum(n) ELSE i END * 2 FROM s.rp_float_arith GROUP BY id, i, f ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*THEN sum\(\\"n\\"\) ELSE \\"i\\" END \* 2\).*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT abs(o.f) + o.d) AS c0 FROM s.rp_float_arith o
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	1.0
+2	0.20000000149011612
+3	10000001234.567749
+4	5.0
+5	0.8
+6	16777217.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT abs(o.f) + o.d) AS c0 FROM s.rp_float_arith o
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(abs\(\\"o\\"\.\\"f\\"\) \+ \\"o\\"\.\\"d\\"\).*
+
+statement ok
+CREATE OR REPLACE TEMPORARY TABLE rp_float_result AS SELECT id, (SELECT (o.f + o.d) + o.i) AS c0 FROM s.rp_float_arith o
+
+query IT
+SELECT id, CAST(c0 AS VARCHAR) FROM rp_float_result ORDER BY id
+----
+1	16777218.0
+2	3.200000001490116
+3	10000001227.567749
+4	7.0
+5	16777219.8
+6	33554434.0
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT (o.f + o.d) + o.i) AS c0 FROM s.rp_float_arith o
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(\(\\"o\\"\.\\"f\\" \+ \\"o\\"\.\\"d\\"\) \+ \\"o\\"\.\\"i\\"\).*
+
+query II
+SELECT id, (SELECT q.i + 1) FROM (SELECT id, i FROM s.rp_float_arith_int) q ORDER BY id
+----
+1	16777218
+2	4
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, (SELECT q.i + 1) FROM (SELECT id, i FROM s.rp_float_arith_int) q ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*\(\\"q\\"\.\\"i\\" \+ 1\).*
+
+# a statement that writes to a Postgres table is pushed down as before: DuckDB writes to it through another path
+query II
+EXPLAIN (FORMAT JSON) UPDATE s.rp_float_arith SET note = 'changed' WHERE f * 2 = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*UPDATE \\"public\\"\.\\"rp_float_arith\\" SET \\"note\\" = 'changed' WHERE \(\(\\"f\\" \* 2\) = .*
+
+statement ok
+UPDATE s.rp_float_arith SET note = 'changed' WHERE f * 2 = 1
+
+query IT
+SELECT id, note FROM s.rp_float_arith ORDER BY id
+----
+1	changed
+2	keep
+3	keep
+4	keep
+5	changed
+6	keep
+
+query II
+EXPLAIN (FORMAT JSON) INSERT INTO s.rp_float_arith (id, i, f) SELECT id + 10, i, f * 2 FROM s.rp_float_arith WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*INSERT INTO \\"public\\"\.\\"rp_float_arith\\" .*SELECT .*\(\\"f\\" \* 2\).*
+
+statement ok
+INSERT INTO s.rp_float_arith (id, i, f) SELECT id + 10, i, f * 2 FROM s.rp_float_arith WHERE id = 1
+
+query IT
+SELECT id, CAST(f AS VARCHAR) FROM s.rp_float_arith WHERE id > 10 ORDER BY id
+----
+11	1.0
+
+query II
+EXPLAIN (FORMAT JSON) DELETE FROM s.rp_float_arith WHERE f * 2 = 2 AND id > 10
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*DELETE FROM \\"public\\"\.\\"rp_float_arith\\" WHERE .*\(\\"f\\" \* 2\) = .*
+
+statement ok
+DELETE FROM s.rp_float_arith WHERE f * 2 = 2 AND id > 10
+
+query I
+SELECT count(*) FROM s.rp_float_arith WHERE id > 10
+----
+0
+
+query II
+EXPLAIN (FORMAT JSON) UPDATE s.rp_float_arith SET f2 = f / 2 WHERE id = 3
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*UPDATE \\"public\\"\.\\"rp_float_arith\\" SET \\"f2\\" = \(CAST\(\\"f\\" AS DOUBLE PRECISION\) / 2\).*
+
+statement ok
+UPDATE s.rp_float_arith SET f2 = f / 2 WHERE id = 3
+
+query IT
+SELECT id, CAST(f2 AS VARCHAR) FROM s.rp_float_arith WHERE id = 3
+----
+3	617.2839
+
+# MERGE requires Postgres 15 - on older versions the statement is executed by the regular MERGE
+query II
+EXPLAIN (FORMAT JSON) MERGE INTO s.rp_float_arith t USING (SELECT 1 AS id) src ON t.id = src.id WHEN MATCHED THEN UPDATE SET target = t.i + t.f
+----
+physical_plan	<REGEX>:(?s).*(POSTGRES_QUERY.*MERGE INTO \\"public\\"\.\\"rp_float_arith\\" .*WHEN MATCHED THEN UPDATE SET \\"target\\" = .*\(\\"t\\"\.\\"i\\" \+ \\"t\\"\.\\"f\\"\)|MERGE_INTO.*PG_UPDATE).*
+
+statement ok
+MERGE INTO s.rp_float_arith t USING (SELECT 1 AS id) src ON t.id = src.id WHEN MATCHED THEN UPDATE SET target = t.i + t.f
+
+# the stored value shows who has added: Postgres with DOUBLE PRECISION values, DuckDB with FLOAT values
+query I
+SELECT CAST(target AS VARCHAR) = CASE WHEN (SELECT v >= 150000 FROM postgres_query('s', 'SELECT current_setting(''server_version_num'')::INT AS v')) THEN '16777217.5000' ELSE '16777216.0000' END FROM s.rp_float_arith WHERE id = 1
+----
+true
+
+query II
+EXPLAIN (FORMAT JSON) WITH changed AS (UPDATE s.rp_float_arith SET n = 7 WHERE id = 1 RETURNING id) SELECT c.id, t.f * 2 FROM changed c JOIN s.rp_float_arith t ON t.id = c.id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WITH \\"changed\\" AS \(UPDATE \\"public\\"\.\\"rp_float_arith\\" SET .*RETURNING \\"id\\"\) SELECT .*\(\\"t\\"\.\\"f\\" \* 2\).*
+
+query IR
+WITH changed AS (UPDATE s.rp_float_arith SET n = 7 WHERE id = 1 RETURNING id) SELECT c.id, t.f * 2 FROM changed c JOIN s.rp_float_arith t ON t.id = c.id
+----
+1	1.0
+
+query II
+EXPLAIN (FORMAT JSON) WITH changed AS (UPDATE s.rp_float_arith SET n = 7 WHERE id = 1 RETURNING id) SELECT c.id, t.f * 2 FROM changed c JOIN s.rp_float_arith t ON t.id = c.id UNION ALL SELECT 0, 0
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*WITH \\"changed\\" AS \(UPDATE \\"public\\"\.\\"rp_float_arith\\" SET .*RETURNING \\"id\\"\) .*\(\\"t\\"\.\\"f\\" \* 2\).*UNION ALL.*
+
+query IR rowsort
+WITH changed AS (UPDATE s.rp_float_arith SET n = 7 WHERE id = 1 RETURNING id) SELECT c.id, t.f * 2 FROM changed c JOIN s.rp_float_arith t ON t.id = c.id UNION ALL SELECT 0, 0
+----
+0	0.0
+1	1.0
+
+query II
+EXPLAIN (FORMAT JSON) UPDATE s.rp_float_arith SET n = 8 WHERE id = 1 RETURNING id, f * 3
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*UPDATE \\"public\\"\.\\"rp_float_arith\\" SET .*RETURNING .*\(\\"f\\" \* 3\).*
+
+query IR
+UPDATE s.rp_float_arith SET n = 8 WHERE id = 1 RETURNING id, f * 3
+----
+1	1.5
+
+query IR
+INSERT INTO s.rp_float_arith (id, i, f) VALUES (20, 1, 0.5) RETURNING id, f + 1
+----
+20	1.5
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_float_arith_ctas AS SELECT id, f * 3 AS x FROM s.rp_float_arith WHERE id = 1
+
+query IT
+SELECT id, CAST(x AS VARCHAR) FROM s.rp_float_arith_ctas
+----
+1	1.5
+
+statement ok
+DROP TABLE s.rp_float_arith_ctas
+
+# the query of an INSERT that is not pushed down as a whole is a query
+statement ok
+INSERT INTO s.rp_float_arith BY NAME SELECT id + 30 AS id, i + f AS f FROM s.rp_float_arith WHERE id = 1
+
+query IT
+SELECT id, CAST(f AS VARCHAR) FROM s.rp_float_arith WHERE id = 31
+----
+31	16777216.0
+
+statement ok
+DROP TABLE s.rp_float_arith_int
+
+statement ok
+DROP TABLE s.rp_float_arith

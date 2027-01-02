@@ -202,6 +202,10 @@ private:
 	string WriteDatePart(const string &part, const ParsedExpression &arg);
 	string WriteDateDiff(const string &part, const ParsedExpression &start, const ParsedExpression &end);
 	string WriteRound(const vector<FunctionArgument> &children, bool half_even);
+	LogicalType InferOperandType(const ParsedExpression &expr);
+	LogicalType InferArithmeticType(const FunctionExpression &func);
+	bool CanHoldFloat(const ParsedExpression &expr);
+	bool IsFloatArithmeticMismatch(const FunctionExpression &func);
 	string WriteDivision(const ParsedExpression &left, const ParsedExpression &right);
 	bool HasDefaultDivisionSemantics();
 	string WriteFrameOffset(const WindowExpression &window, const ParsedExpression &offset, const string &mode);
@@ -243,6 +247,16 @@ private:
 	bool requires_time_zone = false;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
+	//! Whether DuckDB computes the query itself when the writer refuses an expression of it - the writer then also
+	//! refuses what DuckDB computes with other values than Postgres
+	bool can_execute_locally = false;
+	//! Whether a FLOAT can occur in the statement: a table of it has a FLOAT column or it casts to FLOAT
+	bool has_float = false;
+	//! The types of binary + - * / operations, by operation and by operator and operand types
+	unordered_map<const ParsedExpression *, LogicalType> arithmetic_types;
+	unordered_map<string, LogicalType> operand_type_results;
+	//! Cache of CanHoldFloat
+	unordered_map<const ParsedExpression *, bool> can_hold_float;
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
