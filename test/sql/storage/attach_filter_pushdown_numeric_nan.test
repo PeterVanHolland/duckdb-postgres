@@ -1,0 +1,294 @@
+# name: test/sql/storage/attach_filter_pushdown_numeric_nan.test
+# description: With pg_numeric_nan_as_null the filter of a scan compares the NULL that a NaN is read as
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the setting is read on ATTACH: without it a query is not written as a whole and its filters are sent with the scan
+statement ok
+SET pg_enable_remote_pushdown=false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_numeric_nan')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_numeric_nan(id INTEGER, n NUMERIC(10,2), w NUMERIC(38,19), "N q" NUMERIC(4,3), u NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_numeric_nan VALUES (1, ''NaN'', ''NaN'', ''NaN'', ''NaN''), (2, 0, 0, 0, 0), (3, NULL, NULL, NULL, NULL), (4, 5, 5, 5, 5), (5, -1, -1, -1, -1)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_numeric_nan_as_null=true
+
+# the scan reads the NaN as NULL
+query ITTT
+SELECT id, n, w, "N q" FROM s.public.filter_numeric_nan ORDER BY id
+----
+1	NULL	NULL	NULL
+2	0.00	0.0000000000000000000	0.000
+3	NULL	NULL	NULL
+4	5.00	5.0000000000000000000	5.000
+5	-1.00	-1.0000000000000000000	-1.000
+
+# filters that the NaN passes in Postgres and the NULL does not, or the other way around
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS NULL ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS NOT NULL ORDER BY id
+----
+2
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n <> 0 ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n > 0 ORDER BY id
+----
+4
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n >= 5 ORDER BY id
+----
+4
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n > 0 OR n IS NULL ORDER BY id
+----
+1
+3
+4
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n < 0 OR n > 4 ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS DISTINCT FROM 0 ORDER BY id
+----
+1
+3
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS NOT DISTINCT FROM NULL ORDER BY id
+----
+1
+3
+
+# filters that neither the NaN nor the NULL passes
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n = 5 ORDER BY id
+----
+4
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n < 5 ORDER BY id
+----
+2
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IN (0, 5) ORDER BY id
+----
+2
+4
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n >= 0 AND n < 6 ORDER BY id
+----
+2
+4
+
+# other widths, a name that is quoted, filters on two columns
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE w <> 0 ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE w IS NULL ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE "N q" > 0 ORDER BY id
+----
+4
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE "N q" IS NULL ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS NULL AND w > 0 ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS NULL AND id < 3 ORDER BY id
+----
+1
+
+# filters that DuckDB adds while the query runs (top N, a join) are not sent
+query I
+SELECT id FROM s.public.filter_numeric_nan ORDER BY n DESC NULLS LAST, id LIMIT 2
+----
+4
+2
+
+statement ok
+CREATE TEMP TABLE local_numeric AS SELECT 5::DECIMAL(10,2) AS n
+
+query I
+SELECT t.id FROM s.public.filter_numeric_nan t JOIN local_numeric l ON t.n = l.n ORDER BY t.id
+----
+4
+
+# a NUMERIC without a precision is read as a DOUBLE that keeps the NaN
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE u <> 0 ORDER BY id
+----
+1
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE u IS NULL ORDER BY id
+----
+3
+
+# the filter is sent with the scan: on the NULL that is read, and on the stored value for an index
+query II
+EXPLAIN SELECT id FROM s.public.filter_numeric_nan WHERE n <> 0
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n <> 0 ORDER BY id
+----
+4
+5
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%(NULLIF("n", ''NaN'') != 0.00) AND (("n" != 0.00) OR "n" = ''NaN'')%'
+----
+true
+
+# a binary result of a plain query is read the same way
+statement ok
+SET pg_query_mode='PLAIN_QUERY_BINARY'
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n IS NULL ORDER BY id
+----
+1
+3
+
+statement ok
+RESET pg_query_mode
+
+# the filter follows the setting under the text protocol too, a NaN that it excludes is not read
+statement ok
+SET pg_use_text_protocol=true
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n <> 0 ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n >= 0 ORDER BY id
+----
+2
+4
+
+statement ok
+RESET pg_use_text_protocol
+
+# without the setting the filter is sent as it is written
+statement ok
+SET pg_numeric_nan_as_null=false
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT id FROM s.public.filter_numeric_nan WHERE n = 5 ORDER BY id
+----
+4
+
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%"n" = 5.00%') > 0, count(*) FILTER (WHERE query LIKE '%NULLIF%') FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+true	0
+
+statement ok
+CALL disable_logging()
+
+statement ok
+SET pg_numeric_nan_as_null=true
+
+# DELETE and UPDATE find their rows with the filter of the scan
+statement ok
+DELETE FROM s.public.filter_numeric_nan WHERE n <> 0 AND id < 2
+
+statement ok
+UPDATE s.public.filter_numeric_nan SET u = 99 WHERE n IS NULL
+
+query IT
+SELECT id, u FROM s.public.filter_numeric_nan ORDER BY id
+----
+1	99.0
+2	0.0
+3	99.0
+4	5.0
+5	-1.0
+
+# with remote pushdown a plain table scan that can run in parallel sends its filter with the scan too
+statement ok
+SET pg_enable_remote_pushdown=true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s2 (TYPE POSTGRES)
+
+query I rowsort
+SELECT id FROM s2.public.filter_numeric_nan WHERE n <> 0
+----
+4
+5
+
+query I rowsort
+SELECT id FROM s2.public.filter_numeric_nan WHERE n IS NULL
+----
+1
+3
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_numeric_nan')
