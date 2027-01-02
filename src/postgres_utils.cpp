@@ -191,6 +191,22 @@ bool PostgresUtils::StalenessQueryEnabled(ClientContext &context) {
 	return !UseInformationSchemaIntrospection(&context);
 }
 
+static constexpr const char *UNKNOWN_ENUM_LABEL_INFO = "postgres_unknown_enum_label";
+
+void PostgresUtils::ThrowUnknownEnumLabel(const string &label) {
+	unordered_map<string, string> info;
+	info[UNKNOWN_ENUM_LABEL_INFO] = "true";
+	throw IOException(info, "Could not map ENUM value %s", label);
+}
+
+bool PostgresUtils::IsUnknownEnumLabel(ErrorData &error) {
+	if (error.ExtraInfo().count(UNKNOWN_ENUM_LABEL_INFO) > 0) {
+		return true;
+	}
+	// a cast of DuckDB to an enum that lacks the label names the type
+	return error.Type() == ExceptionType::CONVERSION && StringUtil::Contains(error.RawMessage(), "ENUM(");
+}
+
 string PostgresUtils::GetCustomStalenessQuery(ClientContext &context) {
 	Value value;
 	if (context.TryGetCurrentSetting("pg_staleness_query", value) && !value.IsNull()) {
