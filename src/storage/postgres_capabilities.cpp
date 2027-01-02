@@ -1716,10 +1716,8 @@ bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 }
 
 bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node) {
-	if (!SupportsPushdown(node)) {
-		return false;
-	}
 	bool result = true;
+	// the iterator also visits the subqueries in FROM, the CTEs and the children of set operations and recursive CTEs
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node,
 	    [&](unique_ptr<ParsedExpression> &child) {
@@ -1734,38 +1732,14 @@ bool PostgresCapabilities::SupportsQueryTypeIndependent(QueryNode &node) {
 		    if (!SupportsPushdown(ref) || ref.type == TableReferenceType::TABLE_FUNCTION) {
 			    // table functions are serialized depending on the types of their arguments
 			    result = false;
-		    } else if (ref.type == TableReferenceType::SUBQUERY &&
-		               !SupportsQueryTypeIndependent(*ref.Cast<SubqueryRef>().subquery->node)) {
+		    }
+	    },
+	    [&](QueryNode &child) {
+		    if (result && !SupportsPushdown(child)) {
 			    result = false;
 		    }
 	    });
-	if (!result) {
-		return false;
-	}
-	for (auto &cte : node.cte_map.map) {
-		if (cte.second->query_node && !SupportsQueryTypeIndependent(*cte.second->query_node)) {
-			return false;
-		}
-	}
-	switch (node.type) {
-	case QueryNodeType::SET_OPERATION_NODE:
-		for (auto &child : node.Cast<SetOperationNode>().children) {
-			if (!SupportsQueryTypeIndependent(*child)) {
-				return false;
-			}
-		}
-		break;
-	case QueryNodeType::RECURSIVE_CTE_NODE: {
-		auto &cte = node.Cast<RecursiveCTENode>();
-		if (!SupportsQueryTypeIndependent(*cte.left) || !SupportsQueryTypeIndependent(*cte.right)) {
-			return false;
-		}
-		break;
-	}
-	default:
-		break;
-	}
-	return true;
+	return result;
 }
 
 PostgresCapabilities PostgresCapabilities::StatementCapabilities() const {
