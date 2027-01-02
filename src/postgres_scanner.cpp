@@ -224,12 +224,13 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &, TableFunctionBindI
 	throw InternalException("PostgresBind");
 }
 
-static bool ContainsCastToVarchar(const PostgresType &type) {
+//! Whether the type holds a type that is cast to VARCHAR, one that is sent as its text can be left out
+static bool ContainsCastToVarchar(const PostgresType &type, bool skip_text = false) {
 	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-		return true;
+		return !(skip_text && type.binary_is_text);
 	}
 	for (auto &child : type.children) {
-		if (ContainsCastToVarchar(child)) {
+		if (ContainsCastToVarchar(child, skip_text)) {
 			return true;
 		}
 	}
@@ -279,16 +280,17 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				                              bind_data.table_name, bind_data.names[column_id]);
 			}
 			auto read_cast = PostgresColumnCheck::GetReadCast(bind_data, column_id);
+			bool is_list = bind_data.types[column_id].id() == LogicalTypeId::LIST;
 			if (!read_cast.empty()) {
 				col_names += read_cast;
 				col_names_required = true;
-			} else if (bind_data.types[column_id].id() != LogicalTypeId::LIST) {
-				if (ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
-					throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
-					                              "composite column \"%s\" (type %s)",
-					                              bind_data.table_name, bind_data.names[column_id],
-					                              bind_data.types[column_id].ToString());
-				}
+			} else if (ContainsCastToVarchar(bind_data.postgres_types[column_id], is_list) &&
+			           !(is_list && lstate.use_text_protocol)) {
+				// in a list the text reader reads the fields of a composite, a binary read those that are sent as text
+				throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
+				                              "composite column \"%s\" (type %s)",
+				                              bind_data.table_name, bind_data.names[column_id],
+				                              bind_data.types[column_id].ToString());
 			}
 		}
 	}

@@ -24,16 +24,20 @@ bool PostgresColumnCheck::IsEnabled(ClientContext &context) {
 }
 
 string PostgresColumnCheck::GetReadCast(const PostgresBindData &bind_data, column_t column_id) {
-	auto &postgres_type = bind_data.postgres_types[column_id];
-	if (postgres_type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-		return "::VARCHAR";
+	// a cast to an array type casts the elements of every dimension
+	const_reference<LogicalType> type = bind_data.types[column_id];
+	const_reference<PostgresType> postgres_type = bind_data.postgres_types[column_id];
+	bool is_list = false;
+	while (type.get().id() == LogicalTypeId::LIST && postgres_type.get().info == PostgresTypeAnnotation::STANDARD &&
+	       !postgres_type.get().children.empty()) {
+		type = ListType::GetChildType(type.get());
+		postgres_type = postgres_type.get().children[0];
+		is_list = true;
 	}
-	if (bind_data.types[column_id].id() == LogicalTypeId::LIST &&
-	    postgres_type.info == PostgresTypeAnnotation::STANDARD && !postgres_type.children.empty() &&
-	    postgres_type.children[0].info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-		return "::VARCHAR[]";
+	if (postgres_type.get().info != PostgresTypeAnnotation::CAST_TO_VARCHAR) {
+		return string();
 	}
-	return string();
+	return is_list ? "::VARCHAR[]" : "::VARCHAR";
 }
 
 //! Whether the column can be read incorrectly when its type has changed

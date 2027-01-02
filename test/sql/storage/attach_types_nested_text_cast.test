@@ -1,0 +1,247 @@
+# name: test/sql/storage/attach_types_nested_text_cast.test
+# description: Test arrays that hold a type that is read through a cast to VARCHAR below their first dimension
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS
+    nested_cast, nested_cast_domain, nested_cast_node, nested_cast_seed, nested_cast_list')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS
+    nested_cast_c, nested_cast_do, nested_cast_dc, nested_cast_dn, nested_cast_nc')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS
+    nested_cast_dt, nested_cast_dv, nested_cast_di, nested_cast_dj, nested_cast_de, nested_cast_dp')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS nested_cast_e')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_c AS (a INT, ip INET)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nested_cast (ia INET[][], na NUMERIC[][], ca nested_cast_c[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nested_cast VALUES (''{{10.0.0.1},{NULL}}'', ''{{100,1.5}}'')')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE nested_cast SET ca = ARRAY[ROW(1, ''10.0.0.1'')]::nested_cast_c[]')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+# the cast to an array type reaches the elements of every dimension
+query T
+SELECT ia FROM s.nested_cast
+----
+[[10.0.0.1/32], [NULL]]
+
+endloop
+
+# a binary scan cannot cast a field of a composite
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement error
+SELECT ca FROM s.nested_cast
+----
+cast to varchar not implemented for composite column "ca"
+
+endloop
+
+# the text reader reads the field
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query T
+SELECT ca FROM s.nested_cast
+----
+[{'a': 1, 'ip': 10.0.0.1}]
+
+statement ok
+RESET pg_query_mode
+
+# a field of a type that is sent as its text, also a domain over one, is read by a binary scan without a cast
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN nested_cast_dt AS TEXT')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN nested_cast_dv AS VARCHAR(10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN nested_cast_di AS INTEGER')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_e AS ENUM (''happy'', ''sad'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN nested_cast_dj AS JSON')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN nested_cast_de AS nested_cast_e')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN nested_cast_dp AS CHAR(3)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_dc AS
+    (t nested_cast_dt, v nested_cast_dv, ts nested_cast_dt[], n NUMERIC(10,2),
+     j nested_cast_dj, x XML, e nested_cast_de, p nested_cast_dp)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_do AS (id INT, c nested_cast_dc)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_dn AS (a INT, d nested_cast_di)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nested_cast_domain
+    (da nested_cast_dc[], oa nested_cast_do[], na nested_cast_dn[], dc nested_cast_dc)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nested_cast_domain VALUES (
+    ARRAY[ROW(''hello'', ''vc'', ARRAY[''a'', ''b''], 1.25, ''[1]'', ''<a/>'', ''sad'', ''ab'')]::nested_cast_dc[],
+    NULL, ARRAY[ROW(1, 7)]::nested_cast_dn[], NULL)')
+
+statement ok
+CALL postgres_execute('s', 'UPDATE nested_cast_domain SET dc = da[1], oa = ARRAY[ROW(1, da[1])]::nested_cast_do[]')
+
+# a value of pg_node_tree is sent as its text too
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nested_cast_seed (i INTEGER DEFAULT 42)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE nested_cast_nc AS (v pg_node_tree)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nested_cast_node (na nested_cast_nc[], expected TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nested_cast_node
+    SELECT ARRAY[ROW(adbin)::nested_cast_nc], adbin::text FROM pg_attrdef
+    WHERE adrelid = ''nested_cast_seed''::regclass AND adnum = 1')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query I
+SELECT na[1].v = expected FROM s.nested_cast_node
+----
+true
+
+query T
+SELECT da FROM s.nested_cast_domain
+----
+[{'t': hello, 'v': vc, 'ts': [a, b], 'n': 1.25, 'j': '[1]', 'x': <a/>, 'e': sad, 'p': 'ab '}]
+
+query T
+SELECT oa FROM s.nested_cast_domain
+----
+[{'id': 1, 'c': {'t': hello, 'v': vc, 'ts': [a, b], 'n': 1.25, 'j': '[1]', 'x': <a/>, 'e': sad, 'p': 'ab '}}]
+
+# a composite column that is no array is refused as before
+statement error
+SELECT dc FROM s.nested_cast_domain
+----
+cast to varchar not implemented for composite column "dc"
+
+endloop
+
+# a domain over another type is sent as the bytes of that type
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+statement error
+SELECT na FROM s.nested_cast_domain
+----
+cast to varchar not implemented for composite column "na"
+
+endloop
+
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query T
+SELECT na FROM s.nested_cast_domain
+----
+[{'a': 1, 'd': 7}]
+
+statement ok
+RESET pg_query_mode
+
+# a NUMERIC that is read as VARCHAR
+statement ok
+SET pg_numeric_as_varchar = true
+
+query TT
+SELECT na, typeof(na) FROM s.nested_cast
+----
+[[100, 1.5]]	VARCHAR[][]
+
+statement ok
+RESET pg_numeric_as_varchar
+
+# an array of a domain over a type that is sent as its bytes, with more than one dimension
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE nested_cast_list (two nested_cast_di[][], three nested_cast_di[][][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO nested_cast_list VALUES (''{{65,66},{1,200}}'', ''{{{7,8}},{{9,300}}}'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query TTT
+SELECT two, three, upper(two[2][2]) FROM s.nested_cast_list
+----
+[[65, 66], [1, 200]]	[[[7, 8]], [[9, 300]]]	200
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE
+    nested_cast, nested_cast_domain, nested_cast_node, nested_cast_seed, nested_cast_list')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE nested_cast_c, nested_cast_do, nested_cast_dc, nested_cast_dn, nested_cast_nc')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN
+    nested_cast_dt, nested_cast_dv, nested_cast_di, nested_cast_dj, nested_cast_de, nested_cast_dp')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE nested_cast_e')
