@@ -204,6 +204,10 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(Cl
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
 }
 
+bool PostgresTransaction::ReadsOlderCatalog(ClientContext &context) {
+	return !SeesCurrentCatalog(context) && HasWritten(context);
+}
+
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {
 	auto &ref = *entry;
 	lock_guard<mutex> l(referenced_entries_lock);

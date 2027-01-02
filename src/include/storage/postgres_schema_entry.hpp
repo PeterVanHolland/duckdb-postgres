@@ -58,6 +58,14 @@ public:
 	//! inheritance children) of the table with their indexes. CREATE INDEX / DROP INDEX on a partitioned table
 	//! create / drop the indexes of the partitions. The tables and / or the indexes of the schema are loaded again
 	void InvalidateDependentEntries(ClientContext &context, CatalogType type, const string &name);
+	//! The table or view was created or dropped
+	void InvalidateRowType(CatalogType type, const string &name);
+	//! A table was altered, any composite type and any struct column can hold the fields of its row type
+	void InvalidateCompositeTypes();
+	//! The enum and composite types are created again from these results
+	void SetTypeResults(unique_ptr<PostgresResultSlice> enum_result,
+	                    unique_ptr<PostgresResultSlice> composite_type_result);
+	void InvalidateCompositeHolders();
 
 private:
 	void AlterTable(PostgresTransaction &transaction, RenameTableInfo &info);
@@ -68,7 +76,7 @@ private:
 	void TryDropEntry(ClientContext &context, CatalogType catalog_type, const string &name);
 
 	PostgresCatalogSet &GetCatalogSet(CatalogType type);
-	//! Whether the cached table has partitions or inheritance children
+	//! Whether the cached table has partitions or inheritance children, one that an invalidation has removed too
 	bool TableHasChildren(const string &table_name);
 
 private:

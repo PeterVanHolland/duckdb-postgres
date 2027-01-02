@@ -1,0 +1,153 @@
+# name: test/sql/storage/catalog_cache_external_enum_recreated.test
+# description: With the staleness check, a table follows an enum that is dropped and created again in another order
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database stands for the other client
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS enum_recreated')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS enum_recreated_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE enum_recreated_type AS ENUM (''a'', ''b'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE enum_recreated (id INTEGER, m enum_recreated_type)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO enum_recreated VALUES (1, ''a''), (2, ''b'')')
+
+# a scan that is joined with a DuckDB table is not pushed down as a whole, DuckDB compares the labels
+statement ok
+CREATE TABLE local_row AS SELECT 1 AS one
+
+# the table and its type are cached
+query III
+SELECT max(m), min(m), typeof(max(m)) FROM s.public.enum_recreated, local_row
+----
+b	a	ENUM('a', 'b')
+
+# the type and its table are dropped and created again, the same labels in another order
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE enum_recreated')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE enum_recreated_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE enum_recreated_type AS ENUM (''b'', ''a'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE enum_recreated (id INTEGER, m enum_recreated_type)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO enum_recreated VALUES (1, ''a''), (2, ''b'')')
+
+# the first statement behind the change has the order of Postgres, "a" is the greatest label
+query III
+SELECT max(m), min(m), typeof(max(m)) FROM s.public.enum_recreated, local_row
+----
+a	b	ENUM('b', 'a')
+
+query III
+SELECT id, m, typeof(m) FROM s.public.enum_recreated, local_row ORDER BY m
+----
+2	b	ENUM('b', 'a')
+1	a	ENUM('b', 'a')
+
+# Postgres computes a query that is pushed down
+query II
+SELECT max(m), min(m) FROM s.public.enum_recreated
+----
+a	b
+
+# a DELETE of the row with the greatest label removes the row that Postgres orders last
+query I
+DELETE FROM s.public.enum_recreated USING (SELECT max(m) AS top FROM s.public.enum_recreated, local_row) x
+WHERE enum_recreated.m = x.top
+----
+1
+
+query II
+SELECT * FROM postgres_query('ext', 'SELECT id, m::text FROM enum_recreated ORDER BY id')
+----
+2	b
+
+# without the staleness check the table does not follow the type
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO enum_recreated VALUES (1, ''a'')')
+
+query III
+SELECT max(m), min(m), typeof(max(m)) FROM s.public.enum_recreated, local_row
+----
+a	b	ENUM('b', 'a')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE enum_recreated')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE enum_recreated_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE enum_recreated_type AS ENUM (''a'', ''b'')')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE enum_recreated (id INTEGER, m enum_recreated_type)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO enum_recreated VALUES (1, ''a''), (2, ''b'')')
+
+# the check of column types refuses the first read
+statement error
+SELECT max(m), min(m), typeof(max(m)) FROM s.public.enum_recreated, local_row
+----
+The type of the column "m" of the Postgres table "public"."enum_recreated" was changed since the table was loaded
+
+query II
+SELECT max(m), min(m) FROM s.public.enum_recreated
+----
+b	a
+
+# the labels have the order of Postgres again when the cache is cleared
+statement ok
+CALL postgres_clear_cache()
+
+query III
+SELECT max(m), min(m), typeof(max(m)) FROM s.public.enum_recreated, local_row
+----
+b	a	ENUM('a', 'b')
+
+query II
+SELECT id, m FROM s.public.enum_recreated, local_row ORDER BY m
+----
+1	a
+2	b
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE enum_recreated')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE enum_recreated_type')
+
+statement ok
+DROP TABLE local_row
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
