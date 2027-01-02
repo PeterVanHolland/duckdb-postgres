@@ -2078,6 +2078,7 @@ private:
 		vector<string> columns;
 		bool nulls_not_distinct = false;
 		bool has_period = false;
+		bool is_valid = true;
 	};
 	struct IndexPart {
 		string column_name;
@@ -2257,8 +2258,8 @@ private:
 
 	void ReadConstraints() {
 		auto result = source.Query(StringUtil::Format(
-		    "SELECT con.oid, con.conrelid, con.conname, con.contype, a.attname, %s, %s FROM pg_catalog.pg_constraint "
-		    "con "
+		    "SELECT con.oid, con.conrelid, con.conname, con.contype, a.attname, %s, %s, COALESCE(i.indisvalid, true) "
+		    "FROM pg_catalog.pg_constraint con "
 		    "JOIN pg_catalog.pg_class c ON c.oid = con.conrelid JOIN pg_catalog.pg_namespace n ON n.oid = "
 		    "c.relnamespace LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = con.conindid AND con.contype IN ('p', "
 		    "'u') "
@@ -2278,6 +2279,7 @@ private:
 				constraint.type = result->GetString(row, 3)[0];
 				constraint.nulls_not_distinct = result->GetBool(row, 5);
 				constraint.has_period = result->GetBool(row, 6);
+				constraint.is_valid = result->GetBool(row, 7);
 				table_constraints.push_back(std::move(constraint));
 				current_oid = oid;
 			}
@@ -2555,9 +2557,19 @@ private:
 	}
 
 	//! The key of a table, returns nullptr and sets the reason if it is not copied
-	unique_ptr<Constraint> GetKey(const PostgresTableEntry &table, const ConstraintInfo &constraint, string &reason) {
+	unique_ptr<Constraint> GetKey(const PostgresSourceTable &source_table, const ConstraintInfo &constraint,
+	                              string &reason) {
+		auto &table = source_table.entry;
 		if (constraint.has_period) {
 			reason = "DuckDB does not support WITHOUT OVERLAPS";
+			return nullptr;
+		}
+		if (!constraint.is_valid) {
+			reason = "its index is not valid";
+			return nullptr;
+		}
+		if (source_table.has_child_rows) {
+			reason = "the rows of the inheritance children are copied too";
 			return nullptr;
 		}
 		vector<Identifier> key_columns;
@@ -2646,7 +2658,7 @@ private:
 				break;
 			default: {
 				string reason;
-				auto key = GetKey(table, constraint, reason);
+				auto key = GetKey(source_table, constraint, reason);
 				if (!key) {
 					report.Warn(StringUtil::Format("table \"%s\" is copied without the constraint \"%s\": %s", label,
 					                               constraint.name, reason));

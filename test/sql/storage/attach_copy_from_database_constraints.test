@@ -94,11 +94,43 @@ statement ok
 ATTACH ':memory:' AS target
 
 statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
 COPY FROM DATABASE s TO target
+
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs()
+WHERE message LIKE 'COPY FROM DATABASE: % without the constraint %' ORDER BY ALL
+----
+table "copy_cons.alone" is copied without the constraint "alone_k": its index is not valid
+table "copy_cons.alone" is copied without the constraint "alone_v_k": its index is not valid
+table "copy_cons.num" is copied without the constraint "num_pkey": different NUMERIC values can be the same DOUBLE value
+table "copy_cons.num_pair" is copied without the constraint "num_pair_pkey": different NUMERIC values can be the same DOUBLE value
+table "copy_cons.num_unique" is copied without the constraint "num_unique_u_key": different NUMERIC values can be the same DOUBLE value
+table "copy_cons.parent" is copied without the constraint "parent_pkey": the rows of the inheritance children are copied too
+
+statement ok
+CALL disable_logging()
+
+# a connection with the information schema uses DuckDB's own copy, with the tables that another connection has read
+statement ok con1
+SET SESSION pg_use_information_schema_introspection = true
+
+statement ok
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+ATTACH ':memory:' AS own
+
+statement ok con1
+COPY FROM DATABASE s TO own
+
+foreach db target own
 
 query III
 SELECT table_name, constraint_type, constraint_column_names FROM duckdb_constraints()
-WHERE database_name = 'target' AND constraint_type <> 'NOT NULL' ORDER BY ALL
+WHERE database_name = '{db}' AND constraint_type <> 'NOT NULL' ORDER BY ALL
 ----
 alone	UNIQUE	[k, v]
 alone_1	UNIQUE	[k, v]
@@ -109,7 +141,7 @@ part	PRIMARY KEY	[k]
 part_1	PRIMARY KEY	[k]
 
 statement ok
-USE target.copy_cons
+USE {db}.copy_cons
 
 query IIIIIII
 SELECT (SELECT count(*) FROM num), (SELECT count(*) FROM num_unique), (SELECT count(*) FROM exact),
@@ -117,6 +149,8 @@ SELECT (SELECT count(*) FROM num), (SELECT count(*) FROM num_unique), (SELECT co
        (SELECT count(*) FROM num_pair)
 ----
 2	2	2	2	2	2	2
+
+endloop
 
 # the attachment still has every constraint, an INSERT with ON CONFLICT needs them
 query III
