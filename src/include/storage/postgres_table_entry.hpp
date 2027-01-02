@@ -53,6 +53,7 @@ struct PostgresTableInfo {
 	vector<string> postgres_names;
 	vector<string> postgres_type_names;
 	vector<PostgresColumnType> postgres_column_types;
+	vector<string> postgres_assignment_type_names;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
 	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
@@ -110,6 +111,9 @@ public:
 	vector<string> postgres_type_names;
 	//! The types of the columns within Postgres, a scan checks that they have not changed
 	vector<PostgresColumnType> postgres_column_types;
+	//! The names of the types that assigned values are cast to instead of the column types, empty for most columns.
+	//! A cast to a domain over a character or bit string type cuts a value to the length of the domain
+	vector<string> postgres_assignment_type_names;
 	//! How Postgres fills in each column when it is not specified in an INSERT
 	vector<PostgresColumnDefault> column_defaults;
 	//! The approximate number of pages a table consumes in Postgres
