@@ -1,0 +1,95 @@
+# name: test/sql/storage/attach_drop_exact_name.test
+# description: A DROP takes the entry with the name that was sent to Postgres out of the cache, not one in another case
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS exact_drop_table')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS exact_drop_type')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS "Exact_Drop_Type"')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE "Exact_Drop_Type" AS ENUM (''a'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN exact_drop_type AS INTEGER')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE exact_drop_table (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX "Exact_Drop_Index" ON exact_drop_table (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name ILIKE 'exact_drop_type'
+----
+Exact_Drop_Type
+
+# a domain is not loaded, the DROP by its name leaves the enum in the other case
+statement ok
+DROP TYPE s.exact_drop_type
+
+query TT
+SELECT * FROM postgres_query('s', 'SELECT typname, typtype FROM pg_type WHERE lower(typname) = ''exact_drop_type''')
+----
+Exact_Drop_Type	e
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name ILIKE 'exact_drop_type'
+----
+Exact_Drop_Type
+
+# the name that was dropped does not mean the enum afterwards
+statement ok
+DROP TYPE IF EXISTS s.exact_drop_type
+
+query T
+SELECT type_name FROM duckdb_types() WHERE database_name = 's' AND type_name ILIKE 'exact_drop_type'
+----
+Exact_Drop_Type
+
+# an index that was created after the indexes were loaded
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'exact_drop_index'
+----
+Exact_Drop_Index
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX exact_drop_index ON exact_drop_table (i)')
+
+statement ok
+DROP INDEX s.exact_drop_index
+
+query T
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE lower(indexname) = ''exact_drop_index''')
+----
+Exact_Drop_Index
+
+query T
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name ILIKE 'exact_drop_index'
+----
+Exact_Drop_Index
+
+statement ok
+DROP TYPE s."Exact_Drop_Type"
+
+statement ok
+DROP TABLE s.exact_drop_table
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE lower(typname) = ''exact_drop_type''')
+----
+0

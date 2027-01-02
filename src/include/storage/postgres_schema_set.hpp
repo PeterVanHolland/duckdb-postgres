@@ -25,6 +25,8 @@ public:
 public:
 	optional_ptr<CatalogEntry> CreateSchema(ClientContext &context, PostgresTransaction &transaction,
 	                                        CreateSchemaInfo &info);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+	                 string &only_name) override;
 
 	//! Whether the database is attached with all of its schemas, or with a list of schemas that has this one
 	bool IncludesSchema(const string &name) const {
