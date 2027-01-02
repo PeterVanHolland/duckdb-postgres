@@ -1,0 +1,276 @@
+# name: test/sql/storage/catalog_cache_found_schema_beside_drop.test
+# description: A schema that CREATE SCHEMA IF NOT EXISTS finds while its DROP is open follows the end of that DROP
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the connections of the attachments below have not looked for the names before
+statement ok
+ATTACH 'dbname=postgresscanner' AS setup (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('setup', 'DROP SCHEMA IF EXISTS ccfs_found, ccfs_back, ccfs_late, ccfs_gone CASCADE')
+
+statement ok
+CALL postgres_execute('setup', 'DROP SCHEMA IF EXISTS ccfs_out, ccfs_own, ccfs_other CASCADE')
+
+statement ok
+CALL postgres_execute('setup', 'DROP TABLE IF EXISTS ccfs_writer, ccfs_snap')
+
+statement ok
+CALL postgres_execute('setup', 'CREATE TABLE ccfs_snap (i INTEGER)')
+
+statement ok
+DETACH setup
+
+foreach information_schema true false
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = {information_schema}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.ccfs_found
+
+statement ok
+CREATE SCHEMA s.ccfs_back
+
+# another connection finds the schema while its DROP is open
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.ccfs_found
+
+statement ok con2
+CREATE SCHEMA IF NOT EXISTS s.ccfs_found
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_found'
+----
+0
+
+statement ok
+CREATE SCHEMA s.ccfs_found
+
+statement ok
+DROP SCHEMA s.ccfs_found
+
+# the schema stays when the DROP is rolled back
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.ccfs_back
+
+statement ok con2
+CREATE SCHEMA IF NOT EXISTS s.ccfs_back
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_back'
+----
+1
+
+statement ok
+CREATE TABLE s.ccfs_back.t (i INTEGER)
+
+statement ok
+DROP SCHEMA s.ccfs_back CASCADE
+
+# a transaction with an older snapshot finds a schema that was committed after it
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.ccfs_snap
+----
+0
+
+statement ok con2
+CALL postgres_execute('s', 'CREATE SCHEMA ccfs_late')
+
+statement ok con3
+BEGIN
+
+statement ok con3
+DROP SCHEMA s.ccfs_late
+
+statement ok con1
+CREATE SCHEMA IF NOT EXISTS s.ccfs_late
+
+statement ok con3
+COMMIT
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_late'
+----
+0
+
+# and creates a schema that was dropped after its snapshot, the rollback takes it back
+statement ok
+CREATE SCHEMA s.ccfs_gone
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.ccfs_snap
+----
+0
+
+statement ok con2
+DROP SCHEMA s.ccfs_gone
+
+statement ok con1
+CREATE SCHEMA IF NOT EXISTS s.ccfs_gone
+
+statement ok con1
+CREATE TABLE s.ccfs_gone.t (i INTEGER)
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_gone'
+----
+0
+
+statement ok
+DETACH s
+
+# a schema that the attachment does not load
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA ccfs_out')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.ccfs_out
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+CREATE SCHEMA IF NOT EXISTS s.ccfs_out
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_out'
+----
+1
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.ccfs_out
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con2
+CREATE SCHEMA IF NOT EXISTS s.ccfs_out
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_out'
+----
+0
+
+# a transaction with an older snapshot does not see that the schema is gone and creates it
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA ccfs_own')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.ccfs_writer (i INTEGER)
+
+statement ok con2
+CALL postgres_execute('s', 'DROP SCHEMA ccfs_own')
+
+statement ok
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok con1
+CREATE SCHEMA IF NOT EXISTS s.ccfs_own
+
+statement ok con2
+CREATE SCHEMA s.ccfs_other
+
+statement ok con2
+DROP SCHEMA s.ccfs_other
+
+# the schema stays for it when another connection reads the list, and goes with its rollback
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_own'
+----
+1
+
+statement ok con1
+CREATE TABLE s.ccfs_own.t (i INTEGER)
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'ccfs_own'
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+# a schema of the system that is found with the information schema stays listed
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.information_schema
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'information_schema'
+----
+1
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_use_information_schema_introspection
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+DROP TABLE s.ccfs_snap
+
+statement ok
+DETACH s

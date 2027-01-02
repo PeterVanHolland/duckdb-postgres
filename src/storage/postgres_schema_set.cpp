@@ -109,6 +109,17 @@ bool PostgresSchemaSet::Exists(ClientContext &context, PostgresTransaction &tran
 	return transaction.Query(context, query)->Count() > 0;
 }
 
+void PostgresSchemaSet::NoteFoundSchema(CatalogEntry &schema) {
+	const auto &name = schema.name.GetIdentifierName();
+	SetNotLoaded([&]() {
+		auto cached = GetCachedEntry(name);
+		// another transaction can have put its own schema under the name since
+		if (cached.get() == &schema) {
+			older_entries[name] = std::move(cached);
+		}
+	});
+}
+
 void PostgresSchemaSet::ReloadList(ClientContext &context, PostgresTransaction &transaction, bool always) {
 	auto query_number = PostgresTransaction::GetActiveQuery(context);
 	// a read with a current snapshot counts for the statements before it, an older one for its own statement
@@ -390,8 +401,14 @@ void PostgresSchemaSet::RetainOlderEntries(const unordered_set<string> &names, b
 
 bool PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
-	auto query =
-	    information_schema ? GetInitializeQueryInformationSchema(schemas_to_load) : GetInitializeQuery(schemas_to_load);
+	// with the schemas of an older view that the attachment does not load
+	auto listed = schemas_to_load;
+	for (auto &older : older_entries) {
+		if (!Loads(older.first)) {
+			listed.push_back(older.first);
+		}
+	}
+	auto query = information_schema ? GetInitializeQueryInformationSchema(listed) : GetInitializeQuery(listed);
 	bool changing = changers > 0;
 	bool current;
 	// the information schema shows what the role of the connection may see
@@ -509,7 +526,8 @@ optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(ClientContext &contex
 	create_sql += PostgresUtils::WriteIdentifier(info.GetQualifiedName().Schema().GetIdentifierName());
 	transaction.Query(context, create_sql);
 	auto info_copy = info.Copy();
-	info.internal = PostgresSchemaEntry::SchemaIsInternal(info_copy->GetQualifiedName().Schema().GetIdentifierName());
+	info_copy->internal =
+	    PostgresSchemaEntry::SchemaIsInternal(info_copy->GetQualifiedName().Schema().GetIdentifierName());
 	auto schema_entry = make_shared_ptr<PostgresSchemaEntry>(catalog, info_copy->Cast<CreateSchemaInfo>());
 	return CreateEntry(transaction, std::move(schema_entry));
 }

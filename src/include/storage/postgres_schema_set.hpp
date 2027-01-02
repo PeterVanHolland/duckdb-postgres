@@ -48,6 +48,8 @@ public:
 	void ChangesEnded();
 	//! Whether Postgres has a schema of this name for the transaction
 	bool Exists(ClientContext &context, PostgresTransaction &transaction, const string &schema_name);
+	//! Notes a schema that a CREATE SCHEMA IF NOT EXISTS has found for the check at a later read of the list
+	void NoteFoundSchema(CatalogEntry &schema);
 	//! Reads the list of schemas again, once per statement unless always is set
 	void ReloadList(ClientContext &context, PostgresTransaction &transaction, bool always = false);
 	//! Whether the attachment loads a schema of this name

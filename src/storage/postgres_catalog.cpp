@@ -675,6 +675,10 @@ optional_ptr<CatalogEntry> PostgresCatalog::CreateSchema(CatalogTransaction tran
 	auto schema = schemas.CreateSchema(transaction.GetContext(), postgres_transaction, info);
 	if (!existed && (!if_not_exists || schemas.Exists(transaction.GetContext(), postgres_transaction, schema_name))) {
 		postgres_transaction.NoteCreatedSchema(*schema);
+	} else {
+		// looked at after the transaction, with an older snapshot the statement can have created the schema
+		postgres_transaction.ReloadSchemasAtEnd();
+		schemas.NoteFoundSchema(*schema);
 	}
 	return schema;
 }
