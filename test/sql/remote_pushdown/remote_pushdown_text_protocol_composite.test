@@ -1,0 +1,79 @@
+# name: test/sql/remote_pushdown/remote_pushdown_text_protocol_composite.test
+# description: A composite in the result of a pushed statement is read like a scan reads it under the text protocol
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, USE_TEXT_PROTOCOL true)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_tp_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_tp_comp')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_tp_comp AS (a INT, b TEXT, d TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_tp_t (id INT, c rp_tp_comp)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tp_t VALUES (1, ROW(1, ''x'', ''y'')), (2, ROW(2, NULL, ''y''))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_tp_t VALUES (3, ROW(3, ''NULL'', ''y'')), (4, ROW(4, ''say "hi"'', ''''))')
+
+statement ok
+CALL postgres_clear_cache()
+
+# Postgres runs the statement as a whole
+query II
+EXPLAIN SELECT id, c FROM s.rp_tp_t ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query IT
+SELECT id, c FROM s.rp_tp_t ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}
+2	{'a': 2, 'b': NULL, 'd': y}
+3	{'a': 3, 'b': 'NULL', 'd': y}
+4	{'a': 4, 'b': 'say "hi"', 'd': ''}
+
+# the fields of the composite as DuckDB holds them
+statement ok
+CREATE TEMP TABLE rp_tp_read AS SELECT id, c FROM s.rp_tp_t ORDER BY id
+
+query III
+SELECT count(*) FILTER (c.b IS NULL), count(*) FILTER (c.b = 'NULL'), count(*) FILTER (c.b = 'say "hi"')
+FROM rp_tp_read
+----
+1	1	1
+
+# a default attachment whose statements are read as text
+statement ok
+ATTACH 'dbname=postgresscanner' AS rp_tp_binary (TYPE POSTGRES)
+
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+query IT
+SELECT id, c FROM rp_tp_binary.rp_tp_t ORDER BY id
+----
+1	{'a': 1, 'b': x, 'd': y}
+2	{'a': 2, 'b': NULL, 'd': y}
+3	{'a': 3, 'b': 'NULL', 'd': y}
+4	{'a': 4, 'b': 'say "hi"', 'd': ''}
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_tp_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_tp_comp')
