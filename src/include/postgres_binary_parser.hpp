@@ -140,6 +140,15 @@ private:
 		res.micros = ReadInteger<uint64_t>();
 		res.days = ReadInteger<uint32_t>();
 		res.months = ReadInteger<uint32_t>();
+		// PostgreSQL 17 holds infinity as the largest and -infinity as the smallest value of all three fields
+		if (res.months == NumericLimits<int32_t>::Maximum() && res.days == NumericLimits<int32_t>::Maximum() &&
+		    res.micros == NumericLimits<int64_t>::Maximum()) {
+			throw InvalidInputException("Unsupported INTERVAL value: infinity");
+		}
+		if (res.months == NumericLimits<int32_t>::Minimum() && res.days == NumericLimits<int32_t>::Minimum() &&
+		    res.micros == NumericLimits<int64_t>::Minimum()) {
+			throw InvalidInputException("Unsupported INTERVAL value: -infinity");
+		}
 		return res;
 	}
 
