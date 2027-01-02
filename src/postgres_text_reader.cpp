@@ -6,6 +6,8 @@
 #include "postgres_text_reader.hpp"
 #include "postgres_scanner.hpp"
 #include "duckdb/common/types/blob.hpp"
+#include "duckdb/common/exception/conversion_exception.hpp"
+#include "duckdb/common/types/interval.hpp"
 
 namespace duckdb {
 
@@ -357,6 +359,111 @@ static void ConvertGeometry(Vector &source, Vector &target, idx_t count) {
 	}
 }
 
+static string NegateIntervalField(const string &field) {
+	return field[0] == '-' ? field.substr(1) : "-" + field;
+}
+
+//! The text of an interval in any of the four styles of Postgres (IntervalStyle), as the cast of DuckDB reads it
+static string NormalizeIntervalText(const string &text) {
+	auto parts = StringUtil::Split(text, ' ');
+	string result;
+	if (text[0] == '@') {
+		// postgres_verbose: @ 1 year -2 days 3.5 secs ago, where "ago" turns the sign of every field around
+		bool ago = parts.back() == "ago";
+		for (idx_t i = 1; i < parts.size() - (ago ? 1 : 0); i++) {
+			bool is_number = parts[i][0] == '-' || StringUtil::CharacterIsDigit(parts[i][0]);
+			result += (ago && is_number ? NegateIntervalField(parts[i]) : parts[i]) + " ";
+		}
+		return result;
+	}
+	if (text[0] == 'P') {
+		// iso_8601: P1Y2M-3DT4H5M-6.5S, where M behind the T is the unit of the minutes
+		bool in_time = false;
+		for (idx_t i = 1; i < text.size(); i++) {
+			switch (text[i]) {
+			case 'T':
+				in_time = true;
+				break;
+			case 'Y':
+				result += " years ";
+				break;
+			case 'M':
+				result += in_time ? " mins " : " mons ";
+				break;
+			case 'D':
+				result += " days ";
+				break;
+			case 'H':
+				result += " hours ";
+				break;
+			case 'S':
+				result += " secs";
+				break;
+			default:
+				result += text[i];
+			}
+		}
+		return result;
+	}
+	if (std::any_of(text.begin(), text.end(), StringUtil::CharacterIsAlpha)) {
+		// postgres: a positive field behind a negative one has a sign, -1 days +02:00:00
+		return StringUtil::Replace(text, "+", "");
+	}
+	// sql_standard: 1-2 (years and months), 3 4:05:06 (days and time), 0, or the three parts with a sign each,
+	// +1-2 -3 +4:05:06. Without the three parts, a sign in front counts for every field
+	bool signed_parts = parts.size() == 3;
+	bool negative = text[0] == '-';
+	for (auto &part : parts) {
+		if (signed_parts) {
+			negative = part[0] == '-';
+		}
+		string sign = negative ? "-" : "";
+		auto fields = part.substr(part[0] == '-' || part[0] == '+' ? 1 : 0);
+		auto dash = fields.find('-');
+		if (fields.find(':') != string::npos) {
+			result += sign + fields;
+		} else if (dash != string::npos) {
+			result += sign + fields.substr(0, dash) + " years " + sign + fields.substr(dash + 1) + " mons ";
+		} else {
+			result += sign + fields + " days ";
+		}
+	}
+	return result;
+}
+
+static void ConvertInterval(Vector &source, Vector &target, idx_t count) {
+	UnifiedVectorFormat vdata;
+	source.ToUnifiedFormat(vdata);
+	auto strings = UnifiedVectorFormat::GetData<string_t>(vdata);
+	auto result = FlatVector::GetDataMutable<interval_t>(target);
+	for (idx_t i = 0; i < count; i++) {
+		auto row_idx = vdata.sel->get_index(i);
+		if (!vdata.validity.RowIsValid(row_idx)) {
+			FlatVector::SetNull(target, i, true);
+			continue;
+		}
+		auto text = strings[row_idx].GetString();
+		// the largest and the smallest interval are infinite in Postgres
+		if (text == "infinity") {
+			result[i].months = NumericLimits<int32_t>::Maximum();
+			result[i].days = NumericLimits<int32_t>::Maximum();
+			result[i].micros = NumericLimits<int64_t>::Maximum();
+			continue;
+		}
+		if (text == "-infinity") {
+			result[i].months = NumericLimits<int32_t>::Minimum();
+			result[i].days = NumericLimits<int32_t>::Minimum();
+			result[i].micros = NumericLimits<int64_t>::Minimum();
+			continue;
+		}
+		auto normalized_text = NormalizeIntervalText(text);
+		string error_message;
+		if (!Interval::FromCString(normalized_text.c_str(), normalized_text.size(), result[i], &error_message, false)) {
+			throw ConversionException("Could not convert string '%s' to INTERVAL", text);
+		}
+	}
+}
+
 void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const PostgresType &postgres_type, idx_t count) {
 	if (source.GetType().id() != LogicalTypeId::VARCHAR) {
 		throw InternalException("Source needs to be VARCHAR");
@@ -381,6 +488,9 @@ void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const Pos
 		break;
 	case LogicalTypeId::GEOMETRY:
 		ConvertGeometry(source, target, count);
+		break;
+	case LogicalTypeId::INTERVAL:
+		ConvertInterval(source, target, count);
 		break;
 	default:
 		VectorOperations::Cast(context, source, target, count);

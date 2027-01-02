@@ -1,0 +1,115 @@
+# name: test/sql/scanner/postgres_query_text_no_transaction.test
+# description: A text read outside of a transaction reads a value as it is, whatever the session says about its text
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the session settings come from the options of a connection string and from statements on a pinned connection, a
+# pooler in the transaction mode (PgBouncer) takes neither to the server connection of the read
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c extra_float_digits=0 -c DateStyle=German -c bytea_output=escape''' AS o
+    (TYPE POSTGRES)
+
+statement ok
+SET VARIABLE values_query = 'SELECT 3.141592653589793::float8 AS f, 2.7182817::float4 AS r, DATE ''2024-03-04'' AS d, '
+    || 'TIMESTAMP ''2024-03-04 05:06:07.5'' AS ts, TIMESTAMPTZ ''2024-03-04 05:06:07+00'' AS tz, '
+    || '''\x00ff6162''::bytea AS b, INTERVAL ''1 year 2 months 3 days 04:05:06.5'' AS iv, '
+    || 'ARRAY[3.141592653589793::float8, 0.1] AS fs'
+
+# the session writes 15 digits, the day first and no hex digits
+query III
+SELECT * FROM postgres_query('o', 'SELECT 3.141592653589793::float8::text, DATE ''2024-03-04''::text, ' ||
+    '''\x00ff6162''::bytea::text', query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.14159265358979	04.03.2024	\000\377ab
+
+# a connection of the pool without a transaction
+query IIIIIIII
+SELECT f = 3.141592653589793::DOUBLE, r = 2.7182817::FLOAT, d = DATE '2024-03-04',
+    ts = TIMESTAMP '2024-03-04 05:06:07.5', tz = TIMESTAMPTZ '2024-03-04 05:06:07+00', b = '\x00\xFFab'::BLOB,
+    iv = INTERVAL '1 year 2 months 3 days 04:05:06.5', fs = [3.141592653589793::DOUBLE, 0.1]
+FROM postgres_query('o', getvariable('values_query'), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true	true	true	true	true	true	true	true
+
+# the session settings are unchanged after the read
+query III
+SELECT * FROM postgres_query('o', 'SELECT 3.141592653589793::float8::text, DATE ''2024-03-04''::text, ' ||
+    '''\x00ff6162''::bytea::text', query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.14159265358979	04.03.2024	\000\377ab
+
+# a result of several chunks
+query II
+SELECT count(*), count(*) FILTER (f = 3.141592653589793::DOUBLE + i)
+FROM postgres_query('o', 'SELECT i, 3.141592653589793::float8 + i AS f FROM generate_series(1, 10000) AS t(i)',
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+10000	10000
+
+# an idle pinned connection whose session was set up by statements
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+foreach setting extra_float_digits=0 DateStyle=German bytea_output=escape IntervalStyle=sql_standard
+
+statement ok
+CALL postgres_execute('s', 'SET {setting}', connection=getvariable('conn'))
+
+endloop
+
+query IIIIIIII
+SELECT f = 3.141592653589793::DOUBLE, r = 2.7182817::FLOAT, d = DATE '2024-03-04',
+    ts = TIMESTAMP '2024-03-04 05:06:07.5', tz = TIMESTAMPTZ '2024-03-04 05:06:07+00', b = '\x00\xFFab'::BLOB,
+    iv = INTERVAL '1 year 2 months 3 days 04:05:06.5', fs = [3.141592653589793::DOUBLE, 0.1]
+FROM postgres_query('s', getvariable('values_query'), query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+true	true	true	true	true	true	true	true
+
+query IIII
+SELECT * FROM postgres_query('s', 'SELECT current_setting(''extra_float_digits''), current_setting(''DateStyle''), ' ||
+    'current_setting(''bytea_output''), current_setting(''IntervalStyle'')', query_mode='PLAIN_QUERY_TEXT',
+    connection=getvariable('conn'))
+----
+0	German, DMY	escape	sql_standard
+
+# a procedure that commits runs in a message of its own, and so does a statement with parameters
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE PROCEDURE text_no_transaction_commits(OUT f float8) LANGUAGE plpgsql ' ||
+    'AS $$ BEGIN f := 3.5; COMMIT; END $$')
+
+foreach call CALL call /*a/*b*/*/CALL
+
+query I
+SELECT f FROM postgres_query('o', '{call} text_no_transaction_commits(NULL)', query_mode='PLAIN_QUERY_TEXT',
+    use_transaction=false)
+----
+3.5
+
+endloop
+
+foreach line_end 10 13
+
+query I
+SELECT f FROM postgres_query('o', ';-- a' || chr({line_end}) || ' CALL text_no_transaction_commits(NULL)',
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.5
+
+endloop
+
+query I
+SELECT f FROM postgres_query('o', 'SELECT $1::float8 AS f', params=row(3.5::DOUBLE),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.5
+
+statement ok
+CALL postgres_execute('s', 'DROP PROCEDURE text_no_transaction_commits(float8)')
