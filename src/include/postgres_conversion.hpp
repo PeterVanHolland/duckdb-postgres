@@ -148,11 +148,6 @@ struct DecimalConversionInteger {
 		}
 		return POWERS_OF_TEN[index];
 	}
-
-	template <class T>
-	static T Finalize(const PostgresDecimalConfig &config, T result) {
-		return result;
-	}
 };
 
 struct DecimalConversionHugeint {
@@ -201,10 +196,6 @@ struct DecimalConversionHugeint {
 			throw InternalException("DecimalConversionHugeint::GetPowerOfTen - Out of range");
 		}
 		return POWERS_OF_TEN[index];
-	}
-
-	static hugeint_t Finalize(const PostgresDecimalConfig &config, hugeint_t result) {
-		return result;
 	}
 };
 
