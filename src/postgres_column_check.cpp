@@ -283,6 +283,21 @@ void PostgresColumnCheck::AddWrittenColumns(ClientContext &context, LogicalOpera
 	}
 }
 
+void PostgresColumnCheck::EnumerateSubqueries(LogicalOperator &op,
+                                              const std::function<void(LogicalOperator &)> &callback) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) {
+		ExpressionIterator::EnumerateExpression(*expr, [&](Expression &child) {
+			if (child.GetExpressionClass() != ExpressionClass::BOUND_SUBQUERY) {
+				return;
+			}
+			auto &subquery = child.Cast<BoundSubqueryExpression>().SubqueryMutable();
+			if (subquery.plan) {
+				callback(*subquery.plan);
+			}
+		});
+	});
+}
+
 void PostgresColumnCheck::AddOperator(ClientContext &context, LogicalOperator &op) {
 	AddWrittenColumns(context, op);
 	if (op.type == LogicalOperatorType::LOGICAL_GET) {
@@ -296,17 +311,7 @@ void PostgresColumnCheck::AddOperator(ClientContext &context, LogicalOperator &o
 			AddColumns(*bind_data, column_ids);
 		}
 	}
-	// (correlated) subqueries that are not planned yet
-	std::function<void(Expression &)> visit_expression = [&](Expression &expr) {
-		if (expr.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
-			auto &subquery = expr.Cast<BoundSubqueryExpression>().SubqueryMutable();
-			if (subquery.plan) {
-				AddOperator(context, *subquery.plan);
-			}
-		}
-		ExpressionIterator::EnumerateChildren(expr, [&](Expression &child) { visit_expression(child); });
-	};
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expr) { visit_expression(**expr); });
+	EnumerateSubqueries(op, [&](LogicalOperator &subquery) { AddOperator(context, subquery); });
 	for (auto &child : op.children) {
 		AddOperator(context, *child);
 	}
