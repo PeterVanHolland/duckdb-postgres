@@ -76,7 +76,8 @@ private:
 	//! Adds the columns that an INSERT, UPDATE or MERGE INTO writes
 	void AddWrittenColumns(ClientContext &context, LogicalOperator &op);
 	void AddWrittenColumns(ClientContext &context, TableCatalogEntry &table, const vector<PhysicalIndex> &columns);
-	void AddColumns(const PostgresBindData &bind_data, const vector<column_t> &column_ids);
+	//! A written column is also added when its texts are read with a type modifier of the catalog
+	void AddColumns(const PostgresBindData &bind_data, const vector<column_t> &column_ids, bool written = false);
 	//! Calls the callback for each statement with the columns it describes: (index in tables, column id)
 	void EnumerateStatements(
 	    const std::function<void(const string &sql, const vector<pair<idx_t, column_t>> &columns)> &callback) const;

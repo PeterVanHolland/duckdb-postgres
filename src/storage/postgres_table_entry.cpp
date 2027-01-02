@@ -39,7 +39,11 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
     : TableCatalogEntry(catalog, schema, *info.create_info), columns(std::move(info.create_info->columns)),
       postgres_types(std::move(info.postgres_types)), postgres_names(std::move(info.postgres_names)),
       postgres_type_names(std::move(info.postgres_type_names)),
-      postgres_column_types(std::move(info.postgres_column_types)), column_defaults(std::move(info.column_defaults)) {
+      postgres_column_types(std::move(info.postgres_column_types)),
+      postgres_assignment_type_names(std::move(info.postgres_assignment_type_names)),
+      postgres_interval_modifiers(std::move(info.postgres_interval_modifiers)),
+      postgres_interval_array_types(std::move(info.postgres_interval_array_types)),
+      postgres_input_types(std::move(info.postgres_input_types)), column_defaults(std::move(info.column_defaults)) {
 	if (postgres_types.size() != columns.LogicalColumnCount() ||
 	    postgres_column_types.size() != columns.LogicalColumnCount() ||
 	    column_defaults.size() != columns.LogicalColumnCount()) {
@@ -81,6 +85,8 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 	result->postgres_types = postgres_types;
 	result->postgres_type_names = postgres_type_names;
 	result->postgres_column_types = postgres_column_types;
+	result->postgres_input_types = postgres_input_types;
+	result->postgres_input_type_names = postgres_interval_array_types;
 	result->check_column_types = pg_catalog.CheckColumnTypes(context);
 	result->read_only = transaction.IsReadOnly();
 	result->type_config = PostgresTypeConfig::FromContext(context);

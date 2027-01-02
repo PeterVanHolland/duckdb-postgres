@@ -53,6 +53,10 @@ struct PostgresTableInfo {
 	vector<string> postgres_names;
 	vector<string> postgres_type_names;
 	vector<PostgresColumnType> postgres_column_types;
+	vector<string> postgres_assignment_type_names;
+	vector<int64_t> postgres_interval_modifiers;
+	vector<string> postgres_interval_array_types;
+	vector<PostgresColumnType> postgres_input_types;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
 	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
@@ -110,6 +114,19 @@ public:
 	vector<string> postgres_type_names;
 	//! The types of the columns within Postgres, a scan checks that they have not changed
 	vector<PostgresColumnType> postgres_column_types;
+	//! The names of the types that assigned values are cast to instead of the column types, empty for most columns.
+	//! A cast to a domain over a character or bit string type cuts a value to the length of the domain
+	vector<string> postgres_assignment_type_names;
+	//! The type modifier of each column whose type is a domain over an interval with fields, -1 for the others. A
+	//! text assigned to such a column is read by the input function of the interval, not by a cast
+	vector<int64_t> postgres_interval_modifiers;
+	//! The type of each column that is an array of intervals with fields, also as the base of a domain, empty for
+	//! the others. A text assigned to such a column is read by the input function of that type: a cast or a
+	//! literal reads the elements without the fields
+	vector<string> postgres_interval_array_types;
+	//! The type that Postgres describes for each column whose assigned texts are read with a type modifier of this
+	//! entry, an OID of 0 for the others. A statement that writes such a column checks it
+	vector<PostgresColumnType> postgres_input_types;
 	//! How Postgres fills in each column when it is not specified in an INSERT
 	vector<PostgresColumnDefault> column_defaults;
 	//! The approximate number of pages a table consumes in Postgres
