@@ -1,0 +1,90 @@
+# name: test/sql/storage/attach_text_array_bounds.test
+# description: Arrays whose lower bound is not 1 are read with every query mode
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_array_bounds')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS text_array_bounds_c')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_array_bounds_c AS (a INTEGER, arr INTEGER[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_array_bounds
+    (id INTEGER, t TEXT[], i INTEGER[], two TEXT[][], c text_array_bounds_c, ca text_array_bounds_c[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_array_bounds VALUES
+    (1, ''{a,b}'', ''{1,2}'', ''{{p}}'', ROW(1, ''{1}''), ''{"(1,{1})"}''),
+    (2, ''[0:1]={a,NULL}'', ''[-1:0]={1,2}'', ''[0:0][2:3]={{x,z}}'', ROW(7, ''[0:1]={5,6}''),
+     ''[5:6]={"(1,\"[2:2]={3}\")","(2,{4})"}'')')
+
+# an element in front of the first one moves the lower bound
+statement ok
+CALL postgres_execute('s', 'UPDATE text_array_bounds SET t[0] = ''z'', i[0] = 0 WHERE id = 1')
+
+statement ok
+CALL postgres_clear_cache()
+
+# Postgres writes the bounds in front of such an array
+query II
+SELECT * FROM postgres_query('s', 'SELECT t::TEXT, two::TEXT FROM text_array_bounds ORDER BY id')
+----
+[0:2]={z,a,b}	{{p}}
+[0:1]={a,NULL}	[0:0][2:3]={{x,z}}
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query IIIIII
+SELECT * FROM s.text_array_bounds ORDER BY id
+----
+1	[z, a, b]	[0, 1, 2]	[[p]]	{'a': 1, 'arr': [1]}	[{'a': 1, 'arr': [1]}]
+2	[a, NULL]	[1, 2]	[[x, z]]	{'a': 7, 'arr': [5, 6]}	[{'a': 1, 'arr': [3]}, {'a': 2, 'arr': [4]}]
+
+endloop
+
+# a text that begins like the bounds and has none, the cache has the column as an array
+statement ok
+ATTACH 'dbname=postgresscanner' AS other (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('other', 'ALTER TABLE text_array_bounds
+    ALTER COLUMN i TYPE JSON USING ''[1,2,3,4,5,6,7,8]''::JSON')
+
+statement ok
+SET pg_check_column_types = false
+
+statement error
+SELECT i FROM s.text_array_bounds
+----
+Invalid Postgres list
+
+statement ok
+RESET pg_check_column_types
+
+statement ok
+RESET pg_query_mode
+
+statement ok
+DETACH other
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE text_array_bounds')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE text_array_bounds_c')
