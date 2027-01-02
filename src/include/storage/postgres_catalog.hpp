@@ -89,6 +89,12 @@ public:
 	PostgresVersion GetPostgresVersion() const {
 		return version;
 	}
+	//! What can be written in the SQL of Postgres with the same semantics, also if the remote pushdown is disabled
+	PostgresCapabilities GetCapabilities(ClientContext &context, PostgresConnection &connection);
+	//! Whether the database is attached with all of its schemas, or with a list of schemas that has this one
+	bool IncludesSchema(const string &name) const {
+		return schemas.IncludesSchema(name);
+	}
 
 	//! How scans of this database read their results, given the query mode of the scan and the value of the
 	//! pg_use_text_protocol setting. This is the single place where that decision is made for an attached
@@ -197,6 +203,9 @@ private:
 
 	void RegisterSecretStorage();
 	void InitializeRemotePushdown(ClientContext &context, PostgresConnection &connection);
+	//! Reads the properties of the server, sets the time zone of the session if it is not NULL
+	PostgresPushdownInfo ReadPushdownInfo(ClientContext &context, PostgresConnection &connection,
+	                                      optional_ptr<string> time_zone);
 	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
 	//! The schemas as a list, a load of one of their sets must not run inside a scan of the schemas
