@@ -1,0 +1,250 @@
+# name: test/sql/storage/catalog_cache_staleness_new_schema.test
+# description: With the staleness check, a schema that another connection has created is found and listed
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database, the cache of s does not know what is executed with it
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS staleness_new_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS staleness_listed_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS "Staleness_Case_Schema" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS staleness_case_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS staleness_off_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS staleness_older_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS staleness_dropped_schema CASCADE')
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+# the list of schemas is cached
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'staleness\_%' ESCAPE '\'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_new_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_new_schema.t AS SELECT 1 AS i')
+
+query I
+SELECT i FROM s.staleness_new_schema.t
+----
+1
+
+# a schema that no statement has named is listed
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_listed_schema')
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'staleness\_%' ESCAPE '\'
+ORDER BY 1
+----
+staleness_listed_schema
+staleness_new_schema
+
+# a name in another case finds the only schema that it can mean
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA "Staleness_Case_Schema"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "Staleness_Case_Schema".t AS SELECT 2 AS i')
+
+query I
+SELECT i FROM s.staleness_case_schema.t
+----
+2
+
+# the name as it is written finds a new schema beside the cached one in another case
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_case_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_case_schema.t AS SELECT 10 AS i')
+
+query I
+SELECT i FROM s.staleness_case_schema.t
+----
+10
+
+query I
+SELECT i FROM s."Staleness_Case_Schema".t
+----
+2
+
+# a transaction that has read from Postgres before finds the schema, its snapshot has no row of the new table
+statement ok con1
+BEGIN
+
+query I con1
+SELECT i FROM s.staleness_new_schema.t
+----
+1
+
+statement ok con2
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_older_schema')
+
+statement ok con2
+CALL postgres_execute('ext', 'CREATE TABLE staleness_older_schema.t AS SELECT 4 AS i')
+
+query I con1
+SELECT i FROM s.staleness_older_schema.t
+----
+
+statement ok con1
+ROLLBACK
+
+query I con1
+SELECT i FROM s.staleness_older_schema.t
+----
+4
+
+# a schema that was dropped through the attachment and that another connection has created again
+statement ok
+DROP SCHEMA s.staleness_new_schema CASCADE
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_new_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_new_schema.t AS SELECT 6 AS i')
+
+query I
+SELECT i FROM s.staleness_new_schema.t
+----
+6
+
+# a transaction that has written has an older snapshot, it does not bring back a schema that was dropped since
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.staleness_new_schema.t VALUES (7)
+
+statement ok con2
+DROP SCHEMA s.staleness_listed_schema CASCADE
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_listed_schema'
+----
+0
+
+statement ok con1
+ROLLBACK
+
+# a schema that a transaction has dropped stays out before its commit as well
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP SCHEMA s.staleness_new_schema CASCADE
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_new_schema'
+----
+0
+
+statement ok con2
+COMMIT
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_new_schema'
+----
+0
+
+# a name that Postgres does not have stays an error
+statement error
+SELECT i FROM s.staleness_missing_schema.t
+----
+schema "staleness_missing_schema" does not exist
+
+# without the check the cache keeps its list until it is cleared
+statement ok
+SET GLOBAL pg_staleness_query_enabled = FALSE
+
+# a change of the setting clears the cache, the list is read here
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_off_schema'
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_off_schema')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE staleness_off_schema.t AS SELECT 3 AS i')
+
+statement error
+SELECT i FROM s.staleness_off_schema.t
+----
+schema "staleness_off_schema" does not exist
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_off_schema'
+----
+0
+
+# nor is a schema read again that was dropped through the attachment
+statement ok
+CREATE SCHEMA s.staleness_dropped_schema
+
+statement ok
+DROP SCHEMA s.staleness_dropped_schema
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA staleness_dropped_schema')
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_dropped_schema'
+----
+0
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT i FROM s.staleness_off_schema.t
+----
+3
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'staleness_dropped_schema'
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA "Staleness_Case_Schema" CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA staleness_case_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA staleness_off_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA staleness_older_schema CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA staleness_dropped_schema CASCADE')

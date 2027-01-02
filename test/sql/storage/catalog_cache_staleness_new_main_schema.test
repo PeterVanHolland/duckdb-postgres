@@ -1,0 +1,67 @@
+# name: test/sql/storage/catalog_cache_staleness_new_main_schema.test
+# description: With the staleness check, a new schema with the name of DuckDB's default schema is found
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS server (TYPE POSTGRES)
+
+# the test database has a schema main, a new database has none
+statement ok
+CALL postgres_execute('server', 'DROP DATABASE IF EXISTS staleness_main_schema WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('server', 'CREATE DATABASE staleness_main_schema', use_transaction = false)
+
+statement ok
+ATTACH 'dbname=staleness_main_schema' AS s (TYPE POSTGRES)
+
+# a second attachment of the same database, the cache of s does not know what is executed with it
+statement ok
+ATTACH 'dbname=staleness_main_schema' AS ext (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE t AS SELECT 1 AS i')
+
+# without a schema main in Postgres the name means the default schema of Postgres
+query I
+SELECT i FROM s.main.t
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA main')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE main.t AS SELECT 2 AS i')
+
+query I
+SELECT i FROM s.main.t
+----
+2
+
+statement ok
+DELETE FROM s.main.t
+
+query II
+SELECT (SELECT count(*) FROM s.public.t), (SELECT count(*) FROM s.main.t)
+----
+1	0
+
+statement ok
+DETACH s
+
+statement ok
+DETACH ext
+
+statement ok
+CALL postgres_execute('server', 'DROP DATABASE staleness_main_schema WITH (FORCE)', use_transaction = false)

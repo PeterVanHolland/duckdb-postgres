@@ -1,6 +1,7 @@
 #include "storage/postgres_schema_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/database_manager.hpp"
 
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/common/shared_ptr.hpp"
@@ -108,7 +109,32 @@ bool PostgresSchemaSet::Exists(ClientContext &context, PostgresTransaction &tran
 	return transaction.Query(context, query)->Count() > 0;
 }
 
-void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
+bool PostgresSchemaSet::ReloadStaleList(ClientContext &context, PostgresTransaction &transaction) {
+	if (!PostgresUtils::StalenessQueryEnabled(context)) {
+		return false;
+	}
+	auto query_number = PostgresTransaction::GetActiveQuery(context);
+	// a read with a current snapshot counts for the statements before it, an older one for its own statement
+	LoadEntriesAgain(context, transaction, [&]() {
+		return list_read_before <= query_number && transaction.ReconciledAt(*this, string()) <= query_number;
+	});
+	return true;
+}
+
+bool PostgresSchemaSet::ChangesEndedBefore(ClientContext &context) {
+	auto query_number = PostgresTransaction::GetActiveQuery(context);
+	return query_number != MAXIMUM_QUERY_ID && changers == 0 && changed_at <= query_number;
+}
+
+void PostgresSchemaSet::NoteChange() {
+	auto next_query = DatabaseManager::Get(catalog.GetDatabase()).ActiveQueryNumber();
+	idx_t noted = changed_at;
+	// two transactions can end at the same time, the number only goes up
+	while (noted < next_query && !changed_at.compare_exchange_weak(noted, next_query)) {
+	}
+}
+
+bool PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
 	string schema_query = GetInitializeQueryInformationSchema(schemas_to_load);
 	string tables_query = PostgresTableSet::GetInitializeQueryInformationSchema(schemas_to_load);
 	// Reading enums, composite types and indexes differs across DBs that emulate PG
@@ -165,6 +191,7 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 		}
 		NoteListedSchema(transaction, std::move(schema), !current || changing);
 	}
+	return current;
 }
 
 void PostgresSchemaSet::NoteListedSchema(PostgresTransaction &transaction, shared_ptr<CatalogEntry> schema,
@@ -193,9 +220,12 @@ void PostgresSchemaSet::AddListedSchema(ClientContext &context, PostgresTransact
 
 void PostgresSchemaSet::ChangesStarted() {
 	changers++;
+	NoteChange();
 }
 
 void PostgresSchemaSet::ChangesEnded() {
+	// noted before the count goes down, a load reads the count first
+	NoteChange();
 	changers--;
 	SetNotLoaded();
 }
@@ -234,6 +264,7 @@ void PostgresSchemaSet::ClearSchemas(ClientContext &context) {
 
 void PostgresSchemaSet::EntriesCleared() {
 	list_loaded = false;
+	list_read_before = 0;
 	older_entries.clear();
 	kept_entries.clear();
 }
@@ -251,15 +282,27 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 			return kept == kept_entries.end() || kept->second.lock().get() != &entry;
 		});
 	}
+	bool current;
 	if (list_loaded) {
-		ReloadEntries(context, transaction);
+		current = ReloadEntries(context, transaction);
 	} else if (information_schema) {
-		LoadEntriesInformationSchema(context, transaction);
+		current = LoadEntriesInformationSchema(context, transaction);
 	} else {
-		LoadSchemas(context, transaction, schemas_to_load);
+		current = LoadSchemas(context, transaction, schemas_to_load);
 	}
 	kept_entries.clear();
 	list_loaded = true;
+	auto query_number = PostgresTransaction::GetActiveQuery(context);
+	if (query_number == MAXIMUM_QUERY_ID) {
+		return;
+	}
+	if (current) {
+		// the snapshot of the read is not older than the statement
+		list_read_before = MaxValue<idx_t>(list_read_before, query_number + 1);
+	} else {
+		// the snapshot of the transaction has the same list for the rest of the statement
+		transaction.SetReconciled(*this, string(), string(), query_number + 1);
+	}
 }
 
 bool PostgresSchemaSet::LoadsLostEntry(ClientContext &context, PostgresTransaction &transaction, string &name) {
@@ -317,7 +360,7 @@ void PostgresSchemaSet::RetainOlderEntries(const unordered_set<string> &names, b
 	}
 }
 
-void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransaction &transaction) {
+bool PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransaction &transaction) {
 	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
 	auto query =
 	    information_schema ? GetInitializeQueryInformationSchema(schemas_to_load) : GetInitializeQuery(schemas_to_load);
@@ -336,29 +379,34 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 	} else if (!current) {
 		transaction.ReloadSchemasAtEnd();
 	}
+	// with the staleness check another connection can have created a dropped schema again, a current snapshot
+	// has it once the transactions that have dropped it have ended
+	bool reads_dropped = current && PostgresUtils::StalenessQueryEnabled(context) && ChangesEndedBefore(context);
 	vector<string> missing;
 	for (auto &name : names) {
 		// the name of a schema that is not cached can find one in another case
 		auto entry = GetCachedEntry(name);
 		bool cached = entry && entry->name.GetIdentifierName() == name;
 		// a schema that a statement has dropped stays out, its transaction may not have committed yet
-		if (!cached && !IsDropped(name)) {
+		bool dropped = IsDropped(name) && !reads_dropped;
+		if (!cached && !dropped) {
 			missing.push_back(name);
 		}
 	}
 	if (missing.empty()) {
-		return;
+		return current;
 	}
 	if (!information_schema) {
-		LoadSchemas(context, transaction, missing);
-		return;
+		// without a free connection in the pool the schemas are read with the snapshot of the transaction
+		return LoadSchemas(context, transaction, missing) && current;
 	}
 	for (auto &name : missing) {
 		AddListedSchema(context, transaction, name, !current || changing);
 	}
+	return current;
 }
 
-void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction &transaction,
+bool PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction &transaction,
                                     const vector<string> &schemas) {
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	auto pg_version = pg_catalog.GetPostgresVersion();
@@ -412,6 +460,7 @@ void PostgresSchemaSet::LoadSchemas(ClientContext &context, PostgresTransaction 
 		}
 		NoteListedSchema(transaction, std::move(schema), !current || changing);
 	}
+	return current;
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
