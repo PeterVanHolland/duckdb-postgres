@@ -18,6 +18,16 @@ class PostgresResult;
 class PostgresSchemaEntry;
 struct PGTypeInfo;
 
+class PostgresTypeSet;
+
+//! The load of the type sets of a catalog, guarded by the lock of its types
+struct PostgresTypeLoad {
+	//! Whether a type set is creating its composite types
+	bool running = false;
+	//! The type sets that were read meanwhile, the running load creates their composite types
+	vector<reference<PostgresTypeSet>> deferred;
+};
+
 class PostgresTypeSet : public PostgresInSchemaSet {
 public:
 	explicit PostgresTypeSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> enum_result = nullptr,
@@ -26,6 +36,12 @@ public:
 public:
 	optional_ptr<CatalogEntry> CreateType(ClientContext &context, PostgresTransaction &transaction,
 	                                      CreateTypeInfo &info);
+	//! GetEntry and Scan that read the types again when a statement has changed them
+	optional_ptr<CatalogEntry> GetType(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	void ScanTypes(ClientContext &context, PostgresTransaction &transaction,
+	               const std::function<void(CatalogEntry &)> &callback);
+	//! A statement has changed the types that match in Postgres
+	void InvalidateTypes(const std::function<bool(CatalogEntry &)> &match);
 
 	static string GetInitializeEnumsQuery(PostgresVersion version, const vector<string> &schemas);
 	static string GetInitializeCompositesQuery(const vector<string> &schemas);
@@ -44,10 +60,21 @@ protected:
 	void InitializeEnums(PostgresTransaction &transaction, PostgresResultSlice &enums);
 	void InitializeCompositeTypes(ClientContext &context, PostgresTransaction &transaction,
 	                              PostgresResultSlice &composite_types);
+	//! GetEntry that creates a composite type before its turn, found is whether the entry has exactly that name
+	optional_ptr<CatalogEntry> FindType(ClientContext &context, PostgresTransaction &transaction, const string &name,
+	                                    bool &found);
+	bool CreatePendingCompositeType(ClientContext &context, PostgresTransaction &transaction, const string &name);
+	void CreatePendingCompositeTypes(ClientContext &context, PostgresTransaction &transaction);
 
 protected:
 	unique_ptr<PostgresResultSlice> enum_result;
 	unique_ptr<PostgresResultSlice> composite_type_result;
+	//! Whether the results of the schema load are older than a change of the types
+	atomic<bool> reload;
+	//! Whether a statement has changed the types since they were read
+	atomic<bool> changed;
+	//! The rows of the composite types that are read and not created yet, by the name of the type
+	unordered_map<string, pair<idx_t, idx_t>> pending_composite_types;
 };
 
 } // namespace duckdb
