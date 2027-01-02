@@ -29,28 +29,17 @@ SourceResultType PostgresCreateIndex::GetDataInternal(ExecutionContext &context,
 	auto &catalog = table.catalog;
 	auto &schema = table.schema;
 	auto transaction = catalog.GetCatalogTransaction(context.client);
-	auto existing = schema.GetEntry(transaction, CatalogType::INDEX_ENTRY, info->GetIndexName());
-	if (existing) {
-		switch (info->on_conflict) {
-		case OnCreateConflict::IGNORE_ON_CONFLICT:
-			return SourceResultType::FINISHED;
-		case OnCreateConflict::ERROR_ON_CONFLICT:
-			throw BinderException("Index with name %s already exists in schema %s", info->GetIndexName(),
-			                      table.schema.name);
-		case OnCreateConflict::REPLACE_ON_CONFLICT: {
-			DropInfo drop_info;
-			drop_info.type = CatalogType::INDEX_ENTRY;
-			drop_info.SetQualifiedName(QualifiedName(drop_info.GetQualifiedName().Catalog(),
-			                                         info->GetQualifiedName().Schema(),
-			                                         drop_info.GetQualifiedName().Name()));
-			drop_info.SetName(info->GetIndexName());
-			schema.DropEntry(context.client, drop_info);
-			break;
-		}
-		default:
-			throw InternalException("Unsupported on create conflict");
-		}
+	if (info->on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT &&
+	    schema.GetEntry(transaction, CatalogType::INDEX_ENTRY, info->GetIndexName())) {
+		DropInfo drop_info;
+		drop_info.type = CatalogType::INDEX_ENTRY;
+		drop_info.SetQualifiedName(QualifiedName(drop_info.GetQualifiedName().Catalog(),
+		                                         info->GetQualifiedName().Schema(),
+		                                         drop_info.GetQualifiedName().Name()));
+		drop_info.SetName(info->GetIndexName());
+		schema.DropEntry(context.client, drop_info);
 	}
+	// Postgres knows whether the name is taken
 	schema.CreateIndex(transaction, *info, table);
 
 	return SourceResultType::FINISHED;

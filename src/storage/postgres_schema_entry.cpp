@@ -72,6 +72,23 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateFunction(CatalogTransactio
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateIndex(CatalogTransaction transaction, CreateIndexInfo &info,
                                                             TableCatalogEntry &table) {
+	auto &context = transaction.GetContext();
+	auto index_name = info.GetIndexName().GetIdentifierName();
+	bool if_not_exists = info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT;
+	// the cache can be behind another client, the information schema has no indexes to ask for
+	if ((if_not_exists || indexes.GetCachedEntry(index_name)) &&
+	    !PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		auto relation = PostgresUtils::QuotePostgresIdentifier(name.GetIdentifierName()) + "." +
+		                PostgresUtils::QuotePostgresIdentifier(index_name);
+		auto taken =
+		    GetPostgresTransaction(transaction)
+		        .Query(context, "SELECT to_regclass(" + PostgresUtils::WriteLiteral(relation) + ") IS NOT NULL");
+		if (!taken->GetBool(0, 0)) {
+			indexes.InvalidateEntry(index_name);
+		} else if (if_not_exists) {
+			return nullptr;
+		}
+	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	auto result = indexes.CreateIndex(transaction.GetContext(), postgres_transaction, info, table);
 	// Postgres has created an index on every partition of a partitioned table: the indexes are loaded again
@@ -103,6 +120,14 @@ string PGGetCreateViewSQL(PostgresSchemaEntry &schema, CreateViewInfo &info) {
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction transaction, CreateViewInfo &info) {
+	if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT &&
+	    !PostgresUtils::StalenessQueryEnabled(transaction.GetContext())) {
+		// without the staleness check the cache can be behind another client, the lookup below loads the entry again
+		auto view_name = info.GetViewName().GetIdentifierName();
+		if (tables.GetCachedEntry(view_name)) {
+			tables.InvalidateEntry(view_name);
+		}
+	}
 	if (info.sql.empty()) {
 		throw BinderException("Cannot create view in Postgres that originated from an empty SQL statement");
 	}

@@ -1,0 +1,201 @@
+# name: test/sql/storage/catalog_cache_external_if_not_exists.test
+# description: CREATE INDEX and CREATE VIEW ask Postgres for a name that another client has dropped or created
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the second attachment stands for another client
+statement ok
+ATTACH 'dbname=postgresscanner' AS other_client (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('other_client', 'DROP TABLE IF EXISTS ine_items CASCADE')
+
+statement ok
+CALL postgres_execute('other_client', 'DROP VIEW IF EXISTS ine_codes')
+
+# at the defaults (the first setting is on anyway), with the information schema and with the staleness check
+foreach setting pg_enable_remote_pushdown pg_use_information_schema_introspection pg_staleness_query_enabled
+
+statement ok
+SET {setting} = true
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE s.ine_items (id INTEGER, code VARCHAR)
+
+statement ok
+CREATE UNIQUE INDEX ine_items_code ON s.ine_items (code)
+
+statement ok
+CREATE VIEW s.ine_codes AS SELECT 1 AS n
+
+query I
+SELECT n FROM s.ine_codes
+----
+1
+
+# the cache keeps the index and the view that the other client drops
+statement ok
+CALL postgres_execute('other_client', 'DROP INDEX ine_items_code')
+
+statement ok
+CALL postgres_execute('other_client', 'DROP VIEW ine_codes')
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS ine_items_code ON s.ine_items (code)
+
+statement ok
+CREATE VIEW IF NOT EXISTS s.ine_codes AS SELECT 2 AS n
+
+statement ok
+INSERT INTO s.ine_items VALUES (1, 'c')
+
+statement error
+INSERT INTO s.ine_items VALUES (2, 'c')
+----
+duplicate key value violates unique constraint "ine_items_code"
+
+query I
+SELECT count(*) FROM s.ine_items WHERE code = 'c'
+----
+1
+
+query I
+SELECT n FROM s.ine_codes
+----
+2
+
+# both are there now and stay as they are
+statement ok
+CREATE INDEX IF NOT EXISTS ine_items_code ON s.ine_items (id)
+
+statement ok
+CREATE VIEW IF NOT EXISTS s.ine_codes AS SELECT 3 AS n
+
+query I
+SELECT n FROM s.ine_codes
+----
+2
+
+query I
+SELECT indexdef FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes WHERE indexname = ''ine_items_code''')
+----
+CREATE UNIQUE INDEX ine_items_code ON public.ine_items USING btree (code)
+
+# an index that the other client created is no error for IF NOT EXISTS, a plain CREATE INDEX fails in Postgres
+statement ok
+CALL postgres_execute('other_client', 'CREATE INDEX ine_items_id ON ine_items (id)')
+
+statement ok
+CREATE INDEX IF NOT EXISTS ine_items_id ON s.ine_items (id)
+
+statement error
+CREATE INDEX ine_items_id ON s.ine_items (id)
+----
+relation "ine_items_id" already exists
+
+# a plain CREATE INDEX creates an index that the other client dropped
+statement ok
+CALL postgres_execute('other_client', 'DROP INDEX ine_items_code')
+
+statement ok
+CREATE INDEX ine_items_code ON s.ine_items (id, code)
+
+query I
+SELECT indexdef FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes WHERE indexname = ''ine_items_code''')
+----
+CREATE INDEX ine_items_code ON public.ine_items USING btree (id, code)
+
+# also in a transaction that rolls back, and after it
+statement ok
+CALL postgres_execute('other_client', 'DROP INDEX ine_items_code')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS ine_items_code ON s.ine_items (code)
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS ine_items_code ON s.ine_items (code)
+
+query I
+SELECT indexdef FROM postgres_query('s', 'SELECT indexdef FROM pg_indexes WHERE indexname = ''ine_items_code''')
+----
+CREATE UNIQUE INDEX ine_items_code ON public.ine_items USING btree (code)
+
+statement ok
+DROP VIEW s.ine_codes
+
+statement ok
+DROP TABLE s.ine_items
+
+statement ok
+RESET {setting}
+
+endloop
+
+# the cached entry is the index that a statement has created
+statement ok
+CREATE TABLE s.ine_items (id INTEGER, code VARCHAR)
+
+statement ok
+CREATE UNIQUE INDEX ine_items_code ON s.ine_items (code)
+
+statement ok
+CALL postgres_execute('other_client', 'DROP INDEX ine_items_code')
+
+statement ok
+CREATE INDEX ine_items_code ON s.ine_items (id, code)
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ine_items_code'
+----
+CREATE INDEX ine_items_code ON public.ine_items(id, code);
+
+statement ok
+CALL postgres_execute('other_client', 'DROP INDEX ine_items_code')
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS ine_items_code ON s.ine_items (id)
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ine_items_code'
+----
+CREATE UNIQUE INDEX ine_items_code ON public.ine_items(id);
+
+# and stays when Postgres skips the statement
+statement ok
+CREATE INDEX IF NOT EXISTS ine_items_code ON s.ine_items (code)
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'ine_items_code'
+----
+CREATE UNIQUE INDEX ine_items_code ON public.ine_items(id);
+
+# an index of the other client that Postgres keeps gets no entry from the statement
+statement ok
+CALL postgres_execute('other_client', 'CREATE INDEX ine_items_other ON ine_items (id)')
+
+statement ok
+CREATE INDEX IF NOT EXISTS ine_items_other ON s.ine_items (code)
+
+query I
+SELECT count(*) FROM duckdb_indexes()
+WHERE database_name = 's' AND index_name = 'ine_items_other' AND sql LIKE '%(code)%'
+----
+0
+
+statement ok
+DROP TABLE s.ine_items
