@@ -1,0 +1,228 @@
+# name: test/sql/remote_pushdown/remote_pushdown_row_field.test
+# description: A field of a row that a subquery returns is not written as the column of a table of the same name
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_row_field (id INTEGER PRIMARY KEY, b VARCHAR)
+
+statement ok
+INSERT INTO s.rp_row_field VALUES (1, 'x'), (2, 'y')
+
+# t is the name of the inner subquery and a column of q
+query II
+EXPLAIN SELECT max(t.id) FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) t) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT max\(\("t"\)."id"\).*
+
+query I
+SELECT max(t.id) FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) t) q
+----
+2
+
+query I
+SELECT t.b FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) t) q WHERE t.id > 0 ORDER BY t.id DESC
+----
+y
+x
+
+# from a subquery of the query that has the row
+query I
+SELECT (SELECT max(t.id + o.id) FROM s.rp_row_field o) FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) t) q
+ORDER BY 1
+----
+3
+4
+
+# the row of a CTE
+query I
+WITH t AS (SELECT id, b FROM s.rp_row_field), q AS (SELECT t FROM t) SELECT min(t.b) FROM q
+----
+x
+
+# the name of a table of the query stays a table
+query II
+EXPLAIN SELECT t.id, q.t.b FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) t) q
+JOIN s.rp_row_field t ON t.id = q.t.id ORDER BY t.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT "t"."id", \("q"."t"\)."b".*
+
+query II
+SELECT t.id, q.t.b FROM (SELECT t FROM (SELECT id, b FROM s.rp_row_field) t) q
+JOIN s.rp_row_field t ON t.id = q.t.id ORDER BY t.id
+----
+1	x
+2	y
+
+# a table of the innermost query comes before one of the same name around it
+query II
+EXPLAIN SELECT (SELECT max(t.id) FROM s.rp_row_field t) FROM s.rp_row_field t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT max\("t"."id"\).*
+
+# a subquery without an alias has the name that DuckDB gives it
+query I
+SELECT unnamed_subquery.id FROM (SELECT id, 0 AS unnamed_subquery FROM s.rp_row_field) ORDER BY 1
+----
+1
+2
+
+# a table by its own name, in another letter case, and a table function
+query II
+EXPLAIN SELECT max(rp_row_field.id), max(T.id), max(generate_series.generate_series)
+FROM s.rp_row_field, s.rp_row_field t, generate_series(1, 3)
+----
+physical_plan	<REGEX>:(?s).*max\("rp_row_field"."id"\).*max\("t"."id"\).*max\("generate_series"."generate_series"\).*
+
+query II
+EXPLAIN UPDATE s.rp_row_field AS t SET b = t.b || '!' WHERE t.id = 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SET "b" = \("t"."b" \|\| '!'\) WHERE \("t"."id" = 1\).*
+
+# a column of an inner query hides a table of an outer query, DuckDB reads the field of the inner row
+query I
+SELECT (SELECT t.id FROM (SELECT x AS t FROM s.rp_row_field x WHERE id = 1) q) FROM s.rp_row_field t ORDER BY 1
+----
+1
+1
+
+# beside a table of the outer query
+query II
+EXPLAIN SELECT (SELECT t.id + o.id FROM (SELECT x AS t FROM s.rp_row_field x WHERE id = 1) q) FROM s.rp_row_field o
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT \(\("t"\)."id" \+ "o"."id"\).*
+
+# the column has its name from the column names of the subquery
+query I
+SELECT (SELECT t.id FROM (SELECT x FROM s.rp_row_field x WHERE id = 1) q(t)) FROM s.rp_row_field t ORDER BY 1
+----
+1
+1
+
+# an inner query without such a column leaves the name to the table of the outer query
+query II
+EXPLAIN SELECT (SELECT count(*) FROM (SELECT x AS t, 0 AS n FROM s.rp_row_field x) q(k) WHERE q.n <= t.id)
+FROM s.rp_row_field t ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WHERE \("q"."n" <= "t"."id"\).*
+
+# so does a column that is no row
+query I
+SELECT (SELECT count(*) FROM (SELECT 0 AS t) q WHERE t.id >= 2) FROM s.rp_row_field t ORDER BY 1
+----
+0
+1
+
+# so does one without a FROM clause
+query I
+SELECT (SELECT t.id + 10) FROM s.rp_row_field t ORDER BY 1
+----
+11
+12
+
+# two inner queries, one with such a column
+query II
+EXPLAIN SELECT (SELECT t.id + q.k FROM (SELECT 0 AS k, x AS t FROM (SELECT 100 AS id) x) q),
+(SELECT t.id + i.one FROM (SELECT 1 AS one) i) FROM s.rp_row_field t
+----
+physical_plan	<REGEX>:(?s).*\(\("t"\)."id" \+ "q"."k"\).*\("t"."id" \+ "i"."one"\).*
+
+query II
+SELECT (SELECT t.id + i.one FROM (SELECT 1 AS one) i),
+(SELECT t.id + q.k FROM (SELECT 0 AS k, x AS t FROM (SELECT 100 AS id) x) q) FROM s.rp_row_field t ORDER BY 1
+----
+2	100
+3	100
+
+# a table with its schema in front is not hidden by a column with the name of the table
+query I
+SELECT (SELECT public.rp_row_field.id + q.k FROM (SELECT 0 AS k, x AS rp_row_field FROM (SELECT 100 AS id) x) q)
+FROM s.public.rp_row_field ORDER BY 1
+----
+1
+2
+
+# composite columns of an inner table with the name of the table and of its schema
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_row_field_composite')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_row_field_outer')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_row_field_type')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_row_field_type AS (id INT, b TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_row_field_outer AS (rp_row_field rp_row_field_type)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_row_field_composite
+(k INT, t rp_row_field_type, public rp_row_field_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_row_field_composite VALUES (7, ROW(100, ''p''), ROW(ROW(200, ''q'')))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT (SELECT t.id FROM s.rp_row_field_composite) FROM s.rp_row_field t ORDER BY 1
+----
+100
+100
+
+query I
+SELECT (SELECT public.rp_row_field.id FROM s.rp_row_field_composite) FROM s.public.rp_row_field ORDER BY 1
+----
+200
+200
+
+# the table of the outer query has a row with the name of the table
+query I
+SELECT (SELECT t.k + o.id FROM s.rp_row_field o WHERE o.id = 1) FROM s.rp_row_field_composite t
+----
+8
+
+# a row of the inner query without such a field leaves the name to that table
+query I
+SELECT (SELECT count(*) FROM (SELECT x AS t FROM (SELECT 0 AS t) x) q WHERE t.t.id IS NOT NULL)
+FROM s.rp_row_field_composite t
+----
+1
+
+# the target of an INSERT is a table in RETURNING and in the SET of an upsert
+query II
+EXPLAIN INSERT INTO s.rp_row_field VALUES (3, 'z') RETURNING rp_row_field.id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*RETURNING "rp_row_field"."id".*
+
+query I
+INSERT INTO s.rp_row_field VALUES (3, 'z') RETURNING rp_row_field.id
+----
+3
+
+query I
+INSERT INTO s.rp_row_field AS x VALUES (3, 'n') ON CONFLICT (id) DO UPDATE SET b = x.b RETURNING x.b
+----
+z
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_row_field_composite')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_row_field_outer')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_row_field_type')
+
+statement ok
+DROP TABLE s.rp_row_field

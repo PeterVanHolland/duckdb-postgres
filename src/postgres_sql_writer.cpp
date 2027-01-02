@@ -424,6 +424,10 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	// bind a probe query that evaluates the expression over the FROM clause of the enclosing SELECT
 	auto probe = make_uniq<SelectNode>();
 	probe->select_list.push_back(expr.Copy());
+	if (on_conflict_target && query_depth == on_conflict_depth) {
+		// the excluded row has the same columns, a column without a table name would be ambiguous
+		QualifyOnConflictColumns(probe->select_list[0]);
+	}
 	if (!table_scopes.empty()) {
 		for (auto &table : table_scopes.back()) {
 			auto table_copy = table.get()->Copy();
@@ -482,6 +486,18 @@ vector<LogicalType> PostgresSQLWriter::InferQueryTypes(const QueryNode &node) {
 		// e.g. a correlated column reference
 		return vector<LogicalType>();
 	}
+}
+
+void PostgresSQLWriter::QualifyOnConflictColumns(unique_ptr<ParsedExpression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &names = expr->Cast<ColumnRefExpression>().ColumnNames();
+		if (names.size() == 1 && on_conflict_target->ColumnExists(names[0])) {
+			expr = make_uniq<ColumnRefExpression>(names[0], on_conflict_name);
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    *expr, [&](unique_ptr<ParsedExpression> &child) { QualifyOnConflictColumns(child); });
 }
 
 LogicalType PostgresSQLWriter::InferOuterColumnType(const ColumnRefExpression &column_ref) {
@@ -612,19 +628,77 @@ void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { CollectNames(child); });
 }
 
+//! The name that qualifies the columns of a table reference, empty if it has none
+static Identifier PostgresTableBinding(const TableRef &ref) {
+	if (!ref.alias.empty()) {
+		return ref.alias;
+	}
+	if (ref.type == TableReferenceType::BASE_TABLE) {
+		return ref.Cast<BaseTableRef>().Table();
+	}
+	if (ref.type == TableReferenceType::TABLE_FUNCTION &&
+	    ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		// the single column of the table function is named after the function
+		return ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName();
+	}
+	if (ref.type == TableReferenceType::EXPRESSION_LIST) {
+		return Identifier("valueslist");
+	}
+	if (ref.type == TableReferenceType::SUBQUERY) {
+		return Identifier("unnamed_subquery");
+	}
+	return Identifier();
+}
+
+static bool PostgresHasTableBinding(const TableRef &ref, const Identifier &name) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		return PostgresHasTableBinding(*join.left, name) || PostgresHasTableBinding(*join.right, name);
+	}
+	return PostgresTableBinding(ref) == name;
+}
+
+bool PostgresSQLWriter::BindsInQuery(unique_ptr<ParsedExpression> expr) {
+	// wrapped, so that InferTypeInternal binds it over the FROM clause of the innermost query only
+	OperatorExpression probe(ExpressionType::OPERATOR_IS_NULL, std::move(expr));
+	auto binds = InferTypeInternal(probe).id() != LogicalTypeId::INVALID;
+	type_cache.erase(&probe);
+	return binds;
+}
+
+bool PostgresSQLWriter::IsFieldReference(const ColumnRefExpression &column_ref) {
+	auto &name = column_ref.ColumnNames()[0];
+	auto &columns = scope_columns[&table_scopes.back().front().get()];
+	auto entry = columns.find(name.GetIdentifierName());
+	if (entry == columns.end()) {
+		auto is_column = BindsInQuery(make_uniq<ColumnRefExpression>(name));
+		entry = columns.emplace(name.GetIdentifierName(), is_column).first;
+	}
+	// a column without such a field leaves the name to the queries around
+	return entry->second && BindsInQuery(column_ref.Copy());
+}
+
+bool PostgresSQLWriter::IsTableBinding(const ColumnRefExpression &column_ref, idx_t name_index) {
+	auto &name = column_ref.ColumnNames()[name_index];
+	if (table_bindings.count(name.GetIdentifierName()) == 0) {
+		return false;
+	}
+	for (idx_t i = table_scopes.size(); i > 0; i--) {
+		for (auto &table_ref : table_scopes[i - 1]) {
+			if (!table_ref.get() || PostgresHasTableBinding(*table_ref.get(), name)) {
+				// DuckDB reads a field of a column of the innermost query before a table of the queries around
+				return i == table_scopes.size() || !IsFieldReference(column_ref);
+			}
+		}
+	}
+	return false;
+}
+
 void PostgresSQLWriter::CollectNames(TableRef &ref) {
 	AddQueryName(ref.alias);
-	if (!ref.alias.empty()) {
-		table_bindings.insert(ref.alias.GetIdentifierName());
-	} else if (ref.type == TableReferenceType::BASE_TABLE) {
-		table_bindings.insert(ref.Cast<BaseTableRef>().Table().GetIdentifierName());
-	} else if (ref.type == TableReferenceType::TABLE_FUNCTION &&
-	           ref.Cast<TableFunctionRef>().function->GetExpressionClass() == ExpressionClass::FUNCTION) {
-		// the single column of the table function is named after the function
-		table_bindings.insert(
-		    ref.Cast<TableFunctionRef>().function->Cast<FunctionExpression>().FunctionName().GetIdentifierName());
-	} else if (ref.type == TableReferenceType::EXPRESSION_LIST) {
-		table_bindings.insert("valueslist");
+	auto binding = PostgresTableBinding(ref);
+	if (!binding.empty()) {
+		table_bindings.insert(binding.GetIdentifierName());
 	}
 	for (auto &alias : ref.column_name_alias) {
 		AddQueryName(alias);
@@ -640,7 +714,6 @@ void PostgresSQLWriter::CollectNames(TableRef &ref) {
 		auto table = LookupTable(ref.Cast<BaseTableRef>());
 		if (table) {
 			AddTableNames(*table);
-			auto binding = ref.alias.empty() ? ref.Cast<BaseTableRef>().Table() : ref.alias;
 			binding_tables.emplace(binding.GetIdentifierName(), *table);
 		}
 	}
@@ -1651,9 +1724,9 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 	// figure out how many leading names qualify the column (schema.table.column / table.column) - any
 	// remaining names are struct (composite type) field accesses
 	idx_t column_index = 0;
-	if (names.size() >= 2 && table_bindings.count(names[0].GetIdentifierName()) > 0) {
+	if (names.size() >= 2 && IsTableBinding(column_ref, 0)) {
 		column_index = 1;
-	} else if (names.size() >= 3 && table_bindings.count(names[1].GetIdentifierName()) > 0) {
+	} else if (names.size() >= 3 && IsTableBinding(column_ref, 1)) {
 		column_index = 2;
 	}
 	optional_ptr<TableCatalogEntry> binding_table;
@@ -3478,6 +3551,8 @@ string PostgresSQLWriter::WriteOnConflict(const OnConflictInfo &info, TableCatal
 	on_conflict_depth = query_depth;
 	on_conflict_binding = target_binding.empty() ? PostgresUtils::WriteIdentifier(table.name.GetIdentifierName())
 	                                             : WriteIdentifier(target_binding);
+	on_conflict_name = target_binding.empty() ? table.name : target_binding;
+	target_table->alias = target_binding;
 	result += " DO UPDATE SET " + WriteSetClause(*info.set_info, table, true);
 	if (info.set_info->condition) {
 		result += " WHERE " + WriteExpression(*info.set_info->condition);
