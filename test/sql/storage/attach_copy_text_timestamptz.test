@@ -1,0 +1,142 @@
+# name: test/sql/storage/attach_copy_text_timestamptz.test
+# description: A TIMESTAMPTZ that is written as text (COPY in text format, UPDATE, MERGE) keeps its instant under the time zone and the calendar of the session
+# group: [storage]
+
+require postgres_scanner
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET TimeZone = 'UTC'
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS copy_text_timestamptz')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS copy_text_timestamptz_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE copy_text_timestamptz_pair AS (a INTEGER, t TIMESTAMPTZ)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE copy_text_timestamptz (kind VARCHAR, id INTEGER, tz TIMESTAMPTZ,
+tzl TIMESTAMPTZ[], tzll TIMESTAMPTZ[][], p copy_text_timestamptz_pair)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the rows of a local table are not pushed down, they are written with a COPY
+statement ok
+CREATE TABLE local_values AS SELECT id, tz, [tz, NULL, tz + INTERVAL 1 DAY] AS tzl, [[tz], [tz + INTERVAL 1 DAY]] AS tzll,
+    {'a': id, 't': tz} AS p
+FROM (VALUES (1, TIMESTAMPTZ '2024-03-04 05:06:07.123456+00'), (2, TIMESTAMPTZ '1800-01-01 00:00:00+00'),
+    (3, TIMESTAMPTZ '0044-03-15 (BC) 12:00:00+00'), (4, TIMESTAMPTZ '9999-12-31 23:59:59.999999+00'),
+    (5, TIMESTAMPTZ '10000-01-01 00:00:00+00'), (6, NULL)) t(id, tz)
+
+statement ok
+INSERT INTO local_values SELECT id, tz, [tz, NULL], [[tz]], {'a': id, 't': tz}
+FROM (VALUES (7, TIMESTAMPTZ 'infinity'), (8, TIMESTAMPTZ '-infinity')) t(id, tz)
+
+# rows for the UPDATE and the MERGE
+statement ok
+INSERT INTO s.copy_text_timestamptz SELECT 'update', id, NULL, NULL, NULL, NULL FROM local_values
+
+statement ok
+INSERT INTO s.copy_text_timestamptz SELECT 'merge', id, NULL, NULL, NULL, NULL FROM local_values
+
+statement ok
+SET TimeZone = 'America/Los_Angeles'
+
+statement ok
+SET Calendar = 'islamic'
+
+statement ok
+SET pg_use_binary_copy = false
+
+# Postgres reads a time without an offset in the time zone of its session, which SET LOCAL changes for the
+# transaction
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL TimeZone = ''Asia/Tokyo''')
+
+statement ok
+INSERT INTO s.copy_text_timestamptz SELECT 'text', * FROM local_values
+
+statement ok
+RESET pg_use_binary_copy
+
+# an UPDATE and the update of a MERGE always write their values as text
+statement ok
+UPDATE s.copy_text_timestamptz AS c SET tz = l.tz, tzl = l.tzl, tzll = l.tzll
+FROM local_values l WHERE c.id = l.id AND c.kind = 'update'
+
+statement ok
+MERGE INTO s.copy_text_timestamptz AS c USING local_values l ON c.id = l.id AND c.kind = 'merge'
+WHEN MATCHED THEN UPDATE SET tz = l.tz, tzl = l.tzl, tzll = l.tzll
+
+statement ok
+COMMIT
+
+statement ok
+SET Calendar = 'gregorian'
+
+statement ok
+SET TimeZone = 'UTC'
+
+# the stored values as Postgres shows them in UTC
+query TIT
+SELECT * FROM postgres_query('s', 'SELECT kind, id, (tz AT TIME ZONE ''UTC'')::VARCHAR FROM copy_text_timestamptz ORDER BY kind, id')
+----
+merge	1	2024-03-04 05:06:07.123456
+merge	2	1800-01-01 00:00:00
+merge	3	0044-03-15 12:00:00 BC
+merge	4	9999-12-31 23:59:59.999999
+merge	5	10000-01-01 00:00:00
+merge	6	NULL
+merge	7	infinity
+merge	8	-infinity
+text	1	2024-03-04 05:06:07.123456
+text	2	1800-01-01 00:00:00
+text	3	0044-03-15 12:00:00 BC
+text	4	9999-12-31 23:59:59.999999
+text	5	10000-01-01 00:00:00
+text	6	NULL
+text	7	infinity
+text	8	-infinity
+update	1	2024-03-04 05:06:07.123456
+update	2	1800-01-01 00:00:00
+update	3	0044-03-15 12:00:00 BC
+update	4	9999-12-31 23:59:59.999999
+update	5	10000-01-01 00:00:00
+update	6	NULL
+update	7	infinity
+update	8	-infinity
+
+# the values in the arrays and in the composite are the ones of the local table
+query TI
+SELECT c.kind, count(*) FROM s.copy_text_timestamptz c JOIN local_values l ON c.id = l.id
+WHERE c.tz IS NOT DISTINCT FROM l.tz AND c.tzl IS NOT DISTINCT FROM l.tzl AND c.tzll IS NOT DISTINCT FROM l.tzll
+GROUP BY c.kind ORDER BY c.kind
+----
+merge	8
+text	8
+update	8
+
+query I
+SELECT count(*) FROM s.copy_text_timestamptz c JOIN local_values l ON c.id = l.id
+WHERE c.kind = 'text' AND c.p IS NOT DISTINCT FROM l.p
+----
+8
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE copy_text_timestamptz')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE copy_text_timestamptz_pair')
