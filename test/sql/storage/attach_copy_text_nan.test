@@ -1,0 +1,141 @@
+# name: test/sql/storage/attach_copy_text_nan.test
+# description: A NaN with the sign bit set that a COPY in text format writes
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS copy_text_nan')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS copy_text_nan_nested')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS copy_text_nan_float')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS copy_text_nan_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE copy_text_nan (id INTEGER, n NUMERIC, d DOUBLE PRECISION, f REAL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE copy_text_nan_pair AS (n NUMERIC, d DOUBLE PRECISION)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE copy_text_nan_nested (id INTEGER, nl NUMERIC[], dl DOUBLE PRECISION[],
+p copy_text_nan_pair)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE copy_text_nan_float (id INTEGER, d DOUBLE PRECISION, f REAL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# the rows of a local table are not pushed down, they are written with a COPY
+statement ok
+CREATE TABLE local_values AS SELECT * FROM (VALUES (1, -('NaN'::DOUBLE)), (2, 'NaN'::DOUBLE), (3, 'Infinity'::DOUBLE),
+(4, '-Infinity'::DOUBLE), (5, -1.5::DOUBLE), (6, NULL)) t(id, v)
+
+query IT
+SELECT id, v::VARCHAR FROM local_values ORDER BY id
+----
+1	-nan
+2	nan
+3	inf
+4	-inf
+5	-1.5
+6	NULL
+
+# a table with a NUMERIC column without a precision is written in text format
+statement ok
+INSERT INTO s.copy_text_nan SELECT id, v, v, v::FLOAT FROM local_values
+
+query ITTT
+SELECT id, n::VARCHAR, d::VARCHAR, f::VARCHAR FROM s.copy_text_nan ORDER BY id
+----
+1	nan	nan	nan
+2	nan	nan	nan
+3	inf	inf	inf
+4	-inf	-inf	-inf
+5	-1.5	-1.5	-1.5
+6	NULL	NULL	NULL
+
+query ITTT
+SELECT * FROM postgres_query('s', 'SELECT id, n::TEXT, d::TEXT, f::TEXT FROM copy_text_nan ORDER BY id')
+----
+1	NaN	NaN	NaN
+2	NaN	NaN	NaN
+3	Infinity	Infinity	Infinity
+4	-Infinity	-Infinity	-Infinity
+5	-1.5	-1.5	-1.5
+6	NULL	NULL	NULL
+
+# in an array and in a composite type
+statement ok
+INSERT INTO s.copy_text_nan_nested SELECT id, [v, 2.5], [v, 2.5], {'n': v, 'd': v} FROM local_values
+
+query ITTT
+SELECT id, nl::VARCHAR, dl::VARCHAR, p::VARCHAR FROM s.copy_text_nan_nested ORDER BY id
+----
+1	[nan, 2.5]	[nan, 2.5]	{'n': nan, 'd': nan}
+2	[nan, 2.5]	[nan, 2.5]	{'n': nan, 'd': nan}
+3	[inf, 2.5]	[inf, 2.5]	{'n': inf, 'd': inf}
+4	[-inf, 2.5]	[-inf, 2.5]	{'n': -inf, 'd': -inf}
+5	[-1.5, 2.5]	[-1.5, 2.5]	{'n': -1.5, 'd': -1.5}
+6	[NULL, 2.5]	[NULL, 2.5]	{'n': NULL, 'd': NULL}
+
+# an UPDATE writes its rows in text format
+statement ok
+UPDATE s.copy_text_nan SET n = (SELECT v FROM local_values WHERE id = 1),
+d = (SELECT v FROM local_values WHERE id = 1), f = (SELECT v FROM local_values WHERE id = 1) WHERE id >= 5
+
+query ITTT
+SELECT id, n::VARCHAR, d::VARCHAR, f::VARCHAR FROM s.copy_text_nan WHERE id >= 5 ORDER BY id
+----
+5	nan	nan	nan
+6	nan	nan	nan
+
+# without a column that needs text the format is binary, which keeps the bits of the value
+statement ok
+INSERT INTO s.copy_text_nan_float SELECT id, v, v::FLOAT FROM local_values WHERE id <= 2
+
+query ITT
+SELECT id, d::VARCHAR, f::VARCHAR FROM s.copy_text_nan_float ORDER BY id
+----
+1	-nan	-nan
+2	nan	nan
+
+statement ok
+SET pg_use_binary_copy = false
+
+statement ok
+INSERT INTO s.copy_text_nan_float SELECT id + 10, v, v::FLOAT FROM local_values WHERE id <= 2
+
+query ITT
+SELECT id, d::VARCHAR, f::VARCHAR FROM s.copy_text_nan_float ORDER BY id
+----
+1	-nan	-nan
+2	nan	nan
+11	nan	nan
+12	nan	nan
+
+statement ok
+RESET pg_use_binary_copy
+
+statement ok
+DROP TABLE s.copy_text_nan
+
+statement ok
+DROP TABLE s.copy_text_nan_nested
+
+statement ok
+DROP TABLE s.copy_text_nan_float
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE copy_text_nan_pair')
