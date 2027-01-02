@@ -46,6 +46,10 @@ static bool RequiresCheck(const PostgresBindData &bind_data, column_t column_id)
 		// a late-binding view: the types of its columns are only known by their formatted names
 		return false;
 	}
+	if (bind_data.table_name.empty() && PostgresUtils::ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
+		// the query writes the row with the casts of its fields, the reader checks the types of the fields
+		return false;
+	}
 	// Postgres converts a column that is read with a cast, whatever its type is
 	return PostgresColumnCheck::GetReadCast(bind_data, column_id).empty();
 }
@@ -55,8 +59,14 @@ static string GetTableName(const PostgresBindData &bind_data) {
 	       PostgresUtils::WriteIdentifier(bind_data.table_name);
 }
 
-[[noreturn]] static void ThrowChanged(const PostgresBindData &bind_data, const string &message) {
+[[noreturn]] static void ThrowChanged(const PostgresBindData &bind_data, const string &message, idx_t type_oid = 0) {
+	// the lowest OID that Postgres gives to a type that is not builtin
+	static constexpr idx_t FIRST_USER_OID = 16384;
 	unordered_map<string, string> error_info {{PostgresColumnCheck::COLUMN_TYPE_CHANGED, bind_data.table_name}};
+	if (type_oid >= FIRST_USER_OID) {
+		// the cached types do not have the new type, or have another one under its name
+		PostgresUtils::SetCompositeMismatch(error_info);
+	}
 	throw Exception(error_info, ExceptionType::INVALID_INPUT, message);
 }
 
@@ -71,16 +81,19 @@ static void VerifyColumn(const PostgresBindData &bind_data, column_t column_id, 
 	}
 	auto type_name = bind_data.types[column_id].ToString();
 	if (bind_data.table_name.empty()) {
-		ThrowChanged(bind_data, StringUtil::Format("The type of the column \"%s\" of the Postgres query was changed "
-		                                           "since the query was prepared, it is not %s any more. Prepare "
-		                                           "the query again",
-		                                           bind_data.names[column_id], type_name));
+		ThrowChanged(bind_data,
+		             StringUtil::Format("The type of the column \"%s\" of the Postgres query was changed "
+		                                "since the query was prepared, it is not %s any more. Prepare "
+		                                "the query again",
+		                                bind_data.names[column_id], type_name),
+		             column_type.oid);
 	}
 	ThrowChanged(bind_data,
 	             StringUtil::Format("The type of the column \"%s\" of the Postgres table %s was changed since the "
 	                                "table was loaded into the catalog, it is not %s any more. Run the query again "
 	                                "(in a new transaction) to use the current definition of the table",
-	                                bind_data.names[column_id], GetTableName(bind_data), type_name));
+	                                bind_data.names[column_id], GetTableName(bind_data), type_name),
+	             column_type.oid);
 }
 
 void PostgresColumnCheck::VerifyScanResult(const PostgresBindData &bind_data, const vector<column_t> &column_ids,
