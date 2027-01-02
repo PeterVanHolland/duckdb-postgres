@@ -63,6 +63,7 @@ public:
 	//! Whether a constant value can be serialized as a Postgres literal
 	static bool SupportsValue(const Value &value);
 	//! Get the value of a constant expression (or of a cast of a constant)
+	//! Settings of the session are not used, a TIMESTAMP WITH TIME ZONE without an offset is read as UTC
 	static bool TryGetConstantValue(const ParsedExpression &expr, Value &result);
 
 private:
