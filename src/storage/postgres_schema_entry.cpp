@@ -15,6 +15,8 @@
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "postgres_sql_writer.hpp"
+#include "storage/postgres_catalog.hpp"
 
 namespace duckdb {
 
@@ -106,16 +108,35 @@ optional_ptr<CatalogEntry> PostgresSchemaEntry::CreateView(CatalogTransaction tr
 	if (info.sql.empty()) {
 		throw BinderException("Cannot create view in Postgres that originated from an empty SQL statement");
 	}
+	optional_ptr<CatalogEntry> current_entry;
 	if (info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT ||
 	    info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
-		auto current_entry = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
-		if (current_entry) {
-			if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
-				return current_entry;
-			}
-			// CREATE OR REPLACE - drop any existing entries first (if any)
-			TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
+		current_entry = GetEntry(transaction, CatalogType::VIEW_ENTRY, info.GetViewName());
+		if (current_entry && info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
+			return current_entry;
 		}
+	}
+	auto &context = transaction.GetContext();
+	auto &postgres_catalog = ParentCatalog().Cast<PostgresCatalog>();
+	bool can_bind = true;
+	try {
+		PostgresSQLWriter::BindView(context, postgres_catalog, name, info);
+	} catch (std::exception &) {
+		// a view that DuckDB cannot bind is sent as it is
+		can_bind = false;
+	}
+	if (can_bind) {
+		// Postgres would look a table without a schema up with the search path of the connection. The query is sent
+		// as DuckDB prints it, so a schema is only written if Postgres reads its name as it is printed
+		PostgresSQLWriter::QualifyViewTables(context, postgres_catalog, name, info, [&](const Identifier &schema) {
+			auto &schema_name = schema.GetIdentifierName();
+			auto quoted = GetPostgresTransaction(transaction)
+			                  .Query(context, "SELECT quote_ident(" + PostgresUtils::WriteLiteral(schema_name) + ")");
+			return quoted->GetString(0, 0) == SQLIdentifier::ToString(schema_name);
+		});
+	}
+	if (current_entry) {
+		TryDropEntry(transaction.GetContext(), CatalogType::VIEW_ENTRY, info.GetViewName().GetIdentifierName());
 	}
 	auto &postgres_transaction = GetPostgresTransaction(transaction);
 	postgres_transaction.Query(transaction.GetContext(), PGGetCreateViewSQL(*this, info));
