@@ -1,0 +1,58 @@
+# name: test/sql/remote_pushdown/remote_pushdown_typed_constant_returning.test
+# description: A constant above BIGINT keeps its type in a RETURNING list that casts its results
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_typed_returning (i INTEGER, b BIGINT)
+
+statement ok
+INSERT INTO s.rp_typed_returning VALUES (2147483647, 9223372036854775807)
+
+# DuckDB adds a HUGEINT and a BIGINT as HUGEINT values, Postgres read the number 1 as an INTEGER
+query I
+UPDATE s.rp_typed_returning SET i = i RETURNING CAST(1 AS HUGEINT) + b
+----
+9223372036854775808
+
+query II
+EXPLAIN UPDATE s.rp_typed_returning SET i = i RETURNING CAST(1 AS HUGEINT) + b
+----
+physical_plan	<REGEX>:(?s).*RETURNING CAST\(\(CAST\(1 AS NUMERIC\(38,0\)\) \+ "b"\) AS NUMERIC\(38,0\)\).*
+
+query I
+DELETE FROM s.rp_typed_returning RETURNING CAST(1 AS UBIGINT) + i
+----
+2147483648
+
+query II
+INSERT INTO s.rp_typed_returning VALUES (2147483647, 9223372036854775806)
+RETURNING CAST(2 AS HUGEINT) + b, CAST(1 AS UBIGINT) + i
+----
+9223372036854775808	2147483648
+
+# a list with a star casts no result, there the constant stays a number
+query III
+UPDATE s.rp_typed_returning SET i = 1 RETURNING *, CAST(1 AS HUGEINT) + i
+----
+1	9223372036854775806	2
+
+query II
+EXPLAIN UPDATE s.rp_typed_returning SET i = 1 RETURNING *, CAST(1 AS HUGEINT) + i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*RETURNING \*, \(1 \+ "i"\).*
+
+# a statement with an UHUGEINT constant keeps no types, its list is written as on main
+query II
+EXPLAIN UPDATE s.rp_typed_returning SET i = i RETURNING CAST(1 AS HUGEINT) + b, b % CAST(7 AS UHUGEINT)
+----
+physical_plan	<REGEX>:(?s).*RETURNING CAST\(\(1 \+ "b"\) AS NUMERIC\(38,0\)\) AS .*, \("b" % 7\) AS.*
+
+statement ok
+DROP TABLE s.rp_typed_returning

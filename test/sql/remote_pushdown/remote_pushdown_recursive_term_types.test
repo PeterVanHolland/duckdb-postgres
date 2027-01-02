@@ -1,0 +1,350 @@
+# name: test/sql/remote_pushdown/remote_pushdown_recursive_term_types.test
+# description: The terms of a recursive CTE are cast to the types that DuckDB gives the CTE
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP VIEW IF EXISTS rp_rec_view')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_rec_types, rp_rec_other')
+
+statement ok
+CREATE TABLE s.rp_rec_types (i INTEGER, sm SMALLINT, b BIGINT, vc VARCHAR, d DOUBLE)
+
+statement ok
+INSERT INTO s.rp_rec_types VALUES (1, 2, 5, 'abc', 1.5)
+
+statement ok
+CREATE TABLE s.rp_rec_other (i INTEGER)
+
+statement ok
+INSERT INTO s.rp_rec_other VALUES (40000)
+
+# DuckDB gives the CTE the types of its first term and casts the other term, Postgres wants equal types
+query II
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT b FROM s.rp_rec_types, c WHERE n < 5)
+SELECT count(*), max(n) FROM c
+----
+2	5
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT b FROM s.rp_rec_types, c WHERE n < 5)
+SELECT count(*), max(n) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(SELECT CAST\("i" AS INTEGER\) FROM.*UNION ALL \(SELECT CAST\("b" AS INTEGER\) FROM.*
+
+query II
+WITH RECURSIVE c(n) AS (SELECT b FROM s.rp_rec_types UNION ALL SELECT i FROM s.rp_rec_types, c WHERE n > 1)
+SELECT count(*), min(n) FROM c
+----
+2	1
+
+# a fraction is rounded as DuckDB rounds it, a decimal away from zero and a DOUBLE to the even number
+query IIII
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT n + 1.5 FROM c WHERE n < 3),
+e(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT e.n + d FROM e, s.rp_rec_types WHERE e.n < 3)
+SELECT (SELECT count(*) FROM c), (SELECT max(n) FROM c), (SELECT count(*) FROM e), (SELECT max(n) FROM e)
+----
+2	3	3	4
+
+# a value that does not fit the type of the first term fails as it does in DuckDB
+statement error
+WITH RECURSIVE c(n) AS (SELECT sm FROM s.rp_rec_types UNION ALL SELECT i + 40000 FROM s.rp_rec_types, c WHERE n < 9)
+SELECT count(*) FROM c
+----
+out of range
+
+# arithmetic with a SMALLINT is INTEGER arithmetic in Postgres, and a CTE without column names keeps its name
+query II
+WITH RECURSIVE c AS (SELECT sm FROM s.rp_rec_types UNION ALL SELECT sm + 1 FROM c WHERE sm < 4)
+SELECT count(*), max(sm) FROM c
+----
+3	4
+
+# the first term is cast as well, the length is an INTEGER in Postgres and a BIGINT in DuckDB
+query II
+WITH RECURSIVE c(n) AS (SELECT length(vc) FROM s.rp_rec_types UNION ALL SELECT n + 1 FROM c WHERE n < 5)
+SELECT count(*), max(n) FROM c
+----
+3	5
+
+# a VARCHAR column is written as it is, another type is cast to it
+query III
+WITH RECURSIVE c(n, v) AS (SELECT i, vc FROM s.rp_rec_types UNION ALL SELECT n + 1, v || 'x' FROM c WHERE n < 3),
+e(n, v) AS (SELECT i, vc FROM s.rp_rec_types UNION ALL SELECT e.n + 1, b FROM e, s.rp_rec_types WHERE e.n < 2)
+SELECT (SELECT max(v) FROM c), (SELECT count(*) FROM e), (SELECT min(v) FROM e)
+----
+abcxx	2	5
+
+query II
+EXPLAIN WITH RECURSIVE c(n, v) AS (SELECT i, vc FROM s.rp_rec_types UNION ALL SELECT n + 1, v || 'x' FROM c
+WHERE n < 3) SELECT max(v) FROM c
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\("i" AS INTEGER\), "vc" FROM.*AS INTEGER\) AS [^,]*, \("v" \|\| 'x'\) AS.*
+
+# a DECIMAL keeps its width and scale
+query II
+WITH RECURSIVE c(n) AS (SELECT CAST(1.5 AS DECIMAL(4,1)) FROM s.rp_rec_types UNION ALL SELECT n + 1 FROM c
+WHERE n < 3) SELECT count(*), max(n) FROM c
+----
+3	3.5
+
+# with the casts a constant keeps its type in a recursive CTE and in the statement around it
+query II
+WITH RECURSIVE c(n) AS (SELECT CAST(2147483647 AS BIGINT) UNION ALL SELECT n + i FROM s.rp_rec_types, c
+WHERE n < 2147483649) SELECT max(n), max(n) + max(length(vc)) + 2147483647 FROM c, s.rp_rec_types
+----
+2147483649	4294967299
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT CAST(2147483647 AS BIGINT) UNION ALL SELECT n + i FROM s.rp_rec_types, c
+WHERE n < 2147483649) SELECT max(n) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(SELECT CAST\(2147483647 AS BIGINT\) AS.*\(SELECT CAST\(\("n" \+ "i"\) AS BIGINT\).*
+
+query I
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT n + CAST(1 AS BIGINT) FROM c WHERE n < 3)
+SELECT max(n) FROM c
+----
+3
+
+# a CTE beside it can hand a typed constant to the recursive term
+query II
+WITH RECURSIVE p AS (SELECT CAST(1 AS BIGINT) AS step FROM s.rp_rec_types), c(n) AS (
+SELECT i FROM s.rp_rec_types UNION ALL SELECT n + step FROM c, p WHERE n < 3) SELECT max(n), count(*) FROM c
+----
+3	3
+
+# each recursive CTE of a statement is cast, also one in a subquery
+query III
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT n + 1 FROM c WHERE n < 3), e(m) AS (
+SELECT i FROM s.rp_rec_types UNION ALL SELECT m + b FROM e, s.rp_rec_types WHERE m < 9)
+SELECT (SELECT max(n) FROM c), (SELECT max(m) FROM e), CAST(1 AS HUGEINT) + b FROM s.rp_rec_types
+----
+3	11	6
+
+query II
+SELECT CAST(1 AS HUGEINT) + b, (WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL
+SELECT n + b FROM c, s.rp_rec_types WHERE n < 9) SELECT max(n) FROM c) FROM s.rp_rec_types
+----
+6	11
+
+# a NULL in the other term gets the type of the first
+query III
+WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM s.rp_rec_types UNION ALL SELECT NULL, k + 1 FROM c WHERE k < 3)
+SELECT count(n), max(n), count(*) FROM c
+----
+1	1	3
+
+# Postgres has a NUMERIC where DuckDB has the DOUBLE of an average, the DOUBLE is rounded
+query II
+WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM s.rp_rec_types UNION ALL
+SELECT (SELECT avg(x) FROM s.rp_rec_types, (VALUES (2), (3)) v(x)), k + 1 FROM c WHERE k < 2)
+SELECT n, k FROM c ORDER BY k
+----
+1	1
+2	2
+
+# a term can read another CTE, also one of a query around it that has the name of a table with other types
+query II
+WITH rp_rec_other AS (SELECT i > 0 AS i FROM s.rp_rec_types) SELECT * FROM (WITH RECURSIVE c(n, k) AS (
+SELECT i, 1 FROM rp_rec_other UNION ALL SELECT n, k + 1 FROM c WHERE k < 2) SELECT n, k FROM c) q ORDER BY k
+----
+true	1
+true	2
+
+query II
+WITH RECURSIVE a AS (SELECT i FROM s.rp_rec_types), c(n) AS (SELECT i FROM a UNION ALL
+SELECT n + b FROM c, s.rp_rec_types WHERE n < 10) SELECT max(n), count(*) FROM c
+----
+11	3
+
+query II
+WITH RECURSIVE rp_rec_other AS (SELECT b + 4294967296 AS i FROM s.rp_rec_types), c(n) AS (
+SELECT i FROM rp_rec_other UNION ALL SELECT n + 1 FROM c WHERE n < 4294967303) SELECT max(n), count(*) FROM c
+----
+4294967303	3
+
+query II
+EXPLAIN WITH RECURSIVE rp_rec_other AS (SELECT b + 4294967296 AS i FROM s.rp_rec_types), c(n) AS (
+SELECT i FROM rp_rec_other UNION ALL SELECT n + 1 FROM c WHERE n < 4294967303) SELECT max(n), count(*) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(SELECT CAST\("i" AS BIGINT\) FROM "rp_rec_other"\) UNION ALL.*
+
+# a term whose cast cannot be written is left to Postgres, which reads the text as an INTERVAL
+statement ok
+CREATE VIEW s.rp_rec_view AS WITH RECURSIVE c(n, k) AS (SELECT INTERVAL '1 day', 1 FROM s.rp_rec_types UNION ALL
+SELECT '2 days', k + 1 FROM c WHERE k <> 2) SELECT n, k FROM c
+
+query II
+SELECT * FROM s.rp_rec_view ORDER BY k
+----
+1 day	1
+2 days	2
+
+# a date plus an interval is a TIMESTAMP
+query II
+WITH RECURSIVE c(n, k) AS (SELECT DATE '2020-03-04', 1 FROM s.rp_rec_types UNION ALL
+SELECT n + INTERVAL 1 DAY, k + 1 FROM c WHERE k < 3) SELECT max(n), count(*) FROM c
+----
+2020-03-06	3
+
+# a CTE with an unsigned column, which has no type in Postgres, is written as before, and so are its constants
+query II
+EXPLAIN WITH RECURSIVE c(n, k) AS (SELECT x, 1 FROM s.rp_rec_types, (VALUES (CAST(1 AS UBIGINT))) v(x) UNION ALL
+SELECT n + CAST(1 AS UBIGINT), k + 1 FROM c WHERE k < 3) SELECT count(*), max(k) FROM c
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "x", 1 AS .*UNION ALL \(SELECT \("n" \+ 1\) AS.*
+
+query II
+WITH RECURSIVE c(n, k) AS (SELECT x, 1 FROM s.rp_rec_types, (VALUES (CAST(1 AS UBIGINT))) v(x) UNION ALL
+SELECT n + CAST(1 AS UBIGINT), k + 1 FROM c WHERE k < 3) SELECT count(*), max(k) FROM c
+----
+3	3
+
+# a CTE with a list or a NULL column has no type to cast to, the decimals of the list keep their exact type
+query II
+WITH RECURSIVE c(l, k) AS (SELECT list(CAST(b AS DECIMAL(18,0)) + 9007199254740988), 1 FROM s.rp_rec_types UNION ALL
+SELECT l, k + 1 FROM c WHERE k < 2) SELECT l, k FROM c ORDER BY k
+----
+[9007199254740993]	1
+[9007199254740993]	2
+
+query II
+WITH RECURSIVE c(l, k) AS (SELECT list(x), 1 FROM (SELECT length(vc) AS x FROM s.rp_rec_types) q UNION ALL
+SELECT (SELECT list(length(vc)) FROM s.rp_rec_types), k + 1 FROM c WHERE k = 1) SELECT l, k FROM c ORDER BY k
+----
+[3]	1
+[3]	2
+
+query II
+WITH RECURSIVE c(n, k) AS (SELECT NULL, 1 FROM s.rp_rec_types UNION ALL SELECT n, k + 1 FROM c WHERE k < 3)
+SELECT count(n), count(*) FROM c
+----
+0	3
+
+# the other term with an ORDER BY or a LIMIT is written as before, a cast would stand in front of them
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL
+(SELECT n + CAST(1 AS BIGINT) FROM c WHERE n < 3 ORDER BY 1 LIMIT 5)) SELECT count(*) FROM c
+----
+physical_plan	<REGEX>:(?s).*\(SELECT "i" FROM [^)]*\) UNION ALL \(SELECT \("n" \+ 1\) AS.* LIMIT 5\).*
+
+# a term with CTEs of its own is written as before, the type probe would read them in front of the ones around it
+query II
+WITH RECURSIVE a AS (SELECT i + 40000 AS x FROM s.rp_rec_types), b AS (SELECT x FROM a), c(n, k) AS (
+(WITH a AS (SELECT sm AS x FROM s.rp_rec_types) SELECT b.x, 1 FROM b, a) UNION ALL
+SELECT n, k + 1 FROM c WHERE k < 2) SELECT max(n), count(*) FROM c
+----
+40001	2
+
+query II
+WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM s.rp_rec_other UNION ALL (WITH rp_rec_other AS (
+SELECT CAST(1 AS SMALLINT) AS i) SELECT n + i, k + 1 FROM c, rp_rec_other WHERE k < 2)) SELECT max(n), count(*) FROM c
+----
+40001	2
+
+query I
+WITH RECURSIVE rp_rec_other AS (SELECT d AS i FROM s.rp_rec_types), c(n) AS (
+(WITH b AS (SELECT i FROM rp_rec_other) SELECT i FROM b) UNION ALL SELECT n + 1 FROM c WHERE n < 2) SELECT max(n) FROM c
+----
+2.5
+
+# the type probe would read the CTE of the other term for b and round its average as a NUMERIC
+statement error
+WITH RECURSIVE a AS (SELECT avg(x) AS x FROM s.rp_rec_types, (VALUES (2), (3)) v(x)), b AS (SELECT x FROM a),
+c(n, k) AS (SELECT i, 1 FROM s.rp_rec_types UNION ALL (WITH a AS (SELECT sm AS x FROM s.rp_rec_types)
+SELECT b.x, k + 1 FROM c, b, a WHERE k < 2)) SELECT n, k FROM c ORDER BY k
+----
+type integer in non-recursive term but type numeric overall
+
+# a name that means two CTEs, or a CTE and a table, is not told apart by the type probe
+query II
+WITH a AS (SELECT sm AS x FROM s.rp_rec_types) SELECT * FROM (WITH RECURSIVE a AS (
+SELECT i + 40000 AS x FROM s.rp_rec_types), c(n, k) AS (SELECT x, 1 FROM a UNION ALL
+SELECT n, k + 1 FROM c WHERE k < 2) SELECT max(n), count(*) FROM c) q
+----
+40001	2
+
+query II
+WITH RECURSIVE b AS (SELECT i FROM s.rp_rec_other), c(n, k) AS (WITH rp_rec_other AS (
+SELECT CAST(1 AS SMALLINT) AS i) SELECT b.i, 1 FROM b, rp_rec_other UNION ALL SELECT n + 1, k + 1 FROM c WHERE k < 2)
+SELECT max(n), count(*) FROM c
+----
+40001	2
+
+# a table that is read by its bare name can stand in a CTE in front of a CTE of that name
+statement ok
+USE s
+
+query II
+WITH x AS (SELECT * FROM (WITH RECURSIVE c(n, k) AS (SELECT i, 1 FROM rp_rec_other UNION ALL
+SELECT n + 1, k + 1 FROM c WHERE k < 2) SELECT max(n) AS m, count(*) AS cnt FROM c) q), rp_rec_other AS (
+SELECT CAST(1 AS SMALLINT) AS i) SELECT m, cnt FROM x
+----
+40001	2
+
+statement ok
+USE memory
+
+# a term with a column of an outer query has no types of its own
+query I
+SELECT (WITH RECURSIVE c(n, again) AS (SELECT CAST(1 AS SMALLINT), true UNION ALL
+SELECT n + t.i, false FROM c WHERE again) SELECT count(*) FROM c) FROM s.rp_rec_types t
+----
+2
+
+query II
+EXPLAIN SELECT (WITH RECURSIVE c(n, again) AS (SELECT CAST(1 AS SMALLINT), true UNION ALL
+SELECT n + t.i, false FROM c WHERE again) SELECT count(*) FROM c) FROM s.rp_rec_types t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT 1 AS .*UNION ALL \(SELECT \("n" \+ "t"\."i"\) AS.*
+
+query I
+SELECT (WITH RECURSIVE c(n, again) AS (SELECT t.i, true UNION ALL SELECT n + CAST(1 AS BIGINT), false FROM c
+WHERE again) SELECT count(*) FROM c) FROM s.rp_rec_types t
+----
+2
+
+query II
+EXPLAIN SELECT (WITH RECURSIVE c(n, again) AS (SELECT t.i, true UNION ALL SELECT n + CAST(1 AS BIGINT), false FROM c
+WHERE again) SELECT count(*) FROM c) FROM s.rp_rec_types t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "t"\."i", TRUE AS [^)]*\) UNION ALL \(SELECT \("n" \+ 1\) AS.*
+
+# one CTE that is written as before decides for the statement, its other term can read a constant of another CTE
+query II
+WITH RECURSIVE p AS (SELECT CAST(1 AS BIGINT) AS step FROM s.rp_rec_types), c(n) AS (
+SELECT i FROM s.rp_rec_types UNION ALL SELECT DISTINCT n + step FROM c, p WHERE n < 3) SELECT max(n), count(*) FROM c
+----
+3	3
+
+query II
+WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL
+SELECT DISTINCT n + CAST(1 AS BIGINT) FROM c WHERE n < 3), e(m) AS (SELECT i FROM s.rp_rec_types UNION ALL
+SELECT m + 1 FROM e WHERE m < 3) SELECT (SELECT max(n) FROM c), (SELECT max(m) FROM e)
+----
+3	3
+
+query II
+EXPLAIN WITH RECURSIVE c(n) AS (SELECT i FROM s.rp_rec_types UNION ALL SELECT n + 1 FROM c WHERE n < 3), e(m) AS (
+SELECT i FROM s.rp_rec_types UNION ALL SELECT DISTINCT m + 1 FROM e WHERE m < 3)
+SELECT (SELECT max(n) FROM c), (SELECT max(m) FROM e), CAST(1 AS HUGEINT) + b FROM s.rp_rec_types
+----
+physical_plan	<REGEX>:(?s).*\(SELECT "i" FROM [^)]*\) UNION ALL \(SELECT \("n" \+ 1\) AS.*\(1 \+ "b"\).*
+
+statement ok
+DROP VIEW s.rp_rec_view
+
+statement ok
+DROP TABLE s.rp_rec_other
+
+statement ok
+DROP TABLE s.rp_rec_types
