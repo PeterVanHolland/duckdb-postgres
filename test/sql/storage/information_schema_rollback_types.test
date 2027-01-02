@@ -1,0 +1,544 @@
+# name: test/sql/storage/information_schema_rollback_types.test
+# description: With the information schema the types of the session follow a transaction that did not commit
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS is_rb_table')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS is_rb_mood, is_rb_new, is_rb_both, is_rb_pair, is_rb_kept')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS is_rb_outside')
+
+# a type that the session did not create is not read in this mode
+statement ok
+CALL postgres_execute('ext', 'CREATE TYPE is_rb_outside AS ENUM (''x'')')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS is_rb_wait, is_rb_race, is_rb_other, is_rb_cascade')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS is_rb_indexed')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE is_rb_indexed (i INTEGER)')
+
+# the first connection of a pair has the word ROLLBACK, the second one waits until the first one holds its lock
+statement ok
+CALL postgres_execute('ext', 'CREATE OR REPLACE FUNCTION is_rb_wait_created(who text) RETURNS void AS $$ BEGIN
+FOR n IN 1..400 LOOP
+  IF who = ''ROLLBACK'' OR EXISTS (SELECT 1 FROM pg_locks WHERE locktype = ''advisory'' AND objid = 4711
+      AND granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) THEN
+    RETURN;
+  END IF;
+  PERFORM pg_sleep(0.025);
+END LOOP;
+RAISE EXCEPTION ''the first connection did not create its entry'';
+END $$ LANGUAGE plpgsql')
+
+# the first connection waits until another one waits for a lock that it holds
+statement ok
+CALL postgres_execute('ext', 'CREATE OR REPLACE FUNCTION is_rb_wait_blocked(who text) RETURNS void AS $$ BEGIN
+FOR n IN 1..400 LOOP
+  IF who <> ''ROLLBACK'' OR EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+      AND pg_backend_pid() = ANY (pg_blocking_pids(pid))) THEN
+    RETURN;
+  END IF;
+  PERFORM pg_sleep(0.025);
+END LOOP;
+RAISE EXCEPTION ''the second connection does not wait for this transaction'';
+END $$ LANGUAGE plpgsql')
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+# the pushdown setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TYPE s.is_rb_mood AS ENUM ('a', 'b')
+
+# a DROP TYPE that is rolled back
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.is_rb_mood
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_mood'
+----
+0
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT type_name, labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_mood'
+----
+is_rb_mood	[a, b]
+
+# nothing is read from Postgres for that
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_outside'
+----
+0
+
+statement ok
+CREATE TABLE s.is_rb_table (m s.is_rb_mood)
+
+# a DROP TYPE that Postgres refuses keeps the type
+statement error
+DROP TYPE s.is_rb_mood
+----
+depend on it
+
+statement ok
+INSERT INTO s.is_rb_table VALUES ('b')
+
+query T
+SELECT m FROM s.is_rb_table
+----
+b
+
+statement ok
+DROP TABLE s.is_rb_table
+
+# a DROP with CASCADE marks the types for a reload, which reads nothing with the information schema
+statement ok
+CREATE TYPE s.is_rb_cascade AS ENUM ('c')
+
+statement ok
+DROP TYPE s.is_rb_cascade CASCADE
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name IN ('is_rb_outside', 'is_rb_cascade')
+----
+0
+
+# a CREATE TYPE that is rolled back
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.is_rb_new AS ENUM ('q')
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_new'
+----
+1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_new'
+----
+0
+
+statement error
+CREATE TABLE s.is_rb_table (m s.is_rb_new)
+----
+Type with name is_rb_new does not exist
+
+# a DROP and a CREATE of one name that are rolled back
+statement ok
+CREATE TYPE s.is_rb_both AS ENUM ('old')
+
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.is_rb_both
+
+statement ok
+CREATE TYPE s.is_rb_both AS ENUM ('new')
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_both'
+----
+[new]
+
+statement ok
+ROLLBACK
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_both'
+----
+[old]
+
+statement ok
+CREATE TYPE s.is_rb_pair AS STRUCT(x INTEGER, y VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.is_rb_pair
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_pair'
+----
+1
+
+# a transaction that a failed statement ends
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.is_rb_mood
+
+statement error
+SELECT * FROM s.is_rb_no_such_table
+----
+does not exist
+
+statement ok
+ROLLBACK
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_mood'
+----
+[a, b]
+
+# what a transaction commits stays
+statement ok
+BEGIN
+
+statement ok
+DROP TYPE s.is_rb_mood
+
+statement ok
+CREATE TYPE s.is_rb_kept AS ENUM ('k')
+
+statement ok
+COMMIT
+
+# also after a later transaction that does not commit
+statement ok
+BEGIN
+
+statement ok
+CREATE TYPE s.is_rb_new AS ENUM ('q')
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT type_name, labels FROM duckdb_types() WHERE database_name = 's' AND type_name LIKE 'is_rb_%' ORDER BY 1
+----
+is_rb_both	[old]
+is_rb_kept	[k]
+is_rb_pair	NULL
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE typname IN (''is_rb_mood'', ''is_rb_new'')')
+----
+0
+
+statement ok
+DROP TYPE s.is_rb_both
+
+statement ok
+DROP TYPE s.is_rb_pair
+
+statement ok
+DROP TYPE s.is_rb_kept
+
+# Two connections create one type. The first one rolls back when the second one waits for its transaction in
+# Postgres, the second one then creates its type and commits. The locks of Postgres give the order
+concurrentforeach end ROLLBACK COMMIT
+
+statement ok
+CALL postgres_execute('ext', 'SELECT is_rb_wait_created(''{end}'')')
+
+statement ok
+BEGIN
+
+statement ok
+CREATE OR REPLACE TYPE s.is_rb_wait AS ENUM ('{end}')
+
+statement ok
+CALL postgres_execute('s', 'SELECT pg_advisory_xact_lock(4711) WHERE ''{end}'' = ''ROLLBACK''')
+
+statement ok
+CALL postgres_execute('s', 'SELECT is_rb_wait_blocked(''{end}'')')
+
+statement ok
+{end}
+
+endloop
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_wait'
+----
+[COMMIT]
+
+statement ok
+DROP TYPE s.is_rb_wait
+
+# the same for an index
+concurrentforeach end ROLLBACK COMMIT
+
+statement ok
+CALL postgres_execute('ext', 'SELECT is_rb_wait_created(''{end}'')')
+
+statement ok
+BEGIN
+
+statement ok
+DROP INDEX IF EXISTS s.is_rb_indexed_i
+
+statement ok
+CREATE INDEX is_rb_indexed_i ON s.is_rb_indexed (i)
+
+statement ok
+CALL postgres_execute('s', 'SELECT pg_advisory_xact_lock(4711) WHERE ''{end}'' = ''ROLLBACK''')
+
+statement ok
+CALL postgres_execute('s', 'SELECT is_rb_wait_blocked(''{end}'')')
+
+statement ok
+{end}
+
+endloop
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'is_rb_indexed_i'
+----
+1
+
+statement ok
+DROP INDEX s.is_rb_indexed_i
+
+# several connections create one type at once, one of them succeeds
+concurrentloop i 0 8
+
+statement maybe
+CREATE TYPE s.is_rb_race AS ENUM ('x')
+----
+
+endloop
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_race'
+----
+1
+
+statement ok
+DROP TYPE s.is_rb_race
+
+# a type that another connection creates under a name that a transaction has only tried to drop
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE IF EXISTS s.is_rb_other
+
+statement ok
+CREATE TYPE s.is_rb_other AS ENUM ('o')
+
+query I con1
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+1
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+1
+
+# a CREATE TYPE that fails before Postgres has changed nothing, a type that another connection drops then stays
+# dropped
+statement ok con1
+BEGIN
+
+statement error con1
+CREATE TYPE s.is_rb_other AS INTEGER
+----
+Unsupported type for CREATE TYPE in Postgres
+
+statement ok
+DROP TYPE s.is_rb_other
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+0
+
+# a type that a transaction created and another one took out of the cache does not come back with two rollbacks
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TYPE s.is_rb_other AS ENUM ('one')
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP TYPE IF EXISTS s.is_rb_other
+
+statement ok con1
+ROLLBACK
+
+statement ok con2
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+0
+
+# An error of Postgres ends the changes of a transaction there. What another connection then does to a type that
+# the transaction had dropped stays, the cache has the type when Postgres has it
+statement ok
+CREATE TYPE s.is_rb_other AS ENUM ('o')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE s.is_rb_other
+
+statement error con1
+CALL postgres_execute('s', 'SELECT 1 / 0')
+----
+division by zero
+
+statement ok
+DROP TYPE IF EXISTS s.is_rb_other
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) = (SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_type WHERE typname = ''is_rb_other'''))
+FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+true
+
+statement ok
+DROP TYPE IF EXISTS s.is_rb_other
+
+# the other connection does not commit either, the type is back after both rollbacks
+statement ok
+CREATE TYPE s.is_rb_other AS ENUM ('o')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE s.is_rb_other
+
+statement error con1
+CALL postgres_execute('s', 'SELECT 1 / 0')
+----
+division by zero
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP TYPE IF EXISTS s.is_rb_other
+
+statement ok con1
+ROLLBACK
+
+statement ok con2
+ROLLBACK
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+[o]
+
+# and when the other connection rolls back first
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE s.is_rb_other
+
+statement error con1
+CALL postgres_execute('s', 'SELECT 1 / 0')
+----
+division by zero
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP TYPE IF EXISTS s.is_rb_other
+
+statement ok con2
+ROLLBACK
+
+statement ok con1
+ROLLBACK
+
+query T
+SELECT labels FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+[o]
+
+# the same when the connection of the transaction is lost
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP TYPE s.is_rb_other
+
+statement error con1
+CALL postgres_execute('s', 'SELECT pg_terminate_backend(pg_backend_pid())')
+----
+terminating connection due to administrator command
+
+query I
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'is_rb_other'
+----
+1
+
+statement maybe con1
+ROLLBACK
+----
+
+statement ok
+DROP TYPE s.is_rb_other
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE is_rb_outside')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE is_rb_indexed')
+
+statement ok
+CALL postgres_execute('ext', 'DROP FUNCTION is_rb_wait_created(text), is_rb_wait_blocked(text)')

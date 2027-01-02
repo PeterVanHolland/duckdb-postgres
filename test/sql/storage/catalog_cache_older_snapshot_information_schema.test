@@ -1,0 +1,143 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_information_schema.test
+# description: With the information schema a table read with an older snapshot is not kept after the transaction
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS info_snap_t, info_snap_t2, info_snap_t3, info_snap_own')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS info_snap_other, info_snap_late')
+
+statement ok
+CREATE TABLE s.info_snap_other (i INTEGER)
+
+statement ok
+CREATE TABLE s.info_snap_t (i INTEGER)
+
+statement ok
+CREATE TABLE s.info_snap_t2 (i INTEGER)
+
+statement ok
+CREATE TABLE s.info_snap_t3 (i INTEGER)
+
+# a statement that sees the tables as they are now reads a table that is not cached
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_snap_late (i INTEGER, j VARCHAR)')
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.info_snap_late)
+----
+i,j
+
+# the first statement of the transaction takes its snapshot
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.info_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.info_snap_t
+
+# the snapshot still has the table
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.info_snap_t)
+----
+i
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'info_snap_t'
+----
+0
+
+statement error
+SELECT count(*) FROM s.info_snap_t
+----
+Table with name info_snap_t does not exist
+
+# a transaction that commits
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.info_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.info_snap_t2
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.info_snap_t2)
+----
+i
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'info_snap_t2'
+----
+0
+
+statement error
+SELECT count(*) FROM s.info_snap_t2
+----
+Table with name info_snap_t2 does not exist
+
+# a transaction that has created a table itself
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE s.info_snap_own (i INTEGER)
+
+statement ok
+DROP TABLE s.info_snap_t3
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.info_snap_t3)
+----
+i
+
+statement ok con1
+COMMIT
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND table_name LIKE 'info_snap_%' ORDER BY ALL
+----
+info_snap_late
+info_snap_other
+info_snap_own
+
+statement error
+SELECT count(*) FROM s.info_snap_t3
+----
+Table with name info_snap_t3 does not exist
+
+statement ok
+DROP TABLE s.info_snap_own
+
+statement ok
+DROP TABLE s.info_snap_late
+
+statement ok
+DROP TABLE s.info_snap_other
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = false
