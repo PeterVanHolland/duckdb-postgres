@@ -49,6 +49,7 @@ public:
 
 public:
 	void Initialize(bool load_builtin) override;
+	void Initialize(optional_ptr<ClientContext> context, bool load_builtin) override;
 	string GetCatalogType() override {
 		return "postgres";
 	}
