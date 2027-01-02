@@ -477,7 +477,7 @@ public:
 			WriteRawInteger<int32_t>(0);                     // data size (nop for now)
 			WriteRawInteger<uint32_t>(child_entries.size()); // column count
 			for (auto &child : child_entries) {
-				auto value_oid = PostgresUtils::ToPostgresOid(child.GetType());
+				auto value_oid = PostgresUtils::ToPostgresFieldOid(child.GetType());
 				WriteRawInteger<uint32_t>(value_oid); // value oid
 				WriteValue(child, r);
 			}
