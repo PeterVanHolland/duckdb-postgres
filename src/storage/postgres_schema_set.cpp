@@ -93,7 +93,8 @@ ORDER BY schema_name;
 
 void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
 	string schema_query = GetInitializeQueryInformationSchema(schemas_to_load);
-	string tables_query = PostgresTableSet::GetInitializeQueryInformationSchema(schemas_to_load);
+	bool type_names = catalog.Cast<PostgresCatalog>().InformationSchemaHasTypeNames();
+	string tables_query = PostgresTableSet::GetInitializeQueryInformationSchema(schemas_to_load, string(), type_names);
 	// Reading enums, composite types and indexes differs across DBs that emulate PG
 	// choice to either return those empty or have vendor specific queries for each.
 	// empty for now

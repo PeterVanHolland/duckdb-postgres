@@ -109,6 +109,10 @@ public:
 	bool HasNewColumns(DataChunk &chunk);
 	//! Describes these columns and compares their types - the connection must not be in a COPY
 	void Run(ClientContext &context, PostgresConnection &con);
+	//! Compares the columns of a temporary table that got their types from type names of the catalog with the same
+	//! columns of the table - the connection must not be in a COPY
+	void VerifyTypeNames(ClientContext &context, PostgresConnection &con, const string &temporary_table,
+	                     const vector<column_t> &column_ids);
 
 private:
 	unique_ptr<FunctionData> bind_data;
