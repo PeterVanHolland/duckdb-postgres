@@ -1,5 +1,5 @@
-# name: test/sql/storage/information_schema_cleared_cache_schemas.test
-# description: With the information schema the list of schemas follows a transaction when the cache is cleared
+# name: test/sql/storage/catalog_cache_cleared_schema_changes.test
+# description: The list of schemas follows a transaction that changes a schema when the cache is cleared beside it
 # group: [storage]
 
 require postgres_scanner
@@ -24,7 +24,8 @@ CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "Iscc_Two", "ISCC_TWO", "Iscc_
 statement ok
 CALL postgres_execute('s', 'DROP TABLE IF EXISTS iscc_deferred')
 
-# a transaction finds the schema that it has created after another connection has cleared and read the cache
+# with the information schema a transaction finds the schema that it has created after another connection has
+# cleared and read the cache
 statement ok con1
 BEGIN
 
@@ -166,6 +167,55 @@ ROLLBACK
 statement ok
 DROP SCHEMA s."Iscc_Foo"
 
+# a schema that the transaction has not created is not loaded by its name, also not for one that it has created
+# and dropped in another case
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, ISOLATION_LEVEL 'READ COMMITTED')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s."Iscc_Far"
+
+statement ok con1
+DROP SCHEMA s."Iscc_Far"
+
+statement ok con2
+CALL postgres_clear_cache()
+
+statement ok con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA iscc_far')
+
+statement error con1
+SELECT * FROM s.iscc_far.t
+----
+because schema "iscc_far" does not exist
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA iscc_far')
+
+statement ok con1
+ROLLBACK
+
+statement ok
+DETACH s
+
+# the list after the transaction, with and without the information schema
+foreach information_schema true false
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = {information_schema}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
 # a schema that another connection has listed while its DROP was open is gone after the commit
 statement ok
 CREATE SCHEMA s.iscc_gone
@@ -300,25 +350,6 @@ SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name 
 ----
 1
 
-# a schema that the transaction has not created is not loaded by its name, also not for one that it has created
-# and dropped in another case
-statement ok con1
-CREATE SCHEMA s."Iscc_Far"
-
-statement ok con1
-DROP SCHEMA s."Iscc_Far"
-
-statement ok
-CALL postgres_execute('s', 'CREATE SCHEMA iscc_far')
-
-statement error con1
-SELECT * FROM s.iscc_far.t
-----
-because schema "iscc_far" does not exist
-
-statement ok
-CALL postgres_execute('s', 'DROP SCHEMA iscc_far')
-
 statement ok con1
 ROLLBACK
 
@@ -367,13 +398,58 @@ statement ok
 DROP TABLE s.iscc_deferred
 
 statement ok
-DROP SCHEMA s."Iscc_Kept" CASCADE
-
-statement ok
 DROP SCHEMA s.iscc_more
 
 statement ok
 DROP SCHEMA s.iscc_new
+
+statement ok
+DETACH s
+
+endloop
+
+# a connection with the information schema reads the list again and keeps the schemas of the system
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.iscc_new
+
+statement ok con1
+SET pg_use_information_schema_introspection = true
+
+statement ok con2
+BEGIN
+
+statement ok con2
+DROP SCHEMA s.iscc_new
+
+statement ok con3
+CALL postgres_clear_cache()
+
+query I con3
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name IN ('pg_catalog', 'iscc_new')
+----
+2
+
+statement ok con2
+COMMIT
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'iscc_new'
+----
+0
+
+query I con3
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name IN ('pg_catalog', 'iscc_new')
+----
+1
+
+statement ok con1
+RESET pg_use_information_schema_introspection
+
+statement ok
+DROP SCHEMA s."Iscc_Kept" CASCADE
 
 statement ok
 DETACH s

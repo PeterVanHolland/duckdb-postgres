@@ -338,7 +338,7 @@ Schema with name "cleared_renamed" not found
 statement ok con1
 ROLLBACK
 
-# a rolled back schema is gone, one found again after a clear stays listed while another finder is open
+# a rolled back schema is gone, also one found again after a clear while another finder is open
 statement ok con1
 BEGIN
 
@@ -413,7 +413,7 @@ ROLLBACK
 query I
 SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_rolled'
 ----
-1
+0
 
 statement ok con2
 ROLLBACK
