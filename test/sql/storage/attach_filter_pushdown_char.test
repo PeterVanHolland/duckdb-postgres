@@ -1,0 +1,167 @@
+# name: test/sql/storage/attach_filter_pushdown_char.test
+# description: A CHARACTER(n) column inside an expression that is compared with a string ending with a blank is compared as the string DuckDB reads
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS filter_pushdown_char, filter_pushdown_char_fields')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS filter_pushdown_char_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_char(id INTEGER PRIMARY KEY, c CHAR(3), n INTEGER)')
+
+statement ok
+CALL postgres_execute('s', $$INSERT INTO filter_pushdown_char VALUES (1, NULL, 0), (2, 'a', 0), (3, 'b', 0)$$)
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE filter_pushdown_char_pair AS (k INTEGER, f CHAR(3))')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE filter_pushdown_char_fields(id INTEGER, p filter_pushdown_char_pair)')
+
+statement ok
+CALL postgres_execute('s', $$INSERT INTO filter_pushdown_char_fields VALUES (1, ROW(1, 'a')), (2, ROW(2, 'ab'))$$)
+
+statement ok
+CALL postgres_clear_cache()
+
+# a compared column is cast to TEXT beside such a string, also with its schema name or from a subquery
+
+query I
+SELECT id FROM s.filter_pushdown_char WHERE public.filter_pushdown_char.c = 'a  ' ORDER BY id
+----
+
+statement ok
+DELETE FROM s.filter_pushdown_char WHERE id IN (SELECT id FROM (SELECT id, c FROM s.filter_pushdown_char) q WHERE q.c = 'a  ')
+
+query I
+SELECT id FROM s.filter_pushdown_char ORDER BY id
+----
+1
+2
+3
+
+# inside another expression the column is cast itself, a string beside it keeps its blank
+
+query I
+SELECT id FROM s.filter_pushdown_char WHERE coalesce(c, 'a ') = 'a ' ORDER BY id
+----
+1
+
+query IT
+SELECT id, c FROM s.filter_pushdown_char WHERE c = 'b' OR CASE WHEN c IS NULL THEN 'a ' ELSE c END <> 'a ' ORDER BY id
+----
+2	a
+3	b
+
+query I
+SELECT id FROM s.filter_pushdown_char WHERE (SELECT coalesce(c, 'a ') FROM s.filter_pushdown_char WHERE id = 1) = 'a ' ORDER BY id
+----
+1
+2
+3
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_char WHERE coalesce(c, 'a ') = 'a ' ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*CAST\(COALESCE\(CAST\("c" AS TEXT\), 'a '\) AS TEXT\) = 'a '.*
+
+# the statement is sent without these casts when another value of the column stays as it is stored
+
+query II
+EXPLAIN SELECT id FROM s.filter_pushdown_char WHERE (strlen(c)::VARCHAR || ' ' = '3 ') = (strlen(c) = 3) ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*CAST\(\(CAST\(octet_length\("c"\) AS TEXT\) \|\| ' '\) AS TEXT\) = '3 '\) = \(octet_length\("c"\) = 3\).*
+
+# a name that is an alias of the statement is not taken for the column
+
+query I
+SELECT t.id FROM s.filter_pushdown_char t WHERE coalesce(t.c, 'x') || (SELECT id AS c FROM s.filter_pushdown_char ORDER BY c LIMIT 1) || ' ' = 'a1 ' ORDER BY t.id
+----
+2
+
+# the text protocol reads the padding, a function of the column sees it
+
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+SELECT id FROM s.filter_pushdown_char WHERE strlen(c)::VARCHAR || ' ' <> '1 ' ORDER BY id
+----
+2
+3
+
+statement ok
+RESET pg_use_text_protocol
+
+# the row of an INSERT is compared as it is inserted in ON CONFLICT DO UPDATE
+
+statement ok
+INSERT INTO s.filter_pushdown_char VALUES (2, 'z  ', 1 + (SELECT count(*) FROM s.filter_pushdown_char WHERE coalesce(c, 'x') || ' ' = 'y ')) ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE strlen(excluded.c)::VARCHAR || ' ' = '3 '
+
+query II
+SELECT id, n FROM s.filter_pushdown_char ORDER BY id
+----
+1	0
+2	1
+3	0
+
+# UPDATE and DELETE
+
+statement ok
+UPDATE s.filter_pushdown_char SET id = id + 10 WHERE CASE WHEN c IS NULL THEN 'a ' ELSE c END = 'a '
+
+query I
+SELECT id FROM s.filter_pushdown_char ORDER BY id
+----
+2
+3
+11
+
+query II
+EXPLAIN DELETE FROM s.filter_pushdown_char WHERE coalesce(c, 'a ') <> 'a '
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*DELETE FROM "public"."filter_pushdown_char" WHERE \(CAST\(COALESCE\(CAST\("c" AS TEXT\), 'a '\) AS TEXT\) <> 'a '\).*
+
+statement ok
+DELETE FROM s.filter_pushdown_char WHERE coalesce(c, 'a ') <> 'a '
+
+query I
+SELECT id FROM s.filter_pushdown_char ORDER BY id
+----
+11
+
+statement ok
+DETACH s
+
+# the filters of a scan, a filter on a composite with a CHARACTER(n) field stays with DuckDB
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+query I
+SELECT id FROM s.filter_pushdown_char_fields WHERE p.f = 'a  ' ORDER BY id
+----
+
+statement ok
+DROP TABLE s.filter_pushdown_char
+
+statement ok
+DROP TABLE s.filter_pushdown_char_fields
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE filter_pushdown_char_pair')
+
+statement ok
+DETACH s

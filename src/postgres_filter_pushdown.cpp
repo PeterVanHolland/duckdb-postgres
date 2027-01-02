@@ -1,6 +1,7 @@
 #include "postgres_filter_pushdown.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_type_oids.hpp"
 #include "postgres_utils.hpp"
 
 #include "duckdb/common/enum_util.hpp"
@@ -187,6 +188,41 @@ static string TransformColumnFilter(const dbconnector::table_scan::FilterPushdow
 	return table_scan::FilterPushdown::TransformFilterExpression(config, quoted_name + string_cast, *double_expr);
 }
 
+//! Whether Postgres can compare the fields of a STRUCT column as DuckDB reads them
+static bool HasFieldsAsRead(const PostgresType &type) {
+	if (type.oid == JSONOID) {
+		// Postgres compares no JSON values
+		return false;
+	}
+	// nor a CHARACTER(n) or "char" field, its comparison with a constant can differ from DuckDB's
+	if (type.info != PostgresTypeAnnotation::STANDARD) {
+		return false;
+	}
+	for (auto &child : type.children) {
+		if (!HasFieldsAsRead(child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! Whether the filter that is written for a column only tests the column for NULL
+static bool OnlyChecksNull(const string &filter_text, const string &column) {
+	idx_t position = filter_text.find(column);
+	if (position == string::npos) {
+		return false;
+	}
+	while (position != string::npos) {
+		position += column.size();
+		if (filter_text.compare(position, 8, " IS NULL") != 0 &&
+		    filter_text.compare(position, 12, " IS NOT NULL") != 0) {
+			return false;
+		}
+		position = filter_text.find(column, position);
+	}
+	return true;
+}
+
 bool PostgresFilterPushdown::CanPushExpressionDown(ClientContext &, const LogicalGet &get, Expression &expr) {
 	if (!get.GetExpressionColumn(expr).IsValid()) {
 		return false;
@@ -196,6 +232,15 @@ bool PostgresFilterPushdown::CanPushExpressionDown(ClientContext &, const Logica
 	auto config = CreatePostgresConfig();
 	string filter = FilterPushdown::TransformFilterExpression(config, "dummy", expr);
 	return !filter.empty();
+}
+
+bool PostgresFilterPushdown::SupportsPushdownType(const FunctionData &bind_data_p, idx_t col_idx) {
+	auto &bind_data = bind_data_p.Cast<PostgresBindData>();
+	if (col_idx >= bind_data.postgres_types.size() || bind_data.types[col_idx].id() != LogicalTypeId::STRUCT) {
+		return true;
+	}
+	// the filter writer addresses a field as a composite stores it, DuckDB filters a struct that is read otherwise
+	return HasFieldsAsRead(bind_data.postgres_types[col_idx]);
 }
 
 string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_ids,
@@ -222,12 +267,28 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 		string filter_text;
 		if (column_id == POSTGRES_COLUMN_IDENTIFIER_TABLE_OID) {
 			// a system column of Postgres: unlike rowid (that is NULL in a scan with filters) it has a value
-			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, "tableoid", expr);
+			// compared as the BIGINT that the scan reads, an oid has another range
+			filter_text = table_scan::FilterPushdown::TransformFilterExpression(config, "tableoid::BIGINT", expr);
 		} else if (IsVirtualColumn(column_id)) {
 			filter_text = table_scan::FilterPushdown::TransformFilter(config, column_name, filter, column_id);
 		} else {
 			auto string_cast = GetStringCast(bind_data, column_id, expr);
+			if (bind_data.instance_type != PostgresInstanceType::REDSHIFT &&
+			    column_id >= bind_data.postgres_type_names.size() && column_id < bind_data.postgres_types.size() &&
+			    bind_data.postgres_types[column_id].oid == JSONOID) {
+				// a JSON column that was created through DuckDB has no type name
+				string_cast = "::TEXT";
+			}
 			filter_text = TransformColumnFilter(config, column_name, string_cast, expr);
+			if (column_id < bind_data.postgres_types.size() &&
+			    bind_data.postgres_types[column_id].info == PostgresTypeAnnotation::NUMERIC_AS_DOUBLE) {
+				// a number is NULL with and without the cast to DOUBLE PRECISION, which fails outside of the range
+				auto column = query::QueryWriter::WriteQuotedAndEscaped(config.identifier_config, column_name);
+				if (!OnlyChecksNull(filter_text, column)) {
+					// the filter compares the values that DuckDB reads
+					filter_text = TransformColumnFilter(config, column_name, "::DOUBLE PRECISION", expr);
+				}
+			}
 		}
 
 		if (filter_text.empty()) {

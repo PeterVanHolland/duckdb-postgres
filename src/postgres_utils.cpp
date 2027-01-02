@@ -410,7 +410,11 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<ClientContext> context
 	} else if (pgtypename == "char" || pgtypename == "bpchar") {
 		postgres_type.info = PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
 		return LogicalType::VARCHAR;
-	} else if (pgtypename == "varchar" || pgtypename == "text" || pgtypename == "json") {
+	} else if (pgtypename == "varchar" || pgtypename == "text") {
+		return LogicalType::VARCHAR;
+	} else if (pgtypename == "json") {
+		// the filters of a scan know a JSON field of a composite by this oid
+		postgres_type.oid = JSONOID;
 		return LogicalType::VARCHAR;
 	} else if (pgtypename == "jsonb") {
 		postgres_type.info = PostgresTypeAnnotation::JSONB;
@@ -637,6 +641,10 @@ LogicalType PostgresUtils::ToPostgresType(const LogicalType &input) {
 
 PostgresType PostgresUtils::CreateEmptyPostgresType(const LogicalType &type) {
 	PostgresType result;
+	if (type.IsJSONType()) {
+		result.oid = JSONOID;
+		return result;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::STRUCT:
 		for (auto &child_type : StructType::GetChildTypes(type)) {

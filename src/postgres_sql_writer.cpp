@@ -69,12 +69,23 @@ PostgresSQLWriter::PostgresSQLWriter(ClientContext &context, PostgresCatalog &ca
 
 PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
                                                    optional_ptr<const vector<LogicalType>> result_types) {
+	return WriteQuery(context, catalog, node, result_types, true);
+}
+
+PostgresWriterResult PostgresSQLWriter::WriteQuery(ClientContext &context, PostgresCatalog &catalog, QueryNode &node,
+                                                   optional_ptr<const vector<LogicalType>> result_types,
+                                                   bool cast_char_columns) {
 	PostgresSQLWriter writer(context, catalog);
+	writer.cast_char_columns = cast_char_columns;
 	writer.CollectNames(node);
 	writer.CollectResultNodes(node);
 	writer.result_types = result_types;
 	PostgresWriterResult result;
 	result.sql = writer.WriteQueryNode(node);
+	if (writer.char_cast_written && writer.char_value_as_stored) {
+		// the casts reach only a part of the CHARACTER values, the statement is written without them
+		return WriteQuery(context, catalog, node, result_types, false);
+	}
 	result.requires_time_zone = writer.requires_time_zone;
 	if (writer.requires_iso_date_style) {
 		// reverted at the end of the transaction
@@ -366,6 +377,37 @@ optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identi
 	return nullptr;
 }
 
+optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindColumnTable(const ColumnRefExpression &colref) {
+	if (table_scopes.empty()) {
+		return nullptr;
+	}
+	auto &names = colref.ColumnNames();
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+	}
+	optional_ptr<TableCatalogEntry> found;
+	idx_t matches = 0;
+	for (auto &base : tables) {
+		auto table = LookupTable(base.get());
+		if (!table) {
+			only_base_tables = false;
+			continue;
+		}
+		auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
+		if (names.size() == 1 && table->ColumnExists(names[0])) {
+			found = table;
+			matches++;
+		} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
+			return table;
+		}
+	}
+	return names.size() == 1 && only_base_tables && matches == 1 ? found : nullptr;
+}
+
 LogicalType PostgresSQLWriter::InferType(const ParsedExpression &expr) {
 	auto result = InferTypeInternal(expr);
 	if (result.id() == LogicalTypeId::TIMESTAMP_TZ || result.id() == LogicalTypeId::TIME_TZ) {
@@ -380,37 +422,16 @@ LogicalType PostgresSQLWriter::InferTypeInternal(const ParsedExpression &expr) {
 	}
 	if (expr.GetExpressionClass() == ExpressionClass::COLUMN_REF && !table_scopes.empty()) {
 		// fast path: a column of one of the base tables in scope
-		auto &names = expr.Cast<ColumnRefExpression>().ColumnNames();
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto &names = colref.ColumnNames();
 		if (names.size() == 1 && on_conflict_target && query_depth == on_conflict_depth &&
 		    on_conflict_target->ColumnExists(names[0])) {
 			// unqualified columns in ON CONFLICT DO UPDATE refer to the existing row
 			return on_conflict_target->GetColumn(names[0]).Type();
 		}
-		vector<reference<const BaseTableRef>> tables;
-		bool only_base_tables = true;
-		for (auto &table_ref : table_scopes.back()) {
-			if (table_ref.get()) {
-				CollectScopeTables(*table_ref.get(), tables, only_base_tables);
-			}
-		}
-		optional_ptr<TableCatalogEntry> found;
-		idx_t matches = 0;
-		for (auto &base : tables) {
-			auto table = LookupTable(base.get());
-			if (!table) {
-				only_base_tables = false;
-				continue;
-			}
-			auto binding = base.get().alias.empty() ? base.get().Table() : base.get().alias;
-			if (names.size() == 1 && table->ColumnExists(names[0])) {
-				found = table;
-				matches++;
-			} else if (names.size() == 2 && names[0] == binding && table->ColumnExists(names[1])) {
-				return table->GetColumn(names[1]).Type();
-			}
-		}
-		if (names.size() == 1 && only_base_tables && matches == 1) {
-			return found->GetColumn(names[0]).Type();
+		auto table = FindColumnTable(colref);
+		if (table) {
+			return table->GetColumn(names.back()).Type();
 		}
 	}
 	interval_t interval;
@@ -610,6 +631,9 @@ void PostgresSQLWriter::CollectNames(ParsedExpression &expr) {
 		CollectNames(*subquery.SubqueryMutable()->node);
 	}
 	ParsedExpressionIterator::EnumerateChildren(expr, [&](ParsedExpression &child) { CollectNames(child); });
+	if (!expr.GetAlias().empty()) {
+		expression_aliases.insert(expr.GetAlias().GetIdentifierName());
+	}
 }
 
 void PostgresSQLWriter::CollectNames(TableRef &ref) {
@@ -2275,6 +2299,131 @@ static string PostgresComparisonOperator(ExpressionType type) {
 	}
 }
 
+static bool PostgresContainsExpression(const ParsedExpression &expr, const ParsedExpression &target) {
+	if (&expr == &target) {
+		return true;
+	}
+	bool found = false;
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](const ParsedExpression &child) { found = found || PostgresContainsExpression(child, target); });
+	return found;
+}
+
+//! Whether an expression stands in the condition of a join
+static bool PostgresIsInJoinCondition(const TableRef &ref, const ParsedExpression &expr) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	if (join.condition && PostgresContainsExpression(*join.condition, expr)) {
+		return true;
+	}
+	return PostgresIsInJoinCondition(*join.left, expr) || PostgresIsInJoinCondition(*join.right, expr);
+}
+
+//! Whether a table reference has a SEMI or ANTI join, which hides the names of its right side
+static bool PostgresHasSemiJoin(const TableRef &ref) {
+	if (ref.type != TableReferenceType::JOIN) {
+		return false;
+	}
+	auto &join = ref.Cast<JoinRef>();
+	return join.type == JoinType::SEMI || join.type == JoinType::ANTI || PostgresHasSemiJoin(*join.left) ||
+	       PostgresHasSemiJoin(*join.right);
+}
+
+//! Whether a value of a type can be one that DuckDB reads without its padding
+static bool PostgresHasFixedChar(const PostgresType &type) {
+	if (type.info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR) {
+		return true;
+	}
+	for (auto &child : type.children) {
+		if (PostgresHasFixedChar(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool PostgresSQLWriter::IsBaseTableColumn(const ColumnRefExpression &colref, const string &expr_str, bool &fixed_char) {
+	auto &name = colref.ColumnNames().back();
+	if (on_conflict_target && query_depth == on_conflict_depth) {
+		// DuckDB has the excluded row of ON CONFLICT DO UPDATE as it is inserted, with its blanks
+		return false;
+	}
+	if (!colref.IsQualified() && expression_aliases.count(name.GetIdentifierName()) > 0) {
+		// the name can be a result column, e.g. as an ORDER BY key
+		return false;
+	}
+	auto table = FindColumnTable(colref);
+	if (!table) {
+		return false;
+	}
+	vector<reference<const BaseTableRef>> tables;
+	bool only_base_tables = true;
+	for (auto &table_ref : table_scopes.back()) {
+		if (table_ref.get()) {
+			CollectScopeTables(*table_ref.get(), tables, only_base_tables);
+		}
+		if (table_scopes.size() > 1 && table_ref.get() && PostgresIsInJoinCondition(*table_ref.get(), colref)) {
+			// a table that is joined later can hide the outer table that the condition reads
+			return false;
+		}
+		if (table_ref.get() && PostgresHasSemiJoin(*table_ref.get())) {
+			// what is joined later can have the name of the hidden table
+			return false;
+		}
+	}
+	for (auto &base : tables) {
+		if (!base.get().column_name_alias.empty()) {
+			// the columns have other names than in the catalog
+			return false;
+		}
+	}
+	auto &column = table->GetColumn(name);
+	auto column_str = WriteColumnName(*table, column);
+	if (colref.IsQualified()) {
+		column_str = WriteIdentifier(colref.ColumnNames()[0]) + "." + column_str;
+	}
+	auto &postgres_types = table->Cast<PostgresTableEntry>().postgres_types;
+	auto index = column.Logical().index;
+	if (index >= postgres_types.size()) {
+		return false;
+	}
+	fixed_char = postgres_types[index].info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
+	if (!fixed_char) {
+		if (PostgresHasFixedChar(postgres_types[index])) {
+			// a field of the column can be such a value
+			return false;
+		}
+		auto read_type = PostgresColumnReadType(*table, column);
+		if (!read_type.empty()) {
+			column_str = "CAST(" + column_str + " AS " + read_type + ")";
+		}
+	}
+	// the reference can be written as something else, e.g. as a column whose name differs in case only
+	return expr_str == column_str;
+}
+
+bool PostgresSQLWriter::CastsCharColumns() {
+	if (!cast_char_columns) {
+		return false;
+	}
+	// only a binary read removes the padding
+	auto protocol = catalog.GetReadProtocol(PostgresUtils::ExtractQueryMode(context),
+	                                        PostgresUtils::ExtractUseTextProtocol(context));
+	return protocol == PostgresReadProtocol::COPY_BINARY || protocol == PostgresReadProtocol::PLAIN_QUERY_BINARY;
+}
+
+//! Whether an operand of a comparison is a column reference, also behind a cast to VARCHAR
+static bool PostgresIsColumnOperand(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast_expr = expr.Cast<CastExpression>();
+		return PostgresCapabilities::ResolveType(cast_expr.TargetType()) == LogicalType::VARCHAR &&
+		       PostgresIsColumnOperand(cast_expr.Child());
+	}
+	return expr.GetExpressionClass() == ExpressionClass::COLUMN_REF;
+}
+
 //! Write the operands of a comparison (or of IN / BETWEEN) - constants that are compared with an expression of a
 //! different type are cast to the type DuckDB compares them as (with DuckDB's cast semantics)
 vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference<const ParsedExpression>> &operands,
@@ -2332,6 +2481,10 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			has_trailing_blanks = has_trailing_blanks || (!str.empty() && str.back() == ' ');
 		}
 	}
+	idx_t expression_count = 0;
+	for (auto constant : is_constant) {
+		expression_count += constant ? 0 : 1;
+	}
 	for (idx_t i = 0; i < operands.size(); i++) {
 		if (is_constant[i]) {
 			if (values[i].type() == target || values[i].IsNull()) {
@@ -2345,7 +2498,17 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			}
 			result.push_back(WriteConstant(*cast_value));
 		} else {
+			// inside another expression the CHAR(n) columns are written as the text DuckDB reads
+			auto columns_as_text = char_columns_as_text;
+			bool column_operand = PostgresIsColumnOperand(operands[i].get());
+			if (has_trailing_blanks) {
+				char_columns_as_text = !column_operand && CastsCharColumns();
+			}
+			// a column that is compared with constants only needs no such cast
+			char_reference_allowed = column_operand && expression_count == 1;
 			auto expr_str = WriteExpression(operands[i].get());
+			char_reference_allowed = false;
+			char_columns_as_text = columns_as_text;
 			if (types[i] != target) {
 				expr_str = WriteCast(expr_str, types[i], target);
 			} else if (has_trailing_blanks) {
@@ -2427,10 +2590,29 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT:
 		return WriteConstant(expr.Cast<ConstantExpression>().GetLiteral().ToValue());
-	case ExpressionClass::COLUMN_REF:
-		return WriteColumnRef(expr.Cast<ColumnRefExpression>());
+	case ExpressionClass::COLUMN_REF: {
+		auto &colref = expr.Cast<ColumnRefExpression>();
+		auto result = WriteColumnRef(colref);
+		bool fixed_char = false;
+		if (!cast_char_columns) {
+			return result;
+		}
+		if (!IsBaseTableColumn(colref, result, fixed_char)) {
+			// it can be a CHARACTER value
+			char_value_as_stored = true;
+		} else if (fixed_char && char_columns_as_text) {
+			// the value DuckDB reads has no padding
+			char_cast_written = true;
+			result = "CAST(" + result + " AS TEXT)";
+		} else if (fixed_char && !char_reference_allowed) {
+			char_value_as_stored = true;
+		}
+		return result;
+	}
 	case ExpressionClass::STAR: {
 		auto &star = expr.Cast<StarExpression>();
+		// a star outside the result of the statement can have CHARACTER values
+		char_value_as_stored = char_value_as_stored || !char_reference_allowed;
 		if (!star.RelationName().empty()) {
 			// qualified star (e.g. t.*)
 			return WriteIdentifier(star.RelationName()) + ".*";
@@ -2559,6 +2741,9 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 			}
 			return result + WriteTableAlias(ref);
 		}
+		// USING and NATURAL compare the columns as they are stored
+		char_value_as_stored =
+		    char_value_as_stored || !join.using_columns.empty() || join.ref_type == JoinRefType::NATURAL;
 		string result = "(" + WriteTableRef(*join.left) + " ";
 		bool lateral_right = false;
 		if (join.ref_type == JoinRefType::CROSS) {
@@ -2927,6 +3112,8 @@ string PostgresSQLWriter::WriteResultModifiers(const QueryNode &node,
 		switch (modifier->type) {
 		case ResultModifierType::ORDER_MODIFIER: {
 			auto &order_modifier = modifier->Cast<OrderModifier>();
+			// the ORDER BY of a set operation names its result columns
+			char_value_as_stored = char_value_as_stored || node.type != QueryNodeType::SELECT_NODE;
 			result += " ORDER BY " + WriteOrderList(order_modifier.orders, &node);
 			break;
 		}
@@ -3497,6 +3684,8 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 	if (node.join_condition) {
 		result += WriteExpression(*node.join_condition);
 	} else if (!node.using_columns.empty()) {
+		// the columns of USING are compared as they are stored
+		char_value_as_stored = true;
 		// Postgres has no USING clause for MERGE
 		auto target_binding =
 		    node.target->alias.empty() ? node.target->Cast<BaseTableRef>().Table() : node.target->alias;
@@ -3615,6 +3804,8 @@ string PostgresSQLWriter::WriteMergeNode(const MergeQueryNode &node) {
 PostgresWriterResult PostgresSQLWriter::WriteStatement(ClientContext &context, PostgresCatalog &catalog,
                                                        SQLStatement &statement) {
 	PostgresSQLWriter writer(context, catalog);
+	// these statements are written without the casts of CHAR(n) columns
+	writer.cast_char_columns = false;
 	PostgresWriterResult result;
 	switch (statement.type) {
 	case StatementType::CREATE_STATEMENT: {
@@ -4008,6 +4199,8 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	if (node.from_table) {
 		table_scopes.back().push_back(node.from_table);
 	}
+	// Postgres has to find the GROUP BY keys in the expressions of the query, they stay as they are
+	char_value_as_stored = char_value_as_stored || !node.groups.grouping_sets.empty();
 	result += "SELECT ";
 	bool has_distinct = false;
 	for (auto &modifier : node.modifiers) {
@@ -4061,8 +4254,12 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			result += ", ";
 		}
 		auto &select_expr = *node.select_list[i];
-		auto expr_str = WriteExpression(select_expr);
 		auto expr_class = select_expr.GetExpressionClass();
+		// DuckDB reads a bare column of the result of the statement
+		char_reference_allowed = result_nodes.size() == 1 && result_nodes.count(&node) > 0 &&
+		                         (expr_class == ExpressionClass::COLUMN_REF || expr_class == ExpressionClass::STAR);
+		auto expr_str = WriteExpression(select_expr);
+		char_reference_allowed = false;
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
 		} else if (use_result_types) {
