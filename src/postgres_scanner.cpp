@@ -169,7 +169,7 @@ void PostgresScanFunction::PrepareBind(PostgresVersion version, ClientContext &c
 		use_ctid_scan = false;
 	}
 	if (approx_num_pages < 0) {
-		// negative relpages (e.g. partitioned tables) cannot use ctid scan
+		// negative relpages cannot use ctid scan (partitioned tables, foreign tables need the transaction connection)
 		use_ctid_scan = false;
 	}
 	if (!use_ctid_scan) {

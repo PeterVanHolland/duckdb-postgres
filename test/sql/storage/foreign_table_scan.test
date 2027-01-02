@@ -1,0 +1,87 @@
+# name: test/sql/storage/foreign_table_scan.test
+# description: A foreign table is read by one statement, also when its statistics hold pages
+# group: [storage]
+
+# The test needs the file_fdw extension of Postgres (contrib) and a superuser, as partition_foreign.test does
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# this test inspects the statements of a table scan
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# ANALYZE counts pages for a foreign table over a file or over a table of another server, here they are set
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS ft_scan CASCADE;
+DROP SERVER IF EXISTS ft_scan_files CASCADE;
+CREATE SCHEMA ft_scan;
+CREATE EXTENSION IF NOT EXISTS file_fdw SCHEMA ft_scan;
+CREATE SERVER ft_scan_files FOREIGN DATA WRAPPER file_fdw;
+CREATE FOREIGN TABLE ft_scan.f (i INTEGER) SERVER ft_scan_files OPTIONS (program 'echo 7', format 'csv');
+UPDATE pg_class SET relpages = 64 WHERE oid = 'ft_scan.f'::regclass;
+CREATE TABLE ft_scan.t AS SELECT i FROM generate_series(1, 10000) i;
+ANALYZE ft_scan.t;
+$$, prepare = false)
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_pages_per_task = 1
+
+statement ok
+SET threads = 4
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query II
+SELECT sum(i), count(*) FROM s.ft_scan.f
+----
+7	1
+
+# one statement reads the foreign table, without a range of pages
+query II
+SELECT count(*), count(*) FILTER (WHERE query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"ft_scan"."f"%'
+----
+1	0
+
+# two scans of one statement
+query II
+SELECT (SELECT sum(i) FROM s.ft_scan.f), (SELECT count(*) FROM s.ft_scan.f)
+----
+7	1
+
+query II
+SELECT count(*), count(*) FILTER (WHERE query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"ft_scan"."f"%'
+----
+3	0
+
+# a table of the database is read in ranges of pages
+query II
+SELECT sum(i), count(*) FROM s.ft_scan.t
+----
+50005000	10000
+
+query I
+SELECT count(*) > 1 FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE 'COPY (SELECT%' AND query LIKE '%"ft_scan"."t"%' AND query LIKE '%ctid%'
+----
+true
+
+statement ok
+CALL disable_logging()
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SERVER IF EXISTS ft_scan_files CASCADE;
+DROP SCHEMA ft_scan CASCADE;
+$$, prepare = false)

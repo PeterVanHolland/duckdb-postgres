@@ -1,0 +1,129 @@
+# name: test/sql/storage/foreign_table_concurrent_update_scan.test
+# description: Scans of a postgres_fdw table in a transaction return every row once after another session's update
+# group: [storage]
+
+# Needs postgres_fdw (contrib) and a superuser, the foreign server is the server of the tests itself
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+require-env PGHOST
+
+require-env PGPORT
+
+require-env PGUSER
+
+require-env PGPASSWORD
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# four pages of 226 rows, one for each thread of the scan
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS ft_update CASCADE;
+DROP SERVER IF EXISTS ft_update_loopback CASCADE;
+CREATE SCHEMA ft_update;
+CREATE EXTENSION IF NOT EXISTS postgres_fdw SCHEMA ft_update;
+CREATE TABLE ft_update.local AS SELECT g AS id, 0 AS v FROM generate_series(1, 904) g;
+DELETE FROM ft_update.local WHERE ctid < '(1,0)';
+$$, prepare = false)
+
+# the first page is free, the new versions of updated rows of the other pages are written there
+statement ok
+CALL postgres_execute('s', 'VACUUM ft_update.local', use_transaction = false)
+
+# the connection settings of the tests become options of the foreign server, quoted for Postgres
+statement ok
+CREATE MACRO pg_literal(x) AS '''' || replace(x, '''', '''''') || ''''
+
+statement ok
+SET VARIABLE ft_update_database = (SELECT * FROM postgres_query('s', 'SELECT current_database()'))
+
+statement ok
+CALL postgres_execute('s', 'CREATE SERVER ft_update_loopback FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ' ||
+    pg_literal('{PGHOST}') || ', port ' || pg_literal('{PGPORT}') || ', dbname ' ||
+    pg_literal(getvariable('ft_update_database')) || ')')
+
+# over a socket directory the server connects as its own user
+statement ok
+CALL postgres_execute('s', 'CREATE USER MAPPING FOR CURRENT_USER SERVER ft_update_loopback' || CASE
+    WHEN '{PGHOST}' LIKE '/%' THEN '' ELSE ' OPTIONS (user ' || pg_literal('{PGUSER}') || ', password ' ||
+    pg_literal('{PGPASSWORD}') || ')' END)
+
+statement ok
+CALL postgres_execute('s', $$
+CREATE FOREIGN TABLE ft_update.remote (id INTEGER, v INTEGER) SERVER ft_update_loopback
+    OPTIONS (schema_name 'ft_update', table_name 'local')
+$$)
+
+# the foreign server sees the table once it is committed
+statement ok
+CALL postgres_execute('s', 'ANALYZE ft_update.remote')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_pages_per_task = 1
+
+statement ok
+SET threads = 4
+
+# ANALYZE has counted pages for the foreign table
+query I
+SELECT * FROM postgres_query('s', 'SELECT relpages > 1 FROM pg_class WHERE oid = ''ft_update.remote''::regclass')
+----
+true
+
+# every id of the foreign table
+statement ok
+CREATE TABLE kept AS SELECT id FROM s.ft_update.remote
+
+statement ok
+BEGIN
+
+query I
+SELECT count(*) FROM s.ft_update.remote
+----
+678
+
+# another session commits an update of rows of the table behind the foreign table
+statement ok con2
+CALL postgres_execute('s', 'UPDATE ft_update.local SET v = v + 1 WHERE id % 5 = 0')
+
+# the scan still returns every id, a DELETE that keeps the ids of the scan removes nothing
+query I
+DELETE FROM kept WHERE id NOT IN (SELECT id FROM s.ft_update.remote)
+----
+0
+
+# a copy has every id once, with the values that the transaction has read before
+statement ok
+CREATE TABLE copied AS SELECT id, v FROM s.ft_update.remote
+
+query III
+SELECT count(*), count(DISTINCT id), sum(v) FROM copied
+----
+678	678	0
+
+statement ok
+COMMIT
+
+# the update of the other session is seen after the transaction
+query II
+SELECT count(*), sum(v) FROM s.ft_update.remote
+----
+678	135
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SERVER IF EXISTS ft_update_loopback CASCADE;
+DROP SCHEMA ft_update CASCADE;
+$$, prepare = false)
