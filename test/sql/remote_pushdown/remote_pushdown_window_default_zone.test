@@ -1,0 +1,121 @@
+# name: test/sql/remote_pushdown/remote_pushdown_window_default_zone.test
+# description: A TIMESTAMP WITH TIME ZONE as the default of lead and lag for a DATE or a TIMESTAMP is not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require icu
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_window_default_zone (id INTEGER, dt DATE, ts TIMESTAMP, tstz TIMESTAMPTZ, u UUID)
+
+# the first TIMESTAMP does not exist in this time zone
+statement ok
+INSERT INTO s.rp_window_default_zone VALUES
+    (1, DATE '2021-03-14', TIMESTAMP '2021-03-14 02:30:00', TIMESTAMPTZ '2021-03-14 23:30:00+00',
+        UUID '00000000-0000-0000-0000-000000000001'),
+    (2, DATE '2021-06-15', TIMESTAMP '2021-06-15 12:00:00', TIMESTAMPTZ '2021-06-16 01:30:00+00',
+        UUID '00000000-0000-0000-0000-000000000002')
+
+# Postgres would turn the value into a TIMESTAMP WITH TIME ZONE and keep the time of the default
+query IIII
+SELECT id, lag(ts, 0, tstz) OVER (ORDER BY id), lag(ts, 2, tstz) OVER (ORDER BY id),
+    lag(dt, 2, tstz) OVER (ORDER BY id) = dt
+FROM s.rp_window_default_zone ORDER BY id
+----
+1	2021-03-14 02:30:00	2021-03-14 19:30:00	true
+2	2021-06-15 12:00:00	2021-06-15 21:30:00	true
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts, 0, tstz) OVER (ORDER BY id) FROM s.rp_window_default_zone
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 2, tstz) OVER (ORDER BY id) = dt FROM s.rp_window_default_zone
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# a constant and a NULL of that type
+query IIII
+SELECT id, lag(ts, 0, CAST(NULL AS TIMESTAMPTZ)) OVER (ORDER BY id),
+    lag(dt, 2, TIMESTAMPTZ '2021-01-01 03:00:00+00') OVER (ORDER BY id) = DATE '2020-12-31',
+    lag(ts, 2, TIMESTAMPTZ '2021-01-01 03:00:00+00') OVER (ORDER BY id)
+FROM s.rp_window_default_zone ORDER BY id
+----
+1	2021-03-14 02:30:00	true	2020-12-31 22:00:00
+2	2021-06-15 12:00:00	true	2020-12-31 22:00:00
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(ts, 0, CAST(NULL AS TIMESTAMPTZ)) OVER (ORDER BY id) FROM s.rp_window_default_zone
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(dt, 2, TIMESTAMPTZ '2021-01-01 03:00:00+00') OVER (ORDER BY id)
+FROM s.rp_window_default_zone
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+# Postgres widens a DATE or a TIMESTAMP default to the TIMESTAMP WITH TIME ZONE of the value
+query III
+SELECT id, lag(tstz, 2, ts) OVER (ORDER BY id), lag(tstz, 2, dt) OVER (ORDER BY id)
+FROM s.rp_window_default_zone ORDER BY id
+----
+1	2021-03-14 03:30:00-04	2021-03-14 00:00:00-05
+2	2021-06-15 12:00:00-04	2021-06-15 00:00:00-04
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(tstz, 2, ts) OVER (ORDER BY id), lag(tstz, 2, dt) OVER (ORDER BY id)
+FROM s.rp_window_default_zone ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"tstz\\", 2, \\"ts\\"\) OVER.*lag\(\\"tstz\\", 2, \\"dt\\"\) OVER.*
+
+# a string for a TIMESTAMP WITH TIME ZONE or a UUID value is sent when it is the text that DuckDB writes for the value
+query III
+SELECT id, lag(tstz, 2, '2021-01-01 00:00:00+00') OVER (ORDER BY id),
+    lag(u, 2, '00000000-0000-0000-0000-00000000000a') OVER (ORDER BY id)
+FROM s.rp_window_default_zone ORDER BY id
+----
+1	2020-12-31 19:00:00-05	00000000-0000-0000-0000-00000000000a
+2	2020-12-31 19:00:00-05	00000000-0000-0000-0000-00000000000a
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(tstz, 2, '2021-01-01 00:00:00+00') OVER (ORDER BY id),
+    lag(u, 2, '00000000-0000-0000-0000-00000000000a') OVER (ORDER BY id)
+FROM s.rp_window_default_zone ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*POSTGRES_QUERY.*lag\(\\"tstz\\", 2, '2021-01-01 00:00:00\+00'\) OVER.*lag\(\\"u\\", 2, '00000000-0000-0000-0000-00000000000a'\) OVER.*
+
+query III
+SELECT id, lag(tstz, 2, '2021-01-01 00:00:00') OVER (ORDER BY id),
+    lag(u, 2, '00000000-0000-0000-0000-00000000000A') OVER (ORDER BY id)
+FROM s.rp_window_default_zone ORDER BY id
+----
+1	2021-01-01 00:00:00-05	00000000-0000-0000-0000-00000000000a
+2	2021-01-01 00:00:00-05	00000000-0000-0000-0000-00000000000a
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(tstz, 2, '2021-01-01 00:00:00') OVER (ORDER BY id) FROM s.rp_window_default_zone
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+query II
+EXPLAIN (FORMAT JSON) SELECT id, lag(u, 2, '00000000-0000-0000-0000-00000000000A') OVER (ORDER BY id)
+FROM s.rp_window_default_zone
+----
+physical_plan	<!REGEX>:(?s).*POSTGRES_QUERY.*
+
+statement ok
+DROP TABLE s.rp_window_default_zone
+
+statement ok
+SET TimeZone = 'UTC'
