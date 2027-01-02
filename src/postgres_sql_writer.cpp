@@ -1342,6 +1342,12 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	auto is_integer = [](const LogicalType &type) {
 		return PostgresIsIntegerType(type) || type.id() == LogicalTypeId::SQLNULL;
 	};
+	auto require_ieee = [&]() {
+		// DuckDB raises errors where the function yields NaN / inf
+		if (!Settings::Get<IeeeFloatingPointOpsSetting>(context)) {
+			throw PostgresPushdownNotSupported("non-default floating point semantics");
+		}
+	};
 	auto literal_string = [&](idx_t i) {
 		Value value;
 		if (!PostgresCapabilities::TryGetConstantValue(arg(i), value) || value.IsNull()) {
@@ -1417,6 +1423,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "sqrt") {
 		require_types(is_number);
+		require_ieee();
 		// Postgres raises an error where DuckDB yields NaN
 		auto x = PostgresFloat8(WriteExpression(arg(0)));
 		result = "(CASE WHEN " + x + " < 0 THEN CAST('NaN' AS DOUBLE PRECISION) ELSE sqrt(" + x + ") END)";
@@ -1424,6 +1431,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "ln" || ((name == "log" || name == "log10") && children.size() == 1)) {
 		require_types(is_number);
+		require_ieee();
 		// Postgres raises an error where DuckDB yields -inf / NaN
 		auto x = PostgresFloat8(WriteExpression(arg(0)));
 		result = "(CASE WHEN " + x + " = 0 THEN CAST('-Infinity' AS DOUBLE PRECISION) WHEN " + x +
@@ -1444,6 +1452,7 @@ bool PostgresSQLWriter::TryWriteSpecialFunction(const string &name, const vector
 	}
 	if (name == "pow" || name == "power" || name == "^" || name == "**") {
 		require_types(is_number);
+		require_ieee();
 		auto x = PostgresFloat8(WriteExpression(arg(0)));
 		auto y = PostgresFloat8(WriteExpression(arg(1)));
 		// Postgres raises an error where DuckDB yields inf / NaN

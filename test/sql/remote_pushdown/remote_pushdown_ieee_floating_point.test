@@ -1,0 +1,99 @@
+# name: test/sql/remote_pushdown/remote_pushdown_ieee_floating_point.test
+# description: With ieee_floating_point_ops off the math functions that raise errors in DuckDB are not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_ieee AS
+SELECT * FROM (VALUES (1, 100::DOUBLE, 0::DOUBLE), (2, 0, 0), (3, -1, 0)) t(id, x, y)
+
+# by default the functions yield -inf, NaN and inf, and are pushed down
+query IIIIIIIII
+SELECT id, ln(x), log(x), log10(x), sqrt(x), pow(x, -1), power(x, -1), x ^ -1, x ** -1 FROM s.rp_ieee ORDER BY id
+----
+1	4.605170185988092	2.0	2.0	10.0	0.01	0.01	0.01	0.01
+2	-inf	-inf	-inf	0.0	inf	inf	inf	inf
+3	nan	nan	nan	nan	-1.0	-1.0	-1.0	-1.0
+
+query II
+EXPLAIN SELECT id, ln(x), log10(x), sqrt(x), pow(x, -1) FROM s.rp_ieee ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+SET ieee_floating_point_ops = false
+
+# DuckDB raises an error for the logarithm of zero
+foreach function ln log log10
+
+statement error
+SELECT ${function}(x) FROM s.rp_ieee WHERE id = 2
+----
+cannot take logarithm of zero
+
+query II
+EXPLAIN SELECT id, ${function}(x) FROM s.rp_ieee WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+endloop
+
+statement error
+SELECT sqrt(x) FROM s.rp_ieee WHERE id = 3
+----
+cannot take square root of a negative number
+
+query II
+EXPLAIN SELECT id, sqrt(x) FROM s.rp_ieee WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+foreach expression pow(x,-1) power(x,-1) x^(-1) x**(-1)
+
+statement error
+SELECT ${expression} FROM s.rp_ieee WHERE id = 2
+----
+zero raised to a negative power is undefined
+
+query II
+EXPLAIN SELECT id, ${expression} FROM s.rp_ieee WHERE id = 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+endloop
+
+statement error
+SELECT x / 0 FROM s.rp_ieee WHERE id = 1
+----
+Division by zero
+
+# an UPDATE that DuckDB refuses stores nothing
+statement error
+UPDATE s.rp_ieee SET y = log10(x) WHERE id <= 2
+----
+cannot take logarithm of zero
+
+query I
+SELECT list(y ORDER BY id) FROM s.rp_ieee
+----
+[0.0, 0.0, 0.0]
+
+query IIII
+SELECT id, ln(x), sqrt(x), pow(x, 2) FROM s.rp_ieee WHERE id = 1
+----
+1	4.605170185988092	10.0	10000.0
+
+# a function that does not depend on the setting is still pushed down
+query II
+EXPLAIN SELECT id, exp(y), abs(x) FROM s.rp_ieee ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DROP TABLE s.rp_ieee
