@@ -120,6 +120,8 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 
 	auto full_query = schema_query + tables_query + enum_types_query + composite_types_query + index_query;
 
+	// read before the query, a transaction that changes a schema can end while it runs
+	bool changing = changers > 0;
 	bool current;
 	// the information schema shows what the role of the connection may see
 	auto results = transaction.QueryCatalog(context, full_query, current, false);
@@ -144,10 +146,42 @@ void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, Pos
 		if (!current) {
 			// the older snapshot of the transaction still has what was dropped since, and not what is new
 			schema->ReloadContents(context);
-			older_entries[schema_name] = schema;
 		}
-		CreateEntry(transaction, std::move(schema));
+		NoteListedSchema(transaction, std::move(schema), !current || changing);
 	}
+}
+
+void PostgresSchemaSet::NoteListedSchema(PostgresTransaction &transaction, shared_ptr<CatalogEntry> schema,
+                                         bool older) {
+	auto name = schema->name.GetIdentifierName();
+	bool own = transaction.HasCreatedSchema(name);
+	if (older && !own) {
+		older_entries[name] = schema;
+	}
+	auto entry = CreateEntry(transaction, std::move(schema));
+	if (own) {
+		transaction.NoteCreatedSchema(*entry);
+	}
+}
+
+void PostgresSchemaSet::AddListedSchema(ClientContext &context, PostgresTransaction &transaction, const string &name,
+                                        bool older) {
+	CreateSchemaInfo info;
+	info.SetSchema(Identifier(name));
+	info.internal = PostgresSchemaEntry::SchemaIsInternal(name);
+	auto schema = make_shared_ptr<PostgresSchemaEntry>(catalog, info);
+	// the tables are read when the schema is used
+	schema->ReloadContents(context);
+	NoteListedSchema(transaction, std::move(schema), older);
+}
+
+void PostgresSchemaSet::ChangesStarted() {
+	changers++;
+}
+
+void PostgresSchemaSet::ChangesEnded() {
+	changers--;
+	SetNotLoaded();
 }
 
 void PostgresSchemaSet::OlderReadStarted() {
@@ -182,7 +216,30 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	list_loaded = true;
 }
 
+bool PostgresSchemaSet::LoadsLostEntry(ClientContext &context, PostgresTransaction &transaction, string &name) {
+	if (!PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return PostgresCatalogSet::LoadsLostEntry(context, transaction, name);
+	}
+	// the information schema has no row versions, the transaction has noted the schemas that it has created
+	if (transaction.HasCreatedSchema(name)) {
+		return true;
+	}
+	string only_name;
+	if (!transaction.HasCreatedSchema(name, true) || !GetOnlyCase(context, transaction, name, only_name) ||
+	    !transaction.HasCreatedSchema(only_name)) {
+		return false;
+	}
+	name = only_name;
+	return true;
+}
+
 void PostgresSchemaSet::LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) {
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		if (Exists(context, transaction, name)) {
+			AddListedSchema(context, transaction, name, true);
+		}
+		return;
+	}
 	// only a schema of the transaction, without a type or table of another transaction
 	auto own = transaction.Query(
 	    context, "SELECT 1 FROM pg_namespace WHERE nspname = " + PostgresUtils::WriteLiteral(name) + " AND " +
@@ -202,6 +259,7 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
 	auto query =
 	    information_schema ? GetInitializeQueryInformationSchema(schemas_to_load) : GetInitializeQuery(schemas_to_load);
+	bool changing = changers > 0;
 	bool current;
 	// the information schema shows what the role of the connection may see
 	auto results = transaction.QueryCatalog(context, query, current, !information_schema);
@@ -221,7 +279,9 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 			}
 			return names.find(name) != names.end();
 		});
-		older_entries.clear();
+		if (!changing) {
+			older_entries.clear();
+		}
 	} else if (!current) {
 		transaction.ReloadSchemasAtEnd();
 	}
@@ -243,16 +303,7 @@ void PostgresSchemaSet::ReloadEntries(ClientContext &context, PostgresTransactio
 		return;
 	}
 	for (auto &name : missing) {
-		CreateSchemaInfo info;
-		info.SetSchema(Identifier(name));
-		info.internal = PostgresSchemaEntry::SchemaIsInternal(name);
-		auto schema = make_shared_ptr<PostgresSchemaEntry>(catalog, info);
-		// the tables are read when the schema is used
-		schema->ReloadContents(context);
-		if (!current) {
-			older_entries[name] = schema;
-		}
-		CreateEntry(transaction, std::move(schema));
+		AddListedSchema(context, transaction, name, !current || changing);
 	}
 }
 
