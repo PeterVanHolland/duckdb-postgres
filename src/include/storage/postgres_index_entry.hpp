@@ -19,6 +19,8 @@ public:
 	PostgresIndexEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateIndexInfo &info, string table_name);
 
 	string table_name;
+	//! The columns in Postgres that an index of the session uses
+	vector<string> column_names;
 
 public:
 	Identifier GetSchemaName() const override;

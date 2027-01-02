@@ -1,0 +1,325 @@
+# name: test/sql/storage/index_definition_renamed_column_export.test
+# description: An export and a copy of the database write an index of the session on the column as it is named now
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS idx_def_export CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA idx_def_export')
+
+statement ok
+DETACH ext
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+# the attachment has the tables of one schema, an export writes all of them
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
+
+# an index on a column that keeps its name
+statement ok
+CREATE TABLE s.idx_def_export.idx_def_plain (a INTEGER, c INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX idx_def_plain_key ON s.idx_def_export.idx_def_plain (a)
+
+statement ok
+INSERT INTO s.idx_def_export.idx_def_plain VALUES (1, 10), (2, 20)
+
+statement ok
+EXPORT DATABASE s TO '{TEST_DIR}/idx_def_plain_{pushdown}'
+
+query I
+SELECT regexp_extract(content, 'CREATE [A-Z ]*INDEX[^;]*;')
+FROM read_text('{TEST_DIR}/idx_def_plain_{pushdown}/schema.sql')
+----
+CREATE UNIQUE INDEX idx_def_plain_key ON idx_def_export.idx_def_plain(a);
+
+statement ok
+ATTACH ':memory:' AS imported
+
+statement ok
+USE imported
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/idx_def_plain_{pushdown}'
+
+statement ok
+USE memory
+
+# a second row with the value of the indexed column is refused, a row with a new value is stored
+statement error
+INSERT INTO imported.idx_def_export.idx_def_plain VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO imported.idx_def_export.idx_def_plain VALUES (3, 10)
+
+statement ok
+DETACH imported
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+COPY FROM DATABASE s TO copied
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 'copied'
+----
+CREATE UNIQUE INDEX idx_def_plain_key ON idx_def_export.idx_def_plain(a);
+
+statement error
+INSERT INTO copied.idx_def_export.idx_def_plain VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO copied.idx_def_export.idx_def_plain VALUES (3, 10)
+
+statement ok
+DETACH copied
+
+statement ok
+DROP TABLE s.idx_def_export.idx_def_plain
+
+# a new attachment no longer has the row type of the dropped table
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
+
+# the column of the index gets a new name
+statement ok
+CREATE TABLE s.idx_def_export.idx_def_one (a INTEGER, c INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX idx_def_one_key ON s.idx_def_export.idx_def_one (a)
+
+statement ok
+INSERT INTO s.idx_def_export.idx_def_one VALUES (1, 10), (2, 20)
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_one RENAME COLUMN a TO b
+
+statement ok
+EXPORT DATABASE s TO '{TEST_DIR}/idx_def_one_{pushdown}'
+
+query I
+SELECT regexp_extract(content, 'CREATE [A-Z ]*INDEX[^;]*;')
+FROM read_text('{TEST_DIR}/idx_def_one_{pushdown}/schema.sql')
+----
+CREATE UNIQUE INDEX idx_def_one_key ON idx_def_export.idx_def_one(b);
+
+statement ok
+ATTACH ':memory:' AS imported
+
+statement ok
+USE imported
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/idx_def_one_{pushdown}'
+
+statement ok
+USE memory
+
+# a second row with the value of the indexed column is refused, a row with a new value is stored
+statement error
+INSERT INTO imported.idx_def_export.idx_def_one VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO imported.idx_def_export.idx_def_one VALUES (3, 10)
+
+statement ok
+DETACH imported
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+COPY FROM DATABASE s TO copied
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 'copied'
+----
+CREATE UNIQUE INDEX idx_def_one_key ON idx_def_export.idx_def_one(b);
+
+statement error
+INSERT INTO copied.idx_def_export.idx_def_one VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO copied.idx_def_export.idx_def_one VALUES (3, 10)
+
+statement ok
+DETACH copied
+
+statement ok
+DROP TABLE s.idx_def_export.idx_def_one
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
+
+# and another column gets the old name
+statement ok
+CREATE TABLE s.idx_def_export.idx_def_two (a INTEGER, c INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX idx_def_two_key ON s.idx_def_export.idx_def_two (a)
+
+statement ok
+INSERT INTO s.idx_def_export.idx_def_two VALUES (1, 10), (2, 20)
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_two RENAME COLUMN a TO b
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_two RENAME COLUMN c TO a
+
+statement ok
+EXPORT DATABASE s TO '{TEST_DIR}/idx_def_two_{pushdown}'
+
+query I
+SELECT regexp_extract(content, 'CREATE [A-Z ]*INDEX[^;]*;')
+FROM read_text('{TEST_DIR}/idx_def_two_{pushdown}/schema.sql')
+----
+CREATE UNIQUE INDEX idx_def_two_key ON idx_def_export.idx_def_two(b);
+
+statement ok
+ATTACH ':memory:' AS imported
+
+statement ok
+USE imported
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/idx_def_two_{pushdown}'
+
+statement ok
+USE memory
+
+# a second row with the value of the indexed column is refused, a row with a new value is stored
+statement error
+INSERT INTO imported.idx_def_export.idx_def_two VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO imported.idx_def_export.idx_def_two VALUES (3, 10)
+
+statement ok
+DETACH imported
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+COPY FROM DATABASE s TO copied
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 'copied'
+----
+CREATE UNIQUE INDEX idx_def_two_key ON idx_def_export.idx_def_two(b);
+
+statement error
+INSERT INTO copied.idx_def_export.idx_def_two VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO copied.idx_def_export.idx_def_two VALUES (3, 10)
+
+statement ok
+DETACH copied
+
+statement ok
+DROP TABLE s.idx_def_export.idx_def_two
+
+statement ok
+DETACH s
+
+# DuckDB itself copies a database that is read through the information schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
+
+statement ok
+CREATE TABLE s.idx_def_export.idx_def_info (a INTEGER, c INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX idx_def_info_key ON s.idx_def_export.idx_def_info (a)
+
+statement ok
+INSERT INTO s.idx_def_export.idx_def_info VALUES (1, 10), (2, 20)
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_info RENAME COLUMN a TO b
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_info RENAME COLUMN c TO a
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+COPY FROM DATABASE s TO copied
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 'copied'
+----
+CREATE UNIQUE INDEX idx_def_info_key ON idx_def_export.idx_def_info(b);
+
+statement error
+INSERT INTO copied.idx_def_export.idx_def_info VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO copied.idx_def_export.idx_def_info VALUES (3, 10)
+
+statement ok
+DETACH copied
+
+statement ok
+DROP TABLE s.idx_def_export.idx_def_info
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
+endloop
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA idx_def_export CASCADE')
+
+statement ok
+DETACH ext
+
+statement ok
+RESET pg_enable_remote_pushdown

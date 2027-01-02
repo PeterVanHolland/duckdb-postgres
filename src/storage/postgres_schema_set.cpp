@@ -91,6 +91,16 @@ ORDER BY schema_name;
 	return StringUtil::Replace(base_query, "${CONDITION}", condition);
 }
 
+bool PostgresSchemaSet::GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &schema_name,
+                                    string &only_name) {
+	bool information_schema = PostgresUtils::UseInformationSchemaIntrospection(context);
+	// also the schemas that are not loaded, a schema that was created through the attachment is one of them
+	vector<string> all_schemas;
+	auto result = transaction.Query(context, information_schema ? GetInitializeQueryInformationSchema(all_schemas)
+	                                                            : GetInitializeQuery(all_schemas));
+	return GetOnlyCaseInResult(*result, information_schema ? 0 : 1, schema_name, only_name);
+}
+
 void PostgresSchemaSet::LoadEntriesInformationSchema(ClientContext &context, PostgresTransaction &transaction) {
 	string schema_query = GetInitializeQueryInformationSchema(schemas_to_load);
 	string tables_query = PostgresTableSet::GetInitializeQueryInformationSchema(schemas_to_load);
@@ -171,6 +181,15 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 		                                                   std::move(composite_types[row]), std::move(indexes[row]));
 		CreateEntry(transaction, std::move(schema));
 	}
+}
+
+optional_ptr<CatalogEntry> PostgresSchemaSet::CreateEntry(PostgresTransaction &transaction,
+                                                          shared_ptr<CatalogEntry> entry) {
+	{
+		lock_guard<mutex> l(dropped_names_lock);
+		entry->Cast<PostgresSchemaEntry>().ShareDroppedNames(dropped_names[entry->name.GetIdentifierName()]);
+	}
+	return PostgresCatalogSet::CreateEntry(transaction, std::move(entry));
 }
 
 optional_ptr<CatalogEntry> PostgresSchemaSet::CreateSchema(ClientContext &context, PostgresTransaction &transaction,
