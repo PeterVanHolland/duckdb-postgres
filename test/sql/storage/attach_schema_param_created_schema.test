@@ -1,0 +1,139 @@
+# name: test/sql/storage/attach_schema_param_created_schema.test
+# description: Test a schema that is created through an attachment with the SCHEMA option
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS created_schema_new CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS created_schema_other CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA created_schema_other')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE created_schema_other.o AS SELECT 7 AS i')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS created_schema_plain')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE created_schema_plain AS SELECT 1 AS i')
+
+statement ok
+CREATE SCHEMA s.created_schema_new
+
+statement ok
+CREATE TABLE s.created_schema_new.t (i INTEGER)
+
+statement ok
+INSERT INTO s.created_schema_new.t VALUES (42)
+
+# the created schema is loaded again with the schemas of the option
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT * FROM s.created_schema_new.t
+----
+42
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'created_schema%'
+----
+created_schema_new
+
+# a statement that fails for a column clears the cache as well
+statement error
+SELECT no_such_column FROM s.created_schema_plain
+----
+no_such_column
+
+query I
+SELECT * FROM s.created_schema_new.t
+----
+42
+
+# also when the schemas are read from the information schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+query I
+SELECT * FROM s.created_schema_new.t
+----
+42
+
+statement ok
+SET pg_use_information_schema_introspection = false
+
+# a schema outside of the option that was not created here stays unknown, also after a CREATE SCHEMA that fails
+statement error
+CREATE SCHEMA s.created_schema_other
+----
+already exists
+
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+SELECT * FROM s.created_schema_other.o
+----
+does not exist
+
+# CREATE SCHEMA IF NOT EXISTS makes it known
+statement ok
+CREATE SCHEMA IF NOT EXISTS s.created_schema_other
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT * FROM s.created_schema_other.o
+----
+7
+
+# a dropped schema is not listed again
+statement ok
+DROP SCHEMA s.created_schema_new CASCADE
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'created_schema%'
+----
+created_schema_other
+
+statement ok
+DETACH s
+
+# without the option every schema is loaded after a CREATE SCHEMA
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA s.created_schema_new
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT * FROM s.created_schema_other.o
+----
+7
+
+statement ok
+DROP SCHEMA s.created_schema_new
+
+statement ok
+DROP SCHEMA s.created_schema_other CASCADE
+
+statement ok
+DROP TABLE s.created_schema_plain

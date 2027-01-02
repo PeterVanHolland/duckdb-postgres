@@ -1,0 +1,61 @@
+# name: test/sql/concurrent/concurrent_create_schema_clear_cache.test
+# description: Test schemas that are created through an attachment with the SCHEMA option beside cache clears
+# group: [concurrent]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+loop i 0 12
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS concurrent_created_schema_${i}_0')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS concurrent_created_schema_${i}_1')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS concurrent_created_schema_${i}_2')
+
+endloop
+
+loop r 0 3
+
+concurrentloop i 0 12
+
+statement ok
+CREATE SCHEMA s.concurrent_created_schema_${i}_${r}
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's'
+
+endloop
+
+endloop
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name LIKE 'concurrent_created_schema%'
+----
+36
+
+loop i 0 12
+
+statement ok
+DROP SCHEMA s.concurrent_created_schema_${i}_0
+
+statement ok
+DROP SCHEMA s.concurrent_created_schema_${i}_1
+
+statement ok
+DROP SCHEMA s.concurrent_created_schema_${i}_2
+
+endloop

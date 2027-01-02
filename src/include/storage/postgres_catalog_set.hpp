@@ -146,10 +146,11 @@ private:
 
 protected:
 	Catalog &catalog;
+	//! Held while the entries are loaded, a subclass changes what its loads read under this lock
+	mutex load_lock;
 
 private:
 	mutex entry_lock;
-	mutex load_lock;
 	unordered_map<string, shared_ptr<CatalogEntry>> entries;
 	case_insensitive_map_t<string> entry_map;
 	atomic<bool> is_loaded;
