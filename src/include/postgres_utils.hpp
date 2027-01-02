@@ -43,6 +43,8 @@ struct PostgresTypeData {
 	string type_name;
 	string type_schema;
 	idx_t array_dimensions = 0;
+	//! The type OID of the elements of an array type, 0 when it was not loaded
+	idx_t element_oid = 0;
 	//! The server the type comes from - some type names (e.g. "geometry") have server-specific semantics
 	PostgresInstanceType instance_type = PostgresInstanceType::POSTGRES;
 };
@@ -81,6 +83,8 @@ enum class PostgresTypeAnnotation {
 
 struct PostgresType {
 	idx_t oid = 0;
+	//! The type OID of the elements of an array type as Postgres has it, 0 when it was not loaded
+	idx_t element_oid = 0;
 	PostgresTypeAnnotation info = PostgresTypeAnnotation::STANDARD;
 	vector<PostgresType> children;
 };

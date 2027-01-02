@@ -11,6 +11,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/operator/add.hpp"
+#include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/types/interval.hpp"
 #include "postgres_conversion.hpp"
 #include "postgres_utils.hpp"
@@ -19,8 +20,8 @@ namespace duckdb {
 
 class PostgresBinaryParser {
 public:
-	PostgresBinaryParser(vector<LogicalType> types, vector<PostgresType> postgres_types,
-	                     PostgresTypeConfig type_config);
+	PostgresBinaryParser(vector<LogicalType> types, vector<PostgresType> postgres_types, PostgresTypeConfig type_config,
+	                     bool reads_file = false);
 
 	void SetBuffer(data_ptr_t buf, idx_t len);
 	//! Decode rows from the buffer into output until it is full or the buffer runs out;
@@ -48,6 +49,12 @@ private:
 	vector<LogicalType> types;
 	vector<PostgresType> postgres_types;
 	PostgresTypeConfig type_config;
+	//! Whether the values are read from a file, whose types are declared and not loaded from Postgres
+	bool reads_file;
+	//! The type OID that was last accepted for a field of a composite type
+	reference_map_t<const PostgresType, uint32_t> accepted_field_oids;
+	//! The type OID that was last accepted for the elements of an array type
+	reference_map_t<const PostgresType, uint32_t> accepted_element_oids;
 
 private:
 	template <class T>
@@ -243,6 +250,10 @@ private:
 	               uint32_t current_count, uint32_t dimensions[], uint32_t ndim);
 
 	void ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec, idx_t output_offset);
+	void CheckFieldOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type, idx_t field);
+	void CheckElementOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type,
+	                     uint32_t element_count);
+	bool HasNonNullElement(uint32_t element_count) const;
 
 	bool CheckDecimalKindSetNull(Vector &out_vec, idx_t output_offset, PostgresDecimalKind dec_kind);
 };
