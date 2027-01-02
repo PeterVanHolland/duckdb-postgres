@@ -1,6 +1,7 @@
 #include "storage/postgres_secret_storage.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_transaction.hpp"
+#include "dbconnector/defer.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -133,39 +134,19 @@ optional_ptr<PostgresCatalog> PostgresSecretStorage::GetPostgresCatalog(ClientCo
 }
 
 unique_ptr<const BaseSecret> PostgresSecretStorage::DeserializeSecret(PostgresCatalog &postgres_catalog,
-                                                                      const string &hex_string_ref,
+                                                                      const string &bytea_text,
                                                                       const string &secret_name) {
-	// Parse the hex string (format: \x followed by hex digits)
-	if (hex_string_ref.size() < 2 || hex_string_ref[0] != '\\' || hex_string_ref[1] != 'x') {
-		return nullptr;
+	// libpq reads both text forms of a BYTEA, hex and escape: which one Postgres sends depends on bytea_output
+	size_t binary_size = 0;
+	auto binary_data = PQunescapeBytea(const_data_ptr_cast(bytea_text.c_str()), &binary_size);
+	if (!binary_data) {
+		throw IOException("Failed to read the stored secret \"%s\": out of memory", secret_name);
 	}
-
-	auto hex_data = hex_string_ref.c_str() + 2;
-	auto hex_size = hex_string_ref.size() - 2;
-
-	// Convert hex to binary
-	vector<uint8_t> binary_data;
-	binary_data.reserve(hex_size / 2);
-
-	for (idx_t i = 0; i < hex_size; i += 2) {
-		uint8_t byte = 0;
-		for (idx_t j = 0; j < 2; j++) {
-			byte <<= 4;
-			char c = hex_data[i + j];
-			if (c >= '0' && c <= '9') {
-				byte |= (c - '0');
-			} else if (c >= 'a' && c <= 'f') {
-				byte |= (c - 'a' + 10);
-			} else if (c >= 'A' && c <= 'F') {
-				byte |= (c - 'A' + 10);
-			}
-		}
-		binary_data.push_back(byte);
-	}
+	auto deferred_free = dbconnector::Defer([binary_data] { PQfreemem(binary_data); });
 
 	// Deserialize the secret
 	auto &secret_manager = SecretManager::Get(postgres_catalog.GetAttached().GetDatabase());
-	MemoryStream stream(data_ptr_cast(binary_data.data()), binary_data.size());
+	MemoryStream stream(binary_data, binary_size);
 	BinaryDeserializer deserializer(stream);
 
 	deserializer.Begin();
