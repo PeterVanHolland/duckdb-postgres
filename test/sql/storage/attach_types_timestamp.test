@@ -54,11 +54,6 @@ insert into timestamps values (TIMESTAMP 'infinity');
 statement ok
 insert into timestamps values (TIMESTAMP '-infinity');
 
-# TODO: BC with text proto
-
-statement ok
-SET pg_use_text_protocol = FALSE
-
 query I
 SELECT * FROM timestamps
 ----
@@ -69,9 +64,6 @@ NULL
 294247-01-10 04:00:54.775806
 infinity
 -infinity
-
-statement ok
-SET pg_use_text_protocol = {plain}
 
 # timestamptz
 statement ok
@@ -86,12 +78,16 @@ INSERT INTO timestamptz VALUES (NULL);
 statement ok
 INSERT INTO timestamptz VALUES (TIMESTAMPTZ '1980-01-01 23:59:59.123456');
 
+statement ok
+INSERT INTO timestamptz VALUES (TIMESTAMPTZ '0044-03-15 (BC) 12:00:00.5+00');
+
 query I
 SELECT * FROM timestamptz
 ----
 2000-01-01 00:00:00+00
 NULL
 1980-01-01 23:59:59.123456+00
+0044-03-15 (BC) 12:00:00.5+00
 
 # timestamp_ms
 statement ok
