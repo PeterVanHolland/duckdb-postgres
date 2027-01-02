@@ -1,0 +1,102 @@
+# name: test/sql/storage/attach_text_copy_null_array_element.test
+# description: An array element with the text NULL is stored as that text when the rows are written with COPY in text format
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_copy_null_arr, text_copy_null_varchar, text_copy_null_comp')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS text_copy_null_type')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE text_copy_null_type AS (a INTEGER, t TEXT)')
+
+# a TEXT[] column is written in text format, and with it the other columns of the statement
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_copy_null_arr (id INTEGER, xs TEXT[], vs VARCHAR[], xx TEXT[][])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_copy_null_varchar (id INTEGER, vs VARCHAR[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_copy_null_comp (id INTEGER, c text_copy_null_type, cs text_copy_null_type[])')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE TABLE local_rows AS SELECT 1 AS id, ['NULL', 'null', 'NuLl', 'x', NULL, 'NULL ', ' null', 'NULLS', ''] AS xs, ['NULL', NULL] AS vs, [['NULL', 'a'], [NULL, 'null']] AS xx
+
+statement ok
+INSERT INTO s.text_copy_null_arr SELECT * FROM local_rows
+
+# what Postgres has: the texts in quotes, the NULL elements without
+query ITTT
+SELECT * FROM postgres_query('s', 'SELECT id, xs::TEXT, vs::TEXT, xx::TEXT FROM text_copy_null_arr')
+----
+1	{"NULL","null","NuLl",x,NULL,"NULL "," null",NULLS,""}	{"NULL",NULL}	{{"NULL",a},{NULL,"null"}}
+
+query IIIIII
+SELECT xs[1] IS NULL, xs[2] IS NULL, xs[3] IS NULL, xs[5] IS NULL, vs[1] IS NULL, vs[2] IS NULL FROM s.text_copy_null_arr
+----
+false	false	false	true	false	true
+
+query TTT
+SELECT xs, vs, xx FROM s.text_copy_null_arr
+----
+['NULL', 'null', 'NuLl', x, NULL, 'NULL ', ' null', NULLS, '']	['NULL', NULL]	[['NULL', a], [NULL, 'null']]
+
+# a statement with a list of values takes the same way
+statement ok
+INSERT INTO s.text_copy_null_arr VALUES (2, ['null'], ['NULL'], [['nULl']])
+
+query TTT
+SELECT xs, vs, xx FROM s.text_copy_null_arr WHERE id = 2
+----
+['null']	['NULL']	[['nULl']]
+
+# a VARCHAR[] column alone is written in binary format, and in text format when that is asked for
+statement ok
+INSERT INTO s.text_copy_null_varchar SELECT id, vs FROM local_rows
+
+statement ok
+SET pg_use_binary_copy = false
+
+statement ok
+INSERT INTO s.text_copy_null_varchar SELECT 2, vs FROM local_rows
+
+statement ok
+RESET pg_use_binary_copy
+
+query IT
+SELECT * FROM postgres_query('s', 'SELECT id, vs::TEXT FROM text_copy_null_varchar ORDER BY id')
+----
+1	{"NULL",NULL}
+2	{"NULL",NULL}
+
+# in a composite value a field without text is the NULL, the text NULL is a text
+statement ok
+INSERT INTO s.text_copy_null_comp SELECT 1, {'a': 1, 't': 'NULL'}, [{'a': 1, 't': 'null'}, {'a': 2, 't': NULL}, NULL]
+
+query ITT
+SELECT * FROM postgres_query('s', 'SELECT id, (c).t, cs::TEXT FROM text_copy_null_comp')
+----
+1	NULL	{"(1,null)","(2,)",NULL}
+
+query III
+SELECT c.t IS NULL, cs[1].t, cs[2].t IS NULL FROM s.text_copy_null_comp
+----
+false	null	true
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_copy_null_arr, text_copy_null_varchar, text_copy_null_comp')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS text_copy_null_type')

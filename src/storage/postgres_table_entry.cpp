@@ -10,6 +10,8 @@
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_type_oids.hpp"
+#include "duckdb/common/type_visitor.hpp"
 
 namespace duckdb {
 
@@ -48,6 +50,62 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 	}
 	approx_num_pages.store(info.approx_num_pages, std::memory_order_release);
 	has_children = info.has_children;
+}
+
+static LogicalType RemoveAliases(const LogicalType &type) {
+	return TypeVisitor::VisitReplace(type,
+	                                 [](const LogicalType &t) { return t.HasAlias() ? t.WithAlias(string()) : t; });
+}
+
+//! The first OID of a type that is not built in
+static constexpr idx_t FIRST_USER_OID = 16384;
+
+//! The composite type can change in Postgres while the table is cached
+static void MatchFieldOids(const LogicalType &type, PostgresType &postgres_type) {
+	auto &oid = postgres_type.oid;
+	postgres_type.match_oid = oid != 0;
+	bool is_composite =
+	    postgres_type.info == PostgresTypeAnnotation::STANDARD && TypeVisitor::Contains(type, LogicalTypeId::STRUCT);
+	if (oid == CHAROID || oid == CHARARRAYOID || (oid >= FIRST_USER_OID && !is_composite)) {
+		// a "char" has no padding, and a user-defined type can have the name of a built-in one
+		oid = 0;
+	}
+	auto &children = postgres_type.children;
+	for (idx_t c = 0; c < children.size(); c++) {
+		auto &child_type =
+		    type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : StructType::GetChildType(type, c);
+		MatchFieldOids(child_type, children[c]);
+	}
+}
+
+bool PostgresTableEntry::HasCompositeColumn() const {
+	for (auto &col : columns.Logical()) {
+		if (TypeVisitor::Contains(col.GetType(), LogicalTypeId::STRUCT)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void PostgresTableEntry::SetCompositePostgresTypes(PostgresTableInfo &info) {
+	auto &loaded_columns = info.create_info->columns;
+	if (loaded_columns.LogicalColumnCount() != columns.LogicalColumnCount()) {
+		return;
+	}
+	for (idx_t c = 0; c < columns.LogicalColumnCount(); c++) {
+		const auto &type = columns.GetColumn(LogicalIndex(c)).GetType();
+		const auto &loaded_type = loaded_columns.GetColumn(LogicalIndex(c)).GetType();
+		// the type of the statement has the names of its types below the first level, a loaded type has none
+		if (!TypeVisitor::Contains(type, LogicalTypeId::STRUCT) || RemoveAliases(type) != RemoveAliases(loaded_type)) {
+			continue;
+		}
+		if (type.id() != LogicalTypeId::LIST && PostgresUtils::ContainsCastToVarchar(info.postgres_types[c])) {
+			// a scan refuses this composite type once it is loaded, with the type of the statement it can be read
+			continue;
+		}
+		postgres_types[c] = std::move(info.postgres_types[c]);
+		MatchFieldOids(type, postgres_types[c]);
+	}
 }
 
 const ColumnList &PostgresTableEntry::GetColumns() const {
