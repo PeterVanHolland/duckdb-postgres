@@ -114,5 +114,90 @@ DETACH l
 statement ok
 RESET GLOBAL pg_staleness_query_enabled
 
+# a copy of the database only compares, parses or reports the search path, a constraint, a domain and a default
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS text_not_utf8_copy CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA text_not_utf8_copy')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN text_not_utf8_copy.U&"d\00E9" AS INTEGER')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_not_utf8_copy.t (k INTEGER CONSTRAINT U&"u\00E9" UNIQUE, d TEXT DEFAULT U&''\00E9'')')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_not_utf8_copy.t VALUES (1, ''a'')')
+
+statement ok
+ATTACH 'dbname=postgresscanner client_encoding=LATIN1 options=''-c search_path=text_not_utf8_enc,pg_catalog,public''' AS l (TYPE POSTGRES, SCHEMA 'text_not_utf8_copy')
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE l TO copied
+
+query I
+SELECT message FROM duckdb_logs() WHERE message LIKE 'COPY FROM DATABASE: skipped domain%'
+----
+COPY FROM DATABASE: skipped domain "text_not_utf8_copy.d\xE9": DuckDB does not support domains
+
+statement ok
+CALL disable_logging()
+
+query II
+SELECT * FROM copied.text_not_utf8_copy.t
+----
+1	a
+
+statement error
+INSERT INTO copied.text_not_utf8_copy.t VALUES (1, 'b')
+----
+violates unique constraint
+
+# a copy into the database compares the names of all its objects
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_not_utf8_enc.U&"t\00E9" (k INTEGER)')
+
+statement ok
+ATTACH ':memory:' AS source
+
+statement ok
+CREATE SCHEMA source.text_not_utf8_copy
+
+statement ok
+CREATE TABLE source.text_not_utf8_copy.n AS SELECT 5 AS k
+
+statement ok
+COPY FROM DATABASE source TO l
+
+query I
+SELECT k FROM l.text_not_utf8_copy.n
+----
+5
+
+# the name of a sequence becomes a name of DuckDB
+statement ok
+CALL postgres_execute('s', 'CREATE SEQUENCE text_not_utf8_copy.U&"s\00E9"')
+
+statement ok
+ATTACH ':memory:' AS copied_name
+
+statement error
+COPY FROM DATABASE l TO copied_name
+----
+Invalid unicode in the data of Postgres: the text "s\xE9" is not valid UTF-8
+
+statement ok
+DETACH l
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA text_not_utf8_copy CASCADE')
+
 statement ok
 CALL postgres_execute('s', 'DROP SCHEMA text_not_utf8_enc CASCADE')
