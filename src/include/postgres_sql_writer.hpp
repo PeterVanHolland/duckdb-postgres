@@ -208,6 +208,11 @@ private:
 	string WriteWindow(const WindowExpression &window);
 	string WriteOperator(const OperatorExpression &op);
 	string WriteCase(const CaseExpression &case_expr);
+	//! Convert the texts among the results of a CASE or COALESCE to the type that DuckDB gives the expression
+	void ConvertTextResults(const ParsedExpression &expr);
+	string WriteTextResult(const Value &value);
+	//! The type of a CASE or COALESCE, INVALID when it cannot be determined
+	LogicalType InferResultType(const ParsedExpression &expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
 	string WriteConstant(const Value &value);
@@ -255,6 +260,11 @@ private:
 	string on_conflict_binding;
 	//! Counter for generating aliases for unnamed subqueries
 	idx_t unnamed_subquery_index = 0;
+	unordered_map<const ParsedExpression *, string> text_results;
+	//! CASE expressions without their conditions, kept for the type cache
+	vector<unique_ptr<ParsedExpression>> result_probes;
+	//! False for a statement, which DuckDB cannot execute itself
+	bool can_execute_locally = true;
 };
 
 } // namespace duckdb
