@@ -42,12 +42,12 @@ WHERE pg_class.relkind IN ('r', 'm', 'p') AND index_class.relkind IN ('i', 'I')$
 ${CONDITION}
 ORDER BY pg_namespace.oid, index_class.relname, key_column.attnum;
 )";
-	base_query = StringUtil::Replace(base_query, "${TABLES}", row_condition);
 	string condition;
 	if (schemas.size() > 0) {
 		condition += "AND pg_namespace.nspname IN (" + PostgresUtils::WriteLiteralsCommaSeparated(schemas) + ")";
 	}
-	return StringUtil::Replace(base_query, "${CONDITION}", condition);
+	// both conditions in one replacement, a name that is put in is not searched for a placeholder
+	return StringUtil::Replace(base_query, "${TABLES}\n${CONDITION}", row_condition + "\n" + condition);
 }
 
 struct PostgresIndexRows {

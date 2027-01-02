@@ -1,0 +1,61 @@
+# name: test/sql/storage/catalog_cache_cleared_index_placeholder_name.test
+# description: An index of an open transaction is found by its name after a clear, also with the text of a placeholder
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS cleared_placeholder_t')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE cleared_placeholder_t (i INTEGER, j INTEGER, k INTEGER)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE INDEX "cleared_${CONDITION}" ON s.public.cleared_placeholder_t (i)
+
+statement ok con1
+CREATE INDEX "cleared_${TABLES}" ON s.public.cleared_placeholder_t (j)
+
+statement ok con1
+CREATE INDEX cleared_plain ON s.public.cleared_placeholder_t (k)
+
+# another connection clears the cache and loads the indexes, it does not see the ones of the transaction
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'cleared_placeholder_t'
+----
+0
+
+# the transaction loads each of its indexes by name
+statement ok con1
+DROP INDEX s.public."cleared_${CONDITION}"
+
+statement ok con1
+DROP INDEX s.public."cleared_${TABLES}"
+
+statement ok con1
+DROP INDEX s.public.cleared_plain
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM postgres_query('s', 'SELECT 1 FROM pg_indexes WHERE tablename = ''cleared_placeholder_t''')
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE cleared_placeholder_t')
