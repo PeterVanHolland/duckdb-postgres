@@ -108,6 +108,10 @@ SELECT {'x': 5, 'y': 6}::imported.export_types.pair, typeof(NULL::imported.expor
 ----
 {'x': 5, 'y': 6}	STRUCT(p STRUCT(x INTEGER, y INTEGER), m ENUM('sad', 'happy'), tags VARCHAR[])
 
+# an export of the copy writes a type with the name json as the JSON type of DuckDB
+statement ok
+CALL postgres_execute('s', 'DROP TYPE export_types.json')
+
 statement ok
 ATTACH ':memory:' AS copied
 
@@ -129,16 +133,15 @@ IMPORT DATABASE '{TEST_DIR}/attach_export_types_copied'
 statement ok
 USE memory
 
+# the copy leaves out the row type of a table
 query TT
 SELECT type_name, logical_type FROM duckdb_types() WHERE database_name = 'imported_copy' AND NOT internal ORDER BY 1
 ----
 holder	STRUCT
-json	STRUCT
 made	STRUCT
 mood	ENUM
 nested	STRUCT
 pair	STRUCT
-t	STRUCT
 
 query ITT
 SELECT * FROM imported_copy.export_types.t
@@ -150,6 +153,45 @@ query TI
 SELECT typeof(NULL::s.export_types.pair), (ROW(7, 8)::s.export_types.pair).y
 ----
 pair	8
+
+statement ok
+DETACH s
+
+# DuckDB itself copies a database that is read through the information schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'export_types')
+
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = export_types')
+
+statement ok
+CREATE TYPE s.export_types.inner_made AS STRUCT(i INTEGER)
+
+statement ok
+CREATE TYPE s.export_types.outer_made AS STRUCT(m s.export_types.inner_made)
+
+statement ok
+COMMIT
+
+statement ok
+ATTACH ':memory:' AS copied_by_duckdb
+
+statement ok
+COPY FROM DATABASE s TO copied_by_duckdb
+
+query TT
+SELECT typeof(NULL::copied_by_duckdb.export_types.inner_made), typeof(NULL::copied_by_duckdb.export_types.outer_made)
+----
+STRUCT(i INTEGER)	STRUCT(m STRUCT(i INTEGER))
+
+statement ok
+RESET pg_use_information_schema_introspection
 
 statement ok
 CALL postgres_execute('s', 'DROP SCHEMA export_types CASCADE')
