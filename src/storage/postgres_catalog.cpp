@@ -309,7 +309,8 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 
 	PostgresWriterResult query;
 	try {
-		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types);
+		bool has_returning = PostgresIsDML(*node) && !PostgresIsDMLWithoutReturning(*node);
+		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types, has_returning);
 		query.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	} catch (PostgresPushdownNotSupported &ex) {
 		// the query contains a construct that cannot be translated for the types it operates on

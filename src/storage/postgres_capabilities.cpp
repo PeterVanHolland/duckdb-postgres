@@ -4,10 +4,12 @@
 #include "duckdb/catalog/default/default_types.hpp"
 #include "duckdb/common/logical_type_info.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/window_expression.hpp"
@@ -99,12 +101,57 @@ static bool PostgresIsIntegerLiteralAtLeast(const ParsedExpression &expr, int64_
 	return PostgresTryGetIntegerLiteral(expr, value) && value >= minimum_value;
 }
 
-static bool PostgresIsStringLiteral(const ParsedExpression &expr) {
+bool PostgresCapabilities::IsStringLiteral(const ParsedExpression &expr) {
 	Value val;
 	if (!PostgresTryGetConstantValue(expr, val)) {
 		return false;
 	}
 	return val.type().id() == LogicalTypeId::VARCHAR && !val.IsNull();
+}
+
+vector<reference<const ParsedExpression>> PostgresCapabilities::Operands(const ParsedExpression &expr) {
+	vector<reference<const ParsedExpression>> results;
+	if (expr.GetExpressionClass() == ExpressionClass::CASE) {
+		auto &case_expr = expr.Cast<CaseExpression>();
+		for (auto &check : case_expr.CaseChecks()) {
+			results.push_back(*check.then_expr);
+		}
+		results.push_back(case_expr.Else());
+	} else if (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE) {
+		for (auto &child : expr.Cast<OperatorExpression>().GetChildren()) {
+			results.push_back(*child);
+		}
+	} else if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+		for (auto &argument : expr.Cast<FunctionExpression>().GetArguments()) {
+			results.push_back(argument.GetExpression());
+		}
+	}
+	return results;
+}
+
+bool PostgresCapabilities::HasTextBesideOther(const ParsedExpression &expr) {
+	bool has_text = false;
+	bool has_other = false;
+	for (auto &result : Operands(expr)) {
+		Value value;
+		if (PostgresCapabilities::IsStringLiteral(result.get())) {
+			has_text = true;
+		} else if (!PostgresTryGetConstantValue(result.get(), value) || value.type().id() != LogicalTypeId::SQLNULL) {
+			has_other = true;
+		}
+	}
+	return has_text && has_other;
+}
+
+//! Whether DuckDB converts a text to the type of the operands beside it
+static bool PostgresHasConvertedText(const ParsedExpression &expr) {
+	static const case_insensitive_set_t CONVERTING_FUNCTIONS = {"+", "-", "*", "greatest", "least"};
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    CONVERTING_FUNCTIONS.count(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName()) == 0) {
+		// this check has no types, only these functions are known to convert a text argument
+		return false;
+	}
+	return PostgresCapabilities::HasTextBesideOther(expr);
 }
 
 static bool PostgresSupportsValue(const Value &value) {
@@ -1038,7 +1085,7 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		if (STRING_AGG_FUNCTIONS.count(function_name) > 0) {
 			// a NULL separator yields NULL in DuckDB - only push down literal separators
 			if (children.empty() || children.size() > 2 ||
-			    (children.size() == 2 && !PostgresIsStringLiteral(children[1].GetExpression()))) {
+			    (children.size() == 2 && !PostgresCapabilities::IsStringLiteral(children[1].GetExpression()))) {
 				return false;
 			}
 			if (func.Distinct() && has_order_by) {
@@ -1093,7 +1140,8 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		if (PART_FUNCTIONS.count(function_name) > 0) {
 			// the date part must be a literal
 			auto expected_children = function_name == "date_diff" || function_name == "datediff" ? 3 : 2;
-			if (children.size() != expected_children || !PostgresIsStringLiteral(children[0].GetExpression())) {
+			if (children.size() != expected_children ||
+			    !PostgresCapabilities::IsStringLiteral(children[0].GetExpression())) {
 				return false;
 			}
 		}
@@ -1674,6 +1722,9 @@ bool PostgresCapabilities::SupportsTypeIndependent(ParsedExpression &expr) {
 	if (!SupportsPushdown(expr)) {
 		return false;
 	}
+	if (text_results_type_dependent && PostgresHasConvertedText(expr)) {
+		return false;
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CAST: {
 		Value value;
@@ -1835,7 +1886,10 @@ bool PostgresCapabilities::SupportsPushdown(const SQLStatement &statement) {
 				return false;
 			}
 			auto query = view_info.query->node->Copy();
-			return StatementCapabilities().SupportsQueryTypeIndependent(*query);
+			auto capabilities = StatementCapabilities();
+			// DuckDB cannot execute the query of a view itself, the writer decides about such a text
+			capabilities.text_results_type_dependent = false;
+			return capabilities.SupportsQueryTypeIndependent(*query);
 		}
 		default:
 			return false;
