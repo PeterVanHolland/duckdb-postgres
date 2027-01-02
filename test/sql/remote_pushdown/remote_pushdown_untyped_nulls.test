@@ -1,0 +1,361 @@
+# name: test/sql/remote_pushdown/remote_pushdown_untyped_nulls.test
+# description: A statement in which Postgres would read a column of untyped NULLs as TEXT is not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_untyped_null (i INTEGER, vc VARCHAR)
+
+statement ok
+INSERT INTO s.rp_untyped_null VALUES (1, 'a'), (2, 'b')
+
+# two NULL branches in front of a branch with a type
+query I
+SELECT count(*) FROM (SELECT NULL AS x UNION SELECT NULL UNION SELECT i FROM s.rp_untyped_null) q
+----
+3
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT NULL AS x UNION SELECT NULL UNION SELECT i FROM s.rp_untyped_null) q
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT i FROM s.rp_untyped_null ORDER BY x
+----
+1
+2
+NULL
+NULL
+
+# a NULL branch takes the type of the branch beside it
+query I
+SELECT NULL AS x UNION ALL SELECT i FROM s.rp_untyped_null UNION ALL SELECT NULL ORDER BY x
+----
+1
+2
+NULL
+NULL
+
+query II
+EXPLAIN SELECT NULL AS x UNION ALL SELECT i FROM s.rp_untyped_null UNION ALL SELECT NULL ORDER BY x
+----
+physical_plan	<REGEX>:(?s).*\(SELECT NULL AS "x"\) UNION ALL \(SELECT "i" FROM.*\) UNION ALL \(SELECT NULL.*
+
+query II
+EXPLAIN SELECT i FROM s.rp_untyped_null UNION ALL SELECT NULL UNION ALL SELECT NULL
+----
+physical_plan	<REGEX>:(?s).*UNION ALL \(SELECT NULL.*
+
+query II
+EXPLAIN WITH c AS (SELECT i FROM s.rp_untyped_null) SELECT NULL AS x UNION ALL SELECT i FROM c
+----
+physical_plan	<REGEX>:(?s).*\(SELECT NULL AS "x"\) UNION ALL \(SELECT "i" FROM "c"\).*
+
+# the cast of a result to an exact numeric type gives its NULLs a type
+query I
+SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT sum(i) FROM s.rp_untyped_null ORDER BY x
+----
+3
+NULL
+NULL
+
+query II
+EXPLAIN SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT sum(i) FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*\(SELECT CAST\(NULL AS NUMERIC\(38,0\)\) AS "x"\) UNION ALL.*
+
+query II
+EXPLAIN (SELECT NULL AS x UNION ALL SELECT NULL) UNION ALL SELECT sum(i) FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*\(SELECT CAST\(NULL AS NUMERIC\(38,0\)\) AS "x"\) UNION ALL.*
+
+query II
+EXPLAIN SELECT CASE WHEN max(i) > 0 THEN NULL END AS x FROM s.rp_untyped_null
+UNION ALL SELECT sum(i) FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\(CASE WHEN.*AS NUMERIC\(38,0\)\) AS "x".*
+
+query II
+EXPLAIN SELECT DISTINCT NULL AS x FROM s.rp_untyped_null UNION ALL SELECT sum(i) FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*SELECT DISTINCT CAST\(NULL AS NUMERIC\(38,0\)\) AS "x".*
+
+query II
+EXPLAIN (SELECT NULL AS x FROM s.rp_untyped_null ORDER BY 1 LIMIT 1) UNION ALL SELECT sum(i) FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\(NULL AS NUMERIC\(38,0\)\) AS "x".*LIMIT 1\) UNION ALL.*
+
+# the check takes no cast below the result, beside a star or with DISTINCT and an ORDER BY
+query I
+SELECT sum(x) FROM (SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT sum(i) FROM s.rp_untyped_null) q
+----
+3
+
+query I
+(SELECT DISTINCT CASE WHEN i > 0 THEN NULL END AS x FROM s.rp_untyped_null ORDER BY ALL)
+UNION ALL SELECT sum(i) FROM s.rp_untyped_null
+----
+NULL
+3
+
+query IIT
+SELECT NULL AS x, t.* FROM s.rp_untyped_null t UNION ALL SELECT NULL, t.* FROM s.rp_untyped_null t
+UNION ALL SELECT sum(i), 1, 'a' FROM s.rp_untyped_null ORDER BY x, i
+----
+3	1	a
+NULL	1	a
+NULL	1	a
+NULL	2	b
+NULL	2	b
+
+# TEXT is the type of DuckDB too
+query II
+EXPLAIN SELECT NULL AS x UNION ALL SELECT NULL UNION ALL SELECT vc FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*\(SELECT NULL AS "x"\) UNION ALL \(SELECT NULL.*
+
+query II
+EXPLAIN SELECT vc FROM s.rp_untyped_null UNION ALL (SELECT NULL UNION ALL SELECT NULL)
+----
+physical_plan	<REGEX>:(?s).*UNION ALL \(\(SELECT NULL.*
+
+# a branch with a column of an outer query has no types of its own
+query I
+SELECT count(*) FROM s.rp_untyped_null t
+WHERE t.i IN (SELECT NULL UNION ALL SELECT u.i FROM s.rp_untyped_null u WHERE u.i = t.i)
+----
+2
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t WHERE EXISTS (SELECT NULL UNION SELECT NULL UNION SELECT t.i)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t WHERE EXISTS (SELECT NULL UNION SELECT NULL UNION SELECT t.i)
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t WHERE t.i IN (SELECT NULL FROM s.rp_untyped_null u WHERE u.i = t.i
+UNION ALL SELECT NULL FROM s.rp_untyped_null u WHERE u.i = t.i)
+----
+0
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t WHERE EXISTS (SELECT NULL FROM s.rp_untyped_null u WHERE u.i = t.i
+UNION ALL SELECT NULL FROM s.rp_untyped_null u WHERE u.i = t.i + 1)
+----
+physical_plan	<REGEX>:(?s).*EXISTS\(\(SELECT NULL.*UNION ALL \(SELECT NULL.*
+
+# the NULLs of a set operation below and of a VALUES list are TEXT already
+query I
+SELECT i FROM s.rp_untyped_null UNION ALL (SELECT NULL UNION ALL SELECT NULL) ORDER BY 1
+----
+1
+2
+NULL
+NULL
+
+query II
+EXPLAIN SELECT i FROM s.rp_untyped_null UNION ALL (SELECT NULL UNION ALL SELECT NULL) ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT count(*) FROM (VALUES (NULL) UNION ALL SELECT i FROM s.rp_untyped_null) q
+----
+3
+
+# Postgres types the NULL of a branch with DISTINCT, an ORDER BY or a GROUP BY key over it as TEXT itself
+query I
+SELECT DISTINCT NULL AS x FROM s.rp_untyped_null UNION ALL SELECT i FROM s.rp_untyped_null ORDER BY x
+----
+1
+2
+NULL
+
+query I
+SELECT count(*) FROM ((SELECT NULL AS x FROM s.rp_untyped_null ORDER BY x) UNION ALL SELECT i FROM s.rp_untyped_null) q
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT NULL AS x FROM s.rp_untyped_null GROUP BY x UNION ALL SELECT i FROM s.rp_untyped_null) q
+----
+3
+
+query I
+SELECT count(*) FROM (SELECT *, NULL AS x FROM (SELECT vc FROM s.rp_untyped_null) r GROUP BY 1, 2
+UNION ALL SELECT vc, i FROM s.rp_untyped_null) q
+----
+4
+
+query I
+SELECT count(*) FROM (SELECT *, NULL AS x FROM (SELECT vc FROM s.rp_untyped_null) r GROUP BY vc, x
+UNION ALL SELECT vc, i FROM s.rp_untyped_null) q
+----
+4
+
+query II
+EXPLAIN SELECT NULL AS x, vc FROM s.rp_untyped_null GROUP BY vc UNION ALL SELECT i, vc FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*\(SELECT NULL AS "x", "vc" FROM.*GROUP BY "vc"\) UNION ALL.*
+
+# a set operation of NULLs alone
+query I
+SELECT NULL AS x FROM s.rp_untyped_null UNION ALL SELECT NULL
+----
+NULL
+NULL
+NULL
+
+query II
+EXPLAIN SELECT NULL AS x FROM s.rp_untyped_null UNION ALL SELECT NULL
+----
+physical_plan	<REGEX>:(?s).*\(SELECT NULL AS "x" FROM "public"\."rp_untyped_null"\) UNION ALL \(SELECT NULL.*
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t, (SELECT NULL AS x UNION ALL SELECT NULL) q WHERE t.i = q.x
+----
+0
+
+# a column of NULLs of a subquery
+query I
+SELECT count(*) FROM s.rp_untyped_null t, (SELECT NULL AS x) q WHERE t.i = q.x
+----
+0
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t, (SELECT NULL AS x) q WHERE t.i = q.x
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+WITH q AS (SELECT NULL AS x) SELECT count(*) FROM s.rp_untyped_null t, q WHERE t.i = q.x
+----
+0
+
+query I
+WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 2)
+SELECT count(*) FROM r, s.rp_untyped_null t, (SELECT NULL AS x) q WHERE t.i = q.x
+----
+0
+
+query I
+SELECT t.i + q.x FROM s.rp_untyped_null t, (SELECT NULL AS x) q
+----
+NULL
+NULL
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t WHERE t.i IN (SELECT NULL)
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t WHERE t.i = (SELECT NULL)
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t, (SELECT CASE WHEN i > 0 THEN NULL END AS x FROM s.rp_untyped_null) q
+WHERE t.i = q.x
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t, (VALUES (NULL)) q(x) WHERE t.i = q.x
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t,
+(VALUES (1), (CASE WHEN EXISTS (SELECT 1 FROM s.rp_untyped_null) THEN NULL END)) q(x) WHERE t.i = q.x
+----
+1
+
+# an expression with a NULL that reads a column of an outer query
+query I
+SELECT count(*) FROM s.rp_untyped_null t WHERE t.i IN (SELECT CASE WHEN t.i = 1 THEN NULL END)
+----
+0
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t, LATERAL (VALUES (CASE WHEN t.i = 1 THEN NULL END)) q(x) WHERE t.i = q.x
+----
+0
+
+# a column that has a type beside its NULLs
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t, (VALUES (1), (NULL)) q(x) WHERE t.i = q.x
+----
+physical_plan	<REGEX>:(?s).*VALUES \(1\), \(NULL\).*
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t, (VALUES (NULL::INTEGER)) q(x) WHERE t.i = q.x
+----
+physical_plan	<REGEX>:(?s).*VALUES \(CAST\(NULL AS INTEGER\)\).*
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t,
+(SELECT CASE WHEN i > 1 THEN NULL ELSE i END AS x FROM s.rp_untyped_null) q WHERE t.i = q.x
+----
+physical_plan	<REGEX>:(?s).*CASE WHEN \("i" > 1\) THEN NULL ELSE "i" END.*
+
+query I
+SELECT CASE WHEN i > 0 THEN NULL END AS x FROM s.rp_untyped_null UNION ALL SELECT i FROM s.rp_untyped_null ORDER BY 1
+----
+1
+2
+NULL
+NULL
+
+# a NULL of the result and of an EXISTS needs no type
+query II
+EXPLAIN SELECT NULL AS x, i FROM s.rp_untyped_null
+----
+physical_plan	<REGEX>:(?s).*SELECT NULL AS "x", "i" FROM.*
+
+query I
+SELECT count(*) FROM s.rp_untyped_null t WHERE EXISTS (SELECT NULL FROM s.rp_untyped_null u WHERE u.i = t.i)
+----
+2
+
+query II
+EXPLAIN SELECT count(*) FROM s.rp_untyped_null t WHERE EXISTS (SELECT NULL FROM s.rp_untyped_null u WHERE u.i = t.i)
+----
+physical_plan	<REGEX>:(?s).*EXISTS\(SELECT NULL.*
+
+# a write is sent as before, DuckDB does not run every write itself
+query I
+DELETE FROM s.rp_untyped_null t WHERE t.vc IN (SELECT x FROM (SELECT NULL AS x) q) RETURNING i
+----
+
+query I
+WITH d AS (DELETE FROM s.rp_untyped_null WHERE i = 99 RETURNING i) SELECT count(*) FROM d, (SELECT NULL AS x) q
+----
+0
+
+statement ok
+CREATE OR REPLACE VIEW s.rp_untyped_null_view AS SELECT t.i, q.x, r.y, v.z FROM s.rp_untyped_null t,
+(SELECT NULL AS x) q, (SELECT NULL AS y UNION ALL SELECT NULL) r, (VALUES (NULL)) v(z)
+
+query IT
+SELECT * FROM s.rp_untyped_null ORDER BY i
+----
+1	a
+2	b
+
+statement ok
+DROP VIEW s.rp_untyped_null_view
+
+statement ok
+DROP TABLE s.rp_untyped_null
