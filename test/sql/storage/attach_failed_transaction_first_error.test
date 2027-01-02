@@ -1,0 +1,278 @@
+# name: test/sql/storage/attach_failed_transaction_first_error.test
+# description: A command that Postgres refuses in a failed transaction names the first error of the transaction
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS first_error CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA first_error')
+
+# a view that fails the query that loads a table, once it stands in front of pg_description in the search path
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION first_error.fail() RETURNS SETOF pg_catalog.pg_description
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''the lookup has failed''; END $$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW first_error.pg_description AS SELECT * FROM first_error.fail()')
+
+statement ok
+CALL postgres_execute('s', 'CREATE FUNCTION first_error.fail_scan() RETURNS SETOF INTEGER
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''the scan has failed''; END $$')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW first_error.failing_v AS SELECT * FROM first_error.fail_scan() AS x')
+
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW first_error.late_v AS
+SELECT 1 / (100000 - x) AS y FROM generate_series(1, 200000) x')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE first_error.cached_t AS SELECT 1 AS x')
+
+query I
+SELECT x FROM s.first_error.cached_t
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE first_error.new_t AS SELECT 2 AS x')
+
+# DuckDB looks a table up twice and reports the second lookup, which Postgres refuses after the first
+statement ok
+BEGIN
+
+statement ok
+CALL postgres_execute('s', 'SET LOCAL search_path = first_error, pg_catalog')
+
+statement error
+SELECT x FROM s.first_error.new_t
+----
+The first error of the transaction was: ERROR:  the lookup has failed
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.first_error.new_t
+----
+2
+
+# the first error of a query that fails when it runs
+statement ok
+BEGIN
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 1 / 0')
+----
+division by zero
+
+# another error in the failed transaction does not take its place, and is no refusal
+statement error
+CALL postgres_execute('s', 'SELEC 1')
+----
+syntax error
+
+statement error
+CALL postgres_execute('s', 'SELEC 1')
+----
+<!REGEX>:(?s).*The first error.*
+
+statement error
+CALL postgres_execute('s', 'SELECT 1')
+----
+The first error of the transaction was: ERROR:  division by zero
+
+statement ok
+ROLLBACK
+
+# of a statement that Postgres cannot prepare
+statement ok
+BEGIN
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT no_column')
+----
+column "no_column" does not exist
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 1')
+----
+The first error of the transaction was: ERROR:  column "no_column" does not exist
+
+statement ok
+ROLLBACK
+
+# and of a scan
+statement ok
+BEGIN
+
+statement error
+SELECT * FROM s.first_error.failing_v
+----
+the scan has failed
+
+statement error
+CALL postgres_execute('s', 'SELECT 1')
+----
+The first error of the transaction was: ERROR:  the scan has failed
+
+statement ok
+ROLLBACK
+
+# the error of rows that a statement did not read, the statement itself returns its row
+statement ok
+BEGIN
+
+query I
+SELECT y FROM s.first_error.late_v WHERE y + random() >= 0 LIMIT 1
+----
+0
+
+statement error
+CALL postgres_execute('s', 'SELECT 1')
+----
+The first error of the transaction was: ERROR:  division by zero
+
+statement ok
+ROLLBACK
+
+# the check of the column types names it
+statement ok
+BEGIN
+
+query I
+SELECT y FROM s.first_error.late_v WHERE y + random() >= 0 LIMIT 1
+----
+0
+
+statement error
+SELECT x FROM s.first_error.cached_t
+----
+The first error of the transaction was: ERROR:  division by zero
+
+statement ok
+ROLLBACK
+
+# and the scan itself
+statement ok
+SET pg_check_column_types = false
+
+statement ok
+BEGIN
+
+query I
+SELECT y FROM s.first_error.late_v WHERE y + random() >= 0 LIMIT 1
+----
+0
+
+statement error
+SELECT x FROM s.first_error.cached_t
+----
+The first error of the transaction was: ERROR:  division by zero
+
+statement ok
+ROLLBACK
+
+# and a write that is sent as rows
+statement ok
+SET disabled_optimizers = 'remote_pushdown'
+
+statement ok
+BEGIN
+
+query I
+SELECT y FROM s.first_error.late_v WHERE y + random() >= 0 LIMIT 1
+----
+0
+
+statement error
+INSERT INTO s.first_error.cached_t VALUES (3)
+----
+The first error of the transaction was: ERROR:  division by zero
+
+statement ok
+ROLLBACK
+
+statement ok
+SET disabled_optimizers = ''
+
+statement ok
+SET pg_check_column_types = true
+
+# and a query that is not prepared
+statement ok
+BEGIN
+
+query I
+SELECT y FROM s.first_error.late_v WHERE y + random() >= 0 LIMIT 1
+----
+0
+
+statement error
+SELECT * FROM postgres_query('s', 'SELECT 1', prepare := false)
+----
+The first error of the transaction was: ERROR:  division by zero
+
+statement ok
+ROLLBACK
+
+# a batch that ends the failed transaction and fails a new one
+statement ok
+BEGIN
+
+query I
+SELECT y FROM s.first_error.late_v WHERE y + random() >= 0 LIMIT 1
+----
+0
+
+statement error
+CALL postgres_execute('s', 'ROLLBACK; BEGIN; SELECT no_column', prepare := false)
+----
+column "no_column" does not exist
+
+statement error
+CALL postgres_execute('s', 'SELECT 1')
+----
+The first error of the transaction was: ERROR:  column "no_column" does not exist
+
+statement ok
+ROLLBACK
+
+# the error of a statement outside of a transaction is not kept for the next transaction of its connection
+statement ok
+SET VARIABLE conn = postgres_pin_connection('s')
+
+statement error
+CALL postgres_execute('s', 'SELECT 1 / 0', connection=getvariable('conn'))
+----
+division by zero
+
+statement ok
+CALL postgres_execute('s', 'BEGIN', connection=getvariable('conn'))
+
+statement error
+CALL postgres_execute('s', 'SELECT no_column', connection=getvariable('conn'))
+----
+column "no_column" does not exist
+
+statement error
+CALL postgres_execute('s', 'SELECT 1', connection=getvariable('conn'))
+----
+The first error of the transaction was: ERROR:  column "no_column" does not exist
+
+statement ok
+CALL postgres_execute('s', 'ROLLBACK', connection=getvariable('conn'))
+
+statement ok
+SELECT postgres_close_pinned_connection('s', getvariable('conn'))
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA first_error CASCADE')

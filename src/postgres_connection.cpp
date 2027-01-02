@@ -37,6 +37,7 @@ PostgresConnection::PostgresConnection(PostgresConnection &&other) noexcept {
 	lock_guard<mutex> guard(other.connection_lock);
 	std::swap(connection, other.connection);
 	std::swap(dsn, other.dsn);
+	std::swap(first_error, other.first_error);
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
 	std::swap(stream_cancelled, other.stream_cancelled);
@@ -51,6 +52,7 @@ PostgresConnection &PostgresConnection::operator=(PostgresConnection &&other) no
 	lock_guard<mutex> other_guard(other.connection_lock, std::adopt_lock);
 	std::swap(connection, other.connection);
 	std::swap(dsn, other.dsn);
+	std::swap(first_error, other.first_error);
 	std::swap(active_stream, other.active_stream);
 	std::swap(last_stream, other.last_stream);
 	std::swap(stream_cancelled, other.stream_cancelled);
@@ -62,6 +64,14 @@ PostgresConnection PostgresConnection::Open(const string &dsn, const string &att
 	result.connection = PostgresUtils::PGConnect(dsn, attach_path);
 	result.dsn = dsn;
 	return result;
+}
+
+//! Whether Postgres has refused a command because its transaction has failed
+static bool IsRefused(PGresult *result) {
+	auto error_info = PostgresUtils::GetErrorInfo(result);
+	auto sqlstate = error_info.find("sqlstate");
+	// in_failed_sql_transaction
+	return sqlstate != error_info.end() && sqlstate->second == "25P02";
 }
 
 static bool ResultHasError(PGresult *result) {
@@ -263,7 +273,9 @@ PGresult *PostgresConnection::GetResult(optional_ptr<ClientContext> context) {
 		}
 		ThrowInterrupted(context);
 	}
-	return PQgetResult(GetConn());
+	auto result = PQgetResult(GetConn());
+	KeepFirstError(result);
+	return result;
 }
 
 PGresult *PostgresConnection::GetLastResult(optional_ptr<ClientContext> context) {
@@ -304,6 +316,7 @@ void PostgresConnection::DiscardResults(WaitState &state) {
 		if (!result) {
 			break;
 		}
+		KeepFirstError(result);
 		auto status = PQresultStatus(result);
 		PQclear(result);
 		switch (status) {
@@ -389,6 +402,30 @@ void PostgresConnection::PrepareForCommand(optional_ptr<ClientContext> context) 
 		// the cancelled command has failed
 		stream_cancelled = false;
 	}
+	if (PQtransactionStatus(conn) != PQTRANS_INERROR) {
+		first_error.clear();
+	}
+}
+
+void PostgresConnection::KeepFirstError(PGresult *result) {
+	if (!result) {
+		return;
+	}
+	auto status = PQresultStatus(result);
+	if (status == PGRES_COMMAND_OK && StringUtil::CIEquals(PQcmdStatus(result), "ROLLBACK")) {
+		// every way out of a failed transaction has this tag
+		first_error.clear();
+	} else if (status == PGRES_FATAL_ERROR && first_error.empty() && !IsRefused(result)) {
+		first_error = PostgresUtils::GetErrorMessage(result, GetConn());
+	}
+}
+
+string PostgresConnection::GetErrorMessage(PGresult *result) {
+	auto message = PostgresUtils::GetErrorMessage(result, GetConn());
+	if (IsRefused(result) && !first_error.empty()) {
+		message += "The first error of the transaction was: " + first_error;
+	}
+	return message;
 }
 
 void PostgresConnection::DiscardActiveCommand() {
@@ -571,7 +608,7 @@ unique_ptr<PostgresResult> PostgresResultStream::Fetch() {
 		case PGRES_COMMAND_OK:
 			break;
 		default: {
-			string message = error_prefix + PostgresUtils::GetErrorMessage(res, con.GetConn());
+			string message = error_prefix + con.GetErrorMessage(res);
 			auto error_info = PostgresUtils::GetErrorInfo(res);
 			result.reset();
 			finished = true;
@@ -626,7 +663,7 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
 
 	if (ResultHasError(result)) {
 		if (error_message) {
-			auto error = PostgresUtils::GetErrorMessage(result, GetConn());
+			auto error = GetErrorMessage(result);
 			// the query is not part of the message - it can contain the values of filters and parameters,
 			// pg_debug_show_queries shows it
 			*error_message = "Failed to execute query: " + string(error);
@@ -731,7 +768,7 @@ vector<unique_ptr<PostgresResult>> PostgresConnection::ExecuteQueries(ClientCont
 		auto result = make_uniq<PostgresResult>(res);
 		if (ResultHasError(res)) {
 			if (error_message.empty()) {
-				error_message = "Failed to execute query: " + PostgresUtils::GetErrorMessage(res, GetConn());
+				error_message = "Failed to execute query: " + GetErrorMessage(res);
 				error_info = PostgresUtils::GetErrorInfo(res);
 			}
 			continue;
@@ -825,6 +862,7 @@ bool PostgresConnection::PipelinePrepareAndDescribe(ClientContext &context, vect
 	bool has_result = false;
 	while (sent && WaitForResult(state) && PQstatus(conn) == CONNECTION_OK) {
 		PGresult *res = PQgetResult(conn);
+		KeepFirstError(res);
 		if (!res) {
 			if (!has_result) {
 				// nothing left to read, do not wait for results that will not come

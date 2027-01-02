@@ -20,7 +20,7 @@ class PostgresConnection;
 //! is leaked until the connection is closed.
 class PostgresPreparedStatement {
 public:
-	PostgresPreparedStatement(PGconn *conn, uint64_t pool_connection_id_p, string name_p, string query_p,
+	PostgresPreparedStatement(PostgresConnection &con, uint64_t pool_connection_id_p, string name_p, string query_p,
 	                          PGresult *prepare_result_p);
 
 	PostgresPreparedStatement(const PostgresPreparedStatement &) = delete;
