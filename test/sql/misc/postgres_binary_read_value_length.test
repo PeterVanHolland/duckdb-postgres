@@ -1,0 +1,138 @@
+# name: test/sql/misc/postgres_binary_read_value_length.test
+# description: A value of the postgres binary format whose content does not end at its length is an error
+# group: [misc]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# bytes behind the content of an array are not the next column
+statement ok
+COPY (SELECT from_hex('00000001000000000000001700000001000000010000000400000007' || '0000000400000009') AS a,
+	42::INTEGER AS b) TO '{TEST_DIR}/array_tail.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/array_tail.bin', columns={a: 'INTEGER[]', b: 'INTEGER'});
+----
+expected 28 bytes for a value of type INTEGER[], got 36
+
+statement ok
+CREATE TABLE array_tail (a INTEGER[], b INTEGER);
+
+statement error
+COPY array_tail FROM '{TEST_DIR}/array_tail.bin' (FORMAT postgres_binary);
+----
+expected 28 bytes for a value of type INTEGER[], got 36
+
+# an array whose dimension has no elements, and one without a dimension
+statement ok
+COPY (SELECT from_hex('00000001000000000000001700000000000000010000000400000009') AS a, 42::INTEGER AS b)
+TO '{TEST_DIR}/empty_dimension_tail.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/empty_dimension_tail.bin', columns={a: 'INTEGER[]', b: 'INTEGER'});
+----
+expected 20 bytes for a value of type INTEGER[], got 28
+
+statement ok
+COPY (SELECT from_hex('0000000000000000000000170000000400000009') AS a, 42::INTEGER AS b)
+TO '{TEST_DIR}/no_dimension_tail.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/no_dimension_tail.bin', columns={a: 'INTEGER[]', b: 'INTEGER'});
+----
+expected 12 bytes for a value of type INTEGER[], got 20
+
+statement ok
+COPY (SELECT from_hex('00000001000000170000000400000007' || '0000000400000009') AS a, 42::INTEGER AS b)
+TO '{TEST_DIR}/struct_tail.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_tail.bin', columns={a: 'STRUCT(x INTEGER)', b: 'INTEGER'});
+----
+expected 16 bytes for a value of type STRUCT(x INTEGER), got 24
+
+# the array is a field of a composite
+statement ok
+COPY (SELECT from_hex('00000001000003EF00000024' || '00000001000000000000001700000001000000010000000400000007' ||
+	'0000000400000009') AS a, 42::INTEGER AS b) TO '{TEST_DIR}/struct_array_tail.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_array_tail.bin',
+	columns={a: 'STRUCT(x INTEGER[])', b: 'INTEGER'});
+----
+expected 28 bytes for a value of type INTEGER[], got 36
+
+# a numeric that names a digit and has none
+statement ok
+COPY (SELECT unhex(payload) AS n FROM (VALUES (1, '0001000000000000'), (2, '0001000000000000002a')) AS t(ord, payload)
+	ORDER BY ord) TO '{TEST_DIR}/numeric_length.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/numeric_length.bin', columns={n: 'DECIMAL(4,0)'});
+----
+expected 10 bytes for a value of type DECIMAL(4,0), got 8
+
+# an interval has 16 bytes, also where the value has none
+statement ok
+COPY (SELECT 5::BIGINT AS a, 42::INTEGER AS b) TO '{TEST_DIR}/interval_width.bin' (FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/interval_width.bin', columns={a: 'INTERVAL', b: 'INTEGER'});
+----
+expected 16 bytes for a value of type INTERVAL, got 8
+
+statement ok
+COPY (SELECT ''::BLOB AS a, 42::INTEGER AS b, 43::INTEGER AS c) TO '{TEST_DIR}/interval_empty.bin'
+(FORMAT postgres_binary);
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/interval_empty.bin',
+	columns={a: 'INTERVAL', b: 'INTEGER', c: 'INTEGER'});
+----
+expected 16 bytes for a value of type INTERVAL, got 0
+
+# values whose content ends at their length are read
+statement ok
+COPY (SELECT [7, 8] AS a, {'x': 1, 'y': [2, NULL]} AS s, 1.5::DECIMAL(4,1) AS n, INTERVAL 3 DAY AS i, 42::INTEGER AS b
+	UNION ALL SELECT [], NULL, 0, NULL, 43) TO '{TEST_DIR}/valid_lengths.bin' (FORMAT postgres_binary);
+
+query IIIII
+SELECT * FROM read_postgres_binary('{TEST_DIR}/valid_lengths.bin',
+	columns={a: 'INTEGER[]', s: 'STRUCT(x INTEGER, y INTEGER[])', n: 'DECIMAL(4,1)', i: 'INTERVAL', b: 'INTEGER'})
+ORDER BY b;
+----
+[7, 8]	{'x': 1, 'y': [2, NULL]}	1.5	3 days	42
+[]	NULL	0.0	NULL	43
+
+# the geometric values and a numeric without precision of Postgres end at their length
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS value_length_geometric')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE value_length_geometric AS SELECT line ''{1,2,3}'' AS l, lseg ''(1,2),(3,4)''
+	AS s, box ''(3,4),(1,2)'' AS b, path ''((1,2),(3,4))'' AS p, polygon ''((1,2),(3,4),(5,6))'' AS g,
+	circle ''<(1,2),3>'' AS c, 1.5::numeric AS n')
+
+foreach query_mode COPY_BINARY PLAIN_QUERY_BINARY
+
+statement ok
+SET pg_query_mode = '{query_mode}'
+
+query IIII
+SELECT l, s, b, c FROM s.value_length_geometric
+----
+[1.0, 2.0, 3.0]	[1.0, 2.0, 3.0, 4.0]	[3.0, 4.0, 1.0, 2.0]	[1.0, 2.0, 3.0]
+
+query III
+SELECT p, g, n FROM s.value_length_geometric
+----
+[1.0, 2.0, 3.0, 4.0]	[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]	1.5
+
+endloop
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE value_length_geometric')
