@@ -60,13 +60,21 @@ static string GetTableName(const PostgresBindData &bind_data) {
 	throw Exception(error_info, ExceptionType::INVALID_INPUT, message);
 }
 
-static void VerifyColumn(const PostgresBindData &bind_data, column_t column_id, PGresult *result, idx_t result_index) {
+static void VerifyColumn(const PostgresBindData &bind_data, column_t column_id, PGresult *result, idx_t result_index,
+                         PGresult *named_result = nullptr) {
 	PostgresColumnType column_type;
 	column_type.oid = PQftype(result, NumericCast<int>(result_index));
 	column_type.type_modifier = PQfmod(result, NumericCast<int>(result_index));
-	if (PostgresUtils::ColumnTypeMatches(bind_data.instance_type, bind_data.type_config, column_type,
-	                                     bind_data.postgres_column_types[column_id], bind_data.types[column_id],
-	                                     bind_data.postgres_types[column_id])) {
+	if (named_result) {
+		// the same column of a table that got its type from a type name of the catalog: a name has no modifier
+		auto named_modifier = PQfmod(named_result, NumericCast<int>(result_index));
+		if (column_type.oid == PQftype(named_result, NumericCast<int>(result_index)) &&
+		    (named_modifier == -1 || named_modifier == column_type.type_modifier)) {
+			return;
+		}
+	} else if (PostgresUtils::ColumnTypeMatches(bind_data.instance_type, bind_data.type_config, column_type,
+	                                            bind_data.postgres_column_types[column_id], bind_data.types[column_id],
+	                                            bind_data.postgres_types[column_id])) {
 		return;
 	}
 	auto type_name = bind_data.types[column_id].ToString();
@@ -417,6 +425,31 @@ bool PostgresWriteCheck::HasNewColumns(DataChunk &chunk) {
 void PostgresWriteCheck::Run(ClientContext &context, PostgresConnection &con) {
 	PostgresColumnCheck::DescribeTable(context, con, bind_data->Cast<PostgresBindData>(), new_columns);
 	new_columns.clear();
+}
+
+void PostgresWriteCheck::VerifyTypeNames(ClientContext &context, PostgresConnection &con, const string &temporary_table,
+                                         const vector<column_t> &column_ids) {
+	if (column_ids.empty() || !PostgresColumnCheck::IsEnabled(context)) {
+		return;
+	}
+	auto &postgres_bind_data = bind_data->Cast<PostgresBindData>();
+	string col_names;
+	for (auto column_id : column_ids) {
+		col_names += col_names.empty() ? "" : ", ";
+		col_names += PostgresUtils::WriteIdentifier(postgres_bind_data.names[column_id]);
+	}
+	// both tables are described in one round trip, nothing is executed
+	vector<PostgresDescribeCommand> commands;
+	commands.emplace_back(string(), "SELECT " + col_names + " FROM " + GetTableName(postgres_bind_data));
+	commands.emplace_back(string(), "SELECT " + col_names + " FROM " + temporary_table);
+	con.PrepareAndDescribe(context, commands);
+	for (auto &command : commands) {
+		CheckDescribed(con, command);
+	}
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		VerifyColumn(postgres_bind_data, column_ids[i], commands[0].describe_result->res, i,
+		             commands[1].describe_result->res);
+	}
 }
 
 } // namespace duckdb
