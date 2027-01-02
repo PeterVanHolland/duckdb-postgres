@@ -51,7 +51,9 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 		}
 
 		auto &get = child.get().Cast<LogicalGet>();
-		if (!PostgresCatalog::IsPostgresScan(get.function.GetName().GetIdentifierName())) {
+		// a statement without columns is executed as it is written
+		if (!PostgresCatalog::IsPostgresScan(get.function.GetName().GetIdentifierName()) ||
+		    get.bind_data->Cast<PostgresBindData>().command_only) {
 			OptimizePostgresScanLimitPushdown(op->children[0]);
 			return;
 		}

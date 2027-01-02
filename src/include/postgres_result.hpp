@@ -52,6 +52,15 @@ public:
 		D_ASSERT(res);
 		return PQnfields(res);
 	}
+	//! Whether the result has the rows of a query, a command can have the rows that a rule selects
+	bool IsQueryResult() {
+		D_ASSERT(res);
+		if (PQresultStatus(res) != PGRES_TUPLES_OK) {
+			return false;
+		}
+		string command_tag = PQcmdStatus(res);
+		return StringUtil::StartsWith(command_tag, "SELECT") || StringUtil::StartsWith(command_tag, "FETCH");
+	}
 	int64_t AffectedRows() {
 		char *affected = PQcmdTuples(res);
 		if (!affected || strlen(affected) == 0) {
