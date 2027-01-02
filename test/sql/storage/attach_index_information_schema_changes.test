@@ -1,0 +1,323 @@
+# name: test/sql/storage/attach_index_information_schema_changes.test
+# description: Indexes are read again after a table change by a connection that uses the information schema
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok con1
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS idx_reread_children CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS idx_reread_single CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS idx_reread_late CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS idx_reread_turn CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS idx_reread')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS idx_reread_alone')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread (a INTEGER, b INTEGER, t TEXT, d INTEGER)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX idx_reread_b ON idx_reread (b)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX idx_reread_ab ON idx_reread (a, b)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX idx_reread_expr ON idx_reread ((b + 1), lower(t))')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX idx_reread_part ON idx_reread (a) WHERE b > 0')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE UNIQUE INDEX idx_reread_inc ON idx_reread (a) INCLUDE (d)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX idx_reread_d ON idx_reread (d)')
+
+# a child in another schema, Postgres renames its column with the one of the parent
+statement ok con1
+CALL postgres_execute('s', 'CREATE SCHEMA idx_reread_children')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread_children.kid () INHERITS (idx_reread)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX kid_b ON idx_reread_children.kid (b)')
+
+# a schema that gets its first index later
+statement ok con1
+CALL postgres_execute('s', 'CREATE SCHEMA idx_reread_late')
+
+# a schema whose indexes are read first while the other connection has a transaction open
+statement ok con1
+CALL postgres_execute('s', 'CREATE SCHEMA idx_reread_turn')
+
+# a schema with one index
+statement ok con1
+CALL postgres_execute('s', 'CREATE SCHEMA idx_reread_single')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread_single.one (a INTEGER, b INTEGER)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX one_b ON idx_reread_single.one (b)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread_alone (a INTEGER, b INTEGER)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX idx_reread_alone_a ON idx_reread_alone (a)')
+
+# the information schema has no indexes, a connection that uses it alone has the ones that it creates
+statement ok con1
+SET SESSION pg_use_information_schema_introspection = true
+
+query I con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread'
+----
+0
+
+statement ok con1
+CREATE INDEX idx_reread_alone_b ON s.idx_reread_alone (b)
+
+statement ok con1
+ALTER TABLE s.idx_reread_alone RENAME COLUMN b TO c
+
+query T con1
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread_alone'
+----
+CREATE INDEX idx_reread_alone_b ON public.idx_reread_alone(c);
+
+statement ok con1
+CALL postgres_clear_cache()
+
+# the connection without the setting loads the schemas with their indexes, a change before their first use
+statement ok con2
+SELECT count(*) FROM s.idx_reread_alone
+
+statement ok con1
+ALTER TABLE s.idx_reread_alone RENAME COLUMN a TO z
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread_alone' ORDER BY 1
+----
+CREATE INDEX idx_reread_alone_a ON public.idx_reread_alone(z);
+CREATE INDEX idx_reread_alone_b ON public.idx_reread_alone(c);
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread' ORDER BY 1
+----
+CREATE INDEX idx_reread_ab ON public.idx_reread(a, b);
+CREATE INDEX idx_reread_b ON public.idx_reread(b);
+CREATE INDEX idx_reread_d ON public.idx_reread(d);
+CREATE INDEX idx_reread_expr ON public.idx_reread(((b + 1)), (lower(t)));
+CREATE INDEX idx_reread_part ON public.idx_reread(a) WHERE b > 0;
+CREATE UNIQUE INDEX idx_reread_inc ON public.idx_reread(a);
+
+statement ok con1
+ALTER TABLE s.idx_reread RENAME COLUMN b TO c
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'kid_b'
+----
+CREATE INDEX kid_b ON idx_reread_children.kid(c);
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread' ORDER BY 1
+----
+CREATE INDEX idx_reread_ab ON public.idx_reread(a, c);
+CREATE INDEX idx_reread_b ON public.idx_reread(c);
+CREATE INDEX idx_reread_d ON public.idx_reread(d);
+CREATE INDEX idx_reread_expr ON public.idx_reread(((c + 1)), (lower(t)));
+CREATE INDEX idx_reread_part ON public.idx_reread(a) WHERE c > 0;
+CREATE UNIQUE INDEX idx_reread_inc ON public.idx_reread(a);
+
+# the connection with the setting uses the indexes first
+statement ok con1
+ALTER TABLE s.idx_reread RENAME COLUMN c TO e
+
+statement ok con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread' ORDER BY 1
+----
+CREATE INDEX idx_reread_ab ON public.idx_reread(a, e);
+CREATE INDEX idx_reread_b ON public.idx_reread(e);
+CREATE INDEX idx_reread_d ON public.idx_reread(d);
+CREATE INDEX idx_reread_expr ON public.idx_reread(((e + 1)), (lower(t)));
+CREATE INDEX idx_reread_part ON public.idx_reread(a) WHERE e > 0;
+CREATE UNIQUE INDEX idx_reread_inc ON public.idx_reread(a);
+
+# a change in a transaction, the other connection would wait for the transaction when it reads the indexes
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE s.idx_reread RENAME COLUMN e TO f
+
+statement ok con1
+COMMIT
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'idx_reread_b'
+----
+CREATE INDEX idx_reread_b ON public.idx_reread(f);
+
+# a rollback after the connection has read its own changes
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP INDEX s.idx_reread_ab
+
+statement ok con1
+ALTER TABLE s.idx_reread RENAME COLUMN f TO h
+
+statement ok con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok con1
+ROLLBACK
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name IN ('idx_reread_ab', 'idx_reread_b')
+ORDER BY 1
+----
+CREATE INDEX idx_reread_ab ON public.idx_reread(a, f);
+CREATE INDEX idx_reread_b ON public.idx_reread(f);
+
+# the last index of a schema goes with its column, the connection reads that before the commit
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE s.idx_reread_single.one DROP COLUMN b
+
+statement ok con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok con1
+COMMIT
+
+query I con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'idx_reread_single'
+----
+0
+
+# Postgres drops the indexes that use a dropped column, also as an included column
+statement ok con1
+ALTER TABLE s.idx_reread DROP COLUMN d
+
+statement ok con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+# a schema whose first index is read after the schemas were loaded
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread_late.t (a INTEGER, b INTEGER)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX late_b ON idx_reread_late.t (b)')
+
+statement ok con2
+ALTER TABLE s.idx_reread_late.t RENAME COLUMN a TO a2
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'late_b'
+----
+CREATE INDEX late_b ON idx_reread_late.t(b);
+
+statement ok con1
+ALTER TABLE s.idx_reread_late.t RENAME COLUMN b TO c
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'late_b'
+----
+CREATE INDEX late_b ON idx_reread_late.t(c);
+
+# the connection without the setting reads the indexes of a schema after the other one has dropped an index
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread_turn.t (a INTEGER, b INTEGER)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE idx_reread_turn.other (x INTEGER)')
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE INDEX turn_b ON idx_reread_turn.t (b)')
+
+statement ok con1
+CREATE INDEX turn_a ON s.idx_reread_turn.t (a)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP INDEX s.idx_reread_turn.turn_a
+
+statement ok con2
+ALTER TABLE s.idx_reread_turn.other RENAME COLUMN x TO y
+
+query I con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'idx_reread_turn'
+----
+2
+
+statement ok con1
+ALTER TABLE s.idx_reread_turn.t RENAME COLUMN b TO c
+
+statement ok con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok con1
+ROLLBACK
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'idx_reread_turn' ORDER BY 1
+----
+CREATE INDEX turn_a ON idx_reread_turn.t(a);
+CREATE INDEX turn_b ON idx_reread_turn.t(b);
+
+# the lookup of an index reads them again as well, the name of a dropped index is free
+statement ok con2
+CREATE INDEX idx_reread_d ON s.idx_reread (a)
+
+query T con2
+SELECT sql FROM duckdb_indexes() WHERE database_name = 's' AND table_name = 'idx_reread' ORDER BY 1
+----
+CREATE INDEX idx_reread_ab ON public.idx_reread(a, f);
+CREATE INDEX idx_reread_b ON public.idx_reread(f);
+CREATE INDEX idx_reread_d ON public.idx_reread(a);
+CREATE INDEX idx_reread_expr ON public.idx_reread(((f + 1)), (lower(t)));
+CREATE INDEX idx_reread_part ON public.idx_reread(a) WHERE f > 0;
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA idx_reread_children CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA idx_reread_single CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA idx_reread_late CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP SCHEMA idx_reread_turn CASCADE')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP TABLE idx_reread_alone')
+
+statement ok con1
+CALL postgres_execute('s', 'DROP TABLE idx_reread')

@@ -1,0 +1,103 @@
+# name: test/sql/storage/attach_oauth_token_drop_name_lookup.test
+# description: The name lookup of a DROP in a transaction with an older snapshot gets the OAuth token of the session
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env PGOAUTHTOKEN
+
+require-env PG_OAUTH_DSN
+
+# a connection that cannot be opened fails the test instead of skipping it
+set ignore_error_messages
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS oauth_lookup_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS oauth_lookup_type')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE oauth_lookup_t (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX oauth_lookup_index ON oauth_lookup_t (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE oauth_lookup_type AS ENUM (''a'')')
+
+statement ok
+DETACH s
+
+# a name in another case is looked up in Postgres, with an older snapshot also on a connection of the pool
+# the pool has one connection after an ATTACH and the transaction takes it
+foreach kind INDEX TYPE
+
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+# the indexes and the types are loaded and a read takes the snapshot
+statement ok
+SELECT (SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'),
+       (SELECT count(*) FROM duckdb_types() WHERE database_name = 's')
+
+statement ok
+SELECT * FROM postgres_query('s', 'SELECT 1')
+
+# the token of the session takes priority over PGOAUTHTOKEN, a wrong one shows that a new connection gets it
+statement ok
+SET pg_oauth_token = 'not the token'
+
+statement error
+DROP {kind} s.OAUTH_LOOKUP_{kind}
+----
+OAuth bearer authentication failed
+
+statement ok
+ROLLBACK
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+BEGIN
+
+statement ok
+SELECT * FROM postgres_query('s', 'SELECT 1')
+
+statement ok
+DROP {kind} s.OAUTH_LOOKUP_{kind}
+
+statement ok
+COMMIT
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT (SELECT count(*) FROM pg_indexes WHERE indexname = ''oauth_lookup_index''),
+(SELECT count(*) FROM pg_type WHERE typname = ''oauth_lookup_type'')')
+----
+0	0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE oauth_lookup_t')
+
+statement ok
+DETACH s
