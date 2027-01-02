@@ -961,7 +961,7 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
 		version.type_v = PostgresInstanceType::UNKNOWN;
 		return version;
 	}
-	auto pg_version_string = result->GetString(0, 0);
+	auto pg_version_string = result->GetUncheckedString(0, 0);
 	auto version = PostgresUtils::ExtractPostgresVersion(pg_version_string);
 	if (result->GetInt64(0, 1) > 0) {
 		version.type_v = PostgresInstanceType::AURORA;

@@ -146,7 +146,7 @@ void PostgresSchemaSet::LoadEntries(ClientContext &context, PostgresTransaction 
 	auto results = transaction.ExecuteQueries(context, full_query);
 	string snapshot;
 	if (!snapshot_query.empty()) {
-		snapshot = results[0]->GetString(0, 0);
+		snapshot = results[0]->GetUncheckedString(0, 0);
 		results.erase(results.begin());
 	}
 	auto result = std::move(results[0]);

@@ -8,6 +8,7 @@
 #include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/index/unbound_index.hpp"
 #include "duckdb/execution/operator/persistent/physical_export.hpp"
@@ -56,6 +57,7 @@
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_table_entry.hpp"
 #include "storage/postgres_transaction.hpp"
+#include "utf8proc_wrapper.hpp"
 
 namespace duckdb {
 
@@ -979,7 +981,7 @@ private:
 		unordered_set<string> schemas;
 		auto result = connection.Query(context, "SELECT nspname FROM pg_catalog.pg_namespace");
 		for (idx_t row = 0; row < result->Count(); row++) {
-			schemas.insert(result->GetString(row, 0));
+			schemas.insert(result->GetUncheckedString(row, 0));
 		}
 		auto add_schema = [&](const string &schema) {
 			if (schemas.insert(schema).second) {
@@ -1008,7 +1010,7 @@ private:
 		             "UNION SELECT n.nspname, t.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON "
 		             "n.oid = t.typnamespace WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'");
 		for (idx_t row = 0; row < result->Count(); row++) {
-			existing.insert(WriteName(result->GetString(row, 0), result->GetString(row, 1)));
+			existing.insert(WriteName(result->GetUncheckedString(row, 0), result->GetUncheckedString(row, 1)));
 		}
 		for (auto &table : source.tables) {
 			CheckName(existing, "table", table.schema, table.Name());
@@ -2003,7 +2005,7 @@ public:
 		}
 		// everything is read first. Postgres writes the names of all objects with their schemas when the search path
 		// is empty
-		auto search_path = source.Query("SELECT current_setting('search_path')")->GetString(0, 0);
+		auto search_path = source.Query("SELECT current_setting('search_path')")->GetUncheckedString(0, 0);
 		source.Query("SELECT set_config('search_path', '', true)");
 		ReadOperators();
 		ReadTypes();
@@ -2109,7 +2111,13 @@ private:
 	}
 
 	static string GetStringOrEmpty(PostgresResult &result, idx_t row, idx_t column) {
-		return result.IsNull(row, column) ? string() : result.GetString(row, column);
+		return result.IsNull(row, column) ? string() : result.GetUncheckedString(row, column);
+	}
+
+	//! A name that is only compared or reported, with the bytes of one that is not valid UTF-8 escaped
+	static string GetReportedName(PostgresResult &result, idx_t row, idx_t column) {
+		auto name = result.GetUncheckedString(row, column);
+		return Utf8Proc::IsValid(name.c_str(), name.size()) ? name : Blob::ToString(string_t(name));
 	}
 
 	QualifiedName GetTargetName(const string &schema, const string &name) {
@@ -2131,8 +2139,8 @@ private:
 		for (idx_t row = 0; row < result->Count(); row++) {
 			auto oid = result->GetString(row, 0);
 			auto name = result->GetString(row, 1);
-			auto left = result->GetString(row, 2);
-			auto right = result->GetString(row, 3);
+			auto left = GetReportedName(*result, row, 2);
+			auto right = GetReportedName(*result, row, 3);
 			if (name != "/") {
 				operators.unsupported[oid] = StringUtil::Format("%s %s %s", left, name, right);
 			} else if (INTEGER_TYPES.count(left) > 0 && INTEGER_TYPES.count(right) > 0) {
@@ -2270,7 +2278,7 @@ private:
 			auto &table_constraints = constraints[result->GetString(row, 1)];
 			if (oid != current_oid) {
 				ConstraintInfo constraint;
-				constraint.name = result->GetString(row, 2);
+				constraint.name = GetReportedName(*result, row, 2);
 				constraint.type = result->GetString(row, 3)[0];
 				constraint.nulls_not_distinct = result->GetBool(row, 5);
 				constraint.has_period = result->GetBool(row, 6);
@@ -2359,7 +2367,7 @@ private:
 	void ReportObjects(const string &type, const string &reason, const string &sql) {
 		auto result = source.Query(sql);
 		for (idx_t row = 0; row < result->Count(); row++) {
-			auto name = result->GetString(row, 1);
+			auto name = GetReportedName(*result, row, 1);
 			report.WarnSkipped(type, result->IsNull(row, 0) ? name : result->GetString(row, 0) + "." + name, reason);
 		}
 	}
