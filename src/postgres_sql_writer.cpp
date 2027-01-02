@@ -926,6 +926,11 @@ static bool PostgresIsIntegerType(const LogicalType &type) {
 	}
 }
 
+static bool PostgresIsNativeIntegerType(const LogicalType &type) {
+	return type.id() == LogicalTypeId::SMALLINT || type.id() == LogicalTypeId::INTEGER ||
+	       type.id() == LogicalTypeId::BIGINT;
+}
+
 static bool PostgresIsNumericType(const LogicalType &type) {
 	return PostgresIsIntegerType(type) || type.id() == LogicalTypeId::DECIMAL || type.id() == LogicalTypeId::FLOAT ||
 	       type.id() == LogicalTypeId::DOUBLE;
@@ -1893,9 +1898,7 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 		}
 	}
 	if (name == "bit_and" || name == "bit_or" || name == "bit_xor") {
-		auto type = InferType(children[0].GetExpression());
-		if (type.id() != LogicalTypeId::SMALLINT && type.id() != LogicalTypeId::INTEGER &&
-		    type.id() != LogicalTypeId::BIGINT) {
+		if (!PostgresIsNativeIntegerType(InferType(children[0].GetExpression()))) {
 			throw PostgresPushdownNotSupported("unsupported bitwise aggregate argument");
 		}
 	}
@@ -2346,7 +2349,9 @@ vector<string> PostgresSQLWriter::WriteComparisonOperands(const vector<reference
 			result.push_back(WriteConstant(*cast_value));
 		} else {
 			auto expr_str = WriteExpression(operands[i].get());
-			if (types[i] != target) {
+			// an uncast integer column keeps its indexes usable
+			bool same_comparison = PostgresIsNativeIntegerType(types[i]) && PostgresIsNativeIntegerType(target);
+			if (types[i] != target && !same_comparison) {
 				expr_str = WriteCast(expr_str, types[i], target);
 			} else if (has_trailing_blanks) {
 				expr_str = "CAST(" + expr_str + " AS TEXT)";
