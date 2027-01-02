@@ -1,0 +1,286 @@
+# name: test/sql/storage/catalog_cache_external_rename_case.test
+# description: With the staleness check, a name in another case finds the table that replaced the one it found
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a second attachment of the same database, the cache of "s" does not see what it executes
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS stale_rename_case CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA stale_rename_case')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Renamed_Mixed" AS SELECT 7 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Replaced_Mixed" AS SELECT 8 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Twin" AS SELECT 1 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."TWIN" AS SELECT 1 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Emptied_Mixed" AS SELECT 1 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Dropped_Twin" AS SELECT 1 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."DROPPED_TWIN" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Rolled_Twin" AS SELECT 1 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."ROLLED_TWIN" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."TRIPLET" AS SELECT 3 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."Triplet" AS SELECT 2 AS x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case.triplet AS SELECT 1 AS x')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+# a cached table is renamed outside of DuckDB to another case
+query I
+SELECT x FROM s.stale_rename_case.renamed_mixed
+----
+7
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_rename_case."Renamed_Mixed" RENAME TO "RENAMED_MIXED"')
+
+query I
+SELECT x FROM s.stale_rename_case.renamed_mixed
+----
+7
+
+# the name is found again by the next statement
+query I
+SELECT x FROM s.stale_rename_case.renamed_mixed
+----
+7
+
+query I
+SELECT x FROM s.stale_rename_case."RENAMED_MIXED"
+----
+7
+
+# the old spelling is one more name in another case
+query I
+SELECT x FROM s.stale_rename_case."Renamed_Mixed"
+----
+7
+
+# a cached table is dropped outside of DuckDB, a new one in another case is first looked up by its own name
+query I
+SELECT x FROM s.stale_rename_case.replaced_mixed
+----
+8
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE stale_rename_case."Replaced_Mixed"')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."REPLACED_MIXED" AS SELECT 9 AS x')
+
+query I
+SELECT x FROM s.stale_rename_case."REPLACED_MIXED"
+----
+9
+
+query I
+SELECT x FROM s.stale_rename_case.replaced_mixed
+----
+9
+
+# a table is dropped and created in another case through DuckDB
+statement ok
+CREATE TABLE s.stale_rename_case."Created_Mixed" (x INTEGER)
+
+statement ok
+INSERT INTO s.stale_rename_case."Created_Mixed" VALUES (7)
+
+query I
+SELECT x FROM s.stale_rename_case.created_mixed
+----
+7
+
+statement ok
+DROP TABLE s.stale_rename_case."Created_Mixed"
+
+statement ok
+CREATE TABLE s.stale_rename_case."CREATED_MIXED" (x INTEGER)
+
+statement ok
+INSERT INTO s.stale_rename_case."CREATED_MIXED" VALUES (8)
+
+query I
+SELECT x FROM s.stale_rename_case.created_mixed
+----
+8
+
+# of two tables that differ in case only, a third spelling keeps finding the same one when both are changed
+statement ok
+SET VARIABLE twin_columns = (SELECT count(*) FROM (DESCRIBE s.stale_rename_case.twin))
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE stale_rename_case."Twin" SET x = 2')
+
+statement ok
+CALL postgres_execute('ext', 'UPDATE stale_rename_case."TWIN" SET x = 3')
+
+statement ok
+SET VARIABLE twin_value = (SELECT x FROM s.stale_rename_case.twin)
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_rename_case."Twin" ADD COLUMN y INTEGER')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_rename_case."TWIN" ADD COLUMN y INTEGER')
+
+query II
+SELECT x = getvariable('twin_value'), count(*) FROM s.stale_rename_case.twin GROUP BY ALL
+----
+true	1
+
+query I
+SELECT count(*) = getvariable('twin_columns') + 1 FROM (DESCRIBE s.stale_rename_case.twin)
+----
+true
+
+# of two tables that differ in case only, the one that a third spelling finds is dropped outside of DuckDB
+query I
+SELECT x FROM s.stale_rename_case.dropped_twin
+----
+2
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE stale_rename_case."DROPPED_TWIN"')
+
+query I
+SELECT x FROM s.stale_rename_case.dropped_twin
+----
+1
+
+# the dropped table is created again, its own name and the third spelling find it
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."DROPPED_TWIN" AS SELECT 3 AS x')
+
+query I
+SELECT x FROM s.stale_rename_case."DROPPED_TWIN"
+----
+3
+
+query I
+SELECT x FROM s.stale_rename_case.dropped_twin
+----
+3
+
+# the same drop through DuckDB in a transaction that is rolled back, the name finds the table again
+query I
+SELECT x FROM s.stale_rename_case.rolled_twin
+----
+2
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.stale_rename_case."ROLLED_TWIN"
+
+query I
+SELECT x FROM s.stale_rename_case.rolled_twin
+----
+1
+
+statement ok
+ROLLBACK
+
+query I
+SELECT x FROM s.stale_rename_case."ROLLED_TWIN"
+----
+2
+
+query I
+SELECT x FROM s.stale_rename_case.rolled_twin
+----
+2
+
+# a cached table loses its last column and a table in another case is created outside of DuckDB
+query I
+SELECT x FROM s.stale_rename_case.emptied_mixed
+----
+1
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_rename_case."Emptied_Mixed" DROP COLUMN x')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE stale_rename_case."EMPTIED_MIXED" AS SELECT 2 AS x')
+
+query I
+SELECT x FROM s.stale_rename_case."EMPTIED_MIXED"
+----
+2
+
+# the first table exists and cannot be loaded, the name stays with it
+statement error
+SELECT x FROM s.stale_rename_case.emptied_mixed
+----
+does not exist
+
+# of three tables that differ in case only, the one that a fourth spelling finds is dropped outside of DuckDB
+query I
+SELECT x FROM s.stale_rename_case.tripleT
+----
+3
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE stale_rename_case."TRIPLET"')
+
+# two cached tables match, none is taken
+statement error
+SELECT x FROM s.stale_rename_case.tripleT
+----
+does not exist
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE stale_rename_case.triplet DROP COLUMN x')
+
+# one cached table is left, but the name belongs to a table that exists and cannot be loaded
+statement error
+SELECT x FROM s.stale_rename_case.triplet
+----
+does not exist
+
+query I
+SELECT x FROM s.stale_rename_case.tripleT
+----
+2
+
+statement ok
+DETACH s
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA stale_rename_case CASCADE')
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled

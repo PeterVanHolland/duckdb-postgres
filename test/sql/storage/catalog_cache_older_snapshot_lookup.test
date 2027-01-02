@@ -1,0 +1,668 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_lookup.test
+# description: A transaction with an older snapshot does not load a table whose name is gone in Postgres
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_snap_t, older_snap_t2, older_snap_other')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "Older''s Snap" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS older_snap_renamed CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "OlderSnapPath" CASCADE')
+
+statement ok
+CREATE TABLE s.older_snap_other (i INTEGER)
+
+statement ok
+CREATE TABLE s.older_snap_t (i INTEGER PRIMARY KEY)
+
+# the first statement of the transaction takes its snapshot
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.older_snap_t
+
+# the catalog tables still show the table to the transaction, its statements do not find it
+statement error con1
+DESCRIBE s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_t'
+----
+0
+
+statement error
+SELECT count(*) FROM s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+# a statement that reads the table
+statement ok
+CREATE TABLE s.older_snap_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.public.older_snap_t
+
+statement error con1
+SELECT count(*) FROM s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+statement ok con1
+ROLLBACK
+
+# a transaction that has written
+statement ok
+CREATE TABLE s.older_snap_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_snap_other VALUES (1)
+
+statement ok
+DROP TABLE s.older_snap_t
+
+statement error con1
+DESCRIBE s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_t'
+----
+0
+
+# a scan loads the tables again that a failed statement has removed from the cache
+statement ok
+CREATE TABLE s.older_snap_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE older_snap_t')
+
+statement error
+SELECT count(*) FROM s.older_snap_t
+----
+relation "public.older_snap_t" does not exist
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_t'
+----
+0
+
+statement ok con1
+COMMIT
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_t'
+----
+0
+
+# a table of the name that was created after the snapshot is another table
+statement ok
+CREATE TABLE s.older_snap_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.older_snap_t
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_t (a VARCHAR, b VARCHAR)')
+
+statement error con1
+DESCRIBE s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_snap_t)
+----
+a,b
+
+statement ok
+DROP TABLE s.older_snap_t
+
+# a table that was renamed
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_t (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_snap_t RENAME TO older_snap_t2')
+
+statement error con1
+DESCRIBE s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_t'
+----
+0
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_snap_t2)
+----
+i
+
+statement ok
+DROP TABLE s.older_snap_t2
+
+# a table that is not cached and still has its name is loaded
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_t (i INTEGER PRIMARY KEY, j VARCHAR)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO older_snap_t VALUES (1, ''a''), (2, ''b''), (3, ''c'')')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+query I con1
+SELECT count(*) FROM s.older_snap_t
+----
+3
+
+statement ok con1
+COMMIT
+
+query I
+SELECT string_agg(column_name || ' ' || coalesce(key, 'no key'), ',') FROM (DESCRIBE s.older_snap_t)
+----
+i PRI,j no key
+
+statement ok
+DROP TABLE s.older_snap_t
+
+# also a table that the transaction has created itself
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TABLE older_snap_t AS SELECT 1 AS i')
+
+query I con1
+SELECT count(*) FROM s.older_snap_t
+----
+1
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE s.older_snap_t
+
+# names that need quotes, in another schema
+statement ok
+CREATE SCHEMA s."Older's Snap"
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap"."Older It''s ""q""" AS SELECT 1 AS i')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+query I con1
+SELECT count(*) FROM s."Older's Snap"."Older It's ""q"""
+----
+1
+
+statement ok con1
+COMMIT
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s."Older's Snap"."Older It's ""q"""
+
+statement error con1
+DESCRIBE s."Older's Snap"."Older It's ""q"""
+----
+does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'Older''s Snap'
+----
+0
+
+# a table in a schema that the role of the transaction may not use is loaded as before
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap".older_snap_t (i INTEGER, j INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s."Older's Snap".older_snap_t)
+----
+i,j
+
+statement ok con1
+ROLLBACK
+
+# there a table that is gone is not loaded either
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap".older_snap_t3 (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE "Older''s Snap".older_snap_t3')
+
+statement error con1
+DESCRIBE s."Older's Snap".older_snap_t3
+----
+Table with name older_snap_t3 does not exist
+
+statement ok con1
+ROLLBACK
+
+# and a table that was renamed
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap".older_snap_t3 (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE "Older''s Snap".older_snap_t3 RENAME TO older_snap_t4')
+
+statement error con1
+DESCRIBE s."Older's Snap".older_snap_t3
+----
+Table with name older_snap_t3 does not exist
+
+statement ok con1
+ROLLBACK
+
+# a table whose schema is gone
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap".older_snap_t2 (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA "Older''s Snap" CASCADE')
+
+statement error con1
+DESCRIBE s."Older's Snap".older_snap_t2
+----
+Table with name older_snap_t2 does not exist
+
+statement ok con1
+ROLLBACK
+
+statement ok
+DROP SCHEMA IF EXISTS s."Older's Snap" CASCADE
+
+# a schema of the name that was created after the snapshot is another schema, the role may not use it
+statement ok
+CREATE SCHEMA s."Older's Snap"
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap".older_snap_t2 (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA "Older''s Snap" CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "Older''s Snap"')
+
+statement error con1
+DESCRIBE s."Older's Snap".older_snap_t2
+----
+Table with name older_snap_t2 does not exist
+
+statement ok con1
+ROLLBACK
+
+statement ok
+DROP SCHEMA IF EXISTS s."Older's Snap" CASCADE
+
+# a schema that was renamed, the role may use it and not the schema that has the name now
+statement ok
+CREATE SCHEMA s."Older's Snap"
+
+statement ok
+CALL postgres_execute('s', 'GRANT USAGE ON SCHEMA "Older''s Snap" TO pg_monitor')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "Older''s Snap".older_snap_t2 (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL ROLE pg_monitor')
+
+statement ok
+CALL postgres_execute('s', 'ALTER SCHEMA "Older''s Snap" RENAME TO older_snap_renamed')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA "Older''s Snap"')
+
+statement error con1
+DESCRIBE s."Older's Snap".older_snap_t2
+----
+Table with name older_snap_t2 does not exist
+
+statement ok con1
+ROLLBACK
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA older_snap_renamed CASCADE')
+
+statement ok
+DROP SCHEMA IF EXISTS s."Older's Snap" CASCADE
+
+# a schema of the search path whose name needs quotes
+statement ok
+CREATE SCHEMA s."OlderSnapPath"
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE "OlderSnapPath".older_snap_p (i INTEGER)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'SET LOCAL search_path = "OlderSnapPath", public')
+
+query I con1
+SELECT count(*) FROM s."OlderSnapPath".older_snap_p
+----
+0
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP SCHEMA s."OlderSnapPath" CASCADE
+
+# a partition that another connection has detached keeps its name, one that it has dropped is not loaded
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_snap_parted, older_snap_part1, older_snap_part2')
+
+# the tables are loaded before the partitions exist, so each partition is looked up in Postgres
+query I
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_parted (i INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_part1 PARTITION OF older_snap_parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_part2 PARTITION OF older_snap_parted FOR VALUES FROM (10) TO (20)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+statement ok
+DROP TABLE s.older_snap_part1
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_snap_parted DETACH PARTITION older_snap_part2')
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_snap_part2)
+----
+i
+
+statement error con1
+DESCRIBE s.older_snap_part1
+----
+Table with name older_snap_part1 does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_part1'
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE older_snap_parted, older_snap_part2')
+
+statement ok
+DROP TABLE s.older_snap_other
+
+statement ok
+DETACH s
+
+# with the staleness check a transaction that has written reads the catalog on its own connection
+statement ok
+SET GLOBAL pg_staleness_query_enabled = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.older_snap_other (i INTEGER)
+
+statement ok
+CREATE TABLE s.older_snap_t (i INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_snap_other VALUES (1)
+
+statement ok
+DROP TABLE s.older_snap_t
+
+statement error con1
+DESCRIBE s.older_snap_t
+----
+Table with name older_snap_t does not exist
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_t'
+----
+0
+
+statement ok
+DROP TABLE s.older_snap_other
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = NULL
+
+statement ok
+DETACH s
+
+# the information schema mode reads a table as before, the information schema has no keys
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.older_snap_other (i INTEGER)
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'older_snap_other'
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE older_snap_t (i INTEGER PRIMARY KEY, j VARCHAR)')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_snap_other
+----
+0
+
+query I con1
+SELECT string_agg(column_name || ' ' || coalesce(key, 'no key'), ',') FROM (DESCRIBE s.older_snap_t)
+----
+i no key,j no key
+
+statement ok con1
+COMMIT
+
+statement ok
+DROP TABLE s.older_snap_t
+
+statement ok
+DROP TABLE s.older_snap_other
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = false
