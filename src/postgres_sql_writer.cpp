@@ -2020,6 +2020,9 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 }
 
 string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
+	if (IsDoubleAverage(func.FunctionName(), func.GetArguments())) {
+		return WriteAverage(WriteAggregate(func, "sum"), WriteAggregate(func, "count"));
+	}
 	auto &children = func.GetArguments();
 	auto name = StringUtil::Lower(func.FunctionName().GetIdentifierName());
 	if (func.Filter() || (func.OrderBy() && !func.OrderBy()->orders.empty()) || PostgresIsAggregateName(name)) {
@@ -2081,6 +2084,26 @@ string PostgresSQLWriter::WriteFunction(const FunctionExpression &func) {
 		                        name);
 	}
 	return WriteFunctionCall(func.FunctionName().GetIdentifierName(), children, func.Distinct(), string());
+}
+
+string PostgresSQLWriter::WriteAverage(const string &sum, const string &count) {
+	// a quotient that rounds to zero is an underflow error in Postgres, and no sum of DuckDB is a negative zero
+	return "(CASE WHEN abs(" + sum + ") <= (" + count + " / 2) * CAST('5e-324' AS DOUBLE PRECISION) THEN (" + sum +
+	       " + 0) * 0 ELSE " + sum + " / " + count + " END)";
+}
+
+bool PostgresSQLWriter::IsDoubleAverage(const Identifier &name, const vector<FunctionArgument> &arguments) {
+	// the avg of Postgres also keeps the squares of the distances, which overflow for values that DuckDB averages
+	return StringUtil::CIEquals(name.GetIdentifierName(), "avg") && arguments.size() == 1 &&
+	       InferType(arguments[0].GetExpression()).id() == LogicalTypeId::DOUBLE;
+}
+
+string PostgresSQLWriter::WriteWindowAverage(const WindowExpression &window) {
+	auto written = WriteWindow(window);
+	const string name = "avg(";
+	D_ASSERT(StringUtil::StartsWith(written, name));
+	auto rest = written.substr(name.size());
+	return WriteAverage("sum(" + rest, "count(" + rest);
 }
 
 static string PostgresWriteWindowBoundary(WindowBoundary boundary, const string &boundary_expr) {
@@ -2445,6 +2468,10 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 		return WriteFunction(expr.Cast<FunctionExpression>());
 	}
 	case ExpressionClass::WINDOW:
+		if (IsDoubleAverage(expr.Cast<WindowExpression>().FunctionName(),
+		                    expr.Cast<WindowExpression>().GetArguments())) {
+			return WriteWindowAverage(expr.Cast<WindowExpression>());
+		}
 		return WriteWindow(expr.Cast<WindowExpression>());
 	case ExpressionClass::COMPARISON: {
 		auto &comparison = expr.Cast<ComparisonExpression>();
