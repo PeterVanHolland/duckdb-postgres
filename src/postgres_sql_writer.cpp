@@ -963,6 +963,10 @@ static bool PostgresHasIdenticalTextFormat(const LogicalType &type, bool explici
 	}
 }
 
+static string PostgresFloat8(const string &expr) {
+	return "CAST(" + expr + " AS DOUBLE PRECISION)";
+}
+
 string PostgresSQLWriter::WriteCast(const ParsedExpression &child, const LogicalType &target_type) {
 	auto source_type = InferType(child);
 	if (source_type.id() == LogicalTypeId::INVALID) {
@@ -991,7 +995,10 @@ string PostgresSQLWriter::WriteCast(const string &child_str, const LogicalType &
 			// Postgres only has a BOOLEAN -> INTEGER cast
 			return cast("CAST(" + child_str + " AS INTEGER)");
 		}
-		// note: both DuckDB and Postgres round doubles to the nearest even integer
+		if (source_id == LogicalTypeId::DOUBLE) {
+			// a DuckDB DOUBLE can be a NUMERIC in Postgres (avg of integers), which rounds halves away from zero
+			return cast(PostgresFloat8(child_str));
+		}
 		if (PostgresIsNumericType(source_type) || source_id == LogicalTypeId::VARCHAR) {
 			return cast(child_str);
 		}
@@ -1068,10 +1075,6 @@ string PostgresSQLWriter::WriteLength(const string &name, const ParsedExpression
 //===--------------------------------------------------------------------===//
 // Scalar function translation
 //===--------------------------------------------------------------------===//
-static string PostgresFloat8(const string &expr) {
-	return "CAST(" + expr + " AS DOUBLE PRECISION)";
-}
-
 //! Normalize a DuckDB date part name, returns an empty string for unsupported parts
 static string PostgresNormalizeDatePart(const string &part) {
 	static const case_insensitive_map_t<string> DATE_PARTS = {
