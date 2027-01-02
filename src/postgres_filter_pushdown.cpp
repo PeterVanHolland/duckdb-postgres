@@ -12,6 +12,8 @@
 
 #include "dbconnector/query/query_writer.hpp"
 
+#include "storage/postgres_capabilities.hpp"
+
 #include "dbconnector/table_scan/filter_pushdown.hpp"
 #include "dbconnector/table_scan/filter_util.hpp"
 
@@ -29,6 +31,36 @@ static string WriteDistinctFrom(ExpressionType distinct_type, const string &colu
 	default:
 		throw InvalidInputException("Unsupported DISTINCT FROM comparion type: %s", EnumUtil::ToString(distinct_type));
 	}
+}
+
+//! No statement of Postgres can hold a text with a NUL byte
+static bool HasNulByteConstant(const Expression &expr) {
+	bool result = false;
+	ExpressionIterator::VisitExpression<BoundConstantExpression>(expr, [&](const BoundConstantExpression &constant) {
+		auto &value = constant.GetValue();
+		if (value.type().id() == LogicalTypeId::VARCHAR && !PostgresCapabilities::SupportsValue(value)) {
+			result = true;
+		}
+	});
+	return result;
+}
+
+void PostgresFilterPushdown::PushdownComplexFilter(ClientContext &, LogicalGet &get, optional_ptr<const FunctionData>,
+                                                   vector<unique_ptr<Expression>> &filters) {
+	bool has_nul_byte = false;
+	for (auto &filter : filters) {
+		has_nul_byte = has_nul_byte || HasNulByteConstant(*filter);
+	}
+	if (!has_nul_byte) {
+		return;
+	}
+	// the filters that the scan already has go to DuckDB as well
+	get.table_filters.VisitFilters([&](const TableFilter &entry, array_ptr<const ProjectionIndex> columns) {
+		auto &filter = ExpressionFilter::GetExpressionFilter(entry, "PostgresFilterPushdown::PushdownComplexFilter");
+		filters.push_back(filter.ToExpression(get, columns));
+	});
+	get.table_filters.ClearFilters();
+	get.function.filter_pushdown = false;
 }
 
 static dbconnector::table_scan::FilterPushdown::Config
