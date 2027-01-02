@@ -1,0 +1,81 @@
+# name: test/sql/storage/attach_composite_array_dimensions.test
+# description: An array field of a composite type is read with the dimensions that Postgres has for it
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the composites are read by the scan
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS composite_dims_t, composite_dims_created_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS composite_dims, composite_dims_created')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE composite_dims AS (a INTEGER, m INTEGER[][], t TEXT[][][], o INTEGER[])')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE composite_dims_t (c composite_dims)')
+
+statement ok
+CALL postgres_execute('s',
+    'INSERT INTO composite_dims_t VALUES (ROW(1, ARRAY[[1, 2], [3, 4]], ARRAY[[[''x'']]], ARRAY[5]))')
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT column_type FROM (DESCRIBE s.composite_dims_t)
+----
+STRUCT(a INTEGER, m INTEGER[][], t VARCHAR[][][], o INTEGER[])
+
+# a type that is created through the attachment and loaded from Postgres again
+statement ok
+CREATE TYPE s.composite_dims_created AS STRUCT(a INTEGER, m INTEGER[][], t VARCHAR[][][], o INTEGER[])
+
+statement ok
+CREATE TABLE s.composite_dims_created_t (c s.composite_dims_created)
+
+statement ok
+INSERT INTO s.composite_dims_created_t VALUES ({'a': 1, 'm': [[1, 2], [3, 4]], 't': [[['x']]], 'o': [5]})
+
+statement ok
+CALL postgres_clear_cache()
+
+# in binary and in text
+foreach text_protocol false true
+
+statement ok
+SET pg_use_text_protocol = {text_protocol}
+
+query I
+SELECT c FROM s.composite_dims_t
+----
+{'a': 1, 'm': [[1, 2], [3, 4]], 't': [[[x]]], 'o': [5]}
+
+query I
+SELECT c FROM s.composite_dims_created_t
+----
+{'a': 1, 'm': [[1, 2], [3, 4]], 't': [[[x]]], 'o': [5]}
+
+endloop
+
+statement ok
+RESET pg_use_text_protocol
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE composite_dims_t, composite_dims_created_t')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE composite_dims, composite_dims_created')
