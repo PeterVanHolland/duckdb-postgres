@@ -13,6 +13,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/thread.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -75,7 +76,10 @@ public:
 	virtual optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry);
 	//! keep_names preserves the names in other cases
 	void ClearEntries(bool keep_names = false);
-	//! The number of times that all the entries were removed from the cache
+	//! The cached entries, nothing is loaded
+	vector<shared_ptr<CatalogEntry>> GetCachedEntries();
+	bool HasCachedEntries();
+	//! The number of times that the cache of the set was cleared
 	idx_t Clears() const {
 		return clears;
 	}
@@ -136,10 +140,14 @@ protected:
 	//! advance must not be used when something could have changed since then
 	virtual void VerifyPreloadedEntries(const PostgresStalenessCheck &check) {
 	}
-	//! Called with load_lock held when all the entries are removed from the cache: entries that were read from
+	//! Called with load_lock held when the entries are removed from the cache, entries that were read from
 	//! Postgres in advance are older than what has made the cache invalid
 	virtual void EntriesCleared() {
 	}
+	//! Called after EntriesCleared for an entry that the clear has left in the cache
+	virtual void EntryStays(const shared_ptr<CatalogEntry> &entry) {
+	}
+	void ClearEntriesExcept(const reference_set_t<CatalogEntry> &stay);
 	void TryLoadEntries(ClientContext &context, PostgresTransaction &transaction);
 
 	//! Reads the revision markers of the set (or of one entry), on the connection of the transaction or on a
@@ -180,7 +188,7 @@ private:
 	//! Runs LoadEntries, must be called with load_lock held
 	void LoadEntriesLocked(ClientContext &context, PostgresTransaction &transaction);
 	//! Must be called with load_lock held
-	void ClearEntriesLocked(bool keep_names = false);
+	void ClearEntriesLocked(bool keep_names = false, optional_ptr<const reference_set_t<CatalogEntry>> stay = nullptr);
 	//! Returns with entry_lock held
 	unique_lock<mutex> LoadEntriesForRead(ClientContext &context, PostgresTransaction &transaction);
 	//! Looks up a cached entry, entry_name is set to its name in Postgres if the entry is (or was) cached. Must be
@@ -256,6 +264,17 @@ public:
 	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
 	//! Whether entries of transactions that did not commit are kept for the next load
 	bool HasKeptEntries();
+	vector<shared_ptr<CatalogEntry>> GetKeptEntries();
+	//! A transaction that changes an entry of the set tells its start and its end
+	void ChangeStarted() {
+		changers++;
+	}
+	void ChangeEnded() {
+		changers--;
+	}
+	bool HasChangers() const {
+		return changers > 0;
+	}
 	//! Takes the entries that a transaction created out and puts the entries that it removed back, for a set that
 	//! is not read again
 	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &removed,
@@ -279,9 +298,11 @@ protected:
 	//! reload with an older snapshot (not current) keeps these changes and what it removes for the next reload
 	void ReconcileEntries(PostgresTransaction &transaction, bool current,
 	                      const std::function<bool(CatalogEntry &)> &stays);
-	//! Keeps the cached entries at a reload by a connection that does not read the set, false when it is no such
-	//! reload
-	bool RestoreWithInformationSchema(ClientContext &context, PostgresTransaction &transaction);
+	//! Keeps the cached entries that stay at a reload by a connection that does not read the set, false when it is
+	//! no such reload. What a reload that is not current takes out is kept for the next one
+	bool RestoreWithInformationSchema(
+	    ClientContext &context, PostgresTransaction &transaction,
+	    const std::function<bool(CatalogEntry &)> &stays = [](CatalogEntry &) { return true; }, bool current = true);
 
 protected:
 	PostgresSchemaEntry &schema;
@@ -289,6 +310,10 @@ protected:
 	atomic<bool> reload {false};
 	atomic<idx_t> loads_started {0};
 	atomic<idx_t> loads_ended {0};
+	//! The clears of the cache that the last load has seen, with the load lock held
+	idx_t cache_clears;
+	//! The transactions that have changed an entry and have not ended
+	atomic<idx_t> changers {0};
 
 private:
 	mutex changed_lock;

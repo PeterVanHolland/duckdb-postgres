@@ -69,6 +69,11 @@ public:
 	string GetEntryName(ClientContext &context, CatalogType type, const string &name);
 	//! Remove all tables from the cache
 	void InvalidateTables();
+	//! Whether the schema has types or indexes that the connection does not read from Postgres, in the cache or
+	//! dropped by a transaction that has not ended or did not commit
+	bool HasUnreadEntries(ClientContext &context);
+	//! Removes the tables from the cache, the types and the indexes are read again by a connection that reads them
+	void ClearReadEntries();
 	//! Loads the tables, types and indexes again at the next use, after a statement with CASCADE
 	void InvalidateDependents(ClientContext &context);
 	//! Remove the entries that Postgres changes together with a table or an index from the cache, when a DDL

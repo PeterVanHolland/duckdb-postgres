@@ -296,6 +296,24 @@ void PostgresSchemaEntry::InvalidateTables() {
 	tables.ClearEntries();
 }
 
+bool PostgresSchemaEntry::HasUnreadEntries(ClientContext &context) {
+	vector<reference<PostgresInSchemaSet>> sets {types, indexes};
+	for (auto &set : sets) {
+		// a rollback brings back what a transaction has dropped
+		bool restores = set.get().HasChangers() || set.get().HasKeptEntries();
+		if (!set.get().ReadsFromPostgres(context) && (restores || set.get().HasCachedEntries())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void PostgresSchemaEntry::ClearReadEntries() {
+	tables.ClearEntries();
+	types.ReloadAtNextUse();
+	indexes.ReloadAtNextUse();
+}
+
 void PostgresSchemaEntry::InvalidateDependents(ClientContext &context) {
 	vector<reference<PostgresInSchemaSet>> sets {tables, types, indexes};
 	for (auto &set : sets) {
