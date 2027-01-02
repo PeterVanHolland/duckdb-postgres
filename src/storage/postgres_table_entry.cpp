@@ -47,11 +47,38 @@ PostgresTableEntry::PostgresTableEntry(Catalog &catalog, SchemaCatalogEntry &sch
 		                        columns.LogicalColumnCount(), postgres_types.size(), column_defaults.size());
 	}
 	approx_num_pages.store(info.approx_num_pages, std::memory_order_release);
+	partial_constraints = info.partial_constraints;
 	has_children = info.has_children;
 }
 
 const ColumnList &PostgresTableEntry::GetColumns() const {
 	return columns;
+}
+
+unique_ptr<CreateInfo> PostgresTableEntry::GetInfo() const {
+	auto result = TableCatalogEntry::GetInfo();
+	auto &copies = result->Cast<CreateTableInfo>().constraints;
+	vector<unique_ptr<Constraint>> kept;
+	for (idx_t i = 0; i < copies.size(); i++) {
+		bool holds = partial_constraints.find(i) == partial_constraints.end();
+		if (holds && copies[i]->type == ConstraintType::UNIQUE) {
+			auto keys = copies[i]->Cast<UniqueConstraint>().GetLogicalIndexes(columns);
+			auto is_exact = [&](const LogicalIndex &key) {
+				return ReadsExactValues(key);
+			};
+			holds = std::all_of(keys.begin(), keys.end(), is_exact);
+		}
+		if (holds) {
+			kept.push_back(std::move(copies[i]));
+		}
+	}
+	copies = std::move(kept);
+	return result;
+}
+
+bool PostgresTableEntry::ReadsExactValues(LogicalIndex column) const {
+	// two values of a NUMERIC that is read as DOUBLE can be one value
+	return postgres_types[column.index].info != PostgresTypeAnnotation::NUMERIC_AS_DOUBLE;
 }
 
 unique_ptr<BaseStatistics> PostgresTableEntry::GetStatistics(ClientContext &context, column_t column_id) {

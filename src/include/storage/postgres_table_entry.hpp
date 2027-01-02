@@ -16,6 +16,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "postgres_utils.hpp"
 
 namespace duckdb {
@@ -55,6 +56,8 @@ struct PostgresTableInfo {
 	vector<PostgresColumnType> postgres_column_types;
 	vector<PostgresColumnDefault> column_defaults;
 	int64_t approx_num_pages = 0;
+	//! Positions of the constraints that leave out rows that a scan returns
+	unordered_set<idx_t> partial_constraints;
 	//! Whether the rows of the table can be stored in other tables (partitions, inheritance children)
 	bool has_children = false;
 	unordered_map<int64_t, idx_t> attnum_to_logical;
@@ -67,6 +70,10 @@ public:
 
 public:
 	const ColumnList &GetColumns() const override;
+	//! Describes the table as DuckDB can create it, without a constraint that the rows of a scan can break
+	unique_ptr<CreateInfo> GetInfo() const override;
+	//! Whether a scan returns the values of a column as Postgres compares them
+	bool ReadsExactValues(LogicalIndex column) const;
 
 	unique_ptr<BaseStatistics> GetStatistics(ClientContext &context, column_t column_id) override;
 
@@ -114,6 +121,9 @@ public:
 	vector<PostgresColumnDefault> column_defaults;
 	//! The approximate number of pages a table consumes in Postgres
 	std::atomic<int64_t> approx_num_pages;
+	//! Positions of the constraints that leave out rows that a scan returns, those of inheritance children or of a
+	//! partition without the index of the constraint
+	unordered_set<idx_t> partial_constraints;
 	//! Whether the rows of the table can be stored in other tables: a partitioned table, or a table that has (or
 	//! had) inheritance children. A ctid does not identify a row of such a table
 	bool has_children = false;

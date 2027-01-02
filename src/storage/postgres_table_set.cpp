@@ -16,6 +16,7 @@
 #include "postgres_conversion.hpp"
 #include "postgres_utils.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "storage/postgres_index_set.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "storage/postgres_schema_entry.hpp"
 
@@ -48,6 +49,16 @@ static string GetColumnDefaultExpression(PostgresVersion version) {
 	}
 	result += " WHEN pg_attribute.atthasdef THEN 'd' END";
 	return result;
+}
+
+//! Expression that is true for a constraint that leaves out rows of a scan of its table
+static string GetConstraintSkipsRowsExpression(PostgresVersion version) {
+	string is_valid = "true";
+	if (version >= PostgresVersion(9, 0)) {
+		// conindid is the index of the constraint, the server can hash the few indexes that are not valid
+		is_valid = "NOT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = conindid AND NOT indisvalid)";
+	}
+	return "NOT (" + PostgresIndexSet::GetCoversTableCondition(is_valid) + ")";
 }
 
 //! Redshift late-binding views (CREATE VIEW ... WITH NO SCHEMA BINDING) have no pg_attribute entries (relnatts = 0),
@@ -110,7 +121,8 @@ SELECT pg_namespace.oid AS namespace_id, relname, NULL relpages, NULL attname, N
     NULL type_modifier, NULL ndim, NULL attnum, NULL AS notnull,
     pg_constraint.oid AS constraint_id, contype AS constraint_type,
     conkey AS constraint_key, NULL AS type_schema,
-    NULL AS column_comment, NULL AS table_comment, NULL AS column_default, NULL AS has_children,
+    NULL AS column_comment, NULL AS table_comment, NULL AS column_default,
+    (${CONSTRAINT_SKIPS_ROWS}) AS has_children,
     NULL AS type_oid
 FROM pg_class
 JOIN pg_namespace ON relnamespace = pg_namespace.oid
@@ -127,6 +139,7 @@ ORDER BY namespace_id, relname, attnum, constraint_id;
 	}
 	condition += table_condition;
 	base_query = StringUtil::Replace(base_query, "${COLUMN_DEFAULT}", GetColumnDefaultExpression(version));
+	base_query = StringUtil::Replace(base_query, "${CONSTRAINT_SKIPS_ROWS}", GetConstraintSkipsRowsExpression(version));
 	base_query = StringUtil::Replace(
 	    base_query, "${LATE_BINDING_VIEWS}",
 	    version.type_v == PostgresInstanceType::REDSHIFT ? GetRedshiftLateBindingViewQuery() : string());
@@ -256,6 +269,9 @@ void PostgresTableSet::AddConstraint(PostgresResult &result, idx_t row, Postgres
 		columns.push_back(create_info.columns.GetColumn(LogicalIndex(entry->second)).Name());
 	}
 
+	if (result.GetBool(row, 16)) {
+		table_info.partial_constraints.insert(create_info.constraints.size());
+	}
 	create_info.constraints.push_back(make_uniq<UniqueConstraint>(std::move(columns), constraint_type == "p"));
 }
 
@@ -359,12 +375,16 @@ string PostgresTableSet::GetStalenessQuery(ClientContext &context, const string 
 	}
 	// The revision marker of a table is made of the xmin of the catalog rows that the table entry is loaded from.
 	// pg_class alone is not enough: e.g. DROP COLUMN and RENAME COLUMN only update pg_attribute
+	// an index that becomes valid updates none of these rows, the indexes that are not valid are listed
 	string base_query = R"(
 SELECT pg_class.oid, relname, pg_class.xmin::text
     || ':' || COALESCE((SELECT string_agg(attnum::text || '.' || pg_attribute.xmin::text, ',' ORDER BY attnum)
         FROM pg_attribute WHERE attrelid = pg_class.oid AND attnum > 0), '')
     || ':' || COALESCE((SELECT string_agg(pg_constraint.oid::text || '.' || pg_constraint.xmin::text, ','
         ORDER BY pg_constraint.oid) FROM pg_constraint WHERE conrelid = pg_class.oid AND contype IN ('p', 'u')), '')
+    || ':' || CASE WHEN EXISTS (SELECT 1 FROM pg_index WHERE indrelid = pg_class.oid AND NOT indisvalid)
+        THEN (SELECT string_agg(indexrelid::text, ',' ORDER BY indexrelid) FROM pg_index
+            WHERE indrelid = pg_class.oid AND NOT indisvalid) ELSE '' END
     || ':' || COALESCE((SELECT string_agg(objsubid::text || '.' || pg_description.xmin::text, ',' ORDER BY objsubid)
         FROM pg_description WHERE objoid = pg_class.oid AND classoid = 'pg_class'::regclass), '')
 FROM pg_class

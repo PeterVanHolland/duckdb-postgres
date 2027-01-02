@@ -1,0 +1,216 @@
+# name: test/sql/storage/attach_copy_from_database_constraints.test
+# description: COPY FROM DATABASE leaves out a constraint that the rows of a scan can break
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS copy_cons CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA copy_cons')
+
+# two values of a NUMERIC key that DuckDB reads as one DOUBLE
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.num (n NUMERIC PRIMARY KEY)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.num VALUES (9007199254740992), (9007199254740993)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.num_unique (k INTEGER PRIMARY KEY, u NUMERIC UNIQUE)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.num_unique VALUES (1, 9007199254740992), (2, 9007199254740993)')
+
+# a key of two columns breaks with one NUMERIC
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.num_pair (k INTEGER, n NUMERIC, PRIMARY KEY (k, n))')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.num_pair VALUES (1, 9007199254740992), (1, 9007199254740993)')
+
+# a NUMERIC(20,2) is read as a DECIMAL with every digit
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.exact (d NUMERIC(20,2) PRIMARY KEY, i INTEGER UNIQUE)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.exact VALUES (1.25, 1), (2.50, 2)')
+
+# Postgres checks the key of an inheritance parent without the rows of its child
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.parent (k INTEGER PRIMARY KEY)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.child () INHERITS (copy_cons.parent)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.parent VALUES (1)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.child VALUES (1)')
+
+# the key of a partitioned table holds for the rows of its partitions
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.part (k INTEGER PRIMARY KEY) PARTITION BY RANGE (k)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.part_1 PARTITION OF copy_cons.part FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.part VALUES (1), (2)')
+
+# a constraint of a partitioned table alone leaves the rows of a partition unchecked, another constraint holds
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.alone (k INTEGER, v INTEGER) PARTITION BY RANGE (k)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE copy_cons.alone_1 PARTITION OF copy_cons.alone FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ONLY copy_cons.alone ADD CONSTRAINT alone_k UNIQUE (k)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE ONLY copy_cons.alone ADD CONSTRAINT alone_v_k UNIQUE (v, k)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE copy_cons.alone ADD CONSTRAINT alone_k_v UNIQUE (k, v)')
+
+statement ok
+CALL postgres_execute('ext', 'INSERT INTO copy_cons.alone VALUES (1, 1), (1, 2)')
+
+statement ok
+DETACH ext
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'copy_cons')
+
+statement ok
+ATTACH ':memory:' AS target
+
+statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
+COPY FROM DATABASE s TO target
+
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs()
+WHERE message LIKE 'COPY FROM DATABASE: % without the constraint %' ORDER BY ALL
+----
+table "copy_cons.alone" is copied without the constraint "alone_k": its index is not valid
+table "copy_cons.alone" is copied without the constraint "alone_v_k": its index is not valid
+table "copy_cons.num" is copied without the constraint "num_pkey": different NUMERIC values can be the same DOUBLE value
+table "copy_cons.num_pair" is copied without the constraint "num_pair_pkey": different NUMERIC values can be the same DOUBLE value
+table "copy_cons.num_unique" is copied without the constraint "num_unique_u_key": different NUMERIC values can be the same DOUBLE value
+table "copy_cons.parent" is copied without the constraint "parent_pkey": the rows of the inheritance children are copied too
+
+statement ok
+CALL disable_logging()
+
+# a connection with the information schema uses DuckDB's own copy, with the tables that another connection has read
+statement ok con1
+SET SESSION pg_use_information_schema_introspection = true
+
+statement ok
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's'
+
+statement ok
+ATTACH ':memory:' AS own
+
+statement ok con1
+COPY FROM DATABASE s TO own
+
+foreach db target own
+
+query III
+SELECT table_name, constraint_type, constraint_column_names FROM duckdb_constraints()
+WHERE database_name = '{db}' AND constraint_type <> 'NOT NULL' ORDER BY ALL
+----
+alone	UNIQUE	[k, v]
+alone_1	UNIQUE	[k, v]
+exact	PRIMARY KEY	[d]
+exact	UNIQUE	[i]
+num_unique	PRIMARY KEY	[k]
+part	PRIMARY KEY	[k]
+part_1	PRIMARY KEY	[k]
+
+statement ok
+USE {db}.copy_cons
+
+query IIIIIII
+SELECT (SELECT count(*) FROM num), (SELECT count(*) FROM num_unique), (SELECT count(*) FROM exact),
+       (SELECT count(*) FROM parent), (SELECT count(*) FROM part), (SELECT count(*) FROM alone),
+       (SELECT count(*) FROM num_pair)
+----
+2	2	2	2	2	2	2
+
+endloop
+
+# the attachment still has every constraint, an INSERT with ON CONFLICT needs them
+query III
+SELECT table_name, constraint_type, constraint_column_names FROM duckdb_constraints()
+WHERE database_name = 's' AND constraint_type <> 'NOT NULL' ORDER BY ALL
+----
+alone	UNIQUE	[k]
+alone	UNIQUE	[k, v]
+alone	UNIQUE	[v, k]
+alone_1	UNIQUE	[k, v]
+exact	PRIMARY KEY	[d]
+exact	UNIQUE	[i]
+num	PRIMARY KEY	[n]
+num_pair	PRIMARY KEY	[k, n]
+num_unique	PRIMARY KEY	[k]
+num_unique	UNIQUE	[u]
+parent	PRIMARY KEY	[k]
+part	PRIMARY KEY	[k]
+part_1	PRIMARY KEY	[k]
+
+statement ok
+INSERT INTO s.parent VALUES (1) ON CONFLICT (k) DO NOTHING
+
+query I
+SELECT count(*) FROM s.parent
+----
+2
+
+# the statement of a table shows what DuckDB can create
+query I
+SELECT sql FROM duckdb_tables() WHERE database_name = 's' AND table_name IN ('num', 'exact') ORDER BY table_name
+----
+CREATE TABLE copy_cons."exact"(d DECIMAL(20,2), i INTEGER, PRIMARY KEY(d), UNIQUE(i));
+CREATE TABLE copy_cons.num(n DOUBLE NOT NULL);
+
+# with the staleness check a table is loaded again once the index of one of its constraints is valid
+statement ok
+SET pg_staleness_query_enabled = true
+
+query I
+SELECT sql FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'alone'
+----
+CREATE TABLE copy_cons.alone(k INTEGER, v INTEGER, UNIQUE(k, v));
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DELETE FROM copy_cons.alone WHERE v = 2')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER TABLE copy_cons.alone_1 ADD CONSTRAINT alone_1_k UNIQUE (k)')
+
+statement ok
+CALL postgres_execute('ext', 'ALTER INDEX copy_cons.alone_k ATTACH PARTITION copy_cons.alone_1_k')
+
+query I
+SELECT sql FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'alone'
+----
+CREATE TABLE copy_cons.alone(k INTEGER, v INTEGER, UNIQUE(k), UNIQUE(k, v));
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA copy_cons CASCADE')
