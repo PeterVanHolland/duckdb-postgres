@@ -29,7 +29,7 @@ void PostgresClearCacheFunction::ClearPostgresCaches(ClientContext &context) {
 		if (catalog.GetCatalogType() != "postgres") {
 			continue;
 		}
-		catalog.Cast<PostgresCatalog>().ClearCache();
+		catalog.Cast<PostgresCatalog>().ClearCache(context);
 	}
 }
 

@@ -33,6 +33,8 @@ namespace duckdb {
 class PostgresCatalog;
 class PostgresSchemaEntry;
 struct PostgresCacheInvalidation;
+struct PostgresDescendants;
+struct PostgresIndexedColumns;
 
 class PostgresCatalog : public Catalog {
 public:
@@ -146,9 +148,46 @@ public:
 
 	static dbconnector::attached::AttachedCatalog Lookup(ClientContext &ctx, const Identifier &name);
 
-	void ClearCache();
+	void ClearCache(ClientContext &context);
 	//! Whether the scans of the tables check that the types of the columns are still the ones in the catalog
 	bool CheckColumnTypes(ClientContext &context) const;
+	//! The number of times that the cache was cleared
+	idx_t CacheClears() const;
+	//! Reads whether Postgres has the tables, and their columns
+	void ReadIndexedColumns(ClientContext &context, vector<PostgresIndexedColumns> &tables);
+	//! The start and the end of a transaction's read of the list of schemas with an older snapshot
+	void OlderSchemaReadStarted();
+	void OlderSchemaReadEnded();
+	//! See PostgresSchemaSet::ChangesStarted
+	void SchemaChangesStarted();
+	void SchemaChangesEnded();
+	//! The schema with exactly the name that Postgres has given for a column type. A list of schemas without it is
+	//! read again, with or without the staleness check
+	optional_ptr<SchemaCatalogEntry> GetTypeSchema(ClientContext &context, const string &schema_name);
+	//! The schemas that a transaction has dropped or created and committed, see PostgresSchemaSet::ChangesCommitted
+	void SchemaChangesCommitted(const changed_entries_t &changed);
+	//! The schemas that a transaction has dropped or created and not committed, see PostgresSchemaSet::UndoChanges
+	void UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
+	                       const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
+	//! Loads the tables, types and indexes of all schemas again, after a statement with CASCADE
+	void InvalidateDependents(ClientContext &context);
+	//! The same for the cached schemas without a query, after a statement that has failed in Postgres
+	void InvalidateCachedDependents(ClientContext &context);
+	//! The tables with cached indexes in all schemas as Postgres has them, read before a statement that drops or
+	//! renames. Partitions and children follow their table, a CASCADE reaches columns of other tables. Without the
+	//! information schema only a statement that changes columns needs them, for the definitions of the indexes
+	vector<PostgresIndexedColumns> GetIndexedColumns(ClientContext &context, bool changes_columns = false);
+	void IndexedColumnsChanged(ClientContext &context, const vector<PostgresIndexedColumns> &columns_before,
+	                           bool renamed);
+	//! Reads the indexes of the descendants of a table again after a column of the table is renamed
+	void ReloadIndexesOfChildren(ClientContext &context, const string &schema_name, const string &table_name);
+	//! The partitions and children of a cached table, read before a statement drops it
+	PostgresDescendants GetDescendants(ClientContext &context, const string &schema_name, const string &table_name);
+	//! Takes the tables that Postgres has dropped with their parent out of the cache
+	void InvalidateDescendants(ClientContext &context, const PostgresDescendants &descendants);
+	//! Notes what the cache needs from before the statement of an invalidation runs
+	void PrepareInvalidation(ClientContext &context, PostgresCacheInvalidation &invalidation);
+	void InvalidateEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 	void InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation);
 
 	//! Staleness checks: the snapshot of the server that a check has read outside of a transaction, with
@@ -181,6 +220,10 @@ private:
 	                                      optional_ptr<string> time_zone);
 	//! Statements to run before a pushed down query (e.g. aligning the session time zone with DuckDB's)
 	vector<string> GetRemotePushdownPreliminaryQueries(ClientContext &context, bool requires_time_zone);
+	//! The schemas as a list, a load of one of their sets must not run inside a scan of the schemas
+	vector<reference<PostgresSchemaEntry>> GetSchemaEntries(ClientContext &context);
+	//! The cached schema of this name, the transaction keeps it until its end
+	optional_ptr<PostgresSchemaEntry> GetCachedSchema(ClientContext &context, const string &schema_name);
 
 	static unique_ptr<SecretEntry> GetSecretEntry(ClientContext &ctx, const std::string &secret_name);
 	static string CreateConnectionString(optional_ptr<SecretEntry> secret_entry, const string &attach_path);

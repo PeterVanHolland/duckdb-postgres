@@ -907,9 +907,9 @@ public:
 			AddConstraint(constraint);
 		}
 		// the tables are read as Postgres has created them
-		target.ClearCache();
+		target.ClearCache(context);
 		CopyViews();
-		target.ClearCache();
+		target.ClearCache(context);
 	}
 
 private:
@@ -1877,6 +1877,8 @@ struct PostgresSourceTable {
 	string label;
 	//! pg_class.relkind
 	char kind;
+	//! Whether the rows of inheritance children are copied with the table, its keys do not cover them
+	bool has_child_rows = false;
 
 	string Schema() const {
 		return entry.ParentSchema().name.GetIdentifierName();
@@ -1937,7 +1939,8 @@ private:
 	void CollectRelations() {
 		auto result = Query("SELECT c.oid, n.nspname, c.relname, c.relkind, "
 		                    "has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'), "
-		                    "c.relispopulated FROM pg_catalog.pg_class c "
+		                    "c.relispopulated, c.relkind <> 'p' AND EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i "
+		                    "WHERE i.inhparent = c.oid) FROM pg_catalog.pg_class c "
 		                    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
 		                    "WHERE c.relkind IN ('r', 'p', 'f', 'm', 'v') AND n.nspname IN (" +
 		                    schema_list + ") AND " + NotInExtension("pg_class", "c.oid") +
@@ -1983,6 +1986,7 @@ private:
 			}
 			names.insert(label);
 			tables.emplace_back(entry->Cast<PostgresTableEntry>(), std::move(oid), std::move(label), kind);
+			tables.back().has_child_rows = result->GetBool(row, 6);
 		}
 	}
 };
@@ -2710,7 +2714,8 @@ private:
 		auto info = make_uniq<CreateIndexInfo>();
 		info->table = table.name;
 		info->index_type = "ART";
-		info->constraint_type = index.is_unique ? IndexConstraintType::UNIQUE : IndexConstraintType::NONE;
+		bool is_unique = index.is_unique && !source_table->second.get().has_child_rows;
+		info->constraint_type = is_unique ? IndexConstraintType::UNIQUE : IndexConstraintType::NONE;
 		info->on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
 		info->comment = index.comment;
 		info->SetQualifiedName(GetTargetName(index.schema, index.name));
@@ -2745,6 +2750,11 @@ private:
 		} catch (std::exception &ex) {
 			report.WarnSkipped("index", index.label, GetSkipReason(ex));
 			return;
+		}
+		if (index.is_unique && !is_unique) {
+			report.Warn(StringUtil::Format("index \"%s\" is copied without UNIQUE: the rows of the inheritance "
+			                               "children are copied too",
+			                               index.label));
 		}
 		if (index.nulls_not_distinct) {
 			report.Warn(StringUtil::Format("index \"%s\" is copied without NULLS NOT DISTINCT", index.label));
@@ -2958,7 +2968,7 @@ public:
 		} else {
 			auto &postgres_catalog = source_catalog.Cast<PostgresCatalog>();
 			// other clients can have changed the tables
-			postgres_catalog.ClearCache();
+			postgres_catalog.ClearCache(context.client);
 			CopyFromPostgresSource source(context.client, postgres_catalog, true);
 			CopySchemaFromPostgres(context.client, source, target_catalog).Copy();
 		}
@@ -3079,7 +3089,7 @@ static unique_ptr<LogicalOperator> BindCopyData(ClientContext &context, Binder &
 	if (IsPostgresCatalog(target_catalog)) {
 		auto &postgres_catalog = target_catalog.Cast<PostgresCatalog>();
 		// the types of the columns are not checked again while the rows are written
-		postgres_catalog.ClearCache();
+		postgres_catalog.ClearCache(context);
 		CopyToPostgresSource source(context, source_catalog, postgres_catalog, false);
 		for (auto &table : source.tables) {
 			QualifiedName target_name(target_catalog.GetName(), Identifier(table.schema), table.entry.name);
