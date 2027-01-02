@@ -1,0 +1,145 @@
+# name: test/sql/storage/attach_geometric_arrays.test
+# description: Scans of arrays of the geometric types that are read as lists of doubles, with every read protocol
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS geometric_arrays, geometric_values, geometric_dimensions')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE geometric_arrays (id INT, l LINE[], ls LSEG[], b BOX[], pa PATH[],
+pg POLYGON[], c CIRCLE[], l2 LINE[][], b2 BOX[][], ls2 LSEG[][])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO geometric_arrays VALUES
+(1, ARRAY[line ''{1,-1,0}'', line ''{2,3,4}''], ARRAY[lseg ''[(1,2),(3,4)]'', NULL],
+ARRAY[box ''(3,4),(1,2)'', box ''(7,8),(5,6)'', NULL], ARRAY[path ''[(1,2),(3,4)]'', path ''((1,2),(3,4),(5,6))''],
+ARRAY[polygon ''((1,2),(3,4))''], ARRAY[circle ''<(1,2),3>'', circle ''<(4,5),6>''],
+ARRAY[ARRAY[line ''{1,-1,0}''], ARRAY[line ''{2,3,4}'']],
+ARRAY[ARRAY[box ''(3,4),(1,2)'', box ''(7,8),(5,6)''], ARRAY[box ''(1,1),(0,0)'', NULL]],
+ARRAY[ARRAY[lseg ''[(1,2),(3,4)]'']]),
+(2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(3, ''{}'', ''{}'', ''{}'', ''{}'', ''{}'', ''{}'', ''{}'', ''{}'', ''{}''),
+(4, ARRAY[line ''{1e20,-1.5e-7,0.1}''], ARRAY[lseg ''[(Infinity,-Infinity),(NaN,-0)]''],
+ARRAY[box ''(1e300,2),(-1e-300,0.30000000000000004)''], NULL, NULL, ARRAY[circle ''<(-1.25,2.5),1e-10>''],
+NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE geometric_values AS SELECT 1 AS id, line ''{1,-1,0}'' AS l,
+lseg ''[(1,2),(3,4)]'' AS ls, box ''(3,4),(1,2)'' AS b, path ''((1,2),(3,4),(5,6))'' AS pa,
+polygon ''((1,2),(3,4))'' AS pg, circle ''<(1,2),3>'' AS c')
+
+# Postgres stores an array with two dimensions in a column that is declared with one
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE geometric_dimensions AS SELECT
+ARRAY[ARRAY[polygon ''((1,2),(3,4))'', polygon ''((5,6),(7,8))'']]::POLYGON[] AS pg,
+ARRAY[ARRAY[line ''{1,-1,0}'', line ''{2,3,4}'']]::LINE[] AS l')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode = '{mode}'
+
+query III
+SELECT id, l, ls FROM s.geometric_arrays ORDER BY id
+----
+1	[[1.0, -1.0, 0.0], [2.0, 3.0, 4.0]]	[[1.0, 2.0, 3.0, 4.0], NULL]
+2	NULL	NULL
+3	[]	[]
+4	[[1e+20, -1.5e-07, 0.1]]	[[inf, -inf, nan, -0.0]]
+
+query III
+SELECT id, b, pg FROM s.geometric_arrays ORDER BY id
+----
+1	[[3.0, 4.0, 1.0, 2.0], [7.0, 8.0, 5.0, 6.0], NULL]	[[1.0, 2.0, 3.0, 4.0]]
+2	NULL	NULL
+3	[]	[]
+4	[[1e+300, 2.0, -1e-300, 0.30000000000000004]]	NULL
+
+query III
+SELECT id, pa, c FROM s.geometric_arrays ORDER BY id
+----
+1	[[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]]	[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+2	NULL	NULL
+3	[]	[]
+4	NULL	[[-1.25, 2.5, 1e-10]]
+
+# arrays with two dimensions
+query II
+SELECT id, l2 FROM s.geometric_arrays ORDER BY id
+----
+1	[[[1.0, -1.0, 0.0]], [[2.0, 3.0, 4.0]]]
+2	NULL
+3	[]
+4	NULL
+
+query I
+SELECT b2 FROM s.geometric_arrays WHERE id = 1
+----
+[[[3.0, 4.0, 1.0, 2.0], [7.0, 8.0, 5.0, 6.0]], [[1.0, 1.0, 0.0, 0.0], NULL]]
+
+# the types outside of an array
+query IIII
+SELECT id, l, ls, b FROM s.geometric_values
+----
+1	[1.0, -1.0, 0.0]	[1.0, 2.0, 3.0, 4.0]	[3.0, 4.0, 1.0, 2.0]
+
+query III
+SELECT pa, pg, c FROM s.geometric_values
+----
+[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]	[1.0, 2.0, 3.0, 4.0]	[1.0, 2.0, 3.0]
+
+endloop
+
+statement ok
+SET pg_query_mode = 'COPY_BINARY'
+
+query I
+SELECT ls2 FROM s.geometric_arrays WHERE id = 1
+----
+[[[1.0, 2.0, 3.0, 4.0]]]
+
+statement error
+SELECT pg FROM s.geometric_dimensions
+----
+Expected an array with 1 dimensions, but this array has 2 dimensions
+
+statement error
+SELECT l FROM s.geometric_dimensions
+----
+Expected an array with 1 dimensions, but this array has 2 dimensions
+
+# the text parser drops the quotes inside an array with two dimensions, a value that it cuts in two is refused
+statement ok
+SET pg_query_mode = 'PLAIN_QUERY_TEXT'
+
+statement error
+SELECT ls2 FROM s.geometric_arrays WHERE id = 1
+----
+Invalid Postgres geometric value [(1,2)
+
+# an array with two dimensions in a column with one is refused as well, its values are not read as one value
+statement error
+SELECT pg FROM s.geometric_dimensions
+----
+Invalid Postgres geometric value {((1,2),(3,4)),((5,6),(7,8))}
+
+statement error
+SELECT l FROM s.geometric_dimensions
+----
+Invalid Postgres geometric value {{1,-1,0},{2,3,4}}
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE geometric_arrays, geometric_values, geometric_dimensions')

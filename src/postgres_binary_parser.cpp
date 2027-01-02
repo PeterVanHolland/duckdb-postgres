@@ -437,17 +437,9 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			list_entry.length = 0;
 			break;
 		}
-		switch (postgres_type.info) {
-		case PostgresTypeAnnotation::GEOM_LINE:
-		case PostgresTypeAnnotation::GEOM_LINE_SEGMENT:
-		case PostgresTypeAnnotation::GEOM_BOX:
-		case PostgresTypeAnnotation::GEOM_PATH:
-		case PostgresTypeAnnotation::GEOM_POLYGON:
-		case PostgresTypeAnnotation::GEOM_CIRCLE:
+		if (PostgresUtils::IsGeometryList(postgres_type)) {
 			ReadGeometry(type, postgres_type, out_vec, output_offset);
 			return;
-		default:
-			break;
 		}
 		if (value_len < 3 * sizeof(uint32_t)) {
 			throw InvalidInputException(
@@ -462,12 +454,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			list_entry.length = 0;
 			return;
 		}
-		idx_t expected_dimensions = 0;
-		const_reference<LogicalType> current_type = type;
-		while (current_type.get().id() == LogicalTypeId::LIST) {
-			current_type = ListType::GetChildType(current_type.get());
-			expected_dimensions++;
-		}
+		auto expected_dimensions = PostgresUtils::ArrayDimensions(type, &postgres_type);
 		if (expected_dimensions != array_dim) {
 			throw InvalidInputException(
 			    "Expected an array with %llu dimensions, but this array has %llu dimensions. The array stored in "

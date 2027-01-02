@@ -794,6 +794,34 @@ string PostgresUtils::PostgresOidToName(uint32_t oid) {
 	}
 }
 
+idx_t PostgresUtils::ArrayDimensions(const LogicalType &type, optional_ptr<const PostgresType> postgres_type) {
+	idx_t dimensions = 0;
+	for (auto child = &type; child->id() == LogicalTypeId::LIST; child = &ListType::GetChildType(*child)) {
+		if (postgres_type) {
+			if (IsGeometryList(*postgres_type)) {
+				break;
+			}
+			postgres_type = &postgres_type->children[0];
+		}
+		dimensions++;
+	}
+	return dimensions;
+}
+
+bool PostgresUtils::IsGeometryList(const PostgresType &type) {
+	switch (type.info) {
+	case PostgresTypeAnnotation::GEOM_LINE:
+	case PostgresTypeAnnotation::GEOM_LINE_SEGMENT:
+	case PostgresTypeAnnotation::GEOM_BOX:
+	case PostgresTypeAnnotation::GEOM_PATH:
+	case PostgresTypeAnnotation::GEOM_POLYGON:
+	case PostgresTypeAnnotation::GEOM_CIRCLE:
+		return true;
+	default:
+		return false;
+	}
+}
+
 uint32_t PostgresUtils::ToPostgresOid(const LogicalType &input) {
 	switch (input.id()) {
 	case LogicalTypeId::BOOLEAN:
