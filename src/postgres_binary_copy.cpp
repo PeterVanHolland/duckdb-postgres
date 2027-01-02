@@ -158,9 +158,16 @@ static void PostgresBinaryReadScan(ClientContext &context, TableFunctionInput &d
 	}
 }
 
+static void CheckArgumentNotNull(const Value &value, const char *name) {
+	if (value.IsNull()) {
+		throw BinderException("read_postgres_binary %s cannot be NULL", name);
+	}
+}
+
 static unique_ptr<FunctionData> ReadPostgresBinaryBind(ClientContext &context, TableFunctionBindInput &input,
                                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<PostgresBinaryReadBindData>();
+	CheckArgumentNotNull(input.inputs[0], "file_path");
 	result->file_path = input.inputs[0].GetValue<string>();
 
 	if (!input.named_parameters.contains("columns")) {
@@ -168,9 +175,19 @@ static unique_ptr<FunctionData> ReadPostgresBinaryBind(ClientContext &context, T
 		                      "e.g. columns={col1: 'INTEGER', col2: 'VARCHAR'}");
 	}
 	auto &columns = input.named_parameters.at("columns");
-	auto &column_map = StructValue::GetChildren(columns);
+	CheckArgumentNotNull(columns, "columns");
 	auto &struct_type = columns.type();
+	if (!StructType::IsStruct(struct_type)) {
+		throw BinderException("read_postgres_binary columns requires a struct as input");
+	}
+	auto &column_map = StructValue::GetChildren(columns);
+	if (column_map.empty()) {
+		throw BinderException("read_postgres_binary requires at least a single column as input");
+	}
 	for (idx_t i = 0; i < column_map.size(); i++) {
+		if (column_map[i].IsNull()) {
+			throw BinderException("read_postgres_binary columns cannot have a NULL type");
+		}
 		auto &col_name = StructType::GetChildName(struct_type, i);
 		auto col_type_str = column_map[i].GetValue<string>();
 		auto col_type = TransformStringToLogicalType(col_type_str, context);
@@ -184,7 +201,9 @@ static unique_ptr<FunctionData> ReadPostgresBinaryBind(ClientContext &context, T
 	result->types = return_types;
 
 	if (input.named_parameters.contains("buffer_size")) {
-		result->buffer_size = input.named_parameters.at("buffer_size").GetValue<uint64_t>();
+		auto &buffer_size = input.named_parameters.at("buffer_size");
+		CheckArgumentNotNull(buffer_size, "buffer_size");
+		result->buffer_size = buffer_size.GetValue<uint64_t>();
 	}
 
 	return std::move(result);
