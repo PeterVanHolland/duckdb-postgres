@@ -14,8 +14,9 @@
 
 namespace duckdb {
 
-PostgresIndexSet::PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result_p)
-    : PostgresInSchemaSet(schema, !index_result_p), index_result(std::move(index_result_p)) {
+PostgresIndexSet::PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result_p,
+                                   bool entries_loaded)
+    : PostgresInSchemaSet(schema, !index_result_p && entries_loaded), index_result(std::move(index_result_p)) {
 }
 
 string PostgresIndexSet::GetInitializeQuery(const vector<string> &schemas) {
@@ -40,7 +41,7 @@ void PostgresIndexSet::LoadEntries(ClientContext &context, PostgresTransaction &
 		index_result.reset();
 		return;
 	}
-	// The indexes were removed from the cache (ClearEntries): they are read again for this schema
+	// The indexes were removed from the cache (ClearEntries) or LAZY_LOAD has not read them yet
 	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
 		// indexes are not read in this mode
 		return;
