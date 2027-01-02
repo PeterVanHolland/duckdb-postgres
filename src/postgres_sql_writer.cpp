@@ -337,6 +337,134 @@ void PostgresSQLWriter::CollectScopeTables(const TableRef &ref, vector<reference
 	}
 }
 
+//! The table of a FROM clause that a name in front of a column stands for, by its alias or its table name. The
+//! right side of a semi or anti join is a table in the condition of the join only, such a table is reported as hidden
+static optional_ptr<TableRef> PostgresFindBinding(TableRef &ref, const Identifier &name, bool &hidden) {
+	if (ref.type == TableReferenceType::JOIN) {
+		auto &join = ref.Cast<JoinRef>();
+		auto left = PostgresFindBinding(*join.left, name, hidden);
+		auto right = PostgresFindBinding(*join.right, name, hidden);
+		hidden = hidden || (right && (join.type == JoinType::SEMI || join.type == JoinType::ANTI));
+		// a join stands for two tables with the name
+		left = hidden && left && right && !left->Equals(*right) ? &ref : left;
+		return left ? left : right;
+	}
+	if (!ref.alias.empty()) {
+		return ref.alias == name ? &ref : nullptr;
+	}
+	return ref.type == TableReferenceType::BASE_TABLE && ref.Cast<BaseTableRef>().Table() == name ? &ref : nullptr;
+}
+
+//! A query that evaluates an expression over the FROM clause of one query alone
+static unique_ptr<SelectNode> PostgresScopeProbe(const vector<reference<const unique_ptr<TableRef>>> &scope,
+                                                 unique_ptr<ParsedExpression> expr) {
+	auto probe = make_uniq<SelectNode>();
+	probe->select_list.push_back(std::move(expr));
+	for (auto &scope_ref : scope) {
+		if (!scope_ref.get()) {
+			continue;
+		}
+		auto table_copy = scope_ref.get()->Copy();
+		if (!probe->from_table) {
+			probe->from_table = std::move(table_copy);
+			continue;
+		}
+		auto join = make_uniq<JoinRef>(JoinRefType::CROSS);
+		join->left = std::move(probe->from_table);
+		join->right = std::move(table_copy);
+		probe->from_table = std::move(join);
+	}
+	return probe;
+}
+
+bool PostgresSQLWriter::IsFieldOfTableName(const ColumnRefExpression &column_ref) {
+	auto &name = column_ref.ColumnNames()[0];
+	auto &column = column_ref.ColumnNames()[1];
+	optional_ptr<TableRef> table_ref;
+	bool hidden = false;
+	// DuckDB gives these names to functions and subqueries without an alias
+	bool has_namesake = name == "range" || name == "generate_series" || name.StartsWith("unnamed_subquery");
+	for (idx_t i = table_scopes.size(); i > 0; i--) {
+		for (auto &scope_ref : table_scopes[i - 1]) {
+			// the probes do not read the tables of outer queries
+			bool is_hidden = i < table_scopes.size();
+			auto found = scope_ref.get() ? PostgresFindBinding(*scope_ref.get(), name, is_hidden) : nullptr;
+			has_namesake = has_namesake || (found && table_ref && !found->Equals(*table_ref));
+			hidden = table_ref ? hidden : is_hidden;
+			table_ref = table_ref ? table_ref : found;
+		}
+	}
+	if (!table_ref || (hidden && table_ref->type != TableReferenceType::BASE_TABLE)) {
+		return false;
+	}
+	if (table_ref->type == TableReferenceType::TABLE_FUNCTION &&
+	    table_ref->Cast<TableFunctionRef>().with_ordinality == OrdinalityType::WITH_ORDINALITY) {
+		// DuckDB binds an uncorrelated function like this as two tables of one name, so its star does not bind
+		const auto function = table_ref->Copy();
+		auto probe = PostgresScopeProbe({function}, column_ref.Copy());
+		if (!InferQueryTypes(*probe).empty()) {
+			return false;
+		}
+	}
+	bool catalog_columns_only = false;
+	if (table_ref->type == TableReferenceType::BASE_TABLE && !IsCTEReference(table_ref->Cast<BaseTableRef>())) {
+		auto table = LookupTable(table_ref->Cast<BaseTableRef>());
+		if (!table) {
+			return false;
+		}
+		for (auto &virtual_column : table->GetVirtualColumns()) {
+			if (virtual_column.second.name == column) {
+				return false;
+			}
+		}
+		auto &aliases = table_ref->column_name_alias;
+		if (std::find(aliases.begin(), aliases.end(), column) != aliases.end() ||
+		    (table->ColumnExists(column) && table->GetColumn(column).Logical().index >= aliases.size())) {
+			return false;
+		}
+		catalog_columns_only = true;
+	}
+	// DuckDB binds a star with a replacement for a column only when a table of the star has the column
+	auto has_column = [&](case_insensitive_map_t<bool> &columns, const Identifier &relation,
+	                      const Identifier &replaced) {
+		auto entry = columns.find(replaced.GetIdentifierName());
+		if (entry == columns.end()) {
+			auto star = make_uniq<StarExpression>(relation);
+			star->ReplaceListMutable()[replaced] = ConstantExpression::Null();
+			auto probe = PostgresScopeProbe(table_scopes.back(), std::move(star));
+			entry = columns.emplace(replaced.GetIdentifierName(), !InferQueryTypes(*probe).empty()).first;
+		}
+		return entry->second;
+	};
+	// the probes bind the CTEs of all queries as one list, in which a CTE of an inner query hides others
+	if (hidden || cte_scopes.size() > 1 || !has_column(scope_columns[table_ref.get()], Identifier(), name)) {
+		if (catalog_columns_only && !has_namesake) {
+			// every table of Postgres has columns that DuckDB does not know, e.g. xmin
+			throw PostgresPushdownNotSupported("field of a row that has the name of its table");
+		}
+		return false;
+	}
+	if (!catalog_columns_only && has_column(binding_columns[table_ref.get()], name, column)) {
+		return false;
+	}
+	// in Postgres the row of a table keeps the names of its columns under a list of column aliases
+	auto verify_row_names = [](BaseTableRef &ref) {
+		if (!ref.column_name_alias.empty()) {
+			throw PostgresPushdownNotSupported("field of a row beside a table with column aliases");
+		}
+	};
+	auto probe = PostgresScopeProbe(table_scopes.back(), ConstantExpression::Null());
+	EnumerateTables(*probe, verify_row_names);
+	for (auto &scope : cte_scopes) {
+		for (auto &cte : scope.get().map) {
+			if (cte.second->query_node) {
+				EnumerateTables(*cte.second->query_node, verify_row_names);
+			}
+		}
+	}
+	return true;
+}
+
 optional_ptr<TableCatalogEntry> PostgresSQLWriter::FindBindingTable(const Identifier &binding) {
 	for (idx_t i = table_scopes.size(); i > 0; i--) {
 		vector<reference<const BaseTableRef>> tables;
@@ -1655,6 +1783,9 @@ string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) 
 		column_index = 1;
 	} else if (names.size() >= 3 && table_bindings.count(names[1].GetIdentifierName()) > 0) {
 		column_index = 2;
+	}
+	if (column_index == 1 && !table_scopes.empty() && IsFieldOfTableName(column_ref)) {
+		column_index = 0;
 	}
 	optional_ptr<TableCatalogEntry> binding_table;
 	if (column_index > 0) {
