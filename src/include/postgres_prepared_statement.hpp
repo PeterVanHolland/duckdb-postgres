@@ -29,6 +29,8 @@ public:
 public:
 	//! Generates a prepared statement name that is unique within the process
 	static string GenerateName();
+	//! Throws if the description of a prepared statement failed
+	static void VerifyDescription(PGconn *conn, PGresult *describe_result);
 
 	uint64_t GetPoolConnectionId() const;
 	const string &GetName() const;

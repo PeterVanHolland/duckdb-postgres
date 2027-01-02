@@ -294,11 +294,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		take_prepared();
 	}
 	PGresult *describe_prepared = command.describe_result ? command.describe_result->res : nullptr;
-	if (!describe_prepared || PQresultStatus(describe_prepared) != PGRES_COMMAND_OK) {
-		auto extended_err = PostgresUtils::GetErrorMessage(describe_prepared, con.GetConn());
-		throw BinderException(PostgresUtils::GetErrorInfo(describe_prepared),
-		                      "Failed to describe prepared statement: " + extended_err);
-	}
+	PostgresPreparedStatement::VerifyDescription(con.GetConn(), describe_prepared);
 	int nparams = PQnparams(describe_prepared);
 	if (nparams != param_values.size()) {
 		throw BinderException("Incorrect number of parameters specified, expected: %d, actual: %zu", nparams,
