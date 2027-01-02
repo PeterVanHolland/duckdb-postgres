@@ -23,6 +23,7 @@ class PostgresTableEntry;
 class PostgresStatement;
 class PostgresResult;
 class PostgresPreparedStatement;
+class PostgresAbandonedStatements;
 class PostgresResultStream;
 struct IndexInfo;
 
@@ -91,6 +92,8 @@ public:
 	PGresult *Prepare(ClientContext &context, const string &stmt_name, const string &sql);
 	//! Describes a prepared statement, returns the result of the Describe (NULL if it could not be sent)
 	PGresult *DescribePrepared(ClientContext &context, const string &stmt_name);
+	//! Closes a prepared statement, returns the result of the Close (NULL if it could not be sent)
+	PGresult *ClosePrepared(ClientContext &context, const string &stmt_name);
 	//! Parses and describes the statements. They are sent behind a single Sync, in libpq pipeline mode: one round
 	//! trip, where Prepare and DescribePrepared take one each for every statement. When the connection cannot enter
 	//! pipeline mode they are sent one by one. The results are stored in the commands (NULL or an error when a
@@ -157,6 +160,9 @@ public:
 			throw IOException("Postgres connection is closed");
 		}
 		return connection;
+	}
+	const shared_ptr<PostgresAbandonedStatements> &GetAbandonedStatements() const {
+		return abandoned_statements;
 	}
 
 	static void DebugSetPrintQueries(bool print);
@@ -231,6 +237,7 @@ private:
 	PGconn *connection = nullptr;
 	mutex connection_lock;
 	string dsn;
+	shared_ptr<PostgresAbandonedStatements> abandoned_statements;
 	//! Identifier of the result stream (rows of a query or COPY data) that is being read from this connection, 0 if
 	//! there is none
 	idx_t active_stream = 0;

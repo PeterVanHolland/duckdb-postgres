@@ -235,6 +235,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	if (pinned_connection_id == 0 && use_transaction) {
 		column_check = Transaction::Get(context, catalog).Cast<PostgresTransaction>().TakeColumnCheck(sql);
 	}
+	PostgresPreparedStatement::CloseAbandoned(context, con);
 
 	if (!ExtractFlag(input, "prepare", true)) {
 		if (param_values.size() > 0) {
@@ -280,8 +281,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		if (command.prepare_result) {
 			std::swap(prepare_result, command.prepare_result->res);
 		}
-		prepared =
-		    make_uniq<PostgresPreparedStatement>(con.GetConn(), pool_connection_id, stmt_name, sql, prepare_result);
+		prepared = make_uniq<PostgresPreparedStatement>(con, pool_connection_id, stmt_name, sql, prepare_result);
 	};
 	if (command.prepare_result && PQresultStatus(command.prepare_result->res) == PGRES_COMMAND_OK) {
 		take_prepared();
@@ -358,10 +358,11 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	result->query_mode = query_mode;
 	result->params = PostgresParameters(std::move(param_types), std::move(param_values));
 	result->use_transaction = use_transaction;
-	result->prepared_statement = std::move(prepared);
 	result->clear_catalog_cache = ExtractFlag(input, "clear_catalog_cache", false);
 	PostgresScanFunction::PrepareBind(catalog.GetPostgresVersion(), context, *result, 0, catalog);
 	RegisterDatabaseAccess(context, input, catalog);
+	// nothing fails after the bind data has taken the statement
+	result->prepared_statement = std::move(prepared);
 	return std::move(result);
 }
 

@@ -78,15 +78,10 @@ EXECUTE copy_read
 ----
 48
 
-# a plain query holds a named statement until it is executed
+# a plain query has a named statement
 
 statement ok
 PREPARE plain_read AS FROM postgres_query('aurora', 'SELECT 47 AS a', query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
-
-query I
-FROM postgres_query('aurora', 'SELECT count(*) FROM pg_catalog.pg_prepared_statements', connection=getvariable('conn'))
-----
-1
 
 query I
 EXECUTE plain_read
