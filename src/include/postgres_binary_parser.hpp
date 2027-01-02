@@ -31,6 +31,8 @@ public:
 	void CheckHeader();
 	void ParseValue(const LogicalType &type, const PostgresType &postgres_type, int32_t value_len, Vector &out_vec,
 	                idx_t output_offset);
+	//! The texts that Postgres writes for the NUMERIC values that are not finite
+	static const vector<string> &NonFiniteDecimalTexts();
 
 private:
 	bool Ready() {

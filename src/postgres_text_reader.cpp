@@ -4,6 +4,7 @@
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "postgres_text_reader.hpp"
+#include "postgres_binary_parser.hpp"
 #include "postgres_scanner.hpp"
 #include "duckdb/common/types/blob.hpp"
 
@@ -311,6 +312,26 @@ void PostgresTextReader::ConvertBlob(Vector &source, Vector &target, idx_t count
 	ConvertHexBlob(source, target, count, true);
 }
 
+void PostgresTextReader::ConvertDecimal(Vector &source, Vector &target, idx_t count) {
+	if (bind_data.type_config.numeric_nan_as_null) {
+		// values that are not finite become NULL as in the binary reader
+		auto &non_finite_texts = PostgresBinaryParser::NonFiniteDecimalTexts();
+		auto strings = FlatVector::GetData<string_t>(source);
+		for (idx_t i = 0; i < count; i++) {
+			if (FlatVector::IsNull(source, i)) {
+				continue;
+			}
+			for (auto &text : non_finite_texts) {
+				if (strings[i] == string_t(text)) {
+					FlatVector::SetNull(source, i, true);
+					break;
+				}
+			}
+		}
+	}
+	VectorOperations::Cast(context, source, target, count);
+}
+
 static void ConvertGeometry(Vector &source, Vector &target, idx_t count) {
 	// Geometry is encoded in HEXWKB format
 
@@ -378,6 +399,9 @@ void PostgresTextReader::ConvertVector(Vector &source, Vector &target, const Pos
 		break;
 	case LogicalTypeId::BLOB:
 		ConvertBlob(source, target, count);
+		break;
+	case LogicalTypeId::DECIMAL:
+		ConvertDecimal(source, target, count);
 		break;
 	case LogicalTypeId::GEOMETRY:
 		ConvertGeometry(source, target, count);
