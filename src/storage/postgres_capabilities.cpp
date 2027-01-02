@@ -793,6 +793,10 @@ bool PostgresCapabilities::SupportsResultModifiers(
 			if (limit_mod.offset && !PostgresIsIntegerLiteralAtLeast(*limit_mod.offset, 0)) {
 				return false;
 			}
+			// Postgres computes results for the rows that an OFFSET skips
+			if (!offset_supported && limit_mod.offset && PostgresIsIntegerLiteralAtLeast(*limit_mod.offset, 1)) {
+				return false;
+			}
 			break;
 		}
 		case ResultModifierType::DISTINCT_MODIFIER: {
@@ -1822,7 +1826,10 @@ bool PostgresCapabilities::SupportsPushdown(const SQLStatement &statement) {
 					return false;
 				}
 			}
-			return StatementCapabilities().SupportsQueryTypeIndependent(*query);
+			// a query with an OFFSET is pushed down on its own, where DuckDB can take it over
+			auto capabilities = StatementCapabilities();
+			capabilities.offset_supported = false;
+			return capabilities.SupportsQueryTypeIndependent(*query);
 		}
 		case CatalogType::VIEW_ENTRY: {
 			auto &view_info = create_info.Cast<CreateViewInfo>();
