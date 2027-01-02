@@ -857,7 +857,7 @@ string PostgresSQLWriter::WriteConstant(const Value &value) {
 		// without a client context the value is formatted with an explicit UTC offset
 		return "TIMESTAMPTZ " + PostgresUtils::WriteLiteral(value.ToString());
 	case LogicalTypeId::INTERVAL:
-		return "INTERVAL " + PostgresUtils::WriteLiteral(value.ToString());
+		return "INTERVAL " + PostgresUtils::WriteLiteral(PostgresUtils::IntervalToString(IntervalValue::Get(value)));
 	case LogicalTypeId::UUID:
 		return "UUID " + PostgresUtils::WriteLiteral(value.ToString());
 	default:
