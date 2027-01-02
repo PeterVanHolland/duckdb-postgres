@@ -756,11 +756,10 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::CreateEntry(PostgresTransaction &
 	return result;
 }
 
-void PostgresCatalogSet::SetNotLoaded(atomic<bool> &reload) {
+void PostgresCatalogSet::SetNotLoaded(const std::function<void()> &noted) {
 	lock_guard<mutex> load_guard(load_lock);
-	// together, a load that ends in between does not take the flag away
-	reload = true;
 	is_loaded = false;
+	noted();
 }
 
 bool PostgresCatalogSet::InvalidateEntryLocked(const string &name) {
@@ -867,7 +866,15 @@ void PostgresInSchemaSet::ReloadAtNextUse(changed_entries_t changed) {
 			changed_entries.insert(entry);
 		}
 	}
-	SetNotLoaded(reload);
+	SetNotLoaded([&]() { reload = true; });
+}
+
+void PostgresInSchemaSet::ReloadAsCleared() {
+	SetNotLoaded([&]() {
+		reload = true;
+		// a count that the cache does not have
+		cache_clears = DConstants::INVALID_INDEX;
+	});
 }
 
 shared_ptr<CatalogEntry> PostgresInSchemaSet::GetEntryFromBefore(const string &name) {

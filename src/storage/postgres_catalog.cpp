@@ -935,6 +935,10 @@ idx_t PostgresCatalog::CacheClears() const {
 	return schemas.Clears();
 }
 
+void PostgresCatalog::SchemaChangesCommitted(const changed_entries_t &changed) {
+	schemas.ChangesCommitted(changed);
+}
+
 void PostgresCatalog::UndoSchemaChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
                                         const vector<shared_ptr<CatalogEntry>> &created, idx_t clears) {
 	schemas.UndoChanges(transaction, changed, created, clears);

@@ -163,8 +163,8 @@ protected:
 	//! Takes load_lock, calls needed and runs LoadEntries when that returns true. The cached entries stay
 	void LoadEntriesAgain(ClientContext &context, PostgresTransaction &transaction,
 	                      const std::function<bool()> &needed);
-	//! Runs LoadEntries again at the next use as a reload, the flag is set with the load lock held
-	void SetNotLoaded(atomic<bool> &reload);
+	//! Runs LoadEntries again at the next use, noted is called with the load lock held
+	void SetNotLoaded(const std::function<void()> &noted);
 	//! Removes the cached entries that are not kept and returns them, their names can then mean entries in
 	//! another case
 	vector<shared_ptr<CatalogEntry>> RetainEntries(const std::function<bool(CatalogEntry &)> &keep);
@@ -263,6 +263,8 @@ public:
 	virtual bool ReadsFromPostgres(ClientContext &context);
 	//! Reads the entries again at the next use and at the first use after the transaction
 	void ReloadAtNextUse(ClientContext &context);
+	//! Reads the entries again at the next use as after a clear of the cache
+	void ReloadAsCleared();
 	//! Returns and removes the entry that is kept for the name, or returns the cached entry
 	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
 	//! Whether entries of transactions that did not commit are kept for the next load

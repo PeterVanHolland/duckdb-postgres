@@ -1,0 +1,209 @@
+# name: test/sql/storage/catalog_cache_cleared_replaced_schema.test
+# description: A schema that is loaded beside the transaction that replaces it is read again after the commit
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+foreach information_schema true false
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = {information_schema}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS ccrs_replaced CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA ccrs_replaced')
+
+statement ok
+CALL postgres_clear_cache()
+
+# another connection loads the schema while the transaction that has replaced it is open
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE OR REPLACE SCHEMA s.ccrs_replaced
+
+statement ok con1
+CREATE TABLE s.ccrs_replaced.t (i INTEGER)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'ccrs_replaced'
+----
+0
+
+statement ok con3
+BEGIN
+
+statement ok con3
+CREATE TYPE s.ccrs_mood AS ENUM ('ok')
+
+# the transaction creates a table and an index in the schema that the other connection has loaded
+statement ok con1
+CREATE TABLE s.ccrs_replaced.later (i INTEGER)
+
+statement ok con1
+CREATE INDEX ccrs_later_i ON s.ccrs_replaced.later (i)
+
+statement ok con1
+CREATE TABLE s.ccrs_replaced."Twin" (i INTEGER)
+
+statement ok con1
+CREATE TABLE s.ccrs_replaced."TWIN" (i INTEGER)
+
+statement ok con1
+DROP TABLE s.ccrs_replaced."Twin"
+
+statement ok con1
+COMMIT
+
+# the tables of the new schema are listed
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'ccrs_replaced' ORDER BY 1
+----
+TWIN
+later
+t
+
+# the name of the table that the transaction has dropped does not find the table in another case
+statement error
+SELECT * FROM s.ccrs_replaced."Twin"
+----
+does not exist
+
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'ccrs_replaced'
+----
+ccrs_later_i
+
+# a schema that the transaction has not changed stays with the type of an open transaction
+query I con3
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'ccrs_mood'
+----
+1
+
+statement ok con3
+ROLLBACK
+
+statement ok
+DROP SCHEMA s.ccrs_replaced CASCADE
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET GLOBAL pg_use_information_schema_introspection
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS ccrs_old, ccrs_next CASCADE')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA ccrs_old')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE ccrs_old.gone (i INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE INDEX ccrs_gone_i ON ccrs_old.gone (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE ccrs_old.mood AS ENUM (''sad'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE SCHEMA ccrs_next')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE ccrs_next.mood AS ENUM (''sad'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+# two schemas that are dropped and created again with a type of the same name
+statement ok con1
+BEGIN
+
+statement ok con1
+DROP SCHEMA s.ccrs_old CASCADE
+
+statement ok con1
+CREATE SCHEMA s.ccrs_old
+
+statement ok con1
+CREATE TABLE s.ccrs_old.kept (i INTEGER)
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TYPE ccrs_old.mood AS ENUM (''happy'')')
+
+statement ok con1
+DROP SCHEMA s.ccrs_next CASCADE
+
+statement ok con1
+CREATE SCHEMA s.ccrs_next
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE TYPE ccrs_next.mood AS ENUM (''happy'')')
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'ccrs_old'
+----
+gone
+
+query I con2
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'ccrs_old'
+----
+ccrs_gone_i
+
+query I con2
+SELECT enum_range(NULL::s.ccrs_old.mood)
+----
+[sad]
+
+statement ok con1
+COMMIT
+
+# the table and the types are the ones of the new schemas, also the type that was not read before the commit
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 's' AND schema_name = 'ccrs_old'
+----
+kept
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND schema_name = 'ccrs_old'
+----
+0
+
+query I
+SELECT enum_range(NULL::s.ccrs_old.mood)
+----
+[happy]
+
+query I
+SELECT enum_range(NULL::s.ccrs_next.mood)
+----
+[happy]
+
+statement ok
+DROP SCHEMA s.ccrs_old CASCADE
+
+statement ok
+DROP SCHEMA s.ccrs_next CASCADE
+
+statement ok
+DETACH s

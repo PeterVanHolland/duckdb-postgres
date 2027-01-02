@@ -56,6 +56,9 @@ public:
 	bool ReloadStaleList(ClientContext &context, PostgresTransaction &transaction);
 	//! Clears the cache, the schemas with types or indexes that the connection does not read from Postgres stay
 	void ClearSchemas(ClientContext &context);
+	//! Reads the tables, types and indexes of the schemas again that were loaded beside a transaction under the
+	//! names that it has changed and committed
+	void ChangesCommitted(const changed_entries_t &changed);
 	//! Undoes the schema changes of a transaction that did not commit, clears are the clears of the cache before them
 	void UndoChanges(PostgresTransaction &transaction, const changed_entries_t &changed,
 	                 const vector<shared_ptr<CatalogEntry>> &created, idx_t clears);
