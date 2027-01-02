@@ -907,9 +907,9 @@ public:
 			AddConstraint(constraint);
 		}
 		// the tables are read as Postgres has created them
-		target.ClearCache();
+		target.ClearCache(context);
 		CopyViews();
-		target.ClearCache();
+		target.ClearCache(context);
 	}
 
 private:
@@ -2968,7 +2968,7 @@ public:
 		} else {
 			auto &postgres_catalog = source_catalog.Cast<PostgresCatalog>();
 			// other clients can have changed the tables
-			postgres_catalog.ClearCache();
+			postgres_catalog.ClearCache(context.client);
 			CopyFromPostgresSource source(context.client, postgres_catalog, true);
 			CopySchemaFromPostgres(context.client, source, target_catalog).Copy();
 		}
@@ -3089,7 +3089,7 @@ static unique_ptr<LogicalOperator> BindCopyData(ClientContext &context, Binder &
 	if (IsPostgresCatalog(target_catalog)) {
 		auto &postgres_catalog = target_catalog.Cast<PostgresCatalog>();
 		// the types of the columns are not checked again while the rows are written
-		postgres_catalog.ClearCache();
+		postgres_catalog.ClearCache(context);
 		CopyToPostgresSource source(context, source_catalog, postgres_catalog, false);
 		for (auto &table : source.tables) {
 			QualifiedName target_name(target_catalog.GetName(), Identifier(table.schema), table.entry.name);
