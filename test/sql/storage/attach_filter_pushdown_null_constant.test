@@ -1,0 +1,130 @@
+# name: test/sql/storage/attach_filter_pushdown_null_constant.test
+# description: A filter that the scan sends to Postgres writes a NULL constant without a type of DuckDB
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# statements are not sent to Postgres as a whole, so that the filters of the scan are tested
+statement ok
+SET pg_enable_remote_pushdown=false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_null_constant')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_null_constant(id INTEGER, dt DATE, d DOUBLE PRECISION, tm TIME,
+	ts TIMESTAMP, tstz TIMESTAMPTZ, u UUID, b BYTEA, i INTEGER, txt TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_null_constant VALUES
+	(1, ''2000-01-01'', 1, ''01:00:00'', ''2000-01-01 01:00:00'', ''2000-01-01 01:00:00+00'',
+	 ''00000000-0000-0000-0000-000000000001'', ''\x01'', 1, ''x''),
+	(2, ''2001-01-01'', 2, ''02:00:00'', ''2001-01-01 01:00:00'', ''2001-01-01 01:00:00+00'',
+	 ''00000000-0000-0000-0000-000000000002'', ''\x02'', 2, ''ab''),
+	(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown={pushdown}
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE dt IN (DATE '2000-01-01', NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE d IN (1.0::DOUBLE, NULL::DOUBLE) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE tm IN (TIME '01:00:00', NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE ts IN (TIMESTAMP '2000-01-01 01:00:00', NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE tstz IN (TIMESTAMPTZ '2000-01-01 01:00:00+00', NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE u IN ('00000000-0000-0000-0000-000000000001'::UUID, NULL)
+ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE b IN ('\x01'::BLOB, NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE i IN (1, NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE txt IN ('x', NULL) ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE dt IN (NULL, DATE '2000-01-01', DATE '2001-01-01') ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_null_constant WHERE dt IN (DATE '2001-01-01', NULL) AND d IN (2.0::DOUBLE, NULL)
+ORDER BY id
+----
+2
+
+# NOT IN with a NULL returns no row
+query I
+SELECT id FROM s.public.filter_null_constant WHERE dt NOT IN (DATE '2000-01-01', NULL) ORDER BY id
+----
+
+endloop
+
+statement ok
+SET pg_enable_filter_pushdown=true
+
+# the list is a filter of the scan
+query II
+EXPLAIN SELECT id FROM s.public.filter_null_constant WHERE dt IN (DATE '2000-01-01', NULL)
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_null_constant WHERE b IN ('\x01'::BLOB, NULL)
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query I
+DELETE FROM s.public.filter_null_constant WHERE ts IN (TIMESTAMP '2001-01-01 01:00:00', NULL)
+----
+1
+
+query I
+SELECT id FROM s.public.filter_null_constant ORDER BY id
+----
+1
+3
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_null_constant')
