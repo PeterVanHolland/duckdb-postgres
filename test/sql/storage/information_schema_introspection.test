@@ -83,6 +83,91 @@ BIGINT	VARCHAR	TIMESTAMP WITH TIME ZONE	BOOLEAN
 statement ok
 DROP TABLE s.public.is_types
 
+# a NUMERIC column keeps its precision and scale, as with pg_catalog
+statement ok
+DROP TABLE IF EXISTS s.public.is_numerics
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.is_numerics(amount NUMERIC(18,4), wei NUMERIC(38,18), whole NUMERIC(10), digit NUMERIC(1,0), fraction NUMERIC(38,38), wide NUMERIC(50,2), free NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.is_numerics VALUES (12345678901234.5678, 12345678901234567890.123456789012345678, 1234567890, 9, 0.12345678901234567890123456789012345678, 1.25, 0.5), (-12345678901234.5678, -12345678901234567890.123456789012345678, -1234567890, -9, -0.12345678901234567890123456789012345678, -1.25, -0.5), (NULL, NULL, NULL, NULL, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIIIIII
+SELECT typeof(amount), typeof(wei), typeof(whole), typeof(digit), typeof(fraction), typeof(wide), typeof(free) FROM s.public.is_numerics LIMIT 1
+----
+DECIMAL(18,4)	DECIMAL(38,18)	DECIMAL(10,0)	DECIMAL(1,0)	DECIMAL(38,38)	DOUBLE	DOUBLE
+
+query IIIIIII
+SELECT * FROM s.public.is_numerics ORDER BY amount DESC NULLS LAST
+----
+12345678901234.5678	12345678901234567890.123456789012345678	1234567890	9	0.12345678901234567890123456789012345678	1.25	0.5
+-12345678901234.5678	-12345678901234567890.123456789012345678	-1234567890	-9	-0.12345678901234567890123456789012345678	-1.25	-0.5
+NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# the values compare exactly after the scan, in a table of DuckDB
+statement ok
+CREATE TEMP TABLE local_numerics AS SELECT * FROM s.public.is_numerics
+
+query I
+SELECT count(*) FROM local_numerics WHERE amount = 12345678901234.5678 AND wei = 12345678901234567890.123456789012345678 AND fraction = CAST('0.12345678901234567890123456789012345678' AS DECIMAL(38,38))
+----
+1
+
+statement ok
+DROP TABLE local_numerics
+
+# the table definitions are shared: a connection without the setting reads the same types and values
+query II con_default
+SELECT current_setting('pg_use_information_schema_introspection'), typeof(amount) FROM s.public.is_numerics LIMIT 1
+----
+false	DECIMAL(18,4)
+
+query II con_default
+SELECT amount, wei FROM s.public.is_numerics WHERE amount > 0
+----
+12345678901234.5678	12345678901234567890.123456789012345678
+
+# a NUMERIC that does not fit a DECIMAL stays a DOUBLE: a scale above the precision or below zero, which only
+# PostgreSQL 15 and later accept
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.is_numerics_wide')
+
+statement ok
+CALL postgres_execute('s', 'DO $$ BEGIN IF current_setting(''server_version_num'')::int >= 150000 THEN EXECUTE ''CREATE TABLE public.is_numerics_wide(highscale NUMERIC(1,19), rounded NUMERIC(10,-2))''; ELSE EXECUTE ''CREATE TABLE public.is_numerics_wide(highscale DOUBLE PRECISION, rounded DOUBLE PRECISION)''; END IF; END $$')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.is_numerics_wide VALUES (0.0000000000000000001, 1234500)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IIII
+SELECT typeof(highscale), typeof(rounded), highscale, rounded FROM s.public.is_numerics_wide
+----
+DOUBLE	DOUBLE	1e-19	1234500.0
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.is_numerics_wide')
+
+# the types are the ones of the default introspection
+statement ok
+SET pg_use_information_schema_introspection=false
+
+query IIIIIII
+SELECT typeof(amount), typeof(wei), typeof(whole), typeof(digit), typeof(fraction), typeof(wide), typeof(free) FROM s.public.is_numerics LIMIT 1
+----
+DECIMAL(18,4)	DECIMAL(38,18)	DECIMAL(10,0)	DECIMAL(1,0)	DECIMAL(38,38)	DOUBLE	DOUBLE
+
+statement ok
+SET pg_use_information_schema_introspection=true
+
+statement ok
+DROP TABLE s.public.is_numerics
+
 statement ok
 DETACH s
 
