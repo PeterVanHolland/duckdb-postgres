@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <algorithm>
+
 #include "storage/postgres_catalog_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -27,6 +29,12 @@ public:
 	                 string &only_name) override;
 	//! A schema entry shares the dropped names of the entry it takes the place of
 	optional_ptr<CatalogEntry> CreateEntry(PostgresTransaction &transaction, shared_ptr<CatalogEntry> entry) override;
+
+	//! Whether the database is attached with all of its schemas, or with a list of schemas that has this one
+	bool IncludesSchema(const string &name) const {
+		return schemas_to_load.empty() ||
+		       std::find(schemas_to_load.begin(), schemas_to_load.end(), name) != schemas_to_load.end();
+	}
 
 	static string GetInitializeQuery(const vector<string> &schemas);
 	static string GetInitializeQueryInformationSchema(const vector<string> &schemas);
