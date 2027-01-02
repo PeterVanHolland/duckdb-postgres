@@ -37,6 +37,17 @@ optional_ptr<shared_ptr<CatalogEntry>> PostgresCatalogSet::FindEntryLocked(const
 	return &entry->second;
 }
 
+idx_t PostgresCatalogSet::FindOtherCaseLocked(const string &name, string &other_name) {
+	idx_t count = 0;
+	for (auto &cached : entries) {
+		if (cached.first != name && StringUtil::CIEquals(cached.first, name)) {
+			other_name = cached.first;
+			count++;
+		}
+	}
+	return count;
+}
+
 optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, PostgresTransaction &transaction,
                                                         const string &name) {
 	// remove the entry from the cache if it was changed in Postgres
@@ -79,6 +90,11 @@ optional_ptr<CatalogEntry> PostgresCatalogSet::GetEntry(ClientContext &context, 
 	ReloadInvalidatedEntries(context, transaction);
 	auto l = LoadEntriesForRead(context, transaction);
 	auto entry = FindEntryLocked(name, entry_name);
+	// without a marker Postgres has neither a table with the name nor the one that the name is mapped to
+	if (!entry && entry_staleness.find(name) == entry_staleness.end() &&
+	    entry_staleness.find(entry_name) == entry_staleness.end() && FindOtherCaseLocked(name, entry_name) == 1) {
+		entry = &entries.find(entry_name)->second;
+	}
 	if (!entry) {
 		return nullptr;
 	}
