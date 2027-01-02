@@ -5,6 +5,7 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "storage/postgres_copy_database.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "postgres_column_check.hpp"
 #include "postgres_connection.hpp"
 #include "postgres_scanner.hpp"
 
@@ -50,6 +52,15 @@ struct PostgresInsertColumns {
 	vector<string> names;
 	//! How Postgres fills in each input column
 	vector<PostgresColumnDefault> defaults;
+
+	//! See PostgresInsert::copy_database
+	void SetCopyDatabase(const unordered_set<idx_t> &unspecified_columns) {
+		for (idx_t c = 0; c < defaults.size(); c++) {
+			// a column that is always filled in by Postgres is handled as a generated one
+			defaults[c] =
+			    unspecified_columns.count(c) > 0 ? PostgresColumnDefault::GENERATED : PostgresColumnDefault::NONE;
+		}
+	}
 
 	void CheckGeneratedColumns(DataChunk &chunk) const {
 		if (chunk.ColumnCount() != defaults.size()) {
@@ -100,6 +111,8 @@ public:
 	//! The rows buffered until Finalize, see PostgresInsert::buffer_rows - spills to disk if required
 	unique_ptr<ColumnDataCollection> buffered_rows;
 	ColumnDataAppendState buffer_append_state;
+	//! Not used by CREATE TABLE AS: it creates the columns itself
+	PostgresWriteCheck write_check;
 };
 
 class PostgresInsertCopyGlobalState : public PostgresInsertGlobalState {
@@ -143,6 +156,15 @@ public:
 	string insert_values;
 };
 
+//! The chunks have all the physical columns of the table
+static PostgresWriteCheck GetWriteCheck(ClientContext &context, PostgresTableEntry &table, bool text_format) {
+	vector<PhysicalIndex> columns;
+	for (auto &column : table.GetColumns().Physical()) {
+		columns.push_back(column.Physical());
+	}
+	return PostgresWriteCheck(context, table, columns, text_format);
+}
+
 unique_ptr<GlobalSinkState> PostgresInsert::GetGlobalSinkStateCopy(ClientContext &context) const {
 	optional_ptr<PostgresTableEntry> insert_table;
 	if (!table) {
@@ -153,7 +175,13 @@ unique_ptr<GlobalSinkState> PostgresInsert::GetGlobalSinkStateCopy(ClientContext
 		insert_table = &table.get_mutable()->Cast<PostgresTableEntry>();
 	}
 	auto format = insert_table->GetCopyFormat(context);
-	return make_uniq<PostgresInsertCopyGlobalState>(context, *insert_table, format);
+	auto result = make_uniq<PostgresInsertCopyGlobalState>(context, *insert_table, format);
+	if (copy_database) {
+		result->columns.SetCopyDatabase(unspecified_columns);
+	} else if (table) {
+		result->write_check = GetWriteCheck(context, *insert_table, format == PostgresCopyFormat::TEXT);
+	}
+	return std::move(result);
 }
 
 static string GetBaseInsertQuery(const PostgresTableEntry &table, const PostgresInsertColumns &columns) {
@@ -193,7 +221,13 @@ unique_ptr<GlobalSinkState> PostgresInsert::GetGlobalSinkStatePlain(ClientContex
 		insert_table = &table.get_mutable()->Cast<PostgresTableEntry>();
 	}
 	auto result = make_uniq<PostgresInsertPlainGlobalState>(context, *insert_table);
+	if (copy_database) {
+		result->columns.SetCopyDatabase(unspecified_columns);
+	}
 	result->base_insert_query = GetBaseInsertQuery(*insert_table, result->columns);
+	if (table) {
+		result->write_check = GetWriteCheck(context, *insert_table, true);
+	}
 	return std::move(result);
 }
 
@@ -207,6 +241,10 @@ SinkResultType PostgresInsert::SinkCopy(ClientContext &context, DataChunk &chunk
 	auto &columns = gstate.columns;
 	chunk.Flatten();
 	columns.CheckGeneratedColumns(chunk);
+	if (gstate.write_check.HasNewColumns(chunk)) {
+		gstate.FinishCopyTo(context, connection);
+		gstate.write_check.Run(context, connection);
+	}
 
 	// COPY cannot use the Postgres-side default for individual rows - the columns that are filled in by Postgres have
 	// to be left out of the COPY column list instead
@@ -316,6 +354,9 @@ SinkResultType PostgresInsert::SinkPlain(ClientContext &context, DataChunk &chun
 	}
 	chunk.Flatten();
 	columns.CheckGeneratedColumns(chunk);
+	if (gstate.write_check.HasNewColumns(chunk)) {
+		gstate.write_check.Run(context, con);
+	}
 	bool has_insert_columns = false;
 	for (auto column_default : columns.defaults) {
 		if (column_default != PostgresColumnDefault::GENERATED) {
@@ -618,6 +659,11 @@ PhysicalOperator &PostgresCatalog::PlanInsert(ClientContext &context, PhysicalPl
 
 	auto &insert = planner.Make<PostgresInsert>(*this, context, op, op.table).Cast<PostgresInsert>();
 	insert.buffer_rows = ReinitializesPostgresScans(inner_plan);
+	auto copy_insert = dynamic_cast<LogicalPostgresCopyInsert *>(&op);
+	if (copy_insert) {
+		insert.copy_database = true;
+		insert.unspecified_columns = copy_insert->unspecified_columns;
+	}
 	insert.children.push_back(inner_plan);
 	return insert;
 }

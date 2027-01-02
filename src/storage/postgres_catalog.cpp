@@ -1,4 +1,5 @@
 #include "storage/postgres_catalog.hpp"
+#include "postgres_column_check.hpp"
 
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -64,6 +65,18 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 	    GetReadProtocol(PostgresUtils::ExtractQueryMode(context), PostgresUtils::ExtractUseTextProtocol(context));
 	bool use_text_protocol = read_protocol == PostgresReadProtocol::PLAIN_QUERY_TEXT;
 	parallel_scans_supported = use_ctid_scan && !use_text_protocol && version.major_v >= 14;
+	capabilities = PostgresCapabilities(ReadPushdownInfo(context, connection, remote_time_zone));
+}
+
+PostgresCapabilities PostgresCatalog::GetCapabilities(ClientContext &context, PostgresConnection &connection) {
+	if (remote_pushdown_enabled) {
+		return capabilities;
+	}
+	return PostgresCapabilities(ReadPushdownInfo(context, connection, nullptr));
+}
+
+PostgresPushdownInfo PostgresCatalog::ReadPushdownInfo(ClientContext &context, PostgresConnection &connection,
+                                                       optional_ptr<string> time_zone) {
 	PostgresPushdownInfo info;
 	info.version = version;
 	info.read_only = access_mode == AccessMode::READ_ONLY;
@@ -94,9 +107,11 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 			// ICU
 			info.unicode_case_mapping = utf8;
 		}
-		remote_time_zone = result->GetString(0, 5);
+		if (time_zone) {
+			*time_zone = result->GetString(0, 5);
+		}
 	}
-	capabilities = PostgresCapabilities(std::move(info));
+	return info;
 }
 
 template <class T>
@@ -295,6 +310,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 	PostgresWriterResult query;
 	try {
 		query = PostgresSQLWriter::WriteQuery(context, *this, *node, &bound.types);
+		query.column_check = make_uniq<PostgresColumnCheck>(context, std::move(bound.plan));
 	} catch (PostgresPushdownNotSupported &ex) {
 		// the query contains a construct that cannot be translated for the types it operates on
 		if (PostgresConnection::DebugPrintQueries()) {
@@ -302,6 +318,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		}
 		return PostgresExecuteLocally(std::move(local_node));
 	}
+	PostgresTransaction::Get(context, *this).SetColumnCheck(query.sql, std::move(query.column_check));
 	auto preliminary_queries = GetRemotePushdownPreliminaryQueries(context, query.requires_time_zone);
 	for (auto &preliminary_query : query.preliminary_queries) {
 		preliminary_queries.push_back(std::move(preliminary_query));
@@ -361,6 +378,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		                              "it without remote pushdown",
 		                              ex.what());
 	}
+	PostgresTransaction::Get(context, *this).SetColumnCheck(query.sql, std::move(query.column_check));
 	auto preliminary_queries = GetRemotePushdownPreliminaryQueries(context, query.requires_time_zone);
 	for (auto &preliminary_query : query.preliminary_queries) {
 		preliminary_queries.push_back(std::move(preliminary_query));
@@ -695,6 +713,18 @@ DatabaseSize PostgresCatalog::GetDatabaseSize(ClientContext &context) {
 	size.block_size = 0;
 	size.bytes = result->GetInt64(0, 0);
 	return size;
+}
+
+bool PostgresCatalog::CheckColumnTypes(ClientContext &context) const {
+	if (version.type_v == PostgresInstanceType::UNKNOWN) {
+		// other compatible databases can describe a column with another type than their catalog has
+		return false;
+	}
+	if (PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		// the types are only known by their SQL names, without the modifiers
+		return false;
+	}
+	return PostgresColumnCheck::IsEnabled(context);
 }
 
 void PostgresCatalog::InvalidateCacheEntry(ClientContext &context, const PostgresCacheInvalidation &invalidation) {
