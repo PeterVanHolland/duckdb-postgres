@@ -2547,9 +2547,7 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		if (join.type == JoinType::SEMI || join.type == JoinType::ANTI) {
 			// a SEMI / ANTI join filters the left side - which keeps the name it is bound to
 			auto &left = *join.left;
-			Identifier binding_name = left.alias.empty() && left.type == TableReferenceType::BASE_TABLE
-			                              ? left.Cast<BaseTableRef>().Table()
-			                              : left.alias;
+			auto binding_name = PostgresCapabilities::SemiJoinName(left);
 			string result = "(SELECT * FROM " + WriteTableRef(left) + " WHERE ";
 			result += join.type == JoinType::SEMI ? "EXISTS" : "NOT EXISTS";
 			result += " (SELECT 1 FROM " + WriteTableRef(*join.right, true) + " WHERE " +
@@ -2617,12 +2615,7 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 		result += WriteQueryNode(*subquery.subquery->node) + ")";
 		if (subquery.alias.empty()) {
 			// older Postgres versions require an alias for every subquery
-			string alias = "unnamed_subquery";
-			if (unnamed_subquery_index > 0) {
-				alias += to_string(unnamed_subquery_index);
-			}
-			unnamed_subquery_index++;
-			result += " AS " + WriteIdentifier(alias);
+			result += " AS " + WriteIdentifier(PostgresCapabilities::UnnamedSubqueryName(++unnamed_subquery_index));
 		}
 		return result + WriteTableAlias(ref);
 	}
@@ -4169,6 +4162,9 @@ string PostgresSQLWriter::WriteRecursiveCTENode(const RecursiveCTENode &node) {
 
 string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 	query_depth++;
+	// the subqueries without an alias of every query are numbered on their own
+	auto outer_unnamed_subquery_index = unnamed_subquery_index;
+	unnamed_subquery_index = 0;
 	bool has_ctes = !node.cte_map.map.empty();
 	if (has_ctes) {
 		cte_scopes.push_back(node.cte_map);
@@ -4203,6 +4199,7 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 	if (has_ctes) {
 		cte_scopes.pop_back();
 	}
+	unnamed_subquery_index = outer_unnamed_subquery_index;
 	query_depth--;
 	return result;
 }

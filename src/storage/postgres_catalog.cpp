@@ -65,14 +65,14 @@ void PostgresCatalog::InitializeRemotePushdown(ClientContext &context, PostgresC
 	    GetReadProtocol(PostgresUtils::ExtractQueryMode(context), PostgresUtils::ExtractUseTextProtocol(context));
 	bool use_text_protocol = read_protocol == PostgresReadProtocol::PLAIN_QUERY_TEXT;
 	parallel_scans_supported = use_ctid_scan && !use_text_protocol && version.major_v >= 14;
-	capabilities = PostgresCapabilities(ReadPushdownInfo(context, connection, remote_time_zone));
+	capabilities = PostgresCapabilities(ReadPushdownInfo(context, connection, remote_time_zone), this);
 }
 
 PostgresCapabilities PostgresCatalog::GetCapabilities(ClientContext &context, PostgresConnection &connection) {
 	if (remote_pushdown_enabled) {
 		return capabilities;
 	}
-	return PostgresCapabilities(ReadPushdownInfo(context, connection, nullptr));
+	return PostgresCapabilities(ReadPushdownInfo(context, connection, nullptr), this);
 }
 
 PostgresPushdownInfo PostgresCatalog::ReadPushdownInfo(ClientContext &context, PostgresConnection &connection,
