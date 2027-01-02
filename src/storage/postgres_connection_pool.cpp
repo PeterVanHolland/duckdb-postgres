@@ -9,6 +9,7 @@
 
 #include "dbconnector/functions/configure_pool.hpp"
 
+#include "postgres_oauth.hpp"
 #include "storage/postgres_catalog.hpp"
 
 namespace duckdb {
@@ -17,6 +18,11 @@ using dbconnector::functions::ConfigurePool;
 
 PostgresConnectionPool::PostgresConnectionPool(PostgresCatalog &postgres_catalog, ClientContext &context)
     : dbconnector::pool::ConnectionPool<PostgresConnection>(CreateConfig(context)), postgres_catalog(postgres_catalog) {
+}
+
+PostgresPoolConnection PostgresConnectionPool::Acquire(Context &context) {
+	auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context);
+	return Acquire();
 }
 
 bool PostgresConnectionPool::TryGetConnection(PostgresPoolConnection &connection) {

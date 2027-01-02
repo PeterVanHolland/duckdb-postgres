@@ -1,0 +1,177 @@
+# name: test/sql/storage/attach_oauth_token_pool_connections.test
+# description: A connection that the pool opens gets the OAuth token of the session
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+require-env PGOAUTHTOKEN
+
+require-env PG_OAUTH_DSN
+
+# a connection that cannot be opened fails the test instead of skipping it
+set ignore_error_messages
+
+statement ok
+SET GLOBAL pg_staleness_query_enabled = TRUE
+
+# the token of the session takes priority over PGOAUTHTOKEN, a wrong one shows that a new connection gets it
+statement ok
+SET pg_oauth_token = 'not the token'
+
+statement error
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+----
+OAuth bearer authentication failed
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS oauth_staleness_t')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE oauth_staleness_t (i INTEGER)')
+
+statement ok
+DETACH s
+
+# the pool has one connection after an ATTACH and the transaction of a statement takes it
+
+# the check of a cached table reads the catalog on another connection
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok
+DESCRIBE s.oauth_staleness_t
+
+statement ok
+SET pg_oauth_token = 'not the token'
+
+statement error
+DESCRIBE s.oauth_staleness_t
+----
+OAuth bearer authentication failed
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+DESCRIBE s.oauth_staleness_t
+
+statement ok
+DETACH s
+
+# so does the check of a listing
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+
+statement ok
+SET pg_oauth_token = 'not the token'
+
+statement error
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's'
+----
+OAuth bearer authentication failed
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'oauth_staleness_t'
+----
+1
+
+statement ok
+DETACH s
+
+# a transaction with an older snapshot reads the catalog as it is now on another connection
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok
+BEGIN
+
+statement ok
+DESCRIBE s.oauth_staleness_t
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET pg_oauth_token = 'not the token'
+
+statement error
+DESCRIBE s.oauth_staleness_t
+----
+OAuth bearer authentication failed
+
+statement ok
+ROLLBACK
+
+statement ok
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok
+BEGIN
+
+statement ok
+DESCRIBE s.oauth_staleness_t
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DESCRIBE s.oauth_staleness_t
+
+statement ok
+COMMIT
+
+statement ok
+DETACH s
+
+# a second transaction finds the pool empty
+statement ok
+ATTACH '{PG_OAUTH_DSN}' AS s (TYPE POSTGRES)
+
+statement ok con1
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CALL postgres_execute('s', 'SELECT 1')
+
+statement ok con2
+SET pg_oauth_token = 'not the token'
+
+statement error con2
+CALL postgres_execute('s', 'SELECT 1')
+----
+OAuth bearer authentication failed
+
+statement ok con2
+SET pg_oauth_token = '{PGOAUTHTOKEN}'
+
+statement ok con2
+CALL postgres_execute('s', 'SELECT 1')
+
+statement ok con1
+COMMIT
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE oauth_staleness_t')
+
+statement ok
+DETACH s
+
+statement ok
+RESET GLOBAL pg_staleness_query_enabled
