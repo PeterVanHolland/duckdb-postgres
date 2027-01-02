@@ -121,6 +121,87 @@ SELECT index_name FROM duckdb_indexes() WHERE database_name = 's' AND index_name
 part_idx_grandchild_j_idx
 part_idx_other_j
 
+# a clear of the cache frees the name of an index that went with the index of the table
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX part_idx_parent_i ON part_idx_parent (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP INDEX s.public.part_idx_parent_i
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS part_idx_grandchild_i_idx ON s.part_idx_far.part_idx_grandchild (i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''part_idx_grandchild_i_idx''')
+----
+1
+
+statement ok
+INSERT INTO s.part_idx_far.part_idx_grandchild VALUES (7, 1)
+
+statement error
+INSERT INTO s.part_idx_far.part_idx_grandchild VALUES (7, 2)
+----
+duplicate key value violates unique constraint "part_idx_grandchild_i_idx"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM part_idx_far.part_idx_grandchild')
+----
+1
+
+statement ok
+DROP INDEX s.part_idx_far.part_idx_grandchild_i_idx
+
+statement ok
+CALL postgres_execute('ext', 'TRUNCATE part_idx_far.part_idx_grandchild')
+
+# and without the clear, behind a DROP INDEX that is pushed down or not
+foreach parent_index s.part_idx_parent_i s.public.part_idx_parent_i
+
+statement ok
+CALL postgres_execute('ext', 'CREATE INDEX part_idx_parent_i ON part_idx_parent (i)')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+DROP INDEX {parent_index}
+
+statement ok
+CREATE UNIQUE INDEX IF NOT EXISTS part_idx_grandchild_i_idx ON s.part_idx_far.part_idx_grandchild (i)
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''part_idx_grandchild_i_idx''')
+----
+1
+
+statement ok
+INSERT INTO s.part_idx_far.part_idx_grandchild VALUES (7, 1)
+
+statement error
+INSERT INTO s.part_idx_far.part_idx_grandchild VALUES (7, 2)
+----
+duplicate key value violates unique constraint "part_idx_grandchild_i_idx"
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM part_idx_far.part_idx_grandchild')
+----
+1
+
+statement ok
+DROP INDEX s.part_idx_far.part_idx_grandchild_i_idx
+
+statement ok
+CALL postgres_execute('ext', 'TRUNCATE part_idx_far.part_idx_grandchild')
+
+endloop
+
 statement ok
 DETACH s
 
