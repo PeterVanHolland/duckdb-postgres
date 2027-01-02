@@ -1,0 +1,317 @@
+# name: test/sql/storage/information_schema_table_indexes.test
+# description: With the information schema the cached indexes follow a table that is dropped, replaced or renamed
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_idx_table, info_idx_renamed, info_idx_other CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS "Info_Idx_Case", "INFO_IDX_CASE", info_idx_case_renamed')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS info_idx_parted, info_idx_parted_renamed')
+
+# the indexes are not read from Postgres in this mode, the cache has the ones that the session created
+statement ok
+SET pg_use_information_schema_introspection = true
+
+# the setting is read when the database is attached
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE s.info_idx_table (i INTEGER)
+
+statement ok
+CREATE TABLE s.info_idx_other (i INTEGER)
+
+statement ok
+CREATE INDEX info_idx_index ON s.info_idx_table (i)
+
+statement ok
+CREATE INDEX info_idx_other_index ON s.info_idx_other (i)
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_table
+info_idx_other_index	info_idx_other
+
+# a dropped table takes its index with it, the index of another table stays
+statement ok
+DROP TABLE s.info_idx_table
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_other_index	info_idx_other
+
+# the name of the index is free again
+statement ok
+CREATE TABLE s.info_idx_table (i INTEGER)
+
+statement ok
+CREATE INDEX info_idx_index ON s.info_idx_table (i)
+
+# a renamed table keeps its index
+statement ok
+ALTER TABLE s.info_idx_table RENAME TO info_idx_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+statement ok
+DROP INDEX s.info_idx_index
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE indexname = ''info_idx_index''')
+----
+0
+
+# a replaced table loses its index
+statement ok
+CREATE INDEX info_idx_index ON s.info_idx_renamed (i)
+
+statement ok
+CREATE OR REPLACE TABLE s.info_idx_renamed (i INTEGER)
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_other_index	info_idx_other
+
+statement ok
+CREATE INDEX info_idx_index ON s.info_idx_renamed (i)
+
+statement ok
+CREATE OR REPLACE TABLE s.info_idx_renamed AS SELECT 42 AS i
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_other_index	info_idx_other
+
+# a rollback brings the table back with its index
+statement ok
+CREATE INDEX info_idx_index ON s.info_idx_renamed (i)
+
+statement ok
+BEGIN
+
+statement ok
+DROP TABLE s.info_idx_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_other_index	info_idx_other
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+# and gives the table of a rolled back rename its name back
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE s.info_idx_renamed RENAME TO info_idx_table
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_table
+info_idx_other_index	info_idx_other
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+# an index of a transaction that did not commit is unknown again, a dropped one is known again
+statement ok
+BEGIN
+
+statement ok
+CREATE INDEX info_idx_unsaved ON s.info_idx_other (i)
+
+statement ok
+DROP INDEX s.info_idx_other_index
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_unsaved	info_idx_other
+
+statement ok
+ROLLBACK
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+statement ok
+CREATE INDEX info_idx_unsaved ON s.info_idx_other (i)
+
+statement ok
+DROP INDEX s.info_idx_unsaved
+
+# a rename through a name in another case moves the index of the table that the name finds
+statement ok
+CREATE TABLE s."Info_Idx_Case" (i INTEGER)
+
+statement ok
+CREATE INDEX info_idx_case_index ON s."Info_Idx_Case" (i)
+
+query I
+SELECT count(*) FROM s.info_idx_case
+----
+0
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE "INFO_IDX_CASE" (i INTEGER)')
+
+statement ok
+ALTER TABLE s.info_idx_case RENAME TO info_idx_case_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_case_index	info_idx_case_renamed
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+statement ok
+DROP TABLE s.info_idx_case_renamed
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE "INFO_IDX_CASE"')
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+# a DROP TABLE that is only explained keeps the index
+statement ok
+EXPLAIN DROP TABLE s.info_idx_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+# an ADD COLUMN keeps the index
+statement ok
+ALTER TABLE s.info_idx_renamed ADD COLUMN j INTEGER
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+# a DROP TABLE that fails keeps the index
+statement ok
+CALL postgres_execute('s', 'CREATE VIEW info_idx_view AS SELECT i FROM info_idx_renamed')
+
+statement error
+DROP TABLE s.info_idx_renamed
+----
+other objects depend on it
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_index	info_idx_renamed
+info_idx_other_index	info_idx_other
+
+statement ok
+DROP TABLE s.info_idx_renamed CASCADE
+
+statement ok
+DROP TABLE s.info_idx_other
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+0
+
+# a partitioned table that is renamed keeps its index, and takes it with it when it is dropped
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_idx_parted (i INTEGER, j INTEGER) PARTITION BY RANGE (i)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE info_idx_part PARTITION OF info_idx_parted FOR VALUES FROM (0) TO (10)')
+
+statement ok
+CREATE INDEX info_idx_parted_index ON s.info_idx_parted (j)
+
+# Postgres has an index of its own for the partition
+query I
+SELECT * FROM postgres_query('s', 'SELECT indexname FROM pg_indexes WHERE tablename LIKE ''info_idx_part%'' ORDER BY 1')
+----
+info_idx_part_j_idx
+info_idx_parted_index
+
+statement ok
+ALTER TABLE s.info_idx_parted RENAME TO info_idx_parted_renamed
+
+query TT
+SELECT index_name, table_name FROM duckdb_indexes() WHERE database_name = 's' ORDER BY ALL
+----
+info_idx_parted_index	info_idx_parted_renamed
+
+statement ok
+DROP TABLE s.info_idx_parted_renamed
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's'
+----
+0
+
+# as in Postgres
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM pg_indexes WHERE tablename LIKE ''info_idx_part%''')
+----
+0
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+RESET pg_use_information_schema_introspection
