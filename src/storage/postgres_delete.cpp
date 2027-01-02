@@ -165,6 +165,7 @@ PhysicalOperator &PostgresCatalog::PlanDelete(ClientContext &context, PhysicalPl
 	if (op.return_chunk) {
 		throw BinderException("RETURNING clause not yet supported for deletion of a Postgres table");
 	}
+	op.table.Cast<PostgresTableEntry>().VerifyRowIds("DELETE");
 	// the row id columns in the order of PostgresTableEntry::GetRowIdColumns
 	auto &bound_ref = op.expressions[0]->Cast<BoundReferenceExpression>();
 	optional_idx table_oid_index;
