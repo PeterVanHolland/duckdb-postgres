@@ -137,6 +137,8 @@ public:
 	bool ReadCopyData(ClientContext &context, idx_t stream_id, data_ptr_t &buffer, idx_t &size);
 
 	bool IsOpen();
+	//! Whether the last command left the connection inside a transaction that has not failed
+	bool InTransaction();
 	void Close();
 	bool PingServer(const std::string &health_check_query);
 	//! Checks the connection without a round trip to the server: reads (without blocking) the data that is

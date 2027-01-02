@@ -380,6 +380,61 @@ static void PostgresScanConnect(ClientContext &context, PostgresConnection &conn
 	}
 }
 
+//! Postgres writes the values of these types as text the way its session is set up, and the reader of the text
+//! protocol expects one form of each. None of the settings changes how Postgres reads a value
+static void AddTextOutputSettings(const LogicalType &type, set<string> &settings) {
+	switch (type.id()) {
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		settings.insert("SET LOCAL extra_float_digits = 3");
+		break;
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		// without an order of day and month, the order that the session reads its input with stays
+		settings.insert("SET LOCAL DateStyle = 'ISO'");
+		break;
+	case LogicalTypeId::BLOB:
+		settings.insert("SET LOCAL bytea_output = 'hex'");
+		break;
+	case LogicalTypeId::LIST:
+		AddTextOutputSettings(ListType::GetChildType(type), settings);
+		break;
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			AddTextOutputSettings(child.second, settings);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+static void SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
+                                  const vector<column_t> &column_ids) {
+	if (!bind_data.use_text_protocol) {
+		return;
+	}
+	if (bind_data.instance_type != PostgresInstanceType::POSTGRES &&
+	    bind_data.instance_type != PostgresInstanceType::AURORA) {
+		// other servers do not have all of these settings
+		return;
+	}
+	if (!conn.InTransaction()) {
+		// SET LOCAL only lasts until the end of a transaction
+		return;
+	}
+	set<string> settings;
+	for (auto column_id : column_ids) {
+		if (column_id < bind_data.types.size()) {
+			AddTextOutputSettings(bind_data.types[column_id], settings);
+		}
+	}
+	if (!settings.empty()) {
+		conn.Execute(context, StringUtil::Join(settings, "; "));
+	}
+}
+
 static void HandleCatalogCache(ClientContext &context, const PostgresBindData &bind_data) {
 	if (!bind_data.clear_catalog_cache || bind_data.pinned_connection_id > 0) {
 		return;
@@ -445,6 +500,8 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		result->collection->InitializeScan(result->scan_state);
 		return std::move(result);
 	}
+
+	SetTextOutputSettings(context, con, bind_data, input.column_ids);
 
 	if (bind_data.requires_materialization) {
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
