@@ -1885,8 +1885,7 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 				throw PostgresPushdownNotSupported("unsupported argument type for " + name);
 			}
 		}
-		if (name == "sum" && children.size() == 1 &&
-		    InferType(children[0].GetExpression()).id() == LogicalTypeId::FLOAT) {
+		if (IsFloatSum(name, children)) {
 			// Postgres sums REAL values in single precision, DuckDB in double precision
 			return "sum(" + string(distinct ? "DISTINCT " : "") + "CAST(" +
 			       WriteExpression(children[0].GetExpression()) + " AS DOUBLE PRECISION)" + order_by + ")";
@@ -1955,6 +1954,10 @@ string PostgresSQLWriter::WriteFunctionCall(const string &function_name, const v
 	return result;
 }
 
+bool PostgresSQLWriter::IsFloatSum(const string &name, const vector<FunctionArgument> &children) {
+	return name == "sum" && children.size() == 1 && InferType(children[0].GetExpression()).id() == LogicalTypeId::FLOAT;
+}
+
 string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const string &name) {
 	auto &children = func.GetArguments();
 	vector<string> filters;
@@ -1973,6 +1976,18 @@ string PostgresSQLWriter::WriteAggregate(const FunctionExpression &func, const s
 			}
 		}
 		order_by = " ORDER BY " + WriteOrderList(func.OrderBy()->orders);
+	}
+	if (!order_by.empty() && func.Distinct() && IsFloatSum(name, children)) {
+		// the ORDER BY expressions of a DISTINCT aggregate must appear in its arguments, where the sum has a cast
+		vector<OrderByNode> orders;
+		for (auto &order : func.OrderBy()->orders) {
+			auto key = make_uniq<CastExpression>(LogicalType::DOUBLE, order.expression->Copy());
+			orders.emplace_back(order.type, order.null_order, std::move(key));
+		}
+		order_by = " ORDER BY " + WriteOrderList(orders);
+		for (auto &order : orders) {
+			built_expressions.push_back(std::move(order.expression));
+		}
 	}
 	string result;
 	if (name == "count_if" || name == "countif") {
