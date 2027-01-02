@@ -1,0 +1,120 @@
+# name: test/sql/storage/attach_create_index_column_names.test
+# description: CREATE INDEX sends the columns of the table as Postgres names them
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS index_names_one, index_names_two')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE index_names_one ("B" INTEGER, c INTEGER, "my col" INTEGER, "T2" TEXT)')
+
+# DuckDB names the second of two columns whose names differ in case a_1
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE index_names_two ("A" INTEGER, a INTEGER)')
+
+statement ok
+CREATE MACRO index_keys(name) AS TABLE SELECT regexp_replace(indexdef, '.* USING btree ', '')
+    FROM postgres_query('s', 'SELECT indexname, indexdef FROM pg_indexes') WHERE indexname = name
+
+# a column with a capital letter, as it is named and in another case
+statement ok
+CREATE INDEX index_names_b ON s.index_names_one ("B")
+
+statement ok
+CREATE INDEX index_names_bc ON s.index_names_one (b, C)
+
+query I
+FROM index_keys('index_names_b')
+----
+("B")
+
+query I
+FROM index_keys('index_names_bc')
+----
+("B", c)
+
+# expressions, with the name of the table in front of a column
+statement ok
+CREATE INDEX index_names_sum ON s.index_names_one ((index_names_one.b + "MY COL"))
+
+statement ok
+CREATE INDEX index_names_lower ON s.index_names_one (lower(t2))
+
+query I
+FROM index_keys('index_names_sum')
+----
+((("B" + "my col")))
+
+query I
+FROM index_keys('index_names_lower')
+----
+(lower("T2"))
+
+# placeholder text in a literal stays as it is
+statement ok
+CREATE INDEX index_names_text ON s.index_names_one ((t2 || '__postgres_column_0__'))
+
+query I
+FROM index_keys('index_names_text')
+----
+((("T2" || '__postgres_column_0__'::text)))
+
+# the index of the session keeps the names of the statement
+query I
+SELECT sql FROM duckdb_indexes() WHERE index_name = 'index_names_sum'
+----
+CREATE INDEX index_names_sum ON public.index_names_one(((b + "MY COL")));
+
+# a column that is named like a placeholder
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE index_names_one ADD COLUMN "__postgres_column_1__" INTEGER')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+CREATE INDEX index_names_writer ON s.index_names_one ((__POSTGRES_COLUMN_1__ + b))
+
+query I
+FROM index_keys('index_names_writer')
+----
+(((__postgres_column_1__ + "B")))
+
+# a unique index on the first of the two columns
+statement ok
+CREATE UNIQUE INDEX index_names_a ON s.index_names_two ("A")
+
+query I
+FROM index_keys('index_names_a')
+----
+("A")
+
+statement error
+INSERT INTO s.index_names_two VALUES (1, 1), (1, 2)
+----
+duplicate key value violates unique constraint "index_names_a"
+
+statement ok
+INSERT INTO s.index_names_two VALUES (1, 1), (2, 1)
+
+# and on the second one
+statement ok
+CREATE INDEX index_names_a_1 ON s.index_names_two (a_1)
+
+query I
+FROM index_keys('index_names_a_1')
+----
+(a)
+
+statement ok
+DROP TABLE s.index_names_one
+
+statement ok
+DROP TABLE s.index_names_two

@@ -11,6 +11,7 @@
 #include "storage/postgres_index_entry.hpp"
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_transaction.hpp"
+#include "storage/postgres_table_set.hpp"
 
 namespace duckdb {
 
@@ -89,6 +90,46 @@ void PGUnqualifyColumnReferences(ParsedExpression &expr) {
 	ParsedExpressionIterator::EnumerateChildren(expr, PGUnqualifyColumnReferences);
 }
 
+//! Gives the columns of the table placeholder names and collects the names that Postgres has for them
+static void PGReplaceColumnReferences(ParsedExpression &expr, TableCatalogEntry &tbl, const string &prefix,
+                                      vector<string> &postgres_names) {
+	if (expr.GetExpressionType() == ExpressionType::COLUMN_REF) {
+		auto &name = expr.Cast<ColumnRefExpression>().ColumnNamesMutable().back();
+		if (tbl.ColumnExists(name)) {
+			auto postgres_name = PostgresTableSet::GetPostgresColumnName(name.GetIdentifierName(), &tbl);
+			name = Identifier(prefix + to_string(postgres_names.size()) + "__");
+			postgres_names.push_back(std::move(postgres_name));
+		}
+		return;
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](ParsedExpression &child) { PGReplaceColumnReferences(child, tbl, prefix, postgres_names); });
+}
+
+//! Writes an index expression with the Postgres names of the columns
+static string PGWriteIndexExpression(const ParsedExpression &expr, TableCatalogEntry &tbl) {
+	string prefix = "__postgres_column_";
+	auto text = expr.ToString();
+	while (StringUtil::Contains(text, prefix)) {
+		prefix += "_";
+	}
+	auto copy = expr.Copy();
+	vector<string> postgres_names;
+	PGReplaceColumnReferences(*copy, tbl, prefix, postgres_names);
+	auto sql = copy->ToString();
+	// one pass, so that a name that was written is not read as a placeholder
+	string result;
+	idx_t position = 0;
+	for (auto start = sql.find(prefix); start != string::npos; start = sql.find(prefix, position)) {
+		auto number_start = start + prefix.size();
+		auto number_end = sql.find("__", number_start);
+		auto name_index = std::stoull(sql.substr(number_start, number_end - number_start));
+		result += sql.substr(position, start - position) + PostgresUtils::WriteIdentifier(postgres_names[name_index]);
+		position = number_end + 2;
+	}
+	return result + sql.substr(position);
+}
+
 string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 	string sql;
 	sql = "CREATE";
@@ -106,7 +147,7 @@ string PGGetCreateIndexSQL(CreateIndexInfo &info, TableCatalogEntry &tbl) {
 			sql += ", ";
 		}
 		PGUnqualifyColumnReferences(*info.parsed_expressions[i]);
-		sql += info.parsed_expressions[i]->ToString();
+		sql += PGWriteIndexExpression(*info.parsed_expressions[i], tbl);
 	}
 	sql += ")";
 	return sql;

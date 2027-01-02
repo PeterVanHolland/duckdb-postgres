@@ -48,6 +48,9 @@ public:
 	//! completes), empty if the staleness check of the tables cannot use it
 	static string GetSnapshotQuery(ClientContext &context, PostgresVersion version);
 
+	//! The name that Postgres has for a column of the table, the given name if the table has no such column
+	static string GetPostgresColumnName(const string &name, optional_ptr<CatalogEntry> entry);
+
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
 	bool SupportReload() const override {
@@ -83,7 +86,6 @@ protected:
 private:
 	string GetAlterTablePrefix(ClientContext &context, PostgresTransaction &transaction, const string &name);
 	string GetAlterTablePrefix(const string &name, optional_ptr<CatalogEntry> entry);
-	string GetAlterTableColumnName(const string &name, optional_ptr<CatalogEntry> entry);
 
 protected:
 	unique_ptr<PostgresResultSlice> table_result;
