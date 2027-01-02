@@ -480,13 +480,13 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<ClientContext> context
 		return LogicalType::VARCHAR;
 	}
 
-	Identifier type_schema = Identifier(type_info.type_schema);
 	optional_ptr<SchemaCatalogEntry> lookup_schema;
-	if (type_schema == schema->name) {
+	// the name as Postgres has it, a schema in another case has other types
+	if (type_info.type_schema == schema->name.GetIdentifierName()) {
 		lookup_schema = schema.get();
 	} else {
-		Catalog &parent_catalog = schema->ParentCatalog();
-		lookup_schema = parent_catalog.GetSchema(*context, type_schema, OnEntryNotFound::RETURN_NULL);
+		auto &postgres_catalog = schema->ParentCatalog().Cast<PostgresCatalog>();
+		lookup_schema = postgres_catalog.GetTypeSchema(*context, type_info.type_schema);
 	}
 
 	if (lookup_schema) {
