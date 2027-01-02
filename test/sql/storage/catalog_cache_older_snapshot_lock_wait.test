@@ -1,0 +1,115 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_lock_wait.test
+# description: A transaction with an older snapshot loads tables while a lock on the system catalog waits for its end
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE IF EXISTS older_lock_wait WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('s', 'CREATE DATABASE older_lock_wait TEMPLATE template0', use_transaction = false)
+
+statement ok
+ATTACH 'dbname=older_lock_wait' AS w (TYPE POSTGRES)
+
+# takes the lock on a connection of its own
+statement ok
+ATTACH 'dbname=older_lock_wait' AS locker (TYPE POSTGRES)
+
+statement ok
+CREATE TABLE w.other AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE w.third AS SELECT 3 AS i
+
+# the attachment whose connection the waiting transaction holds, with w its pool has no idle one for the lookup
+foreach held locker w
+
+# the first statement of the older transaction loads the tables, that locks pg_class until the end of the transaction
+statement ok
+CALL postgres_clear_cache()
+
+concurrentloop i 0 2
+
+onlyif i=0
+statement ok
+BEGIN
+
+onlyif i=0
+query I
+SELECT i FROM w.third
+----
+3
+
+onlyif i=0
+statement ok
+CALL postgres_execute('w', 'SELECT pg_advisory_xact_lock(137137)')
+
+onlyif i=1
+statement ok
+CALL postgres_execute('w', 'DO $$ BEGIN FOR i IN 1..3000 LOOP EXIT WHEN EXISTS (SELECT FROM pg_locks WHERE granted AND locktype = ''advisory'' AND objid = 137137); PERFORM pg_sleep(0.01); END LOOP; END $$', prepare = FALSE)
+
+# clears the cached tables of the schema
+onlyif i=1
+statement ok
+ALTER TABLE w.other ADD COLUMN {held}_added INTEGER
+
+onlyif i=1
+statement ok
+BEGIN
+
+onlyif i=1
+query I
+SELECT * FROM postgres_query('{held}', 'SELECT 1')
+----
+1
+
+# waits for the end of the older transaction, which must not wait for this lock
+onlyif i=1
+statement ok
+CALL postgres_execute('locker', 'SET LOCAL lock_timeout = ''15s''; LOCK TABLE pg_class IN ACCESS EXCLUSIVE MODE', prepare = FALSE)
+
+onlyif i=1
+statement ok
+COMMIT
+
+onlyif i=0
+statement ok
+CALL postgres_execute('w', 'DO $$ BEGIN FOR i IN 1..3000 LOOP EXIT WHEN EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid))); PERFORM pg_sleep(0.01); END LOOP; END $$', prepare = FALSE)
+
+onlyif i=0
+query I
+SELECT count(*) FROM w.third
+----
+1
+
+onlyif i=0
+statement ok
+COMMIT
+
+endloop
+
+query I
+SELECT count(*) FROM (DESCRIBE w.other) WHERE column_name = '{held}_added'
+----
+1
+
+endloop
+
+statement ok
+DETACH w
+
+statement ok
+DETACH locker
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE older_lock_wait WITH (FORCE)', use_transaction = false)

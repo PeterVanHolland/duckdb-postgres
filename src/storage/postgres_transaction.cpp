@@ -21,7 +21,10 @@ PostgresTransaction::PostgresTransaction(PostgresCatalog &postgres_catalog, Tran
 	connection = postgres_catalog.GetConnectionPool().Acquire();
 }
 
-PostgresTransaction::~PostgresTransaction() = default;
+PostgresTransaction::~PostgresTransaction() {
+	// a commit that has failed is a rollback
+	ReloadSets(false);
+}
 
 void PostgresTransaction::Start() {
 	transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
@@ -41,8 +44,10 @@ void PostgresTransaction::Commit(ClientContext &context) {
 			                           "queries was cancelled when the query was interrupted");
 		}
 	}
+	ReloadSets(true);
 }
 void PostgresTransaction::Rollback(ClientContext &context) {
+	ReloadSets(false);
 	auto &con = GetConnectionRaw();
 	// nothing that still runs on the connection is needed (the query has failed or was interrupted in the middle of
 	// a result or of a COPY), do not wait for it to complete
@@ -195,13 +200,176 @@ bool PostgresTransaction::HasWritten(ClientContext &context) {
 	return has_written;
 }
 
-vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteCatalogQueries(ClientContext &context,
-                                                                              const string &queries) {
-	if (SeesCurrentCatalog(context) || HasWritten(context)) {
+string PostgresTransaction::GetOwnCatalogRows(ClientContext &context) {
+	// HasWritten sets has_written, also for ReloadAtEnd, if the server knows it. Not every role can read the locks
+	string readable = "SELECT has_function_privilege('pg_lock_status()', 'EXECUTE')";
+	if (SeesCurrentCatalog(context) || (HasWritten(context) && !has_written) ||
+	    PostgresUtils::UseInformationSchemaIntrospection(context) || PostgresUtils::StalenessQueryEnabled(context) ||
+	    postgres_catalog.GetPostgresVersion() < PostgresVersion(12, 0) ||
+	    (has_written && !GetConnectionRaw().Query(context, readable)->GetBool(0, 0))) {
+		return string();
+	}
+	// a table that it has changed is locked for all others, an index scan could find an older version of a row
+	string query = R"(WITH locked AS (SELECT DISTINCT relation::INT8 id, pg_table_is_visible(relation) IS NULL dropped
+    FROM pg_lock_status() WHERE pid = pg_backend_pid() AND relation > 0 AND mode !~ '^(AccessShare|Row)')
+SELECT 'WITH ' || string_agg(format('%1$s AS NOT MATERIALIZED (SELECT * FROM %1$s WHERE %4$s
+    (%2$s) NOT IN (SELECT %2$s FROM jsonb_populate_recordset(NULL::%1$s, %3$L)) UNION ALL
+    SELECT * FROM jsonb_populate_recordset(NULL::%1$s, %3$L))', name, key, rows, filter), ', ') FROM (VALUES
+('pg_class', 'oid', '', (SELECT jsonb_agg(r) FROM (SELECT id AS oid, relname, relnamespace, relpages, relkind,
+    relhassubclass FROM locked LEFT JOIN pg_class ON oid::INT8 = id AND age(xmin) < 1 WHERE dropped OR oid > 0) r)),
+('pg_attribute', 'attrelid, attnum', '', (SELECT jsonb_agg(r) FROM (SELECT attrelid, attname, atttypid, atttypmod,
+    attndims, attnum, attnotnull, atthasdef, attidentity, attgenerated FROM locked JOIN pg_attribute ON attrelid::INT8 =
+    id AND attnum::INT > 0 AND age(xmin) < 1) r)), ('pg_constraint', 'conindid', '', (SELECT jsonb_agg(r) FROM (SELECT
+    conindid, c.oid, conrelid, contype, conkey FROM locked JOIN pg_constraint c ON conrelid::INT8 = id AND contype
+    IN ('p', 'u') AND age(xmin) < 1 UNION ALL SELECT id, NULL, NULL, NULL, NULL FROM locked WHERE dropped) r)),
+('pg_description', 'objoid, objsubid', format('(objoid = ANY (%L) AND ''in progress'' = txid_status(%s - (%2$s - NULLIF(
+    xmax::TEXT::INT8, 0) & 4294967295))) IS NOT TRUE AND', ARRAY(SELECT id FROM locked), txid_current() + 999999999),
+    (SELECT COALESCE(jsonb_agg(d), '[]') FROM locked JOIN pg_description d ON objoid::INT8 = id AND age(xmin) < 1)),
+('pg_type', 'oid', '', (SELECT jsonb_agg(r) FROM (SELECT oid, typname, typnamespace FROM pg_type WHERE age(xmin)<1) r)),
+('pg_namespace', 'oid', '', (SELECT jsonb_agg(to_jsonb(n) - 'nspacl') FROM pg_namespace n WHERE age(xmin) < 1))
+) catalogs(name, key, filter, rows) WHERE rows IS NOT NULL;)";
+	return has_written ? GetConnectionRaw().Query(context, query)->GetString(0, 0) : "WITH none AS (SELECT)";
+}
+
+vector<unique_ptr<PostgresResult>>
+PostgresTransaction::ExecuteCatalogQueries(ClientContext &context, const string &queries, optional_ptr<bool> current) {
+	bool sees_current_catalog = SeesCurrentCatalog(context);
+	if (current) {
+		*current = true;
+	}
+	if (sees_current_catalog || HasWritten(context)) {
+		if (current) {
+			*current = sees_current_catalog;
+		}
 		return ExecuteQueries(context, queries);
 	}
 	auto pool_connection = postgres_catalog.GetConnectionPool().Acquire();
 	return pool_connection.GetConnection().ExecuteQueries(context, queries);
+}
+
+//! Whether a lock on a system catalog of the database waits, e.g. the one of VACUUM FULL: others wait behind it
+static bool CatalogLockWaits(ClientContext &context, PostgresCatalog &catalog, PostgresConnection &connection) {
+	auto type = catalog.GetPostgresVersion().type_v;
+	if (type != PostgresInstanceType::POSTGRES && type != PostgresInstanceType::AURORA) {
+		return false;
+	}
+	auto result =
+	    connection.Query(context, "SELECT EXISTS (SELECT FROM pg_lock_status() l, "
+	                              "pg_stat_get_activity(pg_backend_pid()) own "
+	                              "WHERE l.database IN (0, own.datid) AND l.relation < 16384 AND NOT l.granted "
+	                              "AND l.mode = 'AccessExclusiveLock')");
+	return result->GetBool(0, 0);
+}
+
+vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientContext &context, const string &queries,
+                                                                     bool &current, bool use_pool) {
+	current = SeesCurrentCatalog(context);
+	PostgresPoolConnection pool_connection;
+	bool pooled = false;
+	// the start and the reset of a session have no limit for a lock that can wait for this transaction
+	if (!current && use_pool && (StringUtil::StartsWith(queries, "WITH") || !HasWritten(context)) &&
+	    !CatalogLockWaits(context, postgres_catalog, GetConnectionRaw())) {
+		// a new connection of the pool needs the token of the session
+		auto oauth_token_holder = SetThreadLocalOAuthTokenFromSessionOption(context.GetContext());
+		try {
+			pooled = static_cast<bool>(pool_connection = postgres_catalog.GetConnectionPool().ForceAcquire());
+		} catch (const IOException &) {
+			// e.g. the server allows no further connection
+			pooled = false;
+		}
+	}
+	if (!pooled) {
+		return ExecuteQueries(context, queries);
+	}
+	auto begin = GetBeginTransactionQuery(PostgresIsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+	// what locks the catalog can wait for this transaction, a shorter limit of the session stays
+	begin += ";\nSELECT set_config('lock_timeout', '1s', true) WHERE "
+	         "current_setting('lock_timeout')::INTERVAL NOT BETWEEN '1 ms' AND '1 s';\n";
+	// the own rows in front hide the indexes of the catalogs, a nested loop would read a whole catalog for each row
+	begin += StringUtil::StartsWith(queries, "WITH pg_class") ? "SET LOCAL enable_nestloop = off;\n" : "";
+	try {
+		auto results = pool_connection.GetConnection().ExecuteQueries(context, begin + queries + "COMMIT;\n");
+		// the first result is the one of the setting
+		results.erase(results.begin());
+		current = true;
+		return results;
+	} catch (const std::exception &ex) {
+		// the own connection reads what Postgres has refused, an interrupt ends the query
+		auto type = ErrorData(ex).Type();
+		if (type != ExceptionType::INVALID && type != ExceptionType::IO) {
+			throw;
+		}
+	}
+	return ExecuteQueries(context, queries);
+}
+
+bool PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name) {
+	// the tables are the entries that this mode can read again
+	if (!set.SupportReload() && PostgresUtils::UseInformationSchemaIntrospection(context)) {
+		return false;
+	}
+	shared_ptr<CatalogEntry> before;
+	if (!changed_name.empty()) {
+		before = set.GetEntryFromBefore(changed_name);
+	}
+	lock_guard<mutex> l(referenced_entries_lock);
+	auto &noted = reload_sets.emplace(set, NotedSet {set.LoadCount(), {}}).first->second;
+	bool changes = has_written || !changed_name.empty();
+	set.open_changes += changes && !std::exchange(noted.in_open_changes, true) ? CastPointerToValue(this) : 0;
+	if (!changed_name.empty()) {
+		// the entry from before the first change of the transaction
+		noted.changed.emplace(changed_name, std::move(before));
+	}
+	return true;
+}
+
+void PostgresTransaction::ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set) {
+	if (!SeesCurrentCatalog(context)) {
+		// an older snapshot still has what was dropped since
+		ReloadAtEnd(context, set);
+	}
+}
+
+void PostgresTransaction::ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set) {
+	if (SeesCurrentCatalog(context) || !ReloadAtEnd(context, set)) {
+		return;
+	}
+	lock_guard<mutex> l(referenced_entries_lock);
+	reload_sets.at(set).older_read = true;
+}
+
+void PostgresTransaction::ReloadSets(bool committed) {
+	idx_t now = DatabaseManager::Get(postgres_catalog.GetAttached()).ActiveQueryNumber();
+	for (auto &entry : reload_sets) {
+		auto &set = entry.first.get();
+		set.changed_at = entry.second.in_open_changes ? now : set.changed_at.load();
+		set.open_changes -= std::exchange(entry.second.in_open_changes, false) ? CastPointerToValue(this) : 0;
+		if (!committed) {
+			set.ReloadAtNextUse(std::move(entry.second.changed));
+		} else if (entry.second.older_read || !reconciled.empty() || set.LoadedSince(entry.second.load_count)) {
+			// what was committed is what the cache has, unless the set or an entry of it was read with another view
+			set.ReloadAtNextUse();
+		}
+	}
+	reload_sets.clear();
+}
+
+bool PostgresTransaction::QueryCatalogViews(ClientContext &context, const string &query,
+                                            vector<unique_ptr<PostgresResult>> &views) {
+	bool sees_current_catalog = SeesCurrentCatalog(context);
+	views.push_back(Query(context, query));
+	if (sees_current_catalog) {
+		return true;
+	}
+	// others can have committed since the snapshot was taken, the pool is not waited for
+	PostgresPoolConnection pool_connection;
+	if (!postgres_catalog.GetConnectionPool().TryGetConnection(pool_connection)) {
+		return false;
+	}
+	for (auto &view : pool_connection.GetConnection().ExecuteQueries(context, query)) {
+		views.push_back(std::move(view));
+	}
+	return true;
 }
 
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {

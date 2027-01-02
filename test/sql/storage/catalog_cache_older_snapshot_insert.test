@@ -1,0 +1,337 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_insert.test
+# description: An INSERT uses the current columns after a transaction with an older snapshot has loaded the tables again
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+foreach change add_column rename_column rolled_back create_table
+
+statement ok
+DROP SCHEMA IF EXISTS s.older_insert CASCADE
+
+statement ok
+CREATE SCHEMA s.older_insert
+
+statement ok
+CREATE TABLE s.older_insert.mine (a INTEGER, b INTEGER)
+
+statement ok
+CREATE TABLE s.older_insert.other AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE s.older_insert.third AS SELECT 3 AS i
+
+statement ok older
+BEGIN
+
+query I older
+SELECT i FROM s.older_insert.third
+----
+3
+
+# made again with its columns in another order
+statement ok
+DROP TABLE s.older_insert.mine
+
+statement ok
+CREATE TABLE s.older_insert.mine (b INTEGER, a INTEGER)
+
+statement ok
+INSERT INTO s.older_insert.mine VALUES (20, 10)
+
+# each of these changes clears the cached tables of the schema
+onlyif change=add_column
+statement ok
+ALTER TABLE s.older_insert.other ADD COLUMN j INTEGER
+
+onlyif change=rename_column
+statement ok
+ALTER TABLE s.older_insert.other RENAME COLUMN i TO j
+
+onlyif change=rolled_back
+statement ok
+BEGIN
+
+onlyif change=rolled_back
+statement ok
+ALTER TABLE s.older_insert.other ADD COLUMN j INTEGER
+
+onlyif change=rolled_back
+statement ok
+ROLLBACK
+
+onlyif change=create_table
+statement ok
+CREATE TABLE s.older_insert.added AS SELECT 4 AS i
+
+# the older transaction loads all tables of the schema again
+query I older
+SELECT count(*) FROM s.older_insert.third
+----
+1
+
+statement ok
+INSERT INTO s.older_insert.mine VALUES (40, 30)
+
+statement ok older
+COMMIT
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.mine ORDER BY a')
+----
+10	20
+30	40
+
+endloop
+
+# the older transaction loads the tables while a change of them is not committed yet
+statement ok
+CREATE TABLE s.older_insert.replaced AS SELECT 10 AS a, 20 AS b
+
+statement ok older
+BEGIN
+
+query I older
+SELECT i FROM s.older_insert.third
+----
+3
+
+statement ok changing
+BEGIN
+
+statement ok changing
+CREATE OR REPLACE TABLE s.older_insert.replaced AS SELECT 20 AS b, 10 AS a
+
+query I older
+SELECT count(*) FROM s.older_insert.third
+----
+1
+
+statement ok changing
+COMMIT
+
+statement ok older
+COMMIT
+
+statement ok
+INSERT INTO s.older_insert.replaced VALUES (40, 30)
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.replaced ORDER BY a')
+----
+10	20
+30	40
+
+# a transaction that has written is the next to look up a table after an older one has loaded them
+foreach written row column_names
+
+statement ok
+CREATE OR REPLACE TABLE s.older_insert.mine (a INTEGER, b INTEGER)
+
+statement ok
+CREATE OR REPLACE TABLE s.older_insert.own (a INTEGER, b INTEGER)
+
+statement ok writer
+BEGIN
+
+query I writer
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok writer
+INSERT INTO s.older_insert.third VALUES (4)
+
+onlyif written=column_names
+statement ok writer
+ALTER TABLE s.older_insert.own RENAME COLUMN a TO c
+
+onlyif written=column_names
+statement ok writer
+ALTER TABLE s.older_insert.own RENAME COLUMN b TO a
+
+onlyif written=column_names
+statement ok writer
+ALTER TABLE s.older_insert.own RENAME COLUMN c TO b
+
+statement ok
+DROP TABLE s.older_insert.mine
+
+statement ok
+CREATE TABLE s.older_insert.mine (b INTEGER, a INTEGER)
+
+statement ok older
+BEGIN
+
+query I older
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok
+ALTER TABLE s.older_insert.other ADD COLUMN {written} INTEGER
+
+query I older
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok older
+COMMIT
+
+query I writer
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok
+INSERT INTO s.older_insert.mine VALUES (40, 30)
+
+statement ok writer
+INSERT INTO s.older_insert.mine VALUES (60, 50)
+
+statement ok writer
+INSERT INTO s.older_insert.own VALUES (20, 10)
+
+statement ok writer
+COMMIT
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.mine ORDER BY a')
+----
+30	40
+50	60
+
+onlyif written=row
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.own')
+----
+20	10
+
+onlyif written=column_names
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.own')
+----
+10	20
+
+endloop
+
+# a change is taken back in a transaction that commits after an older one has loaded the tables
+statement ok
+CREATE OR REPLACE TABLE s.older_insert.mine (a INTEGER, b INTEGER)
+
+statement ok older
+BEGIN
+
+query I older
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE s.older_insert.mine (b INTEGER, a INTEGER)
+
+statement ok changing
+BEGIN
+
+statement ok changing
+CREATE OR REPLACE TABLE s.older_insert.mine (a INTEGER, b INTEGER)
+
+statement ok
+ALTER TABLE s.older_insert.other ADD COLUMN taken_back INTEGER
+
+query I older
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok changing
+COMMIT
+
+statement ok
+INSERT INTO s.older_insert.mine VALUES (40, 30)
+
+statement ok older
+COMMIT
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.mine')
+----
+40	30
+
+# a table that is made again keeps its rows when another connection reads in between
+statement ok changing
+BEGIN
+
+statement ok changing
+DROP TABLE s.older_insert.mine CASCADE
+
+query I
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok changing
+CREATE TABLE s.older_insert.mine AS FROM range(3)
+
+statement ok changing
+COMMIT
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT count(*) FROM older_insert.mine')
+----
+3
+
+# columns that postgres_execute has changed stay in use when another change ends, also with the information schema
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok
+CREATE OR REPLACE TABLE s.older_insert.mine (a INTEGER, b INTEGER)
+
+statement ok changing
+BEGIN
+
+statement ok changing
+ALTER TABLE s.older_insert.other ADD COLUMN beside INTEGER
+
+statement ok writer
+BEGIN
+
+statement ok writer
+CALL postgres_execute('s', 'ALTER TABLE older_insert.mine DROP COLUMN a, ADD COLUMN a INTEGER')
+
+query I writer
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok changing
+COMMIT
+
+query I
+SELECT min(i) FROM s.older_insert.third
+----
+3
+
+statement ok writer
+INSERT INTO s.older_insert.mine VALUES (40, 30)
+
+statement ok writer
+COMMIT
+
+query II
+SELECT a, b FROM postgres_query('s', 'SELECT a, b FROM older_insert.mine')
+----
+30	40
+
+statement ok
+RESET GLOBAL pg_use_information_schema_introspection
+
+statement ok
+DROP SCHEMA s.older_insert CASCADE

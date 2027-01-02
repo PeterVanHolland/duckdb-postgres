@@ -1,0 +1,313 @@
+# name: test/sql/storage/catalog_cache_older_snapshot_columns.test
+# description: A transaction with an older snapshot does not leave the columns that a table had in the catalog cache
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_cols_t, older_cols_other')
+
+statement ok
+CREATE TABLE s.older_cols_t (i INTEGER, j INTEGER)
+
+statement ok
+CREATE TABLE s.older_cols_other (i INTEGER)
+
+# the first statement of the transaction takes its snapshot
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_cols_other
+----
+0
+
+# a column is dropped outside of DuckDB, the statement that fails takes the table out of the cache
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t DROP COLUMN j')
+
+statement error
+SELECT j FROM s.older_cols_t
+----
+column "j" does not exist
+
+# a transaction that has only read loads the table as it is now
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+query I con1
+SELECT count(*) FROM s.older_cols_t
+----
+0
+
+statement ok con1
+COMMIT
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+query I
+SELECT count(*) FROM s.older_cols_t
+----
+0
+
+# a transaction that has written reads the table on its own connection, the table is loaded again after it
+foreach end COMMIT ROLLBACK
+
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO s.older_cols_other VALUES (1)
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t RENAME COLUMN i TO m')
+
+statement error
+SELECT i FROM s.older_cols_t
+----
+column "i" does not exist
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+statement ok con1
+{end}
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+m
+
+query I
+SELECT count(m) FROM s.older_cols_t
+----
+0
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t RENAME COLUMN m TO i')
+
+statement error
+SELECT m FROM s.older_cols_t
+----
+column "m" does not exist
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+endloop
+
+# two columns exchange their names through the attachment, a new row is stored in the columns as they are now
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS older_cols_plain, older_cols_swap, older_cols_same, older_cols_typed')
+
+statement ok
+CREATE TABLE s.older_cols_plain (a INTEGER, b INTEGER)
+
+statement ok
+ALTER TABLE s.older_cols_plain RENAME COLUMN a TO c
+
+statement ok
+ALTER TABLE s.older_cols_plain RENAME COLUMN b TO a
+
+statement ok
+ALTER TABLE s.older_cols_plain RENAME COLUMN c TO b
+
+statement ok con1
+DESCRIBE s.older_cols_plain
+
+statement ok
+INSERT INTO s.older_cols_plain VALUES (1, 2)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT b, a FROM older_cols_plain')
+----
+1	2
+
+statement ok
+CREATE TABLE s.older_cols_swap (a INTEGER, b INTEGER)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_cols_other
+----
+1
+
+statement ok
+ALTER TABLE s.older_cols_swap RENAME COLUMN a TO c
+
+statement ok
+ALTER TABLE s.older_cols_swap RENAME COLUMN b TO a
+
+statement ok
+ALTER TABLE s.older_cols_swap RENAME COLUMN c TO b
+
+statement ok con1
+DESCRIBE s.older_cols_swap
+
+statement ok con1
+COMMIT
+
+statement ok
+INSERT INTO s.older_cols_swap VALUES (1, 2)
+
+query II
+SELECT * FROM postgres_query('s', 'SELECT b, a FROM older_cols_swap')
+----
+1	2
+
+statement ok
+DROP TABLE s.older_cols_plain
+
+statement ok
+DROP TABLE s.older_cols_swap
+
+# a column comes back with another type through the attachment, its values are stored and compared with that type
+statement ok
+CREATE TABLE older_cols_limit AS SELECT 2 AS most
+
+# with and without the check of the column types
+foreach check true false
+
+statement ok
+SET pg_check_column_types = {check}
+
+statement ok
+CREATE TABLE s.older_cols_same (i INTEGER, v BIGINT)
+
+statement ok
+ALTER TABLE s.older_cols_same DROP COLUMN v
+
+statement ok
+ALTER TABLE s.older_cols_same ADD COLUMN v DOUBLE
+
+statement ok con1
+DESCRIBE s.older_cols_same
+
+statement ok
+INSERT INTO s.older_cols_same VALUES (1, 1.5), (2, 2.5)
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM older_cols_same ORDER BY i')
+----
+1	1.5
+2	2.5
+
+statement ok
+DELETE FROM s.older_cols_same USING older_cols_limit WHERE v > older_cols_limit.most
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM older_cols_same ORDER BY i')
+----
+1	1.5
+
+statement ok
+CREATE TABLE s.older_cols_typed (i INTEGER, v BIGINT)
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_cols_other
+----
+1
+
+statement ok
+ALTER TABLE s.older_cols_typed DROP COLUMN v
+
+statement ok
+ALTER TABLE s.older_cols_typed ADD COLUMN v DOUBLE
+
+statement ok con1
+DESCRIBE s.older_cols_typed
+
+statement ok con1
+COMMIT
+
+statement ok
+INSERT INTO s.older_cols_typed VALUES (1, 1.5), (2, 2.5)
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM older_cols_typed ORDER BY i')
+----
+1	1.5
+2	2.5
+
+statement ok
+DELETE FROM s.older_cols_typed USING older_cols_limit WHERE v > older_cols_limit.most
+
+query IR
+SELECT * FROM postgres_query('s', 'SELECT i, v FROM older_cols_typed ORDER BY i')
+----
+1	1.5
+
+statement ok
+DROP TABLE s.older_cols_same
+
+statement ok
+DROP TABLE s.older_cols_typed
+
+endloop
+
+statement ok
+RESET pg_check_column_types
+
+statement ok
+DROP TABLE older_cols_limit
+
+# the information schema shows what the role of the transaction may see, so its own connection reads there as well
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = true
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.older_cols_other
+----
+1
+
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE older_cols_t RENAME COLUMN i TO m')
+
+statement error
+SELECT i FROM s.older_cols_t
+----
+column "i" does not exist
+
+query I con1
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+i
+
+statement ok con1
+COMMIT
+
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE s.older_cols_t)
+----
+m
+
+statement ok
+SET GLOBAL pg_use_information_schema_introspection = false
+
+statement ok
+DROP TABLE s.older_cols_t
+
+statement ok
+DROP TABLE s.older_cols_other

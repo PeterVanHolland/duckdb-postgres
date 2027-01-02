@@ -20,6 +20,7 @@ namespace duckdb {
 class PostgresCatalog;
 class PostgresCatalogSet;
 class PostgresColumnCheck;
+class PostgresInSchemaSet;
 class PostgresSchemaEntry;
 class PostgresTableEntry;
 
@@ -47,8 +48,27 @@ public:
 	//! Postgres. A transaction that has taken its snapshot in an earlier statement (REPEATABLE READ) reads the
 	//! catalog as it was then, while Postgres runs the statements of the transaction with the catalog as it is
 	//! now. Such a transaction reads the catalog on another connection - unless it has changed something itself:
-	//! only its own connection sees that
-	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries);
+	//! only its own connection sees that. current tells whether the results have the catalog as it is now
+	vector<unique_ptr<PostgresResult>> ExecuteCatalogQueries(ClientContext &context, const string &queries,
+	                                                         optional_ptr<bool> current = nullptr);
+	//! Reads the catalog like ExecuteCatalogQueries, but on the own connection when no other one can at once, and
+	//! with one snapshot for all queries. current is false when the results have the older snapshot of the
+	//! transaction. Without use_pool the own connection reads, another one can have another role
+	vector<unique_ptr<PostgresResult>> QueryCatalog(ClientContext &context, const string &queries, bool &current,
+	                                                bool use_pool = true);
+	//! A WITH clause with which another connection reads the tables with what this transaction has changed itself
+	string GetOwnCatalogRows(ClientContext &context);
+	//! Notes a set that the transaction has changed (with the name of the entry) or read with its own view, it is
+	//! loaded again after the transaction. False for indexes and types with the information schema, they are not
+	//! read then
+	bool ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name = string());
+	//! Notes a set that was just loaded if the snapshot of the transaction is older than the active statement
+	void ReloadAfterOlderSnapshot(ClientContext &context, PostgresInSchemaSet &set);
+	//! Notes a set of which one entry was just read if the snapshot of the transaction is older than the active
+	//! statement, the set is loaded again after the transaction, also after a commit
+	void ReloadAfterOlderRead(ClientContext &context, PostgresInSchemaSet &set);
+	//! Reads the catalog here and, with an older snapshot, on a free pool connection. False if the pool has none
+	bool QueryCatalogViews(ClientContext &context, const string &query, vector<unique_ptr<PostgresResult>> &views);
 	static PostgresTransaction &Get(ClientContext &context, Catalog &catalog);
 	//! The query number of the query that runs in the client context
 	static idx_t GetActiveQuery(ClientContext &context);
@@ -108,6 +128,15 @@ private:
 	string temporary_schema;
 	mutex referenced_entries_lock;
 	reference_map_t<CatalogEntry, shared_ptr<CatalogEntry>> referenced_entries;
+	struct NotedSet {
+		idx_t load_count;
+		unordered_map<string, shared_ptr<CatalogEntry>> changed;
+		//! Whether an entry of the set was read alone with an older snapshot
+		bool older_read = false;
+		bool in_open_changes = false;
+	};
+	//! Protected by referenced_entries_lock
+	reference_map_t<PostgresInSchemaSet, NotedSet> reload_sets;
 	struct ReconciledEntry {
 		string signature;
 		idx_t checked_at = 0;
@@ -122,6 +151,7 @@ private:
 	unordered_map<string, unique_ptr<PostgresColumnCheck>> column_checks;
 
 private:
+	friend class PostgresTableSet;
 	//! Retrieves the connection **without** starting a transaction if none is active
 	PostgresConnection &GetConnectionRaw();
 	//! Whether the catalog queries of the transaction see everything that was committed before the active statement
@@ -130,6 +160,9 @@ private:
 	bool HasWritten(ClientContext &context);
 
 	string GetBeginTransactionQuery();
+	//! Marks the noted sets for a reload, after a commit only the ones that were loaded in between or have
+	//! older_read
+	void ReloadSets(bool committed);
 };
 
 } // namespace duckdb
