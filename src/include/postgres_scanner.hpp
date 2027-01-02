@@ -78,6 +78,8 @@ public:
 	//! Set by postgres_query's bind when the statement returns no columns (a command like DDL, or
 	//! DML without RETURNING). InitGlobalState executes it and returns a single-row Success result.
 	bool command_only = false;
+	//! Set by postgres_query when the statement can change the catalog of Postgres
+	bool may_change_catalog = false;
 	//! Set by postgres_query, clears the attached catalog cache after the query is executed
 	bool clear_catalog_cache = false;
 	idx_t max_threads = 1;

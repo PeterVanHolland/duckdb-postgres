@@ -345,6 +345,19 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		                                               make_uniq<ColumnRefExpression>("return_changed_rows"),
 		                                               ConstantExpression::FromValue(Value::BOOLEAN(true))));
 	}
+	child_list_t<Value> result_types;
+	bool nested = false;
+	for (idx_t i = 0; i < bound.types.size(); i++) {
+		// a type that cannot be written is not cast below either
+		auto type = TypeExpression::CanRepresent(bound.types[i]) ? bound.types[i] : LogicalType::VARCHAR;
+		nested = nested || type.IsNested();
+		result_types.emplace_back("c" + to_string(i), Value(type));
+	}
+	if (nested) {
+		args.push_back(make_uniq<ComparisonExpression>(
+		    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("result_types"),
+		    ConstantExpression::FromValue(Value::STRUCT(std::move(result_types)))));
+	}
 	auto func_ref = make_uniq<TableFunctionRef>();
 	func_ref->function = make_uniq<FunctionExpression>("postgres_query", std::move(args));
 	func_ref->alias = Identifier("postgres_query");
@@ -398,6 +411,7 @@ unique_ptr<TableRef> PostgresCatalog::RemoteExecute(ClientContext &context, uniq
 		}
 		named_parameter("preliminary_queries", Value::LIST(LogicalType::VARCHAR, std::move(preliminary_values)));
 	}
+	PostgresTransaction::Get(context, *this).SetCatalogChanged();
 	// the statement can depend on the preliminary queries (e.g. INSERT into a table that is created by them)
 	named_parameter("prepare", Value::BOOLEAN(false));
 	// let DuckDB check that the transaction can write to the database
@@ -632,6 +646,22 @@ string PostgresCatalog::GetConnectionString() {
 
 PostgresCatalog::~PostgresCatalog() = default;
 
+void PostgresCatalog::ReloadIfRequested(ClientContext &context) {
+	if (!reload_requested) {
+		return;
+	}
+	auto &transaction = PostgresTransaction::Get(context, *this);
+	lock_guard<mutex> l(catalog_changes_lock);
+	if (!reload_requested || catalog_changes > 0) {
+		return;
+	}
+	// the snapshot of a transaction that has started can be older than a change that is in the cache
+	if (transaction.GetTransactionState() == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+		schemas.ReplaceEntries(context, transaction);
+		reload_requested = false;
+	}
+}
+
 void PostgresCatalog::Initialize(bool load_builtin) {
 	(void)load_builtin;
 	RegisterSecretStorage();
@@ -669,6 +699,7 @@ void PostgresCatalog::DropSchema(ClientContext &context, DropInfo &info) {
 }
 
 void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
+	ReloadIfRequested(context);
 	auto &postgres_transaction = PostgresTransaction::Get(context, *this);
 	schemas.Scan(context, postgres_transaction,
 	             [&](CatalogEntry &schema) { callback(schema.Cast<PostgresSchemaEntry>()); });
@@ -677,6 +708,7 @@ void PostgresCatalog::ScanSchemas(ClientContext &context, std::function<void(Sch
 optional_ptr<SchemaCatalogEntry> PostgresCatalog::LookupSchema(CatalogTransaction transaction,
                                                                const EntryLookupInfo &schema_lookup,
                                                                OnEntryNotFound if_not_found) {
+	ReloadIfRequested(transaction.GetContext());
 	auto schema_name = schema_lookup.GetEntryName();
 	auto &postgres_transaction = PostgresTransaction::Get(transaction.GetContext(), *this);
 	if (schema_name == "pg_temp") {

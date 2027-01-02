@@ -224,18 +224,6 @@ static unique_ptr<FunctionData> PostgresBind(ClientContext &, TableFunctionBindI
 	throw InternalException("PostgresBind");
 }
 
-static bool ContainsCastToVarchar(const PostgresType &type) {
-	if (type.info == PostgresTypeAnnotation::CAST_TO_VARCHAR) {
-		return true;
-	}
-	for (auto &child : type.children) {
-		if (ContainsCastToVarchar(child)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 static bool RequiresTextProtocol(const PostgresBindData &bind_data, const vector<column_t> &column_ids) {
 	for (auto column_id : column_ids) {
 		if (column_id < bind_data.postgres_types.size() &&
@@ -283,7 +271,7 @@ static string WriteColumnNames(const PostgresBindData &bind_data, const Postgres
 				col_names += read_cast;
 				col_names_required = true;
 			} else if (bind_data.types[column_id].id() != LogicalTypeId::LIST) {
-				if (ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
+				if (PostgresUtils::ContainsCastToVarchar(bind_data.postgres_types[column_id])) {
 					throw NotImplementedException("Error reading table \"%s\" - cast to varchar not implemented for "
 					                              "composite column \"%s\" (type %s)",
 					                              bind_data.table_name, bind_data.names[column_id],
@@ -404,9 +392,13 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	if (bind_data.pinned_connection_id > 0) {
 		pinned_connection = pg_catalog->GetConnectionPool().UnpinConnection(bind_data.pinned_connection_id);
 	} else {
+		auto &transaction = PostgresTransaction::Get(context, *pg_catalog);
+		if (bind_data.may_change_catalog && bind_data.use_transaction) {
+			transaction.SetCatalogChanged();
+		}
 		// the scans of a statement share the connection of the transaction, and DuckDB can initialize them in
 		// parallel (e.g. the scans in different recursive CTEs) - a materializing scan reads its whole COPY here
-		transaction_connection_lock = PostgresTransaction::Get(context, *pg_catalog).LockConnection();
+		transaction_connection_lock = transaction.LockConnection();
 	}
 	result->SetConnectionSource(std::move(attached_catalog), bind_data.use_transaction, std::move(pinned_connection));
 	PostgresConnection &con = result->GetConnection(context);
