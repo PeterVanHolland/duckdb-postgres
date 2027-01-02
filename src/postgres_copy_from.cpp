@@ -64,7 +64,8 @@ bool PostgresConnection::ReadCopyData(ClientContext &context, idx_t stream_id, d
 		return false;
 	}
 	if (len < 0) {
-		throw IOException("Unable to read binary COPY data from Postgres: %s", string(PQerrorMessage(conn)));
+		throw IOException("Unable to read binary COPY data from Postgres: %s",
+		                  PostgresUtils::GetErrorMessage(nullptr, conn));
 	}
 	buffer = data_ptr_cast(out_buffer);
 	size = NumericCast<idx_t>(len);

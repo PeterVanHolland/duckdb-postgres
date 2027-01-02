@@ -82,7 +82,8 @@ bool PostgresBinaryReader::FetchNextBuffer() {
 
 	// we expect at least 2 bytes in each message for the tuple count
 	if (!new_buffer || len < sizeof(int16_t)) {
-		throw IOException("Unable to read binary COPY data from Postgres: %s", string(PQerrorMessage(con.GetConn())));
+		throw IOException("Unable to read binary COPY data from Postgres: %s",
+		                  PostgresUtils::GetErrorMessage(nullptr, con.GetConn()));
 	}
 	parser.SetBuffer(buffer, len);
 	return true;

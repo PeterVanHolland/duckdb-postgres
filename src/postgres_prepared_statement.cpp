@@ -10,7 +10,7 @@ PostgresPreparedStatement::PostgresPreparedStatement(PGconn *conn, uint64_t pool
     : pool_connection_id(pool_connection_id_p), name(std::move(name_p)), query(std::move(query_p)),
       prepare_result(prepare_result_p) {
 	if (!prepare_result.res) {
-		const char *error = conn ? PQerrorMessage(conn) : "";
+		auto error = PostgresUtils::GetErrorMessage(nullptr, conn);
 		// the query is not part of the message - it can contain the values of filters and parameters,
 		// pg_debug_show_queries shows it
 		throw BinderException("Failed to prepare query (no result returned): %s", error);

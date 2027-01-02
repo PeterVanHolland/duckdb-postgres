@@ -1,0 +1,39 @@
+# name: test/sql/scanner/error_message_bytes_connect.test
+# description: A message of a failed connection with bytes that are not valid UTF-8 is escaped
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# a newly created database is not reachable through a connection pooler
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE IF EXISTS error_message_connect WITH (FORCE)', use_transaction = false)
+
+statement ok
+CALL postgres_execute('s', 'CREATE DATABASE error_message_connect', use_transaction = false)
+
+# a session of this database fails at its start, the message has the name of the library
+statement ok
+CALL postgres_execute('s', 'ALTER DATABASE error_message_connect SET session_preload_libraries = U&''\00E9''')
+
+# a connection error with another message fails the test instead of skipping it
+set ignore_error_messages
+
+statement error
+ATTACH 'dbname=error_message_connect client_encoding=LATIN1' AS c (TYPE POSTGRES)
+----
+could not access file "\xE9"
+
+statement error
+ATTACH 'dbname=error_message_connect' AS c (TYPE POSTGRES)
+----
+could not access file "é"
+
+statement ok
+CALL postgres_execute('s', 'DROP DATABASE error_message_connect WITH (FORCE)', use_transaction = false)

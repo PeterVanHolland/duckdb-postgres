@@ -1,5 +1,6 @@
 #include "postgres_utils.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/common/types/blob.hpp"
 
 #include "dbconnector/query/query_writer.hpp"
 
@@ -19,7 +20,7 @@ bool PostgresUtils::libpq_connect_succeeded_at_least_once = false;
 static void PGNoticeProcessor(void *arg, const char *message) {
 }
 
-string PostgresUtils::GetErrorMessage(PGresult *result, PGconn *conn) {
+static string PostgresErrorMessage(PGresult *result, PGconn *conn) {
 	auto primary = result ? PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY) : nullptr;
 	if (!primary) {
 		if (result) {
@@ -39,6 +40,33 @@ string PostgresUtils::GetErrorMessage(PGresult *result, PGconn *conn) {
 		message += "HINT:  " + string(hint) + "\n";
 	}
 	return message;
+}
+
+string PostgresUtils::GetErrorMessage(PGresult *result, PGconn *conn) {
+	// Postgres sends a message in the client encoding of the session
+	return EscapeInvalidBytes(PostgresErrorMessage(result, conn));
+}
+
+string PostgresUtils::EscapeInvalidBytes(const string &text) {
+	if (Value::StringIsValid(text)) {
+		return text;
+	}
+	string result;
+	for (idx_t pos = 0; pos < text.size();) {
+		auto max_size = MinValue<idx_t>(4, text.size() - pos);
+		idx_t size = 1;
+		while (size <= max_size && !Value::StringIsValid(text.c_str() + pos, size)) {
+			size++;
+		}
+		if (size > max_size) {
+			result += Blob::ToString(string_t(text.c_str() + pos, 1));
+			size = 1;
+		} else {
+			result.append(text, pos, size);
+		}
+		pos += size;
+	}
+	return result;
 }
 
 unordered_map<string, string> PostgresUtils::GetErrorInfo(PGresult *result) {
@@ -88,7 +116,7 @@ PGconn *PostgresUtils::PGConnectInternal(const string &dsn, const string &attach
 	if (PQstatus(conn) == CONNECTION_BAD) {
 		if (check_behaviour == PostgresConnectCheck::THROW_ON_CONNECTION_BAD) {
 			char *msg_cstr = PQerrorMessage(conn);
-			string msg = msg_cstr != nullptr ? string(msg_cstr) : string();
+			string msg = EscapeInvalidBytes(msg_cstr != nullptr ? string(msg_cstr) : string());
 			PQfinish(conn);
 			throw IOException("Unable to connect to Postgres at \"%s\": %s", attach_path, msg);
 		} else {
