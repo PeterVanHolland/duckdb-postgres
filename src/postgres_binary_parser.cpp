@@ -286,7 +286,10 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 
 	case LogicalTypeId::BLOB:
 	case LogicalTypeId::VARCHAR: {
-		if (postgres_type.info == PostgresTypeAnnotation::JSONB) {
+		// a jsonb starts with a version byte that cannot begin a JSON text
+		const bool jsonb_in_file = value_len > 0 && buffer_ptr < end && *buffer_ptr == 1 &&
+		                           postgres_type.info == PostgresTypeAnnotation::STANDARD && type.IsJSONType();
+		if (postgres_type.info == PostgresTypeAnnotation::JSONB || jsonb_in_file) {
 			auto version = ReadInteger<uint8_t>();
 			value_len--;
 			if (version != 1) {
