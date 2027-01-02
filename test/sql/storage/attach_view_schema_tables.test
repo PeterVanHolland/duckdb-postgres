@@ -25,6 +25,9 @@ statement ok
 CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS "View_Schema_Case" CASCADE')
 
 statement ok
+CALL postgres_execute('s', 'DROP SCHEMA IF EXISTS view_schema_copy CASCADE')
+
+statement ok
 CALL postgres_execute('s', 'DROP VIEW IF EXISTS public.view_schema_reserved_v, public.view_schema_source, public.view_schema_copied_v')
 
 statement ok
@@ -237,7 +240,7 @@ USE memory
 statement ok
 DETACH public
 
-# a copied view that only Postgres can bind is sent as it is
+# a copy skips a view that only Postgres can bind
 statement ok
 ATTACH ':memory:' AS view_schema_copied
 
@@ -250,13 +253,45 @@ CREATE VIEW view_schema_copied.public.view_schema_copied_v WITH (DEFER_BINDING) 
 statement ok
 COPY FROM DATABASE view_schema_copied TO s (SCHEMA)
 
+statement error
+SELECT a FROM s.public.view_schema_copied_v
+----
+does not exist
+
+# a copy by DuckDB itself sends that view as it is, and another view reads the table of its own schema
+statement ok
+CREATE SCHEMA view_schema_copied.view_schema_copy
+
+statement ok
+CREATE TABLE view_schema_copied.view_schema_copy.view_schema_both AS SELECT 6 AS a
+
+statement ok
+CREATE VIEW view_schema_copied.view_schema_copy.v_copied AS SELECT a FROM view_schema_both
+
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+COPY FROM DATABASE view_schema_copied TO s
+
+statement ok
+RESET pg_use_information_schema_introspection
+
 query I
 SELECT a FROM s.public.view_schema_copied_v
 ----
 true
 
+query I
+SELECT a FROM s.view_schema_copy.v_copied
+----
+6
+
 statement ok
 DROP VIEW s.public.view_schema_copied_v
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA view_schema_copy CASCADE')
 
 statement ok
 DETACH view_schema_copied
