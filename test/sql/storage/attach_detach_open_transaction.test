@@ -1,0 +1,69 @@
+# name: test/sql/storage/attach_detach_open_transaction.test
+# description: An open transaction keeps reading a detached database after another one took its name
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS pg.detach_open_transaction_1
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS pg.detach_open_transaction_2
+
+statement ok
+CREATE OR REPLACE TABLE pg.detach_open_transaction_1.t AS SELECT 1 AS i
+
+statement ok
+CREATE OR REPLACE TABLE pg.detach_open_transaction_2.t AS SELECT 2 AS i
+
+statement ok
+DETACH pg
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'detach_open_transaction_1')
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT i FROM s.t
+----
+1
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'detach_open_transaction_2')
+
+# the transaction still reads the database it started on
+query I con1
+SELECT i FROM s.t
+----
+1
+
+statement ok con1
+COMMIT
+
+# a new transaction reads the database that has the name now
+query I con1
+SELECT i FROM s.t
+----
+2
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+DROP SCHEMA pg.detach_open_transaction_1 CASCADE
+
+statement ok
+DROP SCHEMA pg.detach_open_transaction_2 CASCADE
