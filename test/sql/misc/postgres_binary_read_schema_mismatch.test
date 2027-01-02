@@ -63,3 +63,56 @@ statement error
 SELECT * FROM read_postgres_binary('{TEST_DIR}/count_mismatch.bin', columns={a: 'INTEGER[]', b: 'INTEGER'});
 ----
 expected at least 12 bytes for an array header of type INTEGER[], got 4
+
+# a struct read with a field of another type
+statement ok
+COPY (SELECT {'x': 1, 'y': 2, 'l': [3, 4], 'm': [[5, 6], [7, 8]], 'z': 9::BIGINT} AS s) TO '{TEST_DIR}/struct_field_mismatch.bin' (FORMAT postgres_binary);
+
+query I
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_mismatch.bin', columns={s: 'STRUCT(x INTEGER, y INTEGER, l INTEGER[], m INTEGER[][], z BIGINT)'});
+----
+{'x': 1, 'y': 2, 'l': [3, 4], 'm': [[5, 6], [7, 8]], 'z': 9}
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_mismatch.bin', columns={s: 'STRUCT(x INTEGER, y FLOAT, l INTEGER[], m INTEGER[][], z BIGINT)'});
+----
+expected a value of type FLOAT for field "y", got a value of the Postgres type with OID 23
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_mismatch.bin', columns={s: 'STRUCT(x INTEGER, y VARCHAR, l INTEGER[], m INTEGER[][], z BIGINT)'});
+----
+expected a value of type VARCHAR for field "y", got a value of the Postgres type with OID 23
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_mismatch.bin', columns={s: 'STRUCT(x INTEGER, y INTEGER, l FLOAT[], m INTEGER[][], z BIGINT)'});
+----
+expected a value of type FLOAT[] for field "l", got a value of the Postgres type with OID 23
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_mismatch.bin', columns={s: 'STRUCT(x INTEGER, y INTEGER, l INTEGER[], m FLOAT[][], z BIGINT)'});
+----
+expected a value of type FLOAT[][] for field "m", got a value of the Postgres type with OID 23
+
+statement error
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_mismatch.bin', columns={s: 'STRUCT(x INTEGER, y INTEGER, l INTEGER[], m INTEGER[][], z DECIMAL(18,0))'});
+----
+expected a value of type DECIMAL(18,0) for field "z", got a value of the Postgres type with OID 20
+
+# every field type the writer supports is read back
+statement ok
+COPY (SELECT {'b': true, 'i2': 1::SMALLINT, 'i4': 2, 'i8': 3::BIGINT, 'f4': 1.5::FLOAT, 'f8': 2.5::DOUBLE, 'v': 'v', 'by': '\x01'::BLOB, 'd': DATE '2020-01-02', 'ti': TIME '01:02:03', 'ts': TIMESTAMP '2020-01-02 03:04:05', 'iv': INTERVAL 1 DAY, 'tz': TIMETZ '01:02:03+02', 'tstz': TIMESTAMPTZ '2020-01-02 03:04:05+00', 'u': '00000000-0000-0000-0000-000000000001'::UUID} AS s) TO '{TEST_DIR}/struct_field_types.bin' (FORMAT postgres_binary);
+
+query I
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_types.bin', columns={s: 'STRUCT(b BOOLEAN, i2 SMALLINT, i4 INTEGER, i8 BIGINT, f4 FLOAT, f8 DOUBLE, v VARCHAR, "by" BLOB, d DATE, ti TIME, ts TIMESTAMP, iv INTERVAL, tz TIMETZ, tstz TIMESTAMPTZ, u UUID)'});
+----
+{'b': true, 'i2': 1, 'i4': 2, 'i8': 3, 'f4': 1.5, 'f8': 2.5, 'v': v, 'by': '\\x01', 'd': 2020-01-02, 'ti': '01:02:03', 'ts': '2020-01-02 03:04:05', 'iv': 1 day, 'tz': '01:02:03+02', 'tstz': '2020-01-02 03:04:05+00', 'u': 00000000-0000-0000-0000-000000000001}
+
+# an enum is read from the text of its label
+statement ok
+COPY (SELECT {'e': e} AS s FROM (VALUES ('abcd'), ('efgh')) t(e)) TO '{TEST_DIR}/struct_field_enum.bin' (FORMAT postgres_binary);
+
+query I
+SELECT * FROM read_postgres_binary('{TEST_DIR}/struct_field_enum.bin', columns={s: 'STRUCT(e ENUM(''abcd'', ''efgh''))'});
+----
+{'e': abcd}
+{'e': efgh}
