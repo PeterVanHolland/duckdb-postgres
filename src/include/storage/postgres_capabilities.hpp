@@ -49,6 +49,8 @@ public:
 	bool SupportsPushdown(const TableRef &ref);
 	bool SupportsPushdown(const QueryNode &node);
 	bool SupportsPushdown(const SQLStatement &statement);
+	//! Whether a function is an aggregate that can be pushed down
+	static bool IsAggregateFunction(const string &name);
 
 	const PostgresPushdownInfo &GetInfo() const {
 		return info;

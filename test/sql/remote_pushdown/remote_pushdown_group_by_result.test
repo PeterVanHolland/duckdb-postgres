@@ -1,0 +1,275 @@
+# name: test/sql/remote_pushdown/remote_pushdown_group_by_result.test
+# description: A statement that repeats a result with a cast that its GROUP BY names is not pushed down
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_group_result AS
+SELECT * FROM (VALUES (1, 1.10::DECIMAL(20,2), 5.00::DECIMAL(20,2)), (2, 1.20, 5.00), (3, 1.20, 6.00)) t(i, d, x)
+
+# Postgres groups by the cast of the result and cannot read its expression in the HAVING clause
+query I
+SELECT d + 1 FROM s.rp_group_result GROUP BY 1 HAVING d + 1 > 0 ORDER BY 1
+----
+2.10
+2.20
+
+query II
+EXPLAIN SELECT d + 1 FROM s.rp_group_result GROUP BY 1 HAVING d + 1 > 0 ORDER BY 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT d + 1 AS y FROM s.rp_group_result GROUP BY y HAVING d + 1 > 0 ORDER BY 1
+----
+2.10
+2.20
+
+# a constant that is no position is a key beside the result
+query I
+SELECT d + 1 AS y FROM s.rp_group_result GROUP BY y, 1.5 HAVING d + 1 > 0 ORDER BY 1
+----
+2.10
+2.20
+
+# an alias is found in any case of its letters
+query I
+SELECT d + 1 AS "Y" FROM s.rp_group_result GROUP BY y HAVING d + 1 > 0 ORDER BY 1
+----
+2.10
+2.20
+
+query II
+SELECT d + 1, count(*) FROM s.rp_group_result GROUP BY 1 ORDER BY d + 1 DESC
+----
+2.20	2
+2.10	1
+
+query II
+SELECT d + 1, (d + 1) * 2 FROM s.rp_group_result GROUP BY 1 ORDER BY 1
+----
+2.10	4.20
+2.20	4.40
+
+query III
+SELECT d + 1, i, count(*) FROM s.rp_group_result GROUP BY GROUPING SETS ((1), (2))
+HAVING d + 1 > 0 OR d + 1 IS NULL ORDER BY 1 NULLS LAST, 2 NULLS LAST
+----
+2.10	NULL	1
+2.20	NULL	2
+NULL	1	1
+NULL	2	1
+NULL	3	1
+
+# with several sets the column of the expression is a key of its own, and NULL where the result is the key
+query II
+SELECT d + 1, d FROM s.rp_group_result GROUP BY GROUPING SETS ((1), (2)) HAVING d + 1 IS NOT NULL ORDER BY 1, 2
+----
+2.10	NULL
+2.20	NULL
+
+# with several sets the result and its expression are two groups in Postgres and one in DuckDB
+query II
+SELECT d + 1, count(*) FROM s.rp_group_result GROUP BY GROUPING SETS ((1), (d + 1)) ORDER BY 1, 2
+----
+2.10	1
+2.10	1
+2.20	2
+2.20	2
+
+# a UNION casts two equal results to different types
+query II
+SELECT d + 1, d + 1 FROM s.rp_group_result GROUP BY 1
+UNION ALL SELECT 0::DECIMAL(30,2), 0::DECIMAL(31,2) ORDER BY 1
+----
+0.00	0.00
+2.10	2.10
+2.20	2.20
+
+# the target of a DISTINCT ON repeats the expression
+query I rowsort
+SELECT DISTINCT ON (d + 1) d + 1 FROM s.rp_group_result GROUP BY 1
+----
+2.10
+2.20
+
+# GROUPING takes a key as it is written, also where the column of the expression is a key
+query III
+SELECT d + 1, d, GROUPING(d + 1) FROM s.rp_group_result GROUP BY 1, 2 ORDER BY 1, 2
+----
+2.10	1.10	0
+2.20	1.20	0
+
+# the arguments of an aggregate are read for every row
+query II
+SELECT d + 1 AS y, sum(d + 1) FROM s.rp_group_result GROUP BY y HAVING sum(d + 1) > 3 ORDER BY 1
+----
+2.20	4.40
+
+query II
+EXPLAIN SELECT d + 1 AS y, sum(d + 1) FROM s.rp_group_result GROUP BY y HAVING sum(d + 1) > 3 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a key that is the expression lets Postgres read it
+query II
+EXPLAIN SELECT d + 1, (d + 1) * 2 FROM s.rp_group_result GROUP BY 1, d + 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a key that holds the expression is read as a whole
+query II
+SELECT d + 1, count(*) FROM s.rp_group_result GROUP BY GROUPING SETS ((1), ((d + 1) * 2))
+HAVING (d + 1) * 2 > 0 ORDER BY 2
+----
+NULL	1
+NULL	2
+
+query II
+EXPLAIN SELECT d + 1, count(*) FROM s.rp_group_result GROUP BY GROUPING SETS ((1), ((d + 1) * 2))
+HAVING (d + 1) * 2 > 0 ORDER BY 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a result that a key names is grouped as it is written
+query II
+EXPLAIN SELECT d + 1, (d + 1) * 2 FROM s.rp_group_result GROUP BY 1, 2 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# Postgres reads an expression whose columns are keys themselves
+query II
+EXPLAIN SELECT d + 1, d, count(*) FROM s.rp_group_result GROUP BY 1, 2 HAVING d + 1 > 0 ORDER BY 1, 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT d + 1 AS y, count(*) FROM s.rp_group_result GROUP BY y, d HAVING d + 1 > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a result with the same expression is written with the same cast
+query II
+EXPLAIN SELECT d + 1 AS y, d + 1 AS z FROM s.rp_group_result GROUP BY 1 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a cast to the type that the expression has is not written, Postgres casts the result
+query I
+SELECT CAST(d + 1 AS DECIMAL(21,2)) AS y FROM s.rp_group_result GROUP BY y
+HAVING CAST(d + 1 AS DECIMAL(21,2)) > 0 ORDER BY 1
+----
+2.10
+2.20
+
+# Postgres has the precision of a written cast, of a column and of a CASE or COALESCE over them already
+query II
+EXPLAIN SELECT d::DECIMAL(22,2) AS y FROM s.rp_group_result GROUP BY y HAVING d::DECIMAL(22,2) > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT COALESCE(d, x) AS y FROM s.rp_group_result GROUP BY y HAVING COALESCE(d, x) > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT CASE WHEN i > 1 THEN d ELSE x END AS y FROM s.rp_group_result GROUP BY 1
+HAVING CASE WHEN i > 1 THEN d ELSE x END > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query II
+EXPLAIN SELECT CASE i WHEN 1 THEN d ELSE x END AS y FROM s.rp_group_result GROUP BY y
+HAVING CASE i WHEN 1 THEN d ELSE x END > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CASE without ELSE or with an expression and a COALESCE with an expression have no precision in Postgres
+query I
+SELECT CASE WHEN i > 1 THEN abs(d) ELSE x END AS y FROM s.rp_group_result GROUP BY 1
+HAVING CASE WHEN i > 1 THEN abs(d) ELSE x END > 0 ORDER BY 1
+----
+1.20
+5.00
+
+query I
+SELECT CASE i WHEN 1 THEN abs(d) ELSE x END AS y FROM s.rp_group_result GROUP BY y
+HAVING CASE i WHEN 1 THEN abs(d) ELSE x END > 0 ORDER BY 1
+----
+1.10
+5.00
+6.00
+
+query I
+SELECT CASE WHEN i > 1 THEN d END AS y FROM s.rp_group_result GROUP BY 1
+HAVING CASE WHEN i > 1 THEN d END > 0 ORDER BY 1
+----
+1.20
+
+query I
+SELECT COALESCE(d + 1, x) AS y FROM s.rp_group_result GROUP BY y HAVING COALESCE(d + 1, x) > 0 ORDER BY 1
+----
+2.10
+2.20
+
+# a set operation casts the result to another type than its own
+query I
+SELECT COALESCE(d, x) AS y FROM s.rp_group_result GROUP BY y HAVING COALESCE(d, x) > 0
+UNION ALL SELECT 0::DECIMAL(30,2) ORDER BY 1
+----
+0.00
+1.10
+1.20
+
+# Postgres does not always have the precision of a column that a query makes
+query I
+SELECT COALESCE(v, v) AS y FROM (SELECT d AS v FROM s.rp_group_result UNION ALL
+SELECT x::DECIMAL(22,2) FROM s.rp_group_result) GROUP BY y HAVING COALESCE(v, v) > 0 ORDER BY 1
+----
+1.10
+1.20
+5.00
+6.00
+
+# a result without a cast
+query II
+EXPLAIN SELECT i + 1 FROM s.rp_group_result GROUP BY 1 HAVING i + 1 > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a name is a column of the table before it is an alias
+query II
+EXPLAIN SELECT x + 1 AS x, count(*) FROM s.rp_group_result GROUP BY GROUPING SETS ((x), ())
+HAVING x + 1 > 0 OR x + 1 IS NULL ORDER BY 1 NULLS LAST
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a star hides which result a position names
+query II
+EXPLAIN SELECT *, d + 1 FROM s.rp_group_result GROUP BY 2, 1, 3 HAVING d + 1 > 0 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a subquery reads its own columns
+query II
+EXPLAIN SELECT d + 1 FROM s.rp_group_result GROUP BY 1
+HAVING (SELECT max(d + 1) FROM s.rp_group_result) > 2 ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a constant result has no column, the position of the ORDER BY is not taken for it
+query II
+EXPLAIN (SELECT 2 AS k, i FROM s.rp_group_result GROUP BY 1, i ORDER BY 2 DESC LIMIT 1)
+UNION ALL SELECT 2.1, i FROM s.rp_group_result WHERE false
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+statement ok
+DROP TABLE s.rp_group_result

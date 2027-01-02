@@ -69,6 +69,12 @@ struct PostgresCacheInvalidation {
 	bool all_tables = false;
 };
 
+//! The text of a result of a select list without and with its cast
+struct PostgresCastResult {
+	string expression_sql;
+	string cast_sql;
+};
+
 //! The result of serializing a query or statement for Postgres
 struct PostgresWriterResult {
 	//! Statements executed before the main statement (e.g. setting the session time zone)
@@ -170,6 +176,9 @@ private:
 	string WriteDeleteNode(const DeleteQueryNode &node);
 	string WriteInsertNode(const InsertQueryNode &node);
 	string WriteMergeNode(const MergeQueryNode &node);
+	void VerifyGroupedResults(const SelectNode &node,
+	                          const unordered_map<const ParsedExpression *, PostgresCastResult> &cast_results);
+	bool KeepsPrecision(const ParsedExpression &expr, const LogicalType &type);
 	string WriteOnConflict(const OnConflictInfo &info, TableCatalogEntry &table, const Identifier &target_binding,
 	                       const vector<reference<const ColumnDefinition>> &columns,
 	                       optional_ptr<const ExpressionListRef> values_list,

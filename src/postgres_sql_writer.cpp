@@ -2728,6 +2728,33 @@ string PostgresSQLWriter::WriteOrderingKey(const ParsedExpression &expr) {
 	return WriteExpression(expr);
 }
 
+//! Whether an expression reads the group of a result
+static bool PostgresHoldsResult(const GroupByNode &groups, const ParsedExpression &expr, const ParsedExpression &result,
+                                bool is_readable) {
+	if (expr.Equals(result)) {
+		return !is_readable;
+	}
+	// a key that is an expression is read as a whole
+	for (auto &key : groups.group_expressions) {
+		if (expr.Equals(*key)) {
+			return false;
+		}
+	}
+	// the arguments of an aggregate are read for every row
+	if (expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+	    PostgresCapabilities::IsAggregateFunction(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName())) {
+		return false;
+	}
+	// GROUPING takes a key as it is written
+	bool is_grouping = expr.GetExpressionType() == ExpressionType::GROUPING_FUNCTION;
+	bool holds = false;
+	ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+		holds =
+		    holds || (is_grouping && child.Equals(result)) || PostgresHoldsResult(groups, child, result, is_readable);
+	});
+	return holds;
+}
+
 //! A result column an ORDER BY key refers to by position or by alias - identified by its position in the result, by the
 //! select-list entry producing it, or by both: a star in the select list hides which entry produces which position
 struct PostgresOrderedColumn {
@@ -4048,6 +4075,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 			}
 		}
 	}
+	unordered_map<const ParsedExpression *, PostgresCastResult> cast_results;
 	// the types DuckDB binds the result to are known for the result nodes - if the select-list entries map
 	// one-to-one to the result columns
 	bool use_result_types = result_nodes.count(&node) > 0;
@@ -4062,6 +4090,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		}
 		auto &select_expr = *node.select_list[i];
 		auto expr_str = WriteExpression(select_expr);
+		auto result_start = result.size();
 		auto expr_class = select_expr.GetExpressionClass();
 		if (!allow_casts || expr_class == ExpressionClass::STAR || expr_class == ExpressionClass::COLUMN_REF) {
 			result += expr_str;
@@ -4070,6 +4099,9 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		} else {
 			auto type = InferType(select_expr);
 			result += type.id() == LogicalTypeId::INVALID ? expr_str : WriteResultCast(expr_str, type);
+		}
+		if (result.compare(result_start, string::npos, expr_str) != 0) {
+			cast_results[&select_expr] = {expr_str, result.substr(result_start)};
 		}
 		if (!select_expr.GetAlias().empty()) {
 			result += " AS " + WriteIdentifier(select_expr.GetAlias());
@@ -4087,6 +4119,7 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 		result += " WHERE " + WriteExpression(*node.where_clause);
 	}
 	if (!node.groups.grouping_sets.empty()) {
+		VerifyGroupedResults(node, cast_results);
 		result += " GROUP BY ";
 		if (node.groups.grouping_sets.size() == 1) {
 			bool first = true;
@@ -4131,6 +4164,150 @@ string PostgresSQLWriter::WriteSelectNode(const SelectNode &node) {
 	result += WriteResultModifiers(node, &node.select_list);
 	table_scopes.pop_back();
 	return result;
+}
+
+//! Whether Postgres has the precision of the type for an expression
+bool PostgresSQLWriter::KeepsPrecision(const ParsedExpression &expr, const LogicalType &type) {
+	auto keeps = [&](const unique_ptr<ParsedExpression> &child) {
+		return KeepsPrecision(*child, type);
+	};
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::COLUMN_REF:
+		return InferType(expr) == type;
+	case ExpressionClass::CAST: {
+		// a cast to the type that its child has is not written
+		auto &cast = expr.Cast<CastExpression>();
+		auto target = PostgresCapabilities::ResolveType(cast.TargetType());
+		return target == type && (InferType(cast.Child()) != target || KeepsPrecision(cast.Child(), type));
+	}
+	case ExpressionClass::CASE: {
+		auto &case_expr = expr.Cast<CaseExpression>();
+		for (auto &check : case_expr.CaseChecks()) {
+			if (!KeepsPrecision(*check.then_expr, type)) {
+				return false;
+			}
+		}
+		return KeepsPrecision(case_expr.Else(), type);
+	}
+	case ExpressionClass::OPERATOR: {
+		auto &children = expr.Cast<OperatorExpression>().GetChildren();
+		return expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+		       std::all_of(children.begin(), children.end(), keeps);
+	}
+	default:
+		return false;
+	}
+}
+
+//! Postgres groups by the cast of a result that a key names by its position or alias, DuckDB by the expression of
+//! the result. Postgres cannot read that expression in a clause or in another result
+void PostgresSQLWriter::VerifyGroupedResults(
+    const SelectNode &node, const unordered_map<const ParsedExpression *, PostgresCastResult> &cast_results) {
+	if (cast_results.empty()) {
+		return;
+	}
+	auto &keys = node.groups.group_expressions;
+	bool one_set = node.groups.grouping_sets.size() == 1;
+	// Postgres has the precision of the column of a table, not always of a column that a query makes
+	vector<reference<const BaseTableRef>> tables;
+	bool only_tables = node.from_table != nullptr;
+	if (only_tables) {
+		CollectScopeTables(*node.from_table, tables, only_tables);
+	}
+	// the tables of the FROM clause tell without a bind whether a name is one of their columns
+	auto is_column = [&](const ParsedExpression &key) {
+		auto &ref = key.Cast<ColumnRefExpression>();
+		idx_t matches = 0;
+		bool is_known = only_tables && !ref.IsQualified();
+		for (auto &base : tables) {
+			auto table = LookupTable(base.get());
+			is_known = is_known && table;
+			matches += table && table->ColumnExists(ref.GetColumnName()) ? 1 : 0;
+		}
+		return is_known ? matches == 1 : InferType(key).id() != LogicalTypeId::INVALID;
+	};
+	unordered_set<const ParsedExpression *> named_results;
+	vector<reference<const ParsedExpression>> grouped_columns;
+	for (auto &key : keys) {
+		int64_t position;
+		PostgresOrderedColumn column;
+		auto key_class = key->GetExpressionClass();
+		if (key_class == ExpressionClass::CONSTANT &&
+		    !key->Cast<ConstantExpression>().GetLiteral().TryGetInt64(position)) {
+			continue;
+		}
+		// a name is a column of the FROM clause before it is an alias
+		if (key_class == ExpressionClass::COLUMN_REF && is_column(*key)) {
+			grouped_columns.push_back(*key);
+			continue;
+		}
+		if (!PostgresTryGetOrderedColumn(*key, node.select_list, column) || !column.entry) {
+			continue;
+		}
+		named_results.insert(column.entry.get());
+		if (column.entry->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			grouped_columns.push_back(*column.entry);
+		}
+	}
+	for (auto &named : named_results) {
+		auto written = cast_results.find(named);
+		if (written == cast_results.end()) {
+			continue;
+		}
+		auto &cast_result = written->second;
+		// Postgres reads the expression of a result whose precision it has, the cast changes nothing there
+		auto has_precision = [&]() {
+			auto own_type = InferType(*named);
+			return only_tables && cast_result.cast_sql == WriteResultCast(cast_result.expression_sql, own_type) &&
+			       KeepsPrecision(*named, own_type);
+		};
+		auto is_key = [&](const unique_ptr<ParsedExpression> &key) {
+			return key->Equals(*named);
+		};
+		if (std::any_of(keys.begin(), keys.end(), is_key)) {
+			// with one set Postgres reads a result that is also a key by that key
+			if (one_set || has_precision()) {
+				continue;
+			}
+			throw PostgresPushdownNotSupported("a result with a cast is a key of GROUP BY by its name and itself");
+		}
+		// with one set Postgres reads an expression whose columns are all keys themselves
+		bool is_readable = one_set;
+		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(*named, [&](const ColumnRefExpression &ref) {
+			auto is_ref = [&](const ParsedExpression &grouped) {
+				return grouped.Equals(ref);
+			};
+			is_readable = is_readable && std::any_of(grouped_columns.begin(), grouped_columns.end(), is_ref);
+		});
+		vector<reference<const ParsedExpression>> readers;
+		if (node.having) {
+			readers.push_back(*node.having);
+		}
+		for (auto &modifier : node.modifiers) {
+			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
+				for (auto &order : modifier->Cast<OrderModifier>().orders) {
+					readers.push_back(*order.expression);
+				}
+			} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
+				for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
+					readers.push_back(*target);
+				}
+			}
+		}
+		for (auto &entry : node.select_list) {
+			// a result that is written as the named one is the same group in Postgres
+			auto twin = cast_results.find(entry.get());
+			bool is_twin = twin != cast_results.end() && twin->second.cast_sql == cast_result.cast_sql;
+			if (named_results.count(entry.get()) == 0 && !is_twin) {
+				readers.push_back(*entry);
+			}
+		}
+		for (auto &reader : readers) {
+			if (PostgresHoldsResult(node.groups, reader.get(), *named, is_readable) && !has_precision()) {
+				throw PostgresPushdownNotSupported("a result with a cast that GROUP BY names is repeated");
+			}
+		}
+	}
 }
 
 string PostgresSQLWriter::WriteSetOperationNode(const SetOperationNode &node) {
