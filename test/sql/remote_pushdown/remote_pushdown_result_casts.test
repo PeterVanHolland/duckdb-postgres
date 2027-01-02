@@ -1,0 +1,132 @@
+# name: test/sql/remote_pushdown/remote_pushdown_result_casts.test
+# description: Results that Postgres computes as a NUMERIC without a width keep the exact type that DuckDB binds
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_result_casts (i INTEGER, b BIGINT, d DECIMAL(20,2))
+
+statement ok
+INSERT INTO s.rp_result_casts VALUES (1, 9007199254740993, 9007199254740993.25), (2, 4, 2.50)
+
+# a DISTINCT with an expression in its ORDER BY, a DOUBLE cannot hold the sum
+query I
+SELECT DISTINCT sum(b) FROM s.rp_result_casts ORDER BY sum(b)
+----
+9007199254740997
+
+# the result is cast and the key is its position
+query II
+EXPLAIN SELECT DISTINCT sum(b) FROM s.rp_result_casts ORDER BY sum(b)
+----
+physical_plan	<REGEX>:(?s).*SELECT DISTINCT CAST\(sum\("b"\) AS NUMERIC\(38,0\)\) AS "sum\(b\)" FROM .* ORDER BY 1 ASC.*
+
+query II
+SELECT DISTINCT sum(b), i FROM s.rp_result_casts GROUP BY i ORDER BY sum(b) DESC, i
+----
+9007199254740993	1
+4	2
+
+query I
+SELECT DISTINCT d + 1 AS x FROM s.rp_result_casts ORDER BY d + 1 DESC
+----
+9007199254740994.25
+3.50
+
+# a result of a subquery with a column of the outer query
+query I
+SELECT q.x FROM s.rp_result_casts o, LATERAL (SELECT sum(t.b) + o.i - 1 AS x FROM s.rp_result_casts t) q
+ORDER BY 1
+----
+9007199254740997
+9007199254740998
+
+query II
+EXPLAIN SELECT q.x FROM s.rp_result_casts o, LATERAL (SELECT sum(t.b) + o.i - 1 AS x FROM s.rp_result_casts t) q
+----
+physical_plan	<REGEX>:(?s).*SELECT CAST\("q"\."x" AS NUMERIC\(38,0\)\) FROM .*
+
+# with DISTINCT the key that names such a result is its position too
+query I
+SELECT DISTINCT q.x FROM s.rp_result_casts o, LATERAL (SELECT sum(t.b) + o.i - 1 AS x FROM s.rp_result_casts t) q
+ORDER BY q.x DESC
+----
+9007199254740998
+9007199254740997
+
+# a column of a table has its type and is sent as it is
+query II
+EXPLAIN SELECT o.d, i FROM s.rp_result_casts o ORDER BY o.d
+----
+physical_plan	<!REGEX>:(?s).*CAST.*
+
+# an expression beside a star in a RETURNING list
+query IIII
+UPDATE s.rp_result_casts SET i = i WHERE i = 1 RETURNING *, b + 9223372036854775808
+----
+1	9007199254740993	9007199254740993.25	9232379236109516801
+
+query IIII
+DELETE FROM s.rp_result_casts WHERE i = 1 RETURNING d * 3, *
+----
+27021597764222979.75	1	9007199254740993	9007199254740993.25
+
+query IIII
+INSERT INTO s.rp_result_casts VALUES (3, 9007199254740995, 1.25) RETURNING *, b + 9223372036854775808
+----
+3	9007199254740995	1.25	9232379236109516803
+
+# a RETURNING list inside a CTE is no result of the statement
+query I
+WITH c AS (UPDATE s.rp_result_casts SET i = i WHERE i = 3 RETURNING *, 'ok' AS marker) SELECT d FROM c
+----
+1.25
+
+# a position or an alias as a GROUP BY key names the result, the statement is sent without the new casts
+statement ok
+SELECT DISTINCT d + 1 FROM s.rp_result_casts GROUP BY 1 HAVING d + 1 > 0 ORDER BY d + 1
+
+statement ok
+SELECT DISTINCT d + 1 AS x FROM s.rp_result_casts GROUP BY x HAVING d + 1 > 0 ORDER BY d + 1
+
+statement ok
+SELECT q.x, count(*) FROM s.rp_result_casts o, LATERAL (SELECT sum(t.b) + o.i - 1 AS x FROM s.rp_result_casts t) q
+GROUP BY 1 HAVING q.x > 0 ORDER BY q.x
+
+# a DISTINCT branch keeps its own type until its duplicates are removed
+statement ok
+SET max_decimal_width = 38
+
+statement ok
+INSERT INTO s.rp_result_casts VALUES (4, 1, 1.10), (5, 1, 1.20)
+
+query I
+SELECT DISTINCT q.d FROM (SELECT d FROM s.rp_result_casts WHERE i > 3) q UNION ALL SELECT CAST(0 AS DECIMAL(38,0))
+ORDER BY 1
+----
+0
+1
+1
+
+query I
+(SELECT DISTINCT d + 0 FROM s.rp_result_casts WHERE i > 3 ORDER BY d + 0) UNION ALL SELECT CAST(0 AS DECIMAL(38,0))
+ORDER BY 1
+----
+0
+1
+1
+
+# in a branch the key that names a cast column is its position too
+query I
+(SELECT DISTINCT q.x FROM s.rp_result_casts o, LATERAL (SELECT o.d + 1 AS x) q WHERE o.i > 3 ORDER BY q.x)
+UNION ALL SELECT 0 ORDER BY 1
+----
+0.00
+2.10
+2.20
