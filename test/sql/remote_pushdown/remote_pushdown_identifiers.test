@@ -87,6 +87,228 @@ EXPLAIN WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT S
 ----
 physical_plan	<REGEX>:(?s).*Postgres Query.*
 
+# a reference to a CTE is written as the CTE is declared, also in a FROM subquery, a CTE or a set operation
+query I
+SELECT SUM(x)
+FROM (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT x FROM mycte) q
+----
+6
+
+query II
+EXPLAIN SELECT SUM(x)
+FROM (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT x FROM mycte) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WITH "MyCTE" AS .*SELECT "X" FROM "MyCTE" AS "mycte".*
+
+query I
+WITH outer_cte AS (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT x FROM mycte)
+SELECT SUM(x) FROM Outer_CTE
+----
+6
+
+query II
+EXPLAIN WITH outer_cte AS (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT x FROM mycte)
+SELECT SUM(x) FROM Outer_CTE
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT "X" FROM "MyCTE" AS "mycte".*FROM "outer_cte".*
+
+query I
+SELECT id FROM s2."RP Schema"."Mixed Case"
+UNION ALL (WITH MyCTE AS (SELECT id + 10 AS X FROM s2."RP Schema"."Mixed Case") SELECT x FROM mycte)
+ORDER BY 1
+----
+1
+2
+3
+11
+12
+13
+
+# a column qualified with the spelling of the reference is still found
+query I
+SELECT SUM(x)
+FROM (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT mycte.x FROM mycte) q
+----
+6
+
+query II
+EXPLAIN SELECT SUM(x)
+FROM (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT mycte.x FROM mycte) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*SELECT "mycte"\."X" FROM "MyCTE" AS "mycte".*
+
+# a reference with an alias keeps it
+query I
+SELECT SUM(x)
+FROM (WITH MyCTE AS (SELECT id AS X FROM s2."RP Schema"."Mixed Case") SELECT m.x FROM mycte AS m) q
+----
+6
+
+# the innermost CTE of that name is read regardless of case, not an outer one in the spelling of the reference
+query I
+SELECT SUM(x)
+FROM (WITH C1 AS (SELECT 100 AS x)
+      SELECT x FROM (WITH c1 AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case") SELECT x FROM C1) q1) q2
+----
+6
+
+# a reference in the definition of a CTE reads the outer CTE of that name
+query I
+SELECT SUM(x)
+FROM (WITH Probe AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case")
+      SELECT x FROM (WITH PROBE AS (SELECT x + 10 AS x FROM probe) SELECT x FROM PROBE) q1) q2
+----
+36
+
+query I
+SELECT SUM(id)
+FROM (WITH c AS (SELECT id FROM s2."RP Schema"."Mixed Case")
+      SELECT * FROM (WITH C AS (SELECT * FROM c) SELECT * FROM C) q1) q2
+----
+6
+
+# and an earlier CTE of the same list
+query I
+SELECT SUM(x)
+FROM (WITH first_cte AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case"),
+           second_cte AS (SELECT x + 10 AS x FROM FIRST_CTE)
+      SELECT x FROM Second_CTE) q
+----
+36
+
+# but not a later CTE of the same list
+query I
+SELECT SUM(x)
+FROM (WITH Later AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case")
+      SELECT x FROM (WITH first_cte AS (SELECT x + 10 AS x FROM later), LATER AS (SELECT 100 AS x)
+                     SELECT x FROM first_cte) q1) q2
+----
+36
+
+# a recursive CTE reads itself in its recursive term
+query I
+SELECT SUM(n)
+FROM (WITH RECURSIVE Counter(n) AS (SELECT MIN(id) FROM s2."RP Schema"."Mixed Case"
+                                    UNION ALL SELECT n + 1 FROM counter WHERE n < 3)
+      SELECT n FROM COUNTER) q
+----
+6
+
+query II
+EXPLAIN SELECT SUM(n)
+FROM (WITH RECURSIVE Counter(n) AS (SELECT MIN(id) FROM s2."RP Schema"."Mixed Case"
+                                    UNION ALL SELECT n + 1 FROM counter WHERE n < 3)
+      SELECT n FROM COUNTER) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*FROM "Counter" AS "counter".*FROM "Counter" AS "COUNTER".*
+
+# also in the spelling of an outer CTE, its first term reads the outer CTE of that name
+query I
+SELECT SUM(n)
+FROM (WITH Counter AS (SELECT MAX(id) + 7 AS n FROM s2."RP Schema"."Mixed Case")
+      SELECT n
+      FROM (WITH RECURSIVE COUNTER(n) AS (SELECT n FROM counter UNION SELECT LEAST(n + 1, 12) FROM Counter)
+            SELECT n FROM COUNTER) q1) q2
+----
+33
+
+# its recursive term reads the recursive CTE, not a CTE of that name in the WITH clause of its query
+query I
+SELECT SUM(n)
+FROM (WITH RECURSIVE R(n) AS (WITH r AS (SELECT MIN(id) AS n FROM s2."RP Schema"."Mixed Case")
+                              SELECT n FROM r UNION SELECT LEAST(n + 1, 3) FROM R)
+      SELECT n FROM R) q
+----
+6
+
+query II
+EXPLAIN SELECT SUM(n)
+FROM (WITH RECURSIVE R(n) AS (WITH r AS (SELECT MIN(id) AS n FROM s2."RP Schema"."Mixed Case")
+                              SELECT n FROM r UNION SELECT LEAST(n + 1, 3) FROM R)
+      SELECT n FROM R) q
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# its first term reads the CTE of the WITH clause
+query I
+SELECT SUM(n)
+FROM (WITH RECURSIVE R(n) AS (WITH r AS (SELECT MAX(id) + 2 AS n FROM s2."RP Schema"."Mixed Case")
+                              SELECT n FROM R UNION SELECT LEAST(n + 1, 7) FROM R)
+      SELECT n FROM R) q
+----
+18
+
+# a CTE of that name in a subquery of the recursive term is read there
+query I
+SELECT SUM(n)
+FROM (WITH RECURSIVE R(n) AS (SELECT MIN(id) FROM s2."RP Schema"."Mixed Case"
+                              UNION SELECT LEAST(n + 1, 3) FROM (WITH r AS (SELECT 10 AS n) SELECT n FROM r) t)
+      SELECT n FROM R) q
+----
+4
+
+# Postgres reads the closest CTE with the name as it is written, where DuckDB reads another one the statement is
+# not pushed down, here the CTE of the WITH clause in the recursive term
+query I
+WITH RECURSIVE r(n) AS (WITH r AS (SELECT MIN(id) AS n FROM s2."RP Schema"."Mixed Case")
+                        SELECT n FROM r UNION SELECT LEAST(n + 1, 3) FROM r)
+SELECT SUM(n) FROM r
+----
+6
+
+query II
+EXPLAIN WITH RECURSIVE r(n) AS (WITH r AS (SELECT MIN(id) AS n FROM s2."RP Schema"."Mixed Case")
+                                SELECT n FROM r UNION SELECT LEAST(n + 1, 3) FROM r)
+SELECT SUM(n) FROM r
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# a later CTE of a WITH RECURSIVE list
+query II
+WITH t AS (SELECT 100 AS x)
+SELECT SUM(x), COUNT(*)
+FROM (WITH RECURSIVE a AS (SELECT x FROM t), t AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case"),
+                     r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 2)
+      SELECT x FROM a, r) q
+----
+200	2
+
+# a recursive CTE in its first term
+query I
+SELECT SUM(n)
+FROM (WITH counter AS (SELECT MAX(id) + 7 AS n FROM s2."RP Schema"."Mixed Case")
+      SELECT n
+      FROM (WITH RECURSIVE counter(n) AS (SELECT n FROM counter UNION SELECT LEAST(n + 1, 12) FROM counter)
+            SELECT n FROM counter) q1) q2
+----
+33
+
+# a CTE that reads the outer CTE of its spelling in its definition is pushed down
+query I
+SELECT SUM(x)
+FROM (WITH c AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case")
+      SELECT x FROM (WITH c AS (SELECT x + 10 AS x FROM c) SELECT x FROM c) q1) q2
+----
+36
+
+query II
+EXPLAIN SELECT SUM(x)
+FROM (WITH c AS (SELECT id AS x FROM s2."RP Schema"."Mixed Case")
+      SELECT x FROM (WITH c AS (SELECT x + 10 AS x FROM c) SELECT x FROM c) q1) q2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+# a CTE of the top query with the name of a column of a table of the query in another case
+query I
+WITH ID AS (SELECT 1 AS x) SELECT COUNT(*) FROM id CROSS JOIN s2."RP Schema"."Mixed Case" t
+----
+3
+
+query II
+EXPLAIN WITH ID AS (SELECT 1 AS x) SELECT COUNT(*) FROM id CROSS JOIN s2."RP Schema"."Mixed Case" t
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*WITH "ID" AS .*FROM \("ID" AS "id" CROSS JOIN.*
+
 # result column names are the names DuckDB would produce
 statement ok
 CREATE OR REPLACE TABLE ident_names AS SELECT ID, "SELECT", lower_col + 1, COUNT(*) AS Cnt FROM s2."RP Schema"."Mixed Case" GROUP BY ALL LIMIT 0

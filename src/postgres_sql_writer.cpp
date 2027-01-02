@@ -2516,6 +2516,90 @@ string PostgresSQLWriter::WriteTableAlias(const TableRef &ref) {
 	return result;
 }
 
+//! Whether a table reference is part of a query, subqueries included
+static bool PostgresQueryContains(QueryNode &node, const TableRef &target) {
+	bool found = false;
+	ParsedExpressionIterator::EnumerateQueryNodes(node, [&](QueryNode &query) {
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    query, [](unique_ptr<ParsedExpression> &) {}, [&](TableRef &ref) { found = found || &ref == &target; });
+	});
+	return found;
+}
+
+//! Whether a scope is the WITH clause of a recursive CTE that the reference names in the recursive term of the CTE,
+//! where DuckDB reads the recursive CTE and not a CTE of that name in the WITH clause
+static bool PostgresReadsRecursiveCTE(const CommonTableExpressionMap &outer, const CommonTableExpressionMap &scope,
+                                      const BaseTableRef &ref) {
+	auto entry = outer.map.find(ref.Table());
+	if (entry == outer.map.end()) {
+		return false;
+	}
+	auto &query = entry->second->query_node;
+	return query && query->type == QueryNodeType::RECURSIVE_CTE_NODE && &query->cte_map == &scope &&
+	       PostgresQueryContains(*query->Cast<RecursiveCTENode>().right, ref);
+}
+
+//! The name of the CTE that a reference reads, in the spelling of its declaration. As in DuckDB a CTE is visible
+//! after its definition and in the recursive term of its definition
+static const Identifier &PostgresCTEName(const vector<reference<const CommonTableExpressionMap>> &cte_scopes,
+                                         const BaseTableRef &ref) {
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
+		if (i > 1 && PostgresReadsRecursiveCTE(cte_scopes[i - 2], cte_scopes[i - 1], ref)) {
+			continue;
+		}
+		for (auto &cte : cte_scopes[i - 1].get().map) {
+			auto &query = cte.second->query_node;
+			bool inside = query && PostgresQueryContains(*query, ref);
+			bool visible = !inside;
+			if (inside && query->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+				visible = PostgresQueryContains(*query->Cast<RecursiveCTENode>().right, ref);
+			}
+			if (cte.first == ref.Table() && visible) {
+				return cte.first;
+			}
+			if (inside) {
+				break;
+			}
+		}
+	}
+	return ref.Table();
+}
+
+//! Whether Postgres sees the CTEs of a WITH clause that DuckDB does not read at a reference. It sees every CTE of a
+//! WITH RECURSIVE list, and the WITH clause of a recursive query in the recursive term
+static bool PostgresSeesHiddenCTE(const CommonTableExpressionMap &scope, const BaseTableRef &ref) {
+	bool inside = false;
+	for (auto &cte : scope.map) {
+		auto &query = cte.second->query_node;
+		if (query && query->type == QueryNodeType::RECURSIVE_CTE_NODE) {
+			return true;
+		}
+		inside = inside || (query && PostgresQueryContains(*query, ref));
+	}
+	return !inside;
+}
+
+//! Whether Postgres reads another CTE for a reference than the one that DuckDB reads. Postgres takes the closest CTE
+//! with the name as it is written
+static bool PostgresReadsAnotherCTE(const vector<reference<const CommonTableExpressionMap>> &cte_scopes,
+                                    const BaseTableRef &ref, const Identifier &read,
+                                    const std::function<bool(const Identifier &)> &written) {
+	for (idx_t i = cte_scopes.size(); i > 0; i--) {
+		auto &scope = cte_scopes[i - 1].get();
+		auto entry = scope.map.find(ref.Table());
+		if (entry == scope.map.end() || !written(entry->first)) {
+			continue;
+		}
+		if (&entry->first == &read) {
+			return false;
+		}
+		if (PostgresSeesHiddenCTE(scope, ref)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 	switch (ref.type) {
 	case TableReferenceType::BASE_TABLE: {
@@ -2534,6 +2618,19 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 				}
 				result += WriteIdentifier(base.Table());
 			}
+		}
+		if (IsCTEReference(base)) {
+			// written as the CTE is declared, the spelling of the reference becomes its alias for qualified columns
+			auto &name = PostgresCTEName(cte_scopes, base);
+			auto declared = WriteIdentifier(name);
+			if (PostgresReadsAnotherCTE(cte_scopes, base, name,
+			                            [&](const Identifier &cte) { return WriteIdentifier(cte) == declared; })) {
+				throw PostgresPushdownNotSupported("reference to " + declared + ", Postgres reads another CTE");
+			}
+			if (declared != result && ref.alias.empty() && ref.column_name_alias.empty()) {
+				return declared + " AS " + result;
+			}
+			result = declared;
 		}
 		auto alias = WriteTableAlias(ref);
 		if (alias.empty() && !ref.column_name_alias.empty()) {
