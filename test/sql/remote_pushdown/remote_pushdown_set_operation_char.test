@@ -1,0 +1,189 @@
+# name: test/sql/remote_pushdown/remote_pushdown_set_operation_char.test
+# description: A set operation with a CHAR(n) column compares and returns its text results as DuckDB does
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_setop_char, rp_setop_json, rp_setop_out')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_setop_char (c CHAR(4), v VARCHAR(10), e CHAR(2), d DOUBLE PRECISION)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_setop_char VALUES (''a'', ''a '', ''b'', 1)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_setop_json (j JSONB)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_setop_json VALUES (''1'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_setop_out (x TEXT)')
+
+statement ok
+CALL postgres_clear_cache()
+
+# a constant beside a CHAR(n) column keeps its trailing blank
+query II
+EXPLAIN SELECT x || '|' FROM (SELECT 'a ' AS x FROM s.rp_setop_char UNION SELECT c FROM s.rp_setop_char) q ORDER BY 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT x || '|' FROM (SELECT 'a ' AS x FROM s.rp_setop_char UNION SELECT c FROM s.rp_setop_char) q ORDER BY 1
+----
+a |
+a|
+
+# so does a constant without a FROM
+query I
+SELECT count(*) FROM (SELECT 'a ' AS x UNION SELECT c FROM s.rp_setop_char) q
+----
+2
+
+# and a VARCHAR column behind a CHAR(n) column
+query I
+SELECT x || '|' FROM (SELECT t.c AS x FROM s.rp_setop_char t UNION SELECT v FROM s.rp_setop_char) q ORDER BY 1
+----
+a |
+a|
+
+# a set operation that is the whole statement, the constant and the column have no row in common
+query I
+SELECT 'a ' AS x FROM s.rp_setop_char INTERSECT SELECT c FROM s.rp_setop_char
+----
+
+query I
+SELECT count(*) FROM (SELECT 'a ' AS x FROM s.rp_setop_char EXCEPT SELECT c FROM s.rp_setop_char) q
+----
+1
+
+# the CHAR(n) columns of a star, with and without the name of its table
+query I
+SELECT count(*) FROM (SELECT 'a ' AS c, 'a ' AS v, 'b' AS e, 1 AS d FROM s.rp_setop_char
+                      UNION SELECT * FROM s.rp_setop_char) q
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT 'a ' AS c, 'a ' AS v, 'b' AS e, 1 AS d FROM s.rp_setop_char
+                      UNION SELECT t.* FROM s.rp_setop_char t) q
+----
+2
+
+# a set operation in a branch, its star is cast for itself (c) and for the set operation around it (e)
+query I
+SELECT count(*) FROM ((SELECT * FROM s.rp_setop_char UNION ALL SELECT v, v, e, d FROM s.rp_setop_char)
+                      UNION SELECT 'a ', 'a ', 'b ', 1 FROM s.rp_setop_char) q
+----
+3
+
+# a set operation in a branch is cast also when the writer cannot tell the results of the one around it
+query I
+SELECT count(*) FROM ((SELECT 'a ' AS x FROM s.rp_setop_char UNION SELECT c FROM s.rp_setop_char)
+                      UNION ALL SELECT * FROM (SELECT v FROM s.rp_setop_char) w) q
+----
+3
+
+# a statement that writes stores the constant with its blank
+statement ok
+INSERT INTO s.rp_setop_out
+SELECT x FROM (SELECT 'a ' AS x FROM s.rp_setop_char UNION ALL SELECT c FROM s.rp_setop_char) q
+
+query I
+SELECT * FROM postgres_query('s', 'SELECT length(x) FROM rp_setop_out ORDER BY 1')
+----
+1
+2
+
+# a JSONB column of a star keeps its type, the star of a subquery has it as well
+query I
+SELECT count(*) FROM ((SELECT * FROM s.rp_setop_json UNION ALL SELECT '2' FROM s.rp_setop_json)
+                      UNION ALL SELECT * FROM (SELECT * FROM s.rp_setop_json) v) q
+----
+3
+
+# columns of one type stay as they are, the terms of a recursive CTE have to agree in their types
+query I
+WITH RECURSIVE r(x, n) AS (
+    SELECT c, 1 FROM s.rp_setop_char
+    UNION ALL
+    SELECT q.c, r.n + 1 FROM r, (SELECT c FROM s.rp_setop_char UNION ALL SELECT c FROM s.rp_setop_char) q
+    WHERE r.n < 2)
+SELECT count(*) FROM r
+----
+3
+
+# a cast in a term of a recursive CTE, Postgres takes the type of the first term
+query I
+WITH RECURSIVE r(x, n) AS (
+    (SELECT c, 1 FROM s.rp_setop_char UNION ALL SELECT e, 1 FROM s.rp_setop_char)
+    UNION ALL
+    SELECT q.x, r.n + 1 FROM r, (SELECT c AS x FROM s.rp_setop_char UNION ALL SELECT 'a' FROM s.rp_setop_char) q
+    WHERE r.n < 2)
+SELECT count(*) FROM r
+----
+6
+
+# a CTE with the name of a table is not that table, around the set operation and in a branch
+query I rowsort
+WITH rp_setop_char AS (SELECT CAST(j AS DOUBLE) AS c FROM s.rp_setop_json)
+SELECT '1.5' AS x FROM rp_setop_char UNION ALL SELECT c FROM rp_setop_char
+----
+1.0
+1.5
+
+query I
+SELECT count(*) FROM ((WITH rp_setop_char AS (SELECT CAST(j AS DOUBLE) AS c FROM s.rp_setop_json)
+                       SELECT c FROM rp_setop_char)
+                      UNION SELECT '1.0' FROM s.rp_setop_json) q
+----
+1
+
+# a column and a star of an outer query and a column that an alias list names are not those of the table
+query I
+SELECT (SELECT count(*) FROM (SELECT o.c AS x FROM s.rp_setop_char UNION SELECT '1.0' FROM s.rp_setop_char) q)
+FROM (SELECT d AS c FROM s.rp_setop_char) o
+----
+1
+
+query I
+SELECT (SELECT count(*) FROM (SELECT o.* FROM s.rp_setop_char
+                              UNION SELECT '1.0', '1.0', '1.0', 1 FROM s.rp_setop_char) q)
+FROM (SELECT d AS c, d AS v, d AS e, d FROM s.rp_setop_char) o
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT t.c FROM s.rp_setop_char AS t(d, v, e, c) UNION SELECT '1.0' FROM s.rp_setop_char) q
+----
+1
+
+# a GROUP BY can name a result by its position, the select list of such a branch stays as it is
+query I
+SELECT count(*) FROM (SELECT t.c AS x FROM s.rp_setop_char t GROUP BY 1 HAVING t.c = 'a'
+                      UNION ALL SELECT 'a' FROM s.rp_setop_char) q
+----
+2
+
+# the text protocol reads a CHAR(n) with its padding
+statement ok
+SET pg_use_text_protocol = true
+
+query II
+EXPLAIN SELECT c AS x FROM s.rp_setop_char UNION ALL SELECT v FROM s.rp_setop_char
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*\(SELECT "c" AS "x" FROM.*
+
+statement ok
+RESET pg_use_text_protocol
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE rp_setop_char, rp_setop_json, rp_setop_out')

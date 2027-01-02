@@ -705,6 +705,189 @@ string PostgresSQLWriter::WriteColumnName(TableCatalogEntry &table, const Column
 	return PostgresUtils::WriteIdentifier(name);
 }
 
+//! How Postgres types a result of a branch of a set operation that DuckDB reads as VARCHAR
+enum class PostgresTextResult : uint8_t {
+	//! The writer does not know the type
+	UNKNOWN,
+	//! A string constant, it takes its type from the other branches
+	UNTYPED,
+	//! TEXT or VARCHAR, also a column that is written with a cast to TEXT
+	TEXT,
+	//! CHAR(n), Postgres compares it without its trailing blanks
+	FIXED_LENGTH_CHAR
+};
+
+//! How Postgres types a column that DuckDB reads as VARCHAR, written by its name or as a part of a star
+static PostgresTextResult PostgresColumnTextResult(TableCatalogEntry &table, const ColumnDefinition &column,
+                                                   bool named) {
+	auto &pg_table = table.Cast<PostgresTableEntry>();
+	auto index = column.Logical().index;
+	if (column.Type().id() != LogicalTypeId::VARCHAR || index >= pg_table.postgres_types.size() ||
+	    index >= pg_table.postgres_type_names.size() || pg_table.postgres_type_names[index].empty()) {
+		return PostgresTextResult::UNKNOWN;
+	}
+	if (!PostgresColumnReadType(table, column).empty()) {
+		// a star writes the column with the type it has in Postgres
+		return named ? PostgresTextResult::TEXT : PostgresTextResult::UNKNOWN;
+	}
+	bool fixed_length = pg_table.postgres_types[index].info == PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
+	return fixed_length ? PostgresTextResult::FIXED_LENGTH_CHAR : PostgresTextResult::TEXT;
+}
+
+//! How Postgres types a result of a set operation, "cast" if its CHAR(n) branches have to be written as TEXT
+static PostgresTextResult
+PostgresSetOperationTextResult(const vector<reference<const vector<PostgresTextResult>>> &branches, idx_t index,
+                               bool &cast) {
+	bool has_char = false;
+	bool has_text = false;
+	cast = false;
+	for (auto &branch : branches) {
+		auto result = branch.get()[index];
+		if (result == PostgresTextResult::UNKNOWN) {
+			return PostgresTextResult::UNKNOWN;
+		}
+		bool is_char = result == PostgresTextResult::FIXED_LENGTH_CHAR;
+		has_char = has_char || is_char;
+		has_text = has_text || !is_char;
+	}
+	// beside a CHAR(n), Postgres compares a constant or a TEXT without its trailing blanks
+	cast = has_char && has_text;
+	return has_char && !has_text ? PostgresTextResult::FIXED_LENGTH_CHAR : PostgresTextResult::TEXT;
+}
+
+const vector<PostgresTextResult> &PostgresSQLWriter::GetTextResults(const QueryNode &node) {
+	auto entry = text_results.find(&node);
+	if (entry != text_results.end()) {
+		return entry->second;
+	}
+	auto &results = text_results[&node];
+	if (!node.cte_map.map.empty()) {
+		// a CTE of the branch can have the name of a table
+		return results;
+	}
+	if (node.type == QueryNodeType::SET_OPERATION_NODE) {
+		vector<reference<const vector<PostgresTextResult>>> branches;
+		for (auto &child : node.Cast<SetOperationNode>().children) {
+			branches.push_back(GetTextResults(*child));
+			if (branches.back().get().empty() || branches.back().get().size() != branches[0].get().size()) {
+				return results;
+			}
+		}
+		for (idx_t i = 0; !branches.empty() && i < branches[0].get().size(); i++) {
+			bool cast;
+			results.push_back(PostgresSetOperationTextResult(branches, i, cast));
+		}
+		return results;
+	}
+	if (node.type != QueryNodeType::SELECT_NODE) {
+		return results;
+	}
+	auto &select = node.Cast<SelectNode>();
+	// the writer knows the Postgres type of a column of a table, of nothing else
+	optional_ptr<TableCatalogEntry> table;
+	Identifier binding;
+	// a GROUP BY, a DISTINCT or an ORDER BY can name a result of the select list, which then stays as it is
+	bool plain = select.modifiers.empty() && select.groups.grouping_sets.empty();
+	if (plain && select.from_table && select.from_table->type == TableReferenceType::BASE_TABLE) {
+		auto &base = select.from_table->Cast<BaseTableRef>();
+		if (!IsCTEReference(base) && base.column_name_alias.empty()) {
+			table = LookupTable(base);
+			binding = base.alias.empty() ? base.Table() : base.alias;
+		}
+	}
+	for (auto &expr : select.select_list) {
+		auto result = PostgresTextResult::UNKNOWN;
+		switch (expr->GetExpressionClass()) {
+		case ExpressionClass::STAR: {
+			auto &relation = expr->Cast<StarExpression>().RelationName();
+			if (!table || !(relation.empty() || relation == binding)) {
+				results.clear();
+				return results;
+			}
+			for (auto &column : table->GetColumns().Logical()) {
+				results.push_back(PostgresColumnTextResult(*table, column, false));
+			}
+			continue;
+		}
+		case ExpressionClass::COLUMN_REF: {
+			auto &names = expr->Cast<ColumnRefExpression>().ColumnNames();
+			bool is_column = names.size() == 1 || (names.size() == 2 && names[0] == binding);
+			if (table && is_column && table->ColumnExists(names.back())) {
+				result = PostgresColumnTextResult(*table, table->GetColumn(names.back()), true);
+			}
+			break;
+		}
+		case ExpressionClass::CONSTANT: {
+			auto value = expr->Cast<ConstantExpression>().GetLiteral().ToValue();
+			if (value.type().id() == LogicalTypeId::VARCHAR) {
+				result = PostgresTextResult::UNTYPED;
+			}
+			break;
+		}
+		default:
+			break;
+		}
+		results.push_back(result);
+	}
+	return results;
+}
+
+void PostgresSQLWriter::MarkTextResultCasts(const SetOperationNode &node, const vector<bool> &required) {
+	auto query_mode = PostgresUtils::ExtractQueryMode(context);
+	auto read_protocol = catalog.GetReadProtocol(query_mode, PostgresUtils::ExtractUseTextProtocol(context));
+	if (read_protocol == PostgresReadProtocol::PLAIN_QUERY_TEXT) {
+		// the text protocol reads a CHAR(n) with its padding
+		return;
+	}
+	vector<reference<const vector<PostgresTextResult>>> branches;
+	bool known = true;
+	for (auto &child : node.children) {
+		branches.push_back(GetTextResults(*child));
+		known = known && !branches.back().get().empty() && branches.back().get().size() == branches[0].get().size();
+	}
+	// Postgres takes one type for a result from its branches, DuckDB reads a CHAR(n) as VARCHAR
+	vector<bool> casts;
+	for (idx_t i = 0; known && !branches.empty() && i < branches[0].get().size(); i++) {
+		bool cast;
+		PostgresSetOperationTextResult(branches, i, cast);
+		casts.push_back(cast || (i < required.size() && required[i]));
+	}
+	for (idx_t b = 0; b < node.children.size(); b++) {
+		auto &child = *node.children[b];
+		if (child.type == QueryNodeType::SET_OPERATION_NODE && child.cte_map.map.empty()) {
+			MarkTextResultCasts(child.Cast<SetOperationNode>(), casts);
+		}
+		if (child.type != QueryNodeType::SELECT_NODE || casts.empty()) {
+			continue;
+		}
+		auto &select = child.Cast<SelectNode>();
+		auto &results = branches[b].get();
+		idx_t result_index = 0;
+		for (auto &expr : select.select_list) {
+			if (expr->GetExpressionClass() != ExpressionClass::STAR) {
+				if (casts[result_index] && results[result_index] == PostgresTextResult::FIXED_LENGTH_CHAR) {
+					text_result_casts[expr.get()] = string();
+				}
+				result_index++;
+				continue;
+			}
+			auto table = LookupTable(select.from_table->Cast<BaseTableRef>());
+			string columns;
+			bool has_column_cast = false;
+			for (auto &column : table->GetColumns().Logical()) {
+				bool cast = casts[result_index] && results[result_index] == PostgresTextResult::FIXED_LENGTH_CHAR;
+				auto name = WriteColumnName(*table, column);
+				columns += (columns.empty() ? "" : ", ") + (cast ? "CAST(" + name + " AS TEXT)" : name);
+				has_column_cast = has_column_cast || cast;
+				result_index++;
+			}
+			if (has_column_cast) {
+				text_result_casts[expr.get()] = columns;
+			}
+		}
+	}
+}
+
 void PostgresSQLWriter::CollectNames(QueryNode &node) {
 	if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
 		auto table = LookupTable(node.Cast<InsertQueryNode>().qualified_name);
@@ -1612,6 +1795,9 @@ string PostgresSQLWriter::WriteExpressionList(const vector<unique_ptr<ParsedExpr
 }
 
 string PostgresSQLWriter::WriteColumnRef(const ColumnRefExpression &column_ref) {
+	if (text_result_casts.erase(&column_ref) > 0) {
+		return "CAST(" + WriteColumnRef(column_ref) + " AS TEXT)";
+	}
 	auto &names = column_ref.ColumnNames();
 	if (names.size() == 1 && catalog_columns.count(names[0].GetIdentifierName()) == 0) {
 		// SQL value functions without parentheses are parsed as column references - they are evaluated by Postgres
@@ -2430,6 +2616,10 @@ string PostgresSQLWriter::WriteExpression(const ParsedExpression &expr) {
 	case ExpressionClass::COLUMN_REF:
 		return WriteColumnRef(expr.Cast<ColumnRefExpression>());
 	case ExpressionClass::STAR: {
+		auto columns = text_result_casts.find(&expr);
+		if (columns != text_result_casts.end()) {
+			return columns->second;
+		}
 		auto &star = expr.Cast<StarExpression>();
 		if (!star.RelationName().empty()) {
 			// qualified star (e.g. t.*)
@@ -4179,6 +4369,10 @@ string PostgresSQLWriter::WriteQueryNode(const QueryNode &node) {
 		result = WriteSelectNode(node.Cast<SelectNode>());
 		break;
 	case QueryNodeType::SET_OPERATION_NODE:
+		if (text_results.find(&node) == text_results.end()) {
+			// a set operation in a branch has been marked with the one around it
+			MarkTextResultCasts(node.Cast<SetOperationNode>());
+		}
 		result = WriteSetOperationNode(node.Cast<SetOperationNode>());
 		break;
 	case QueryNodeType::RECURSIVE_CTE_NODE:
