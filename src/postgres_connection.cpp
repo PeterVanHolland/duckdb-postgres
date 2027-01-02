@@ -622,6 +622,24 @@ unique_ptr<PostgresResult> PostgresConnection::TryQuery(optional_ptr<ClientConte
                                                         const PostgresParameters &params, int format,
                                                         optional_ptr<unordered_map<string, string>> error_info) {
 	lock_guard<mutex> guard(connection_lock);
+	return TryQueryLocked(context, query, error_message, params, format, error_info);
+}
+
+bool PostgresConnection::TryQueryOutsideTransaction(optional_ptr<ClientContext> context, const string &query,
+                                                    unique_ptr<PostgresResult> &result, string &error_message,
+                                                    unordered_map<string, string> &error_info) {
+	lock_guard<mutex> guard(connection_lock);
+	if (!connection || PQtransactionStatus(connection) != PQTRANS_IDLE) {
+		return false;
+	}
+	result = TryQueryLocked(context, query, &error_message, PostgresParameters(), 0, &error_info);
+	return true;
+}
+
+unique_ptr<PostgresResult> PostgresConnection::TryQueryLocked(optional_ptr<ClientContext> context, const string &query,
+                                                              optional_ptr<string> error_message,
+                                                              const PostgresParameters &params, int format,
+                                                              optional_ptr<unordered_map<string, string>> error_info) {
 	auto result = PQExecute(context, query.c_str(), params, format);
 
 	if (ResultHasError(result)) {

@@ -18,6 +18,7 @@
 
 namespace duckdb {
 class PostgresCatalog;
+enum class PostgresNameQuerySupport : uint8_t;
 class PostgresCatalogSet;
 class PostgresColumnCheck;
 class PostgresSchemaEntry;
@@ -73,6 +74,14 @@ public:
 	//! The entry was created, changed or dropped by this transaction: it is not checked until the transaction ends
 	void SetOwnChange(PostgresCatalogSet &catalog_set, const string &name);
 
+	//! Whether the transaction has written something in Postgres, or that is not known
+	bool HasWritten(ClientContext &context);
+	//! The query that HasWritten sends, empty if a server of this version cannot be asked
+	static string GetHasWrittenQuery(PostgresVersion version);
+	//! PostgresCatalog::ProbeNameQuerySupport on a connection where the query can fail: the one of the transaction
+	//! as long as it is not in a transaction of the server, another one after that
+	PostgresNameQuerySupport ProbeNameQuerySupport(ClientContext &context);
+
 	//! Remembers an entry that the active statement has looked up by name
 	void RecordLookup(ClientContext &context, PostgresCatalogSet &catalog_set, const string &name);
 	//! Removes the entries that the active statement has looked up from the cache - it has failed with an error
@@ -124,10 +133,11 @@ private:
 private:
 	//! Retrieves the connection **without** starting a transaction if none is active
 	PostgresConnection &GetConnectionRaw();
+	//! Called right before the transaction starts, the last moment at which a query can fail on its connection
+	//! without ending it. Must be called with transaction_state_lock held
+	void BeforeStart(ClientContext &context);
 	//! Whether the catalog queries of the transaction see everything that was committed before the active statement
 	bool SeesCurrentCatalog(ClientContext &context);
-	//! Whether the transaction has written something in Postgres, or that is not known
-	bool HasWritten(ClientContext &context);
 
 	string GetBeginTransactionQuery();
 };
