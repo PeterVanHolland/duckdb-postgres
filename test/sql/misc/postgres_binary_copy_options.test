@@ -1,0 +1,82 @@
+# name: test/sql/misc/postgres_binary_copy_options.test
+# description: Options of COPY with the postgres_binary format
+# group: [misc]
+
+require postgres_scanner
+
+statement ok
+CREATE TABLE src AS SELECT i::INTEGER AS i, 'row ' || i AS v FROM range(1000) t(i)
+
+statement ok
+CREATE TABLE dst (i INTEGER, v VARCHAR)
+
+statement error
+COPY src TO '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, NO_SUCH_OPTION 1)
+----
+Unrecognized option "no_such_option" for postgres_binary
+
+statement ok
+COPY src TO '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary)
+
+statement error
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, NO_SUCH_OPTION 1)
+----
+Unrecognized option "no_such_option" for postgres_binary
+
+statement error
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, HEADER)
+----
+Unrecognized option "header" for postgres_binary
+
+# the options of every COPY TO stay
+statement ok
+COPY src TO '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, OVERWRITE_OR_IGNORE true)
+
+# BUFFER_SIZE is an option of the reader
+statement error
+COPY src TO '{TEST_DIR}/copy_options_buffer.bin' (FORMAT postgres_binary, BUFFER_SIZE 64)
+----
+Option "buffer_size" is not supported for writing
+
+statement ok
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, BUFFER_SIZE 64)
+
+query II
+SELECT count(*), sum(i) FROM dst
+----
+1000	499500
+
+# the reader uses the size, as read_postgres_binary does
+statement error
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, BUFFER_SIZE 20)
+----
+row larger than the read buffer (20 bytes)
+
+statement error
+SELECT count(*) FROM read_postgres_binary('{TEST_DIR}/copy_options.bin', columns={i: 'INTEGER', v: 'VARCHAR'},
+	buffer_size=20)
+----
+row larger than the read buffer (20 bytes)
+
+statement ok
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, BUFFER_SIZE '128')
+
+statement error
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, BUFFER_SIZE 'abc')
+----
+expected an argument of type UBIGINT
+
+statement error
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, BUFFER_SIZE -1)
+----
+expected an argument of type UBIGINT
+
+statement error
+COPY dst FROM '{TEST_DIR}/copy_options.bin' (FORMAT postgres_binary, BUFFER_SIZE)
+----
+requires an argument of type UBIGINT
+
+query II
+SELECT count(*), sum(i) FROM dst
+----
+2000	999000
