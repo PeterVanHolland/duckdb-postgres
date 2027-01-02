@@ -1,0 +1,184 @@
+# name: test/sql/storage/scan_key_lookup.test
+# description: A scan whose filters give a key of the table its values reads with one statement instead of one per range of pages
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.scan_key_lookup')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.scan_key_lookup (id BIGINT PRIMARY KEY, a INTEGER, b INTEGER, vc VARCHAR, c CHAR(4) UNIQUE, f REAL UNIQUE, UNIQUE (a, b))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.scan_key_lookup SELECT i, i % 100, i / 100, ''v'' || i, i::TEXT, i * 0.5 FROM generate_series(1, 3000) g(i)')
+
+statement ok
+CALL postgres_execute('s', 'ANALYZE public.scan_key_lookup')
+
+statement ok
+CALL postgres_clear_cache()
+
+# every page is a range of its own
+statement ok
+SET pg_pages_per_task = 1
+
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+# the primary key
+statement ok
+CALL truncate_duckdb_logs()
+
+query IT
+SELECT id, vc FROM s.public.scan_key_lookup WHERE id = 1001
+----
+1001	v1001
+
+query IT
+SELECT count(*), bool_or(query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+1	false
+
+# the connection of the transaction reads alone, no snapshot is exported and no other connection begins
+query II
+SELECT count(*) FILTER (WHERE query LIKE '%pg_export_snapshot%'), count(*) FILTER (WHERE query LIKE 'BEGIN%')
+FROM duckdb_logs_parsed('PostgresQueryLog')
+----
+0	1
+
+# the key next to another filter on its column
+statement ok
+CALL truncate_duckdb_logs()
+
+query IT
+SELECT id, vc FROM s.public.scan_key_lookup WHERE id = 1001 AND id IN (1001, 7)
+----
+1001	v1001
+
+query IT
+SELECT count(*), bool_or(query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+1	false
+
+# a list of keys, next to a filter on another column
+statement ok
+CALL truncate_duckdb_logs()
+
+query IT
+SELECT id, vc FROM s.public.scan_key_lookup WHERE id IN (5, 1001) AND vc <> 'v5'
+----
+1001	v1001
+
+query IT
+SELECT count(*), bool_or(query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+1	false
+
+# both columns of a unique constraint
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT id FROM s.public.scan_key_lookup WHERE a = 7 AND b = 12
+----
+1207
+
+query IT
+SELECT count(*), bool_or(query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+1	false
+
+# one column of the two keeps many rows, the scan reads them in ranges
+statement ok
+CALL truncate_duckdb_logs()
+
+query I rowsort
+SELECT id FROM s.public.scan_key_lookup WHERE a = 7 AND id < 300
+----
+107
+207
+7
+
+query TT
+SELECT count(*) > 1, bool_and(query LIKE '%ctid BETWEEN%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+true	true
+
+# a range of keys and a column without a key
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT id FROM s.public.scan_key_lookup WHERE id > 1000 AND id < 1002 AND vc = 'v1001'
+----
+1001
+
+query TT
+SELECT count(*) > 1, bool_and(query LIKE '%ctid BETWEEN%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+true	true
+
+# a string is compared with COLLATE "C", the index of such a key does not serve the filter
+statement ok
+CALL truncate_duckdb_logs()
+
+query I
+SELECT id FROM s.public.scan_key_lookup WHERE c = '12'
+----
+12
+
+query TT
+SELECT count(*) > 1, bool_and(query LIKE '%ctid BETWEEN%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+true	true
+
+statement ok
+CALL truncate_duckdb_logs()
+
+# a REAL is compared with a DOUBLE PRECISION constant, which the index of the key serves
+query I
+SELECT id FROM s.public.scan_key_lookup WHERE f = 2.5
+----
+5
+
+query IT
+SELECT count(*), bool_or(query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+1	false
+
+# two scans of one statement read on connections of the pool, with the snapshot of the transaction
+statement ok
+SET pg_enable_remote_pushdown = false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS scans (TYPE POSTGRES)
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+CALL truncate_duckdb_logs()
+
+query TT
+SELECT x.vc, y.vc FROM scans.public.scan_key_lookup x, scans.public.scan_key_lookup y WHERE x.id = 1001 AND y.id = 5
+----
+v1001	v5
+
+query IT
+SELECT count(*), bool_or(query LIKE '%ctid%') FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE 'COPY (SELECT%scan_key_lookup%'
+----
+2	false
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog') WHERE query LIKE '%pg_export_snapshot%'
+----
+2
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.scan_key_lookup')
