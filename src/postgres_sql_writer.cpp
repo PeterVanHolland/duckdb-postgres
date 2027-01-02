@@ -53,6 +53,7 @@
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
@@ -2720,6 +2721,18 @@ string PostgresSQLWriter::WriteTableRef(const TableRef &ref, bool lateral) {
 //! Integer literals in ORDER BY / GROUP BY / DISTINCT ON are positional references - other constants (e.g. a cast of
 //! an integer literal) are written as typed literals, so that Postgres does not interpret them as positions either
 string PostgresSQLWriter::WriteOrderingKey(const ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
+		auto &literal = expr.Cast<ConstantExpression>().GetLiteral();
+		int64_t position;
+		if (!literal.TryGetInt64(position)) {
+			// Postgres rejects a literal without a type that is no position. An integer that is too wide for a
+			// position fits a NUMERIC, DuckDB reads a NULL as an INTEGER
+			auto value = literal.ToValue();
+			auto type = ExpressionBinder::ExchangeNullType(value.type());
+			return "CAST(" + WriteConstant(value) + " AS " + (value.type().IsIntegral() ? "NUMERIC" : WriteType(type)) +
+			       ")";
+		}
+	}
 	Value value;
 	if (expr.GetExpressionClass() != ExpressionClass::CONSTANT &&
 	    PostgresCapabilities::TryGetConstantValue(expr, value)) {

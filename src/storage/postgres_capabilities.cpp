@@ -736,6 +736,11 @@ static bool PostgresContainsColumnsStar(const ParsedExpression &expr) {
 	return result;
 }
 
+//! DuckDB rejects a literal that is no integer as an ORDER BY key or a DISTINCT ON target, or ignores it
+static bool PostgresIsNonIntegerLiteral(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CONSTANT && !PostgresIsIntegerLiteral(expr);
+}
+
 bool PostgresCapabilities::SupportsOrderEntries(const vector<OrderByNode> &orders,
                                                 optional_ptr<const vector<unique_ptr<ParsedExpression>>> select_list) {
 	if (!orders.empty() && StringOrderingDiffers()) {
@@ -756,9 +761,7 @@ bool PostgresCapabilities::SupportsOrderEntries(const vector<OrderByNode> &order
 				}
 			}
 		}
-		if (expr.GetExpressionClass() == ExpressionClass::CONSTANT && !PostgresIsIntegerLiteral(expr)) {
-			// ORDER BY with a non-integer literal is a binder error in DuckDB (unless
-			// order_by_non_integer_literal is set)
+		if (PostgresIsNonIntegerLiteral(expr)) {
 			return false;
 		}
 	}
@@ -802,6 +805,11 @@ bool PostgresCapabilities::SupportsResultModifiers(
 				return false;
 			}
 			if (!distinct_mod.distinct_on_targets.empty()) {
+				for (auto &target : distinct_mod.distinct_on_targets) {
+					if (PostgresIsNonIntegerLiteral(*target)) {
+						return false;
+					}
+				}
 				has_distinct_on = true;
 			} else {
 				has_distinct = true;
@@ -1161,8 +1169,15 @@ bool PostgresCapabilities::SupportsPushdown(const ParsedExpression &expr) {
 		case ExpressionType::OPERATOR_NULLIF:
 		case ExpressionType::COMPARE_IN:
 		case ExpressionType::COMPARE_NOT_IN:
-		case ExpressionType::GROUPING_FUNCTION:
 			return true;
+		case ExpressionType::GROUPING_FUNCTION: {
+			// the key that a literal argument names is written with its type, Postgres would not find it
+			bool has_literal = false;
+			ParsedExpressionIterator::EnumerateChildren(expr, [&](const ParsedExpression &child) {
+				has_literal = has_literal || PostgresIsNonIntegerLiteral(child);
+			});
+			return !has_literal;
+		}
 		default:
 			// TRY(...), list / struct operators, ... are DuckDB-specific
 			return false;
@@ -1391,6 +1406,12 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 		if (select.aggregate_handling == AggregateHandling::FORCE_AGGREGATES) {
 			// GROUP BY ALL is DuckDB-specific
 			return false;
+		}
+		for (auto &group : select.groups.group_expressions) {
+			if (select.groups.grouping_sets.size() > 1 && PostgresIsNonIntegerLiteral(*group)) {
+				// DuckDB and Postgres differ in where the literal is NULL outside of the grouping sets with the key
+				return false;
+			}
 		}
 		if (select.sample) {
 			// Postgres has no USING SAMPLE
