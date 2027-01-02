@@ -92,7 +92,7 @@ SET pg_enable_remote_pushdown = false;
 Known differences to executing the query in DuckDB:
 
 * Floating point results of statistical aggregates (e.g. `corr`, `regr_*`, `quantile_cont`) can differ in the last digits.
-* Postgres raises errors for floating point overflows, where DuckDB produces `inf`.
+* Postgres raises errors for floating point overflows and underflows (`value out of range: overflow`, `value out of range: underflow`), where DuckDB produces `inf` and `0`.
 * `HUGEINT` results are transferred as `NUMERIC(38, 0)` - values of 10^38 or more raise an error.
 * Duplicate result column names are made unique (e.g. `i` and `i_1`), like for the result of a subquery.
 * `CURRENT_DATE` / `CURRENT_TIMESTAMP` (without parentheses) are evaluated by Postgres, at the start of the Postgres transaction.
