@@ -8,7 +8,7 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 idx_t PostgresConnection::BeginCopyFrom(ClientContext &context, const string &query) {
 	lock_guard<mutex> guard(connection_lock);
-	PostgresResult pg_res(PQExecute(context, query.c_str()));
+	PostgresResult pg_res(PQExecute(context, query));
 	auto result = pg_res.res;
 	if (!result || PQresultStatus(result) != PGRES_COPY_OUT) {
 		auto error = PostgresUtils::GetErrorMessage(result, GetConn());
