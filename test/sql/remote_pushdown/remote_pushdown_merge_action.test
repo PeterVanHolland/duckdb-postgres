@@ -1,0 +1,239 @@
+# name: test/sql/remote_pushdown/remote_pushdown_merge_action.test
+# description: Test merge_action in the RETURNING list of a MERGE that is pushed into Postgres
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'public')
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_ma_t (k INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO s.rp_ma_t VALUES (1, 10), (2, 20)
+
+statement ok
+CREATE OR REPLACE TABLE s.rp_ma_s (id INTEGER, w INTEGER, merge_action VARCHAR)
+
+statement ok
+INSERT INTO s.rp_ma_s VALUES (1, 100, '7'), (3, 300, '7')
+
+# whether the server returns rows from a MERGE, which requires Postgres 17
+statement ok
+CREATE MACRO returning_merge() AS (
+    SELECT v >= 170000 FROM postgres_query('s', 'SELECT current_setting(''server_version_num'')::INTEGER AS v'))
+
+# merge_action is a function in Postgres, older versions run the regular MERGE, which cannot return rows
+statement maybe
+MERGE INTO s.rp_ma_t t USING (SELECT id, w FROM s.rp_ma_s) src ON t.k = src.id
+WHEN MATCHED THEN UPDATE SET v = src.w WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.w)
+RETURNING merge_action, t.merge_action, lower(MERGE_ACTION) AS l, length(lower(merge_action)), t.k + 1
+----
+RETURNING is not implemented for Postgres yet
+
+query I
+SELECT list(v ORDER BY k) = CASE WHEN returning_merge() THEN [100, 20, 300] ELSE [10, 20] END FROM s.rp_ma_t
+----
+true
+
+# the name of the target and its schema qualify it
+statement maybe
+MERGE INTO s.rp_ma_t USING (SELECT id, w FROM s.rp_ma_s) src ON rp_ma_t.k = src.id
+WHEN MATCHED THEN UPDATE SET v = src.w + 1 RETURNING rp_ma_t.merge_action, public.rp_ma_t.merge_action
+----
+RETURNING is not implemented for Postgres yet
+
+query I
+SELECT list(v ORDER BY k) = CASE WHEN returning_merge() THEN [101, 20, 301] ELSE [10, 20] END FROM s.rp_ma_t
+----
+true
+
+# a column of that name in the source has no say on the type of the action
+statement maybe
+MERGE INTO s.rp_ma_t t USING (SELECT id, w, 7 AS merge_action FROM s.rp_ma_s) src ON t.k = src.id
+WHEN MATCHED THEN UPDATE SET v = src.w + 2
+RETURNING merge_action || '!', merge_action LIKE 'U%', merge_action = 'UPDATE', substring(merge_action, 1, 2)
+----
+RETURNING is not implemented for Postgres yet
+
+query I
+SELECT list(v ORDER BY k) = CASE WHEN returning_merge() THEN [102, 20, 302] ELSE [10, 20] END FROM s.rp_ma_t
+----
+true
+
+# the error of a statement that casts an action to a number names the action, older versions refuse the statement
+statement ok
+CREATE MACRO cast_error(action) AS CASE WHEN returning_merge()
+    THEN 'invalid input syntax for type integer: "' || action || '"'
+    ELSE 'RETURNING is not implemented for Postgres yet' END
+
+statement ok
+SET VARIABLE update_error = cast_error('UPDATE')
+
+statement ok
+SET VARIABLE insert_error = cast_error('INSERT')
+
+statement ok
+SET VARIABLE delete_error = cast_error('DELETE')
+
+statement ok
+SET VARIABLE derived_error = cast_error('update.UPDATE')
+
+set variable derived_error <variable:derived_error>
+
+set variable update_error <variable:update_error>
+
+set variable insert_error <variable:insert_error>
+
+set variable delete_error <variable:delete_error>
+
+# a column of that name in the source is not visible in the RETURNING list
+statement error
+MERGE INTO s.rp_ma_t t USING s.rp_ma_s src ON t.k = src.id WHEN MATCHED THEN UPDATE SET v = 0
+RETURNING CAST(merge_action AS INTEGER)
+----
+{update_error}
+
+statement error
+MERGE INTO s.rp_ma_t t USING (SELECT id + 10 AS id, merge_action FROM s.rp_ma_s) src ON t.k = src.id
+WHEN NOT MATCHED THEN INSERT VALUES (src.id, 0) RETURNING CAST(merge_action AS INTEGER)
+----
+{insert_error}
+
+statement error
+MERGE INTO s.rp_ma_t t USING s.rp_ma_s src ON t.k = src.id WHEN MATCHED THEN DELETE
+RETURNING CAST(merge_action AS INTEGER)
+----
+{delete_error}
+
+# in an expression and under the names of the target
+statement error
+MERGE INTO s.rp_ma_t t USING s.rp_ma_s src ON t.k = src.id WHEN MATCHED THEN UPDATE SET v = 0
+RETURNING CAST(lower(merge_action) || '.' || t.merge_action AS INTEGER)
+----
+{derived_error}
+
+statement error
+MERGE INTO s.rp_ma_t USING s.rp_ma_s src ON rp_ma_t.k = src.id WHEN MATCHED THEN UPDATE SET v = 0
+RETURNING CAST(public.rp_ma_t.merge_action AS INTEGER)
+----
+{update_error}
+
+# an alias of the source that is the name of the schema does not hide the schema
+statement error
+MERGE INTO s.rp_ma_t USING s.rp_ma_s public ON rp_ma_t.k = public.id WHEN MATCHED THEN UPDATE SET v = 0
+RETURNING CAST(public.rp_ma_t.merge_action AS INTEGER)
+----
+{update_error}
+
+query I
+SELECT list(v ORDER BY k) = CASE WHEN returning_merge() THEN [102, 20, 302] ELSE [10, 20] END FROM s.rp_ma_t
+----
+true
+
+# a column of that name in the target is returned as it is
+statement ok
+CREATE OR REPLACE TABLE s.rp_ma_m (k INTEGER, merge_action INTEGER)
+
+statement ok
+INSERT INTO s.rp_ma_m VALUES (1, 10), (2, 20)
+
+statement maybe
+MERGE INTO s.rp_ma_m t USING (SELECT id FROM s.rp_ma_s) src ON t.k = src.id
+WHEN MATCHED THEN UPDATE SET merge_action = t.merge_action + 1 RETURNING merge_action + 1, t.merge_action
+----
+RETURNING is not implemented for Postgres yet
+
+query I
+SELECT list(merge_action ORDER BY k) = CASE WHEN returning_merge() THEN [11, 20] ELSE [10, 20] END FROM s.rp_ma_m
+----
+true
+
+# a field of that name in a column of the target is no action, also under the alias of the source
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS rp_ma_c')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_ma_outer')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS rp_ma_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_ma_pair AS (merge_action TEXT, n INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE rp_ma_outer AS (t rp_ma_pair)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE rp_ma_c (k INTEGER, payload rp_ma_pair, public rp_ma_outer)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO rp_ma_c VALUES (1, ROW(''7'', 5), ROW(ROW(''7'', 5)))')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement error
+MERGE INTO s.rp_ma_c t USING s.rp_ma_s src ON t.k = src.id WHEN MATCHED THEN UPDATE SET k = 0
+RETURNING CAST(t.payload.merge_action AS INTEGER) + CAST(merge_action AS INTEGER)
+----
+{update_error}
+
+# Postgres takes the alias of the source for a table there, DuckDB for the column of the target
+statement ok
+SET VARIABLE field_error = CASE WHEN returning_merge() THEN 'column payload.merge_action does not exist'
+    ELSE 'RETURNING is not implemented for Postgres yet' END
+
+set variable field_error <variable:field_error>
+
+statement error
+MERGE INTO s.rp_ma_c t USING (SELECT id FROM s.rp_ma_s) payload ON t.k = payload.id
+WHEN MATCHED THEN UPDATE SET k = 0 RETURNING payload.merge_action
+----
+{field_error}
+
+statement error
+MERGE INTO s.rp_ma_c t USING s.rp_ma_c payload ON t.k = payload.k
+WHEN MATCHED THEN UPDATE SET k = 0 RETURNING payload.merge_action
+----
+{field_error}
+
+# a path of fields over the alias of the target is no name of the target, also from a column named as its schema
+statement ok
+SET VARIABLE path_error = CASE WHEN returning_merge() THEN 'invalid reference to FROM-clause entry for table "t"'
+    ELSE 'RETURNING is not implemented for Postgres yet' END
+
+set variable path_error <variable:path_error>
+
+statement error
+MERGE INTO s.rp_ma_c t USING (SELECT id FROM s.rp_ma_s) src ON t.k = src.id
+WHEN MATCHED THEN UPDATE SET k = 0 RETURNING public.t.merge_action
+----
+{path_error}
+
+query I
+SELECT k FROM s.rp_ma_c
+----
+1
+
+statement ok
+DROP TABLE s.rp_ma_c
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_ma_outer')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE rp_ma_pair')
+
+statement ok
+DROP TABLE s.rp_ma_t
+
+statement ok
+DROP TABLE s.rp_ma_s
+
+statement ok
+DROP TABLE s.rp_ma_m

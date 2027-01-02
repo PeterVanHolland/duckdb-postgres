@@ -210,6 +210,8 @@ private:
 	string WriteCase(const CaseExpression &case_expr);
 	string WriteSubquery(const SubqueryExpression &subquery);
 	string WriteColumnRef(const ColumnRefExpression &column_ref);
+	bool IsMergeAction(const ColumnRefExpression &column_ref);
+	void ReplaceMergeActions(unique_ptr<ParsedExpression> &expr);
 	string WriteConstant(const Value &value);
 	string WriteType(const LogicalType &type);
 	string WriteIdentifier(const Identifier &identifier);
@@ -249,6 +251,9 @@ private:
 	optional_ptr<const vector<LogicalType>> result_types;
 	//! The nesting depth of the query node that is being written
 	idx_t query_depth = 0;
+	//! The target table of the MERGE whose RETURNING list is being written (if any), and its alias
+	optional_ptr<TableCatalogEntry> merge_returning_target;
+	Identifier merge_returning_alias;
 	//! The target table of the ON CONFLICT DO UPDATE clause that is being written (if any)
 	optional_ptr<TableCatalogEntry> on_conflict_target;
 	idx_t on_conflict_depth = 0;
