@@ -21,6 +21,9 @@ public:
 	PostgresTypeEntry(Catalog &catalog, SchemaCatalogEntry &schema, CreateTypeInfo &info, PostgresType postgres_type);
 
 	PostgresType postgres_type;
+
+public:
+	unique_ptr<CreateInfo> GetInfo() const override;
 };
 
 } // namespace duckdb
