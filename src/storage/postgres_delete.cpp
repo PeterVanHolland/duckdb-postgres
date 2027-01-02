@@ -28,6 +28,9 @@ string GetDeleteSQL(const PostgresTableEntry &table, optional_idx table_oid, con
 	result += PostgresUtils::WriteIdentifier(table.schema.name.GetIdentifierName()) + ".";
 	result += PostgresUtils::QuotePostgresIdentifier(table.name.GetIdentifierName());
 	result += " WHERE ";
+	if (ctid_list.empty()) {
+		return result + "false";
+	}
 	if (table_oid.IsValid()) {
 		// a ctid is the position of a row in the table that stores it: the table can be a partition or a child
 		result += "tableoid = '" + to_string(table_oid.GetIndex()) + "'::oid AND ";
@@ -128,6 +131,11 @@ SinkResultType PostgresDelete::Sink(ExecutionContext &context, DataChunk &chunk,
 SinkFinalizeType PostgresDelete::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
                                           OperatorSinkFinalizeInput &input) const {
 	auto &gstate = input.global_state.Cast<PostgresDeleteGlobalState>();
+	if (send_without_rows && gstate.delete_count == 0) {
+		// Postgres runs the statement triggers of a DELETE without rows as well
+		auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
+		transaction.Query(context, GetDeleteSQL(gstate.table, optional_idx(), string()));
+	}
 	gstate.Flush(context);
 	return SinkFinalizeType::READY;
 }

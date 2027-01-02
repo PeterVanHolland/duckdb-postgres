@@ -60,6 +60,8 @@ unique_ptr<MergeIntoOperator> PostgresPlanMergeIntoAction(PostgresCatalog &catal
 		}
 		delete_op.bound_constraints = std::move(bound_constraints);
 		result->op = catalog.PlanDelete(context, planner, delete_op, child_plan);
+		// a statement without rows would run the statement triggers of the table between the clauses
+		result->op->Cast<PostgresDelete>().send_without_rows = false;
 		break;
 	}
 	case MergeActionType::MERGE_INSERT: {
@@ -89,6 +91,7 @@ unique_ptr<MergeIntoOperator> PostgresPlanMergeIntoAction(PostgresCatalog &catal
 		// MERGE cannot keep the copy alive because we can interleave with other operations
 		auto &pg_insert = result->op->Cast<PostgresInsert>();
 		pg_insert.keep_copy_alive = false;
+		pg_insert.send_without_rows = false;
 		break;
 	}
 	case MergeActionType::MERGE_ERROR:

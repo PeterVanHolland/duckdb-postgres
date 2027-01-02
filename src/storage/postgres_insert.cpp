@@ -93,6 +93,17 @@ static void InsertDefaultRows(ClientContext &context, PostgresConnection &connec
 	connection.Execute(context, query);
 }
 
+//! Postgres runs the statement triggers of an INSERT without rows as well
+static void InsertNoRows(ClientContext &context, PostgresTableEntry &table) {
+	auto version = table.catalog.Cast<PostgresCatalog>().GetPostgresVersion();
+	if (version.type_v != PostgresInstanceType::POSTGRES && version.type_v != PostgresInstanceType::AURORA) {
+		// other servers such as Redshift do not run this statement
+		return;
+	}
+	auto &transaction = PostgresTransaction::Get(context, table.catalog);
+	InsertDefaultRows(context, transaction.GetConnection(context), table, 0);
+}
+
 //===--------------------------------------------------------------------===//
 // States
 //===--------------------------------------------------------------------===//
@@ -478,6 +489,9 @@ SinkFinalizeType PostgresInsert::FinalizeCopy(Pipeline &pipeline, Event &event, 
 	auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
 	auto &connection = transaction.GetConnection(context);
 	gstate.FinishCopyTo(context, connection);
+	if (table && send_without_rows && gstate.insert_count == 0) {
+		InsertNoRows(context, gstate.table);
+	}
 	// update the approx_num_pages - approximately 8 bytes per column per row
 	idx_t bytes_per_page = 8192;
 	idx_t bytes_per_row = gstate.table.GetColumns().LogicalColumnCount() * 8;
@@ -495,6 +509,9 @@ SinkFinalizeType PostgresInsert::FinalizePlain(Pipeline &pipeline, Event &event,
 		auto &transaction = PostgresTransaction::Get(context, gstate.table.catalog);
 		auto &con = transaction.GetConnection(context);
 		con.Execute(context, gstate.base_insert_query + gstate.insert_values);
+	}
+	if (table && send_without_rows && gstate.insert_count == 0) {
+		InsertNoRows(context, gstate.table);
 	}
 	return SinkFinalizeType::READY;
 }

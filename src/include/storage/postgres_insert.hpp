@@ -40,6 +40,8 @@ public:
 	//! Whether to buffer the rows and only write them in Finalize - the input re-initializes scans of the database
 	//! while it runs (see ReinitializesPostgresScans), which must not interleave with the writes
 	bool buffer_rows = false;
+	//! Whether an INSERT without rows sends a statement to Postgres
+	bool send_without_rows = true;
 
 public:
 	// Source interface

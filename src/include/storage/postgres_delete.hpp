@@ -26,6 +26,8 @@ public:
 	idx_t row_id_index;
 	//! The column with the OID of the table that stores the row (if it is a part of the row id)
 	optional_idx table_oid_index;
+	//! Whether a DELETE without rows sends a statement to Postgres
+	bool send_without_rows = true;
 
 public:
 	// Source interface

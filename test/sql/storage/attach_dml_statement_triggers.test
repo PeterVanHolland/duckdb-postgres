@@ -1,0 +1,339 @@
+# name: test/sql/storage/attach_dml_statement_triggers.test
+# description: A DELETE or INSERT that DuckDB runs itself reaches Postgres when it changes no rows
+# group: [storage]
+
+# Postgres runs the statement triggers of a statement that changes no rows. The triggers of this test write the
+# statements that they see into a table.
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', $$
+DROP SCHEMA IF EXISTS dml_statement_triggers CASCADE;
+CREATE SCHEMA dml_statement_triggers;
+CREATE TABLE dml_statement_triggers.audit (what VARCHAR);
+CREATE FUNCTION dml_statement_triggers.audit_fn() RETURNS trigger AS $f$ BEGIN
+INSERT INTO dml_statement_triggers.audit VALUES (TG_WHEN || ' ' || TG_OP); RETURN NULL; END $f$ LANGUAGE plpgsql;
+CREATE TABLE dml_statement_triggers.tbl (i INTEGER);
+INSERT INTO dml_statement_triggers.tbl VALUES (1);
+CREATE TRIGGER tbl_before BEFORE INSERT OR UPDATE OR DELETE ON dml_statement_triggers.tbl
+FOR EACH STATEMENT EXECUTE FUNCTION dml_statement_triggers.audit_fn();
+CREATE TRIGGER tbl_after AFTER INSERT OR UPDATE OR DELETE ON dml_statement_triggers.tbl
+FOR EACH STATEMENT EXECUTE FUNCTION dml_statement_triggers.audit_fn();
+CREATE VIEW dml_statement_triggers.tbl_view AS SELECT i FROM dml_statement_triggers.tbl;
+CREATE TABLE dml_statement_triggers.moved (i INTEGER, v INTEGER);
+INSERT INTO dml_statement_triggers.moved VALUES (1, 0);
+CREATE FUNCTION dml_statement_triggers.move_fn() RETURNS trigger AS $f$ BEGIN
+UPDATE dml_statement_triggers.moved SET v = v; RETURN NULL; END $f$ LANGUAGE plpgsql;
+CREATE TRIGGER moved_after AFTER DELETE ON dml_statement_triggers.moved
+FOR EACH STATEMENT EXECUTE FUNCTION dml_statement_triggers.move_fn();
+CREATE TABLE dml_statement_triggers.parts (i INTEGER) PARTITION BY RANGE (i);
+CREATE TABLE dml_statement_triggers.parts_1 PARTITION OF dml_statement_triggers.parts FOR VALUES FROM (0) TO (10);
+CREATE TABLE dml_statement_triggers.parts_2 PARTITION OF dml_statement_triggers.parts FOR VALUES FROM (10) TO (20);
+INSERT INTO dml_statement_triggers.parts VALUES (1), (11);
+CREATE TRIGGER parts_after AFTER INSERT OR UPDATE OR DELETE ON dml_statement_triggers.parts
+FOR EACH STATEMENT EXECUTE FUNCTION dml_statement_triggers.audit_fn();
+$$, prepare = false)
+
+# DuckDB runs the statements that read this table of its own, which has no rows
+statement ok
+CREATE TABLE loc (i INTEGER)
+
+statement ok
+CREATE TABLE src AS SELECT * FROM (VALUES (1), (5)) t(i)
+
+foreach pushdown false true
+
+statement ok
+DETACH s
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a DELETE that finds no rows
+query I
+DELETE FROM s.dml_statement_triggers.tbl WHERE i = 99
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE, BEFORE DELETE
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# no row is read when the filter is never true
+query I
+DELETE FROM s.dml_statement_triggers.tbl WHERE 1 = 0
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE, BEFORE DELETE
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+query I
+DELETE FROM s.dml_statement_triggers.tbl AS t USING loc WHERE t.i = loc.i
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE, BEFORE DELETE
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# a table with partitions
+query I
+DELETE FROM s.dml_statement_triggers.parts WHERE i = 99
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# an INSERT without rows
+query I
+INSERT INTO s.dml_statement_triggers.tbl SELECT i FROM s.dml_statement_triggers.tbl WHERE i = 99
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+query I
+INSERT INTO s.dml_statement_triggers.tbl SELECT i FROM loc
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# an INSERT that is sent as a plain statement
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+INSERT INTO s.dml_statement_triggers.tbl SELECT i FROM loc
+----
+0
+
+statement ok
+RESET pg_use_text_protocol
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# Postgres runs the triggers of the table of a view
+query I
+INSERT INTO s.dml_statement_triggers.tbl_view SELECT i FROM loc
+----
+0
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# the clauses of a MERGE INTO are statements of their own for Postgres, a clause without rows sends none
+query I
+MERGE INTO s.dml_statement_triggers.tbl AS t USING src ON t.i = src.i
+WHEN MATCHED AND src.i = 99 THEN DELETE
+WHEN MATCHED THEN DELETE
+WHEN NOT MATCHED AND src.i = 99 THEN INSERT VALUES (src.i)
+WHEN NOT MATCHED THEN INSERT VALUES (src.i)
+----
+2
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE, AFTER INSERT, BEFORE DELETE, BEFORE INSERT
+
+query I
+SELECT i FROM s.dml_statement_triggers.tbl
+----
+5
+
+statement ok
+CALL postgres_execute('s', 'UPDATE dml_statement_triggers.tbl SET i = 1')
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# the same for an INSERT clause that is sent as a plain statement
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+MERGE INTO s.dml_statement_triggers.tbl AS t USING src ON t.i = src.i
+WHEN NOT MATCHED AND src.i = 99 THEN INSERT VALUES (src.i)
+WHEN NOT MATCHED THEN INSERT VALUES (src.i)
+----
+1
+
+statement ok
+RESET pg_use_text_protocol
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'DELETE FROM dml_statement_triggers.tbl WHERE i = 5')
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+# the trigger of the DELETE writes the rows again, it does not run in front of the UPDATE
+query I
+MERGE INTO s.dml_statement_triggers.moved AS t USING src ON t.i = src.i
+WHEN MATCHED AND src.i = 99 THEN DELETE
+WHEN MATCHED THEN UPDATE SET v = 7
+----
+1
+
+query II
+SELECT i, v FROM s.dml_statement_triggers.moved
+----
+1	7
+
+statement ok
+CALL postgres_execute('s', 'UPDATE dml_statement_triggers.moved SET v = 0')
+
+# the statement is part of the transaction
+statement ok
+BEGIN
+
+query I
+DELETE FROM s.dml_statement_triggers.tbl WHERE i = 99
+----
+0
+
+query I
+SELECT count(*) FROM s.dml_statement_triggers.audit
+----
+2
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM s.dml_statement_triggers.audit
+----
+0
+
+# statements with rows run their triggers once
+query I
+INSERT INTO s.dml_statement_triggers.tbl VALUES (2)
+----
+1
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+INSERT INTO s.dml_statement_triggers.tbl VALUES (3)
+----
+1
+
+statement ok
+RESET pg_use_text_protocol
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER INSERT, BEFORE INSERT
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+query I
+DELETE FROM s.dml_statement_triggers.tbl WHERE i >= 2
+----
+2
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE, BEFORE DELETE
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+query I
+DELETE FROM s.dml_statement_triggers.parts WHERE i = 11
+----
+1
+
+query T
+SELECT string_agg(what, ', ' ORDER BY what) FROM s.dml_statement_triggers.audit
+----
+AFTER DELETE
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO dml_statement_triggers.parts VALUES (11)')
+
+statement ok
+CALL postgres_execute('s', 'TRUNCATE dml_statement_triggers.audit')
+
+query I
+SELECT i FROM s.dml_statement_triggers.tbl
+----
+1
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+CALL postgres_execute('s', 'DROP SCHEMA dml_statement_triggers CASCADE')
