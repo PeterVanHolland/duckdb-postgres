@@ -10,6 +10,7 @@ add_library(
   postgres_binary_file_reader.cpp
   postgres_binary_parser.cpp
   postgres_binary_reader.cpp
+  postgres_column_check.cpp
   postgres_connection_string.cpp
   postgres_connection.cpp
   postgres_copy_from.cpp
@@ -22,6 +23,7 @@ add_library(
   postgres_pin_connection.cpp
   postgres_prepared_statement.cpp
   postgres_query.cpp
+  postgres_sql_translator.cpp
   postgres_sql_writer.cpp
   postgres_result_reader.cpp
   postgres_scanner.cpp
