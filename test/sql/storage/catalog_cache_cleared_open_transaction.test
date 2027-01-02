@@ -1,0 +1,439 @@
+# name: test/sql/storage/catalog_cache_cleared_open_transaction.test
+# description: A schema or index of an open transaction after a clear of the catalog cache
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS cleared_tx, cleared_gone_tx, cleared_raw CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS cleared_rolled, cleared_other CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA IF EXISTS cleared_kept, cleared_renamed CASCADE')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE IF EXISTS cleared_committed, cleared_typed, cleared_own')
+
+statement ok
+CALL postgres_execute('ext', 'DROP TYPE IF EXISTS cleared_type')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE cleared_committed (i INTEGER)')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE SCHEMA cleared_kept')
+
+statement ok
+CALL postgres_execute('ext', 'CREATE TABLE cleared_kept.t (i INTEGER)')
+
+statement ok
+DETACH ext
+
+# with and without pushdown, the setting is read at the attach
+foreach pushdown true false
+
+statement ok
+SET pg_enable_remote_pushdown = {pushdown}
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# a schema of the transaction after another connection cleared and loaded the cache
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER)
+
+statement ok con1
+INSERT INTO s.cleared_tx.t VALUES (42)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_tx'
+----
+0
+
+query I con1
+SELECT * FROM s.cleared_tx.t
+----
+42
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_tx'
+----
+0
+
+# a binder error of another connection clears the cache as well
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+CREATE TABLE s.cleared_tx.t (i INTEGER)
+
+statement ok con1
+INSERT INTO s.cleared_tx.t VALUES (42)
+
+statement error con2
+SELECT no_such_column FROM s.cleared_committed
+----
+not found in FROM clause
+
+query I con1
+SELECT * FROM s.cleared_tx.t
+----
+42
+
+statement ok con1
+ROLLBACK
+
+# a schema of a transaction with READ COMMITTED, it goes with the rollback
+statement ok
+ATTACH 'dbname=postgresscanner' AS rc (TYPE POSTGRES, ISOLATION_LEVEL 'READ COMMITTED')
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA rc.cleared_tx
+
+statement ok con1
+CREATE TABLE rc.cleared_tx.t (i INTEGER)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'rc' AND schema_name = 'cleared_tx'
+----
+0
+
+query I con1
+SELECT count(*) FROM rc.cleared_tx.t
+----
+0
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'rc' AND schema_name = 'cleared_tx'
+----
+0
+
+statement ok
+DETACH rc
+
+# an index of the transaction
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE INDEX cleared_index ON s.cleared_committed (i)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_index'
+----
+0
+
+statement ok con1
+DROP INDEX s.cleared_index
+
+statement ok con1
+ROLLBACK
+
+# the index after a binder error, it goes with the rollback
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE INDEX cleared_index ON s.cleared_committed (i)
+
+statement error con2
+SELECT no_such_column FROM s.cleared_committed
+----
+not found in FROM clause
+
+statement ok con1
+CREATE INDEX IF NOT EXISTS cleared_index ON s.cleared_committed (i)
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_index'
+----
+0
+
+# listings do not have the entries of the transaction, its type is not found
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con1
+CREATE TYPE s.cleared_type AS ENUM ('a', 'b')
+
+statement ok con1
+CREATE INDEX cleared_index ON s.cleared_committed (i)
+
+statement ok con1
+CREATE TABLE s.cleared_own (i INTEGER)
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_index'
+----
+0
+
+query I con1
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_tx'
+----
+0
+
+query I con1
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 's' AND table_name = 'cleared_own'
+----
+0
+
+query I con1
+SELECT count(*) FROM duckdb_types() WHERE database_name = 's' AND type_name = 'cleared_type'
+----
+0
+
+query I con1
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_index'
+----
+0
+
+statement error con1
+CREATE TABLE s.cleared_typed (c s.cleared_type)
+----
+Type with name cleared_type does not exist
+
+statement ok con1
+ROLLBACK
+
+# a schema made with postgres_execute is not found without a clear or a created entry
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE INDEX cleared_index ON s.cleared_committed (i)
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE SCHEMA cleared_raw')
+
+statement error con1
+CREATE TABLE s.cleared_raw.t (i INTEGER)
+----
+Schema with name "cleared_raw" not found
+
+statement ok con1
+ROLLBACK
+
+statement ok con1
+BEGIN
+
+query I con1
+SELECT count(*) FROM s.cleared_committed
+----
+0
+
+statement ok con1
+CALL postgres_execute('s', 'CREATE SCHEMA cleared_raw')
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_raw'
+----
+0
+
+statement error con1
+CREATE TABLE s.cleared_raw.t (i INTEGER)
+----
+Schema with name "cleared_raw" not found
+
+statement ok con1
+ROLLBACK
+
+# no find of a name that another connection dropped or of a schema that was only renamed
+statement ok
+CREATE SCHEMA s.cleared_gone_tx
+
+statement ok
+CREATE INDEX cleared_gone_index ON s.cleared_committed (i)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_tx
+
+statement ok con2
+CALL postgres_clear_cache()
+
+query I con2
+SELECT count(*) FROM s.cleared_committed
+----
+0
+
+query I con2
+SELECT count(*) FROM duckdb_indexes() WHERE database_name = 's' AND index_name = 'cleared_gone_index'
+----
+1
+
+statement ok con2
+DROP SCHEMA s.cleared_gone_tx
+
+statement ok con2
+DROP INDEX s.cleared_gone_index
+
+statement ok con1
+CREATE SCHEMA IF NOT EXISTS s.cleared_gone_tx
+
+statement ok con1
+CREATE TABLE s.cleared_gone_tx.t (i INTEGER)
+
+statement ok con1
+CREATE INDEX IF NOT EXISTS cleared_gone_index ON s.cleared_committed (i)
+
+statement ok con1
+DROP INDEX s.cleared_gone_index
+
+statement ok con1
+CALL postgres_execute('s', 'ALTER SCHEMA cleared_kept RENAME TO cleared_renamed')
+
+statement error con1
+CREATE TABLE s.cleared_renamed.u (i INTEGER)
+----
+Schema with name "cleared_renamed" not found
+
+statement ok con1
+ROLLBACK
+
+# a rolled back schema stays listed, as without a clear, while another finder is open
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_rolled
+
+statement ok con1
+CREATE TABLE s.cleared_rolled.t (i INTEGER)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE SCHEMA s.cleared_other
+
+query I con1
+SELECT count(*) FROM s.cleared_rolled.t
+----
+0
+
+statement ok con2
+CREATE SCHEMA IF NOT EXISTS s.cleared_other
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_rolled'
+----
+1
+
+statement ok con2
+ROLLBACK
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE SCHEMA s.cleared_rolled
+
+statement ok con1
+CREATE TABLE s.cleared_rolled.t (i INTEGER)
+
+statement ok con2
+BEGIN
+
+statement ok con2
+CREATE SCHEMA s.cleared_other
+
+statement ok
+CALL postgres_clear_cache()
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name IN ('cleared_rolled', 'cleared_other')
+----
+0
+
+query I con1
+SELECT count(*) FROM s.cleared_rolled.t
+----
+0
+
+statement ok con2
+CREATE SCHEMA IF NOT EXISTS s.cleared_other
+
+statement ok con1
+ROLLBACK
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 's' AND schema_name = 'cleared_rolled'
+----
+1
+
+statement ok con2
+ROLLBACK
+
+statement ok
+DETACH s
+
+endloop
+
+statement ok
+RESET pg_enable_remote_pushdown
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('ext', 'DROP TABLE cleared_committed')
+
+statement ok
+CALL postgres_execute('ext', 'DROP SCHEMA cleared_kept CASCADE')
+
+statement ok
+DETACH ext

@@ -16,23 +16,52 @@
 namespace duckdb {
 class PostgresSchemaEntry;
 class TableCatalogEntry;
+struct PostgresIndexedColumns;
+struct PostgresIndexRows;
+
+enum class PostgresIndexChange : uint8_t { NONE, CHANGED, DROPPED };
 
 class PostgresIndexSet : public PostgresInSchemaSet {
 public:
 	PostgresIndexSet(PostgresSchemaEntry &schema, unique_ptr<PostgresResultSlice> index_result = nullptr);
 
 public:
-	static string GetInitializeQuery(const vector<string> &schemas);
+	//! row_condition is a condition on the rows that the query joins
+	static string GetInitializeQuery(const vector<string> &schemas, const string &row_condition = string());
 
 	optional_ptr<CatalogEntry> CreateIndex(ClientContext &context, PostgresTransaction &transaction,
 	                                       CreateIndexInfo &info, TableCatalogEntry &table);
+	bool GetOnlyCase(ClientContext &context, PostgresTransaction &transaction, const string &index_name,
+	                 string &only_name) override;
+	//! Updates the cached indexes after a statement that changed a table
+	void TableChanged(ClientContext &context, const string &table_name, const string &new_name = string());
+	void GetIndexedTables(ClientContext &context, vector<PostgresIndexedColumns> &result);
+	//! Updates the cached indexes of a table that had these columns before the statement
+	void ColumnsChanged(ClientContext &context, const string &table_name, const vector<string> &columns_before,
+	                    const vector<string> &columns_after, bool renamed);
+	//! Reads the indexes again at the next use, false with the information schema, which does not have them
+	bool ReloadFromPostgres(ClientContext &context);
+	bool ReloadsWithInformationSchema() const override {
+		return true;
+	}
 
 protected:
 	void LoadEntries(ClientContext &context, PostgresTransaction &transaction) override;
+	void LoadEntry(ClientContext &context, PostgresTransaction &transaction, const string &name) override;
 	void EntriesCleared() override;
+	optional_ptr<CatalogEntry> CreateIndexEntry(PostgresTransaction &transaction, CreateIndexInfo &info,
+	                                            const string &table_name,
+	                                            const vector<string> &column_names = vector<string>(),
+	                                            const vector<PostgresIndexKey> &keys = vector<PostgresIndexKey>(),
+	                                            const string &predicate = string());
+	//! Replaces the changed indexes of a table, a rollback brings the old ones back
+	void ChangeIndexes(ClientContext &context, const string &table_name, const string &new_table_name,
+	                   const std::function<PostgresIndexChange(CreateIndexInfo &, vector<string> &)> &change);
 
 private:
-	void CreateEntries(PostgresTransaction &transaction, PostgresResult &result, idx_t start, idx_t end);
+	//! retained: the cached indexes that stay. renamed: the definitions of cached indexes whose table was renamed
+	void CreateEntries(PostgresTransaction &transaction, const vector<PostgresIndexRows> &indexes,
+	                   const unordered_set<string> &retained, unordered_map<string, unique_ptr<CreateInfo>> &renamed);
 
 protected:
 	unique_ptr<PostgresResultSlice> index_result;
