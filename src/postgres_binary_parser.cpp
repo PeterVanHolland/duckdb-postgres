@@ -505,7 +505,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		break;
 	}
 	default:
-		throw InternalException("Unsupported Type %s", type.ToString());
+		throw NotImplementedException("Type \"%s\" is not supported for Postgres binary copy", type.ToString());
 	}
 }
 
