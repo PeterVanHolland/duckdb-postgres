@@ -49,6 +49,29 @@ transaction is launched in read-only mode
 statement ok
 ROLLBACK
 
+# a CTE of a query writes as well
+statement ok
+BEGIN TRANSACTION READ ONLY
+
+statement error
+WITH u AS (UPDATE s.rp_txn SET v = v || 'x' WHERE i > 5 RETURNING i) SELECT i FROM u
+----
+transaction is launched in read-only mode
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN TRANSACTION READ ONLY
+
+statement error
+WITH d AS (DELETE FROM s.rp_txn WHERE i > 5 RETURNING i) SELECT count(*) FROM d
+----
+transaction is launched in read-only mode
+
+statement ok
+ROLLBACK
+
 statement ok
 BEGIN TRANSACTION READ ONLY
 
@@ -105,6 +128,20 @@ INSERT INTO m.t VALUES (1)
 
 statement error
 INSERT INTO s.rp_txn VALUES (100, 'multi')
+----
+a single transaction can only write to a single attached database
+
+statement ok
+ROLLBACK
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO m.t VALUES (1)
+
+statement error
+WITH u AS (UPDATE s.rp_txn SET v = v || 'x' WHERE i > 5 RETURNING i) SELECT i FROM u
 ----
 a single transaction can only write to a single attached database
 
