@@ -92,6 +92,9 @@ public:
 	//! Remove an entry from the cache (without dropping it) - it is reloaded when it is looked up the next time.
 	//! Returns whether the entry was cached. dropped is set for a statement that drops the entry in Postgres
 	bool InvalidateEntry(const string &name, bool dropped = false);
+	//! Called without a lock of the set after an entry left the cache that Postgres has changed or dropped
+	virtual void EntryChangedInPostgres(ClientContext &context) {
+	}
 	virtual bool SupportReload() const {
 		return false;
 	}

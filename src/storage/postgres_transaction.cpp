@@ -522,6 +522,7 @@ idx_t PostgresTransaction::InvalidateStatementLookups(ClientContext &context) {
 	for (auto &lookup : lookups) {
 		if (lookup.first.get().InvalidateEntry(lookup.second)) {
 			invalidated++;
+			lookup.first.get().EntryChangedInPostgres(context);
 		}
 	}
 	return invalidated;

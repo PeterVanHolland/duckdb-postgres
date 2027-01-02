@@ -302,6 +302,11 @@ void PostgresTableSet::CreateEntries(ClientContext &context, PostgresTransaction
 	}
 }
 
+void PostgresTableSet::EntryChangedInPostgres(ClientContext &context) {
+	// Postgres changes and drops the indexes with their table
+	schema.ReloadIndexes(context);
+}
+
 void PostgresTableSet::ReloadAtNextUse(changed_entries_t changed) {
 	ClearEntries(/*keep_names=*/true);
 }
