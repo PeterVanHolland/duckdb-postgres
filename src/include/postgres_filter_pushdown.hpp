@@ -20,6 +20,8 @@ struct PostgresBindData;
 class PostgresFilterPushdown {
 public:
 	static bool CanPushExpressionDown(ClientContext &, const LogicalGet &, Expression &expr);
+	//! Whether the filters on a column can be evaluated by Postgres
+	static bool SupportsPushdownType(const FunctionData &bind_data, idx_t col_idx);
 
 	static string TransformFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
 	                               const PostgresBindData &bind_data);

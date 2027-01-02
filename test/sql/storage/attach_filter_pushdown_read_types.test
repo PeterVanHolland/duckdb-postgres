@@ -1,0 +1,573 @@
+# name: test/sql/storage/attach_filter_pushdown_read_types.test
+# description: A filter that the scan sends to Postgres compares the values that DuckDB reads
+# group: [storage]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# statements are not sent to Postgres as a whole, so that the filters of the scan are tested
+statement ok
+SET pg_enable_remote_pushdown=false
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range, public.filter_read_parts')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN IF EXISTS public.filter_read_pair_domain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS public.filter_read_outer, public.filter_read_inner, public.filter_read_thing, public.filter_read_place, public.filter_read_code, public.filter_read_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_nums(id INTEGER, n NUMERIC)')
+
+# 100000000000000010 is read as 1.0000000000000002e17, 0.10000000000000001 as 0.1
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_nums VALUES (1, 100000000000000010), (2, 5), (3, 0.1), (4, 0.10000000000000001), (5, NULL), (6, ''NaN''), (7, 100000000000000000), (8, ''Infinity'')')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_wide(id INTEGER, n NUMERIC(40,2))')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_wide VALUES (1, 100000000000000010), (2, 5)')
+
+# an INET is read as the text of its cast, with the netmask
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_addrs(id INTEGER, a INET)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_addrs VALUES (1, ''10.0.0.1''), (2, ''10.0.0.10''), (3, ''9.0.0.1''), (4, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_docs(id INTEGER, j JSONB)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_docs VALUES (1, ''{"a": 1, "b": 2}''), (2, ''1''), (3, NULL)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_read_thing AS (x NUMERIC, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_read_inner AS (z INTEGER, x NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_read_outer AS (i public.filter_read_inner, y INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_things(id INTEGER, c public.filter_read_thing, o public.filter_read_outer, a NUMERIC[])')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_things VALUES (1, ROW(100000000000000010, 1), ROW(ROW(1, 100000000000000010), 1), ''{100000000000000010}''), (2, ROW(5, 2), ROW(ROW(2, 5), 2), NULL), (3, NULL, NULL, ''{5}'')')
+
+# a domain over a composite is read as text, a row of NULLs is NULL in Postgres and a text in DuckDB
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_read_pair AS (a INTEGER, b INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE DOMAIN public.filter_read_pair_domain AS public.filter_read_pair')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_pairs(id INTEGER, x public.filter_read_pair_domain)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_pairs VALUES (1, ROW(NULL, NULL)::public.filter_read_pair), (2, ROW(1, NULL)::public.filter_read_pair), (3, NULL)')
+
+# a POINT is read as a struct and is no composite in Postgres
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_read_place AS (p POINT, k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE public.filter_read_code AS (code CHAR(3), k INTEGER)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_places(id INTEGER, p POINT, c public.filter_read_place, d public.filter_read_code)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_places VALUES (1, point(1, 2), ROW(point(1, 2), 1), ROW(''a'', 1)), (2, point(3, 4), ROW(point(3, 4), 2), ROW(''b'', 2)), (3, NULL, NULL, NULL)')
+
+statement ok
+CALL postgres_clear_cache()
+
+foreach mode COPY_BINARY PLAIN_QUERY_BINARY PLAIN_QUERY_TEXT
+
+statement ok
+SET pg_query_mode='{mode}'
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown={pushdown}
+
+# a NUMERIC without a precision is read as DOUBLE
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n <> 100000000000000010::DOUBLE ORDER BY id
+----
+2
+3
+4
+6
+7
+8
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n < 100000000000000010::DOUBLE ORDER BY id
+----
+2
+3
+4
+7
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n >= 100000000000000016::DOUBLE ORDER BY id
+----
+1
+6
+8
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n IN (100000000000000010::DOUBLE, 5) ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n IS DISTINCT FROM 100000000000000010::DOUBLE ORDER BY id
+----
+2
+3
+4
+5
+6
+7
+8
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n IS NOT DISTINCT FROM 100000000000000010::DOUBLE ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n BETWEEN 100000000000000016::DOUBLE AND 100000000000000032::DOUBLE ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n = 100000000000000010::DOUBLE OR n = 5 ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n = 0.1 ORDER BY id
+----
+3
+4
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n IS NULL ORDER BY id
+----
+5
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n IS NULL OR n = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+5
+
+# a precision above 38 is read as DOUBLE too
+query I
+SELECT id FROM s.public.filter_read_wide WHERE n = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+
+# a type that is read as VARCHAR is compared as that text
+query I
+SELECT id FROM s.public.filter_read_addrs WHERE a = '10.0.0.1/32' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_addrs WHERE a = '10.0.0.1' ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_read_addrs WHERE a > '10.0.0.1/32' ORDER BY id
+----
+2
+3
+
+query I
+SELECT id FROM s.public.filter_read_addrs WHERE a IN ('9.0.0.1', '10.0.0.10/32') ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_read_addrs WHERE a LIKE '10.%' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_read_pairs WHERE x IS NULL ORDER BY id
+----
+3
+
+query I
+SELECT id FROM s.public.filter_read_pairs WHERE x IS NOT NULL ORDER BY id
+----
+1
+2
+
+# a JSONB is read as its text
+query I
+SELECT id FROM s.public.filter_read_docs WHERE j = '{"a": 1, "b": 2}' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_docs WHERE j = '{"b":2,"a":1}' ORDER BY id
+----
+
+# the field of a composite
+query I
+SELECT id FROM s.public.filter_read_things WHERE c.x = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_things WHERE c.y = 2 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_read_things WHERE o.i.x = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+
+# a limit counts the rows behind a filter that stays with DuckDB
+query I
+SELECT id FROM s.public.filter_read_things WHERE c.y = 2 LIMIT 1
+----
+2
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n = 5 LIMIT 1
+----
+2
+
+# an array keeps the filters that a list can have
+query I
+SELECT id FROM s.public.filter_read_things WHERE a IS NOT NULL ORDER BY id
+----
+1
+3
+
+# the row id is not read
+query I
+SELECT id FROM s.public.filter_read_nums nums WHERE nums.rowid = 3 ORDER BY id
+----
+
+endloop
+
+endloop
+
+statement ok
+RESET pg_query_mode
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown={pushdown}
+
+query I
+SELECT id FROM s.public.filter_read_places WHERE p.x = 1 ORDER BY id
+----
+1
+
+query I
+SELECT id FROM s.public.filter_read_places WHERE c.p.y = 4 ORDER BY id
+----
+2
+
+query I
+SELECT id FROM s.public.filter_read_places WHERE d.k = 2 ORDER BY id
+----
+2
+
+endloop
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+# the filters are still evaluated by Postgres
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_nums WHERE n = 5
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_docs WHERE j = '1'
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+# a filter on a composite with a field that is read through a conversion stays with DuckDB
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_things WHERE c.y = 2
+----
+physical_plan	<!REGEX>:.*Filters:.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_things WHERE a IS NOT NULL
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+# a limit stays in DuckDB behind a filter that DuckDB applies, and goes to Postgres with a filter of the scan
+statement ok
+SET explain_output='optimized_only'
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_things WHERE c.y = 2 LIMIT 1
+----
+logical_opt	<REGEX>:.*Limit.*
+
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_nums WHERE n = 5 LIMIT 1
+----
+logical_opt	<!REGEX>:.*Limit.*
+
+statement ok
+RESET explain_output
+
+# a composite with a CHAR(n) field keeps its filters
+query II
+EXPLAIN SELECT id FROM s.public.filter_read_places WHERE d.k = 2
+----
+physical_plan	<REGEX>:.*Filters:.*
+
+# a NUMERIC that is read as VARCHAR
+statement ok
+SET pg_numeric_as_varchar=true
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n = '0.1' ORDER BY id
+----
+3
+
+query I
+SELECT id FROM s.public.filter_read_nums WHERE n > '5' ORDER BY id
+----
+6
+8
+
+statement ok
+RESET pg_numeric_as_varchar
+
+# UPDATE and DELETE find their rows with the same filters
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_writes(id INTEGER, n NUMERIC, note TEXT)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_writes VALUES (1, 100000000000000010, ''keep''), (2, 5, ''keep'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+UPDATE s.public.filter_read_writes SET note = 'changed' WHERE n <> 100000000000000010::DOUBLE
+
+query IT
+SELECT id, note FROM s.public.filter_read_writes ORDER BY id
+----
+1	keep
+2	changed
+
+statement ok
+DELETE FROM s.public.filter_read_writes WHERE n <> 100000000000000010::DOUBLE
+
+query I
+SELECT id FROM s.public.filter_read_writes ORDER BY id
+----
+1
+
+# a NUMERIC outside of the range of a DOUBLE is read as infinity, its cast fails in Postgres
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_range(id INTEGER, n NUMERIC)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_range VALUES (1, 1e400), (2, 5)')
+
+statement ok
+CALL postgres_clear_cache()
+
+query IR
+SELECT id, n FROM s.public.filter_read_range ORDER BY id
+----
+1	inf
+2	5.0
+
+statement error
+SELECT id FROM s.public.filter_read_range WHERE n > 1 ORDER BY id
+----
+out of range
+
+# a NULL check needs no cast
+query I
+SELECT id FROM s.public.filter_read_range WHERE n IS NOT NULL ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM s.public.filter_read_range WHERE n IS NULL ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_read_range WHERE n IS NULL OR n IS NOT NULL ORDER BY id
+----
+1
+2
+
+# also next to the filter that DuckDB adds for a Top-N
+query I
+SELECT id FROM s.public.filter_read_range WHERE n IS NOT NULL ORDER BY n ASC NULLS LAST LIMIT 1
+----
+2
+
+statement ok
+SET pg_enable_filter_pushdown=false
+
+query I
+SELECT id FROM s.public.filter_read_range WHERE n > 1 ORDER BY id
+----
+1
+2
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+# a table with partitions has the table OID in its row id, the rows 1 and 101 have the same ctid
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_parts(id INTEGER, n NUMERIC, note TEXT) PARTITION BY RANGE (id)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_parts_1 PARTITION OF public.filter_read_parts FOR VALUES FROM (1) TO (101)')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE public.filter_read_parts_2 PARTITION OF public.filter_read_parts FOR VALUES FROM (101) TO (201)')
+
+statement ok
+CALL postgres_execute('s', 'INSERT INTO public.filter_read_parts VALUES (1, 100000000000000010, ''keep''), (2, 5, ''keep''), (101, 100000000000000010, ''keep''), (102, 5, ''keep'')')
+
+statement ok
+CALL postgres_clear_cache()
+
+statement ok
+SET VARIABLE filter_read_part = (SELECT oid FROM postgres_query('s', 'SELECT ''public.filter_read_parts_2''::regclass::oid::BIGINT AS oid'))
+
+foreach pushdown true false
+
+statement ok
+SET pg_enable_filter_pushdown={pushdown}
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE n = 100000000000000010::DOUBLE ORDER BY id
+----
+1
+101
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE n = 100000000000000010::DOUBLE AND tableoid = getvariable('filter_read_part') ORDER BY id
+----
+101
+
+# the table OID is read as a BIGINT, an oid is not negative and not above 4294967295
+query I
+SELECT id FROM s.public.filter_read_parts WHERE tableoid > -1 AND n = 5 ORDER BY id
+----
+2
+102
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE tableoid < -1 ORDER BY id
+----
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE tableoid < 5000000000 AND n = 5 ORDER BY id
+----
+2
+102
+
+endloop
+
+statement ok
+RESET pg_enable_filter_pushdown
+
+# the scan sends both filters as it reads the columns
+statement ok
+CALL enable_logging('PostgresQueryLog')
+
+query I
+SELECT id FROM s.public.filter_read_parts WHERE n = 5 AND tableoid > -1 ORDER BY id
+----
+2
+102
+
+statement ok
+CALL disable_logging()
+
+query I
+SELECT count(*) FROM duckdb_logs_parsed('PostgresQueryLog')
+WHERE query LIKE '%"n"::DOUBLE PRECISION = 5%' AND query LIKE '%tableoid::BIGINT > -1%'
+----
+1
+
+statement ok
+CALL truncate_duckdb_logs()
+
+statement ok
+UPDATE s.public.filter_read_parts SET note = 'changed' WHERE n <> 100000000000000010::DOUBLE
+
+# of two rows with the same ctid only the one that the filters select is updated or deleted
+statement ok
+UPDATE s.public.filter_read_parts SET note = 'second' WHERE n = 100000000000000010::DOUBLE AND id > 100
+
+query IT
+SELECT id, note FROM s.public.filter_read_parts ORDER BY id
+----
+1	keep
+2	changed
+101	second
+102	changed
+
+statement ok
+DELETE FROM s.public.filter_read_parts WHERE n <> 100000000000000010::DOUBLE AND id < 100
+
+statement ok
+DELETE FROM s.public.filter_read_parts WHERE n <> 100000000000000010::DOUBLE AND tableoid = getvariable('filter_read_part')
+
+statement ok
+UPDATE s.public.filter_read_parts SET note = 'none' WHERE tableoid < -1
+
+query IT
+SELECT id, note FROM s.public.filter_read_parts ORDER BY id
+----
+1	keep
+101	second
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE public.filter_read_nums, public.filter_read_wide, public.filter_read_addrs, public.filter_read_docs, public.filter_read_things, public.filter_read_places, public.filter_read_pairs, public.filter_read_writes, public.filter_read_range, public.filter_read_parts')
+
+statement ok
+CALL postgres_execute('s', 'DROP DOMAIN public.filter_read_pair_domain')
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE public.filter_read_outer, public.filter_read_inner, public.filter_read_thing, public.filter_read_place, public.filter_read_code, public.filter_read_pair')
