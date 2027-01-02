@@ -237,8 +237,9 @@ vector<unique_ptr<PostgresResult>> PostgresTransaction::QueryCatalog(ClientConte
 void PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name,
                                       bool removed) {
 	shared_ptr<CatalogEntry> before;
+	bool was_kept = false;
 	if (!changed_name.empty()) {
-		before = set.GetEntryFromBefore(changed_name);
+		before = set.GetEntryFromBefore(changed_name, was_kept);
 	}
 	lock_guard<mutex> l(referenced_entries_lock);
 	auto &noted = reload_sets.emplace(set, NotedSet {set.LoadCount(), {}}).first->second;
@@ -247,6 +248,9 @@ void PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSe
 	if (!changed_name.empty()) {
 		// the entry from before the first change of the transaction
 		noted.changed.emplace(changed_name, std::move(before));
+		if (was_kept) {
+			noted.kept.insert(changed_name);
+		}
 		// the information schema has no types and no indexes
 		noted.undo_at_once = PostgresUtils::UseInformationSchemaIntrospection(context);
 		if (removed) {
@@ -258,11 +262,24 @@ void PostgresTransaction::ReloadAtEnd(ClientContext &context, PostgresInSchemaSe
 	}
 }
 
-void PostgresTransaction::NoteRemoved(PostgresInSchemaSet &set, const string &name) {
+void PostgresTransaction::NoteRemoved(PostgresInSchemaSet &set, const string &name, shared_ptr<CatalogEntry> dropped) {
+	// read before the lock of the transaction, an undo references entries with the lock of the set held
+	bool put_back = set.WasPutBack(dropped);
 	lock_guard<mutex> l(referenced_entries_lock);
 	auto noted = reload_sets.find(set);
-	if (noted != reload_sets.end() && noted->second.changed.count(name) > 0) {
-		noted->second.removed.insert(name);
+	if (noted == reload_sets.end()) {
+		return;
+	}
+	auto changed = noted->second.changed.find(name);
+	if (changed == noted->second.changed.end()) {
+		return;
+	}
+	noted->second.removed.insert(name);
+	auto &created = noted->second.created;
+	if (put_back && noted->second.kept.count(name) == 0 &&
+	    std::find(created.begin(), created.end(), dropped) == created.end()) {
+		// the rollback of another transaction has put this entry back since the name was noted
+		changed->second = std::move(dropped);
 	}
 }
 

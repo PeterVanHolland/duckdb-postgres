@@ -84,11 +84,11 @@ void PostgresSchemaEntry::DropWithIndexes(ClientContext &context, DropInfo &info
 		columns_before = postgres_catalog.GetIndexedColumns(context, info.cascade);
 	}
 	auto &transaction = PostgresTransaction::Get(context, catalog);
-	GetCatalogSet(info.type).DropEntry(context, transaction, info);
+	auto dropped = GetCatalogSet(info.type).DropEntry(context, transaction, info);
 	if (info.type == CatalogType::INDEX_ENTRY) {
-		transaction.NoteRemoved(indexes, entry_name);
+		transaction.NoteRemoved(indexes, entry_name, std::move(dropped));
 	} else if (info.type == CatalogType::TYPE_ENTRY) {
-		transaction.NoteRemoved(types, entry_name);
+		transaction.NoteRemoved(types, entry_name, std::move(dropped));
 	}
 	if (drops_table) {
 		indexes.TableChanged(context, entry_name);

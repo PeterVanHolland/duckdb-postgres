@@ -59,7 +59,8 @@ public:
 	//! changed name comes with whether its entry is out of the cache now
 	void ReloadAtEnd(ClientContext &context, PostgresInSchemaSet &set, const string &changed_name = string(),
 	                 bool removed = false);
-	void NoteRemoved(PostgresInSchemaSet &set, const string &name);
+	//! Notes that a statement has taken the entry of a changed name out of the cache
+	void NoteRemoved(PostgresInSchemaSet &set, const string &name, shared_ptr<CatalogEntry> dropped);
 	void NoteCreated(PostgresInSchemaSet &set, const shared_ptr<CatalogEntry> &entry);
 	//! For the sets that are not read again, also when an error has ended the transaction in Postgres
 	void UndoChanges();
@@ -151,6 +152,8 @@ private:
 	struct NotedSet {
 		idx_t load_count;
 		unordered_map<string, shared_ptr<CatalogEntry>> changed;
+		//! The changed names that the set had kept an entry for, the cache can have had another one
+		unordered_set<string> kept;
 		//! The changed names whose entry the transaction has taken out of the cache or replaced
 		unordered_set<string> removed;
 		//! The entries that the transaction has created under these names

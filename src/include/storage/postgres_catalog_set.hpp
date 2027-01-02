@@ -268,8 +268,10 @@ public:
 	void ReloadAtNextUse(ClientContext &context);
 	//! Reads the entries again at the next use as after a clear of the cache
 	void ReloadAsCleared();
-	//! Returns and removes the entry that is kept for the name, or returns the cached entry
-	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name);
+	//! Returns and removes the entry that is kept for the name and sets was_kept, or returns the cached entry
+	shared_ptr<CatalogEntry> GetEntryFromBefore(const string &name, bool &was_kept);
+	//! Whether a rollback has put the entry back into the cache
+	bool WasPutBack(const shared_ptr<CatalogEntry> &entry);
 	//! Whether entries of transactions that did not commit are kept for the next load
 	bool HasKeptEntries();
 	vector<shared_ptr<CatalogEntry>> GetKeptEntries();
@@ -328,6 +330,8 @@ private:
 	changed_entries_t changed_entries;
 	//! The names in changed_entries that a reload with an older snapshot has put there
 	unordered_set<string> removed_names;
+	//! The entry that UndoChanges has put back under a name last
+	unordered_map<string, weak_ptr<CatalogEntry>> put_back;
 };
 
 struct PostgresResultSlice {
