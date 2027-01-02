@@ -145,7 +145,22 @@ statement ok
 ATTACH ':memory:' AS m
 
 statement ok
+CALL enable_logging(level='warning', storage='memory')
+
+statement ok
 COPY FROM DATABASE s TO m
+
+query I
+SELECT replace(message, 'COPY FROM DATABASE: ', '') FROM duckdb_logs()
+WHERE message LIKE 'COPY FROM DATABASE: %index "%' ORDER BY ALL
+----
+index "copy_indexes.parent_k" is copied without UNIQUE: the rows of the inheritance children are copied too
+skipped index "copy_indexes.lone_k": it is not valid
+skipped index "copy_indexes.num_n": different NUMERIC values can be the same DOUBLE value
+skipped index "copy_indexes.pk_partial": DuckDB does not support partial indexes
+
+statement ok
+CALL disable_logging()
 
 query I
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'm' ORDER BY 1
@@ -162,10 +177,43 @@ part_1
 pk
 uq
 
+query TTTT
+SELECT table_name, index_name, is_unique, expressions FROM duckdb_indexes() WHERE database_name = 'm' ORDER BY 1, 2
+----
+cs	cs_upper	true	[A_1]
+gen	gen_k	true	[k]
+parent	parent_k	false	[k]
+part	part_k	true	[k]
+part_1	part_1_k_idx	true	[k]
+pk	pk_a	false	[a]
+pk	pk_a_t	true	[a, t]
+pk	pk_t	false	[t]
+pk	pk_t_a	true	[t, a]
+pk	pk_twice	true	[a, a, t]
+uq	uq_w	true	[w]
+
+# a connection with the information schema uses DuckDB's own copy, with the indexes that another connection has read
+statement ok con1
+SET SESSION pg_use_information_schema_introspection = true
+
+# the statement of the source has them as Postgres has them
+query TT
+SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name IN ('pk_partial', 'num_n')
+ORDER BY 1
+----
+num_n	CREATE UNIQUE INDEX num_n ON copy_indexes.num(n);
+pk_partial	CREATE UNIQUE INDEX pk_partial ON copy_indexes.pk(a) WHERE a > 100;
+
+statement ok
+ATTACH ':memory:' AS own
+
+statement ok con1
+COPY FROM DATABASE s TO own
+
 # not unique in DuckDB are a partial index, an index that is not valid, an index of a table with a child that is no
 # partition and an index on a column whose values DuckDB does not keep apart
 query TTTT
-SELECT table_name, index_name, is_unique, expressions FROM duckdb_indexes() WHERE database_name = 'm' ORDER BY 1, 2
+SELECT table_name, index_name, is_unique, expressions FROM duckdb_indexes() WHERE database_name = 'own' ORDER BY 1, 2
 ----
 cs	cs_upper	true	[A_1]
 gen	gen_k	true	[k]
@@ -184,81 +232,77 @@ pk	pk_twice	true	[a, a, t]
 uq	uq_u_key	true	[u]
 uq	uq_w	true	[w]
 
-# the statement of the source still has them as Postgres has them
-query TT
-SELECT index_name, sql FROM duckdb_indexes() WHERE database_name = 's' AND index_name IN ('pk_partial', 'num_n')
-ORDER BY 1
-----
-num_n	CREATE UNIQUE INDEX num_n ON copy_indexes.num(n);
-pk_partial	CREATE UNIQUE INDEX pk_partial ON copy_indexes.pk(a) WHERE a > 100;
+foreach target m own
 
 # the unique indexes guard their columns
 statement error
-INSERT INTO m.copy_indexes.pk VALUES (3, 10, 'x')
+INSERT INTO {target}.copy_indexes.pk VALUES (3, 10, 'x')
 ----
 violates unique constraint
 
 statement error
-INSERT INTO m.copy_indexes.cs VALUES (2, 5)
+INSERT INTO {target}.copy_indexes.cs VALUES (2, 5)
 ----
 Duplicate key "A_1: 5" violates unique constraint
 
 statement error
-INSERT INTO m.copy_indexes.uq VALUES (3, 3, 1)
+INSERT INTO {target}.copy_indexes.uq VALUES (3, 3, 1)
 ----
 Duplicate key "w: 1" violates unique constraint
 
 statement error
-INSERT INTO m.copy_indexes.gen VALUES (2, 2, 5)
+INSERT INTO {target}.copy_indexes.gen VALUES (2, 2, 5)
 ----
 Duplicate key "k: 5" violates unique constraint
 
 statement error
-INSERT INTO m.copy_indexes.part VALUES (2, 3)
+INSERT INTO {target}.copy_indexes.part VALUES (2, 3)
 ----
 Duplicate key "k: 2" violates unique constraint
 
 statement ok
-INSERT INTO m.copy_indexes.pk VALUES (4, 10, 'X')
+INSERT INTO {target}.copy_indexes.pk VALUES (4, 10, 'X')
 
 
 statement ok
-INSERT INTO m.copy_indexes.cs VALUES (1, 7)
+INSERT INTO {target}.copy_indexes.cs VALUES (1, 7)
 
 statement ok
-INSERT INTO m.copy_indexes.uq VALUES (3, 1, 3)
+INSERT INTO {target}.copy_indexes.uq VALUES (3, 1, 3)
 
 query IIT
-SELECT * FROM m.copy_indexes.pk ORDER BY id
+SELECT * FROM {target}.copy_indexes.pk ORDER BY id
 ----
 1	10	x
 2	20	Y
 4	10	X
 
 query II
-SELECT * FROM m.copy_indexes.cs ORDER BY 2
+SELECT * FROM {target}.copy_indexes.cs ORDER BY 2
 ----
 1	5
 1	6
 1	7
 
 query III
-SELECT * FROM m.copy_indexes.uq ORDER BY 1
+SELECT * FROM {target}.copy_indexes.uq ORDER BY 1
 ----
 1	1	1
 2	2	2
 3	1	3
 
 query I
-SELECT count(*) FROM m.copy_indexes.num
+SELECT count(*) FROM {target}.copy_indexes.num
 ----
 2
 
 query I
-SELECT k FROM m.copy_indexes.parent
+SELECT k FROM {target}.copy_indexes.parent
 ----
 1
 1
+
+endloop
 
 statement ok
 DETACH m
@@ -266,7 +310,7 @@ DETACH m
 statement ok
 DETACH s
 
-# DuckDB builds no index for another access method of Postgres, and none for a key that is an expression
+# DuckDB's own copy builds no index for another access method of Postgres, and none for a key that is an expression
 statement ok
 ATTACH 'dbname=postgresscanner' AS ext (TYPE POSTGRES)
 
@@ -288,8 +332,18 @@ ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'copy_indexes_refuse
 statement ok
 ATTACH ':memory:' AS m
 
-statement error
+statement ok
 COPY FROM DATABASE s TO m
+
+query TTT
+SELECT database_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'copy_indexes_refused'
+ORDER BY 1
+----
+m	h_a	[a]
+s	h_a	[a]
+
+statement error con1
+COPY FROM DATABASE s TO own
 ----
 unknown index type 'hash'
 
@@ -308,8 +362,18 @@ DETACH m
 statement ok
 ATTACH ':memory:' AS m
 
-statement error
+statement ok
 COPY FROM DATABASE s TO m
+
+query TTT
+SELECT database_name, index_name, expressions FROM duckdb_indexes() WHERE schema_name = 'copy_indexes_refused'
+ORDER BY 1
+----
+m	h_sum	['((a + 1))']
+s	h_sum	['((a + 1))']
+
+statement error con1
+COPY FROM DATABASE s TO own
 ----
 unknown index type 'btree'
 
@@ -364,16 +428,46 @@ ATTACH ':memory:' AS m
 statement ok
 COPY FROM DATABASE s TO m
 
+query I
+SELECT index_name FROM duckdb_indexes() WHERE database_name = 's'
+----
+parent_k
+
+statement ok con1
+COPY FROM DATABASE s TO own
+
+foreach target m own
+
 query TT
-SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 'm'
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = '{target}' AND schema_name <> 'copy_indexes'
 ----
 parent_k	false
 
 query I
-SELECT k FROM m.copy_indexes_changed.parent
+SELECT k FROM {target}.copy_indexes_changed.parent
 ----
 1
 1
+
+endloop
+
+# without the child its keys cover the table again
+statement ok
+CALL postgres_execute('s', 'DROP TABLE copy_indexes_changed.child')
+
+statement ok
+DETACH m
+
+statement ok
+ATTACH ':memory:' AS m
+
+statement ok
+COPY FROM DATABASE s TO m
+
+query TT
+SELECT index_name, is_unique FROM duckdb_indexes() WHERE database_name = 'm'
+----
+parent_k	true
 
 statement ok
 CALL postgres_execute('s', 'DROP SCHEMA copy_indexes_changed CASCADE')
