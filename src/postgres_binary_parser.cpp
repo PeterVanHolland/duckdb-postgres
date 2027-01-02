@@ -9,8 +9,9 @@
 namespace duckdb {
 
 PostgresBinaryParser::PostgresBinaryParser(vector<LogicalType> types_p, vector<PostgresType> postgres_types_p,
-                                           PostgresTypeConfig type_config_p)
-    : types(std::move(types_p)), postgres_types(std::move(postgres_types_p)), type_config(type_config_p) {
+                                           PostgresTypeConfig type_config_p, bool checks_unknown_oids_p)
+    : types(std::move(types_p)), postgres_types(std::move(postgres_types_p)), type_config(type_config_p),
+      checks_unknown_oids(checks_unknown_oids_p) {
 }
 
 void PostgresBinaryParser::SetBuffer(data_ptr_t buf, idx_t len) {
@@ -207,13 +208,34 @@ void PostgresBinaryParser::ReadArray(const LogicalType &type, const PostgresType
 	                            expected_len, type.ToString(), value_len);
 }
 
-// Check that the length of the value Postgres sent matches the length we expect. COPY format only
-// tells us the length of the value, so this is the only check we have that the data matches the
-// type we expect.
+// Check that the length of the value Postgres sent matches the length we expect
 static void CheckValueLength(int32_t value_len, idx_t expected_len, const LogicalType &type) {
 	if (value_len != expected_len) {
 		ThrowValueLengthMismatch(value_len, expected_len, type);
 	}
+}
+
+void PostgresBinaryParser::CheckUnknownOid(uint32_t value_oid, const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::ENUM:
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::STRUCT:
+		// read as their bytes, as a label that has to exist or by a structure with OIDs of its own
+		return;
+	default:
+		break;
+	}
+	if (PostgresUtils::PostgresOidToName(value_oid) != "unsupported_type") {
+		return;
+	}
+	throw InvalidInputException(
+	    "Postgres binary reader - expected a value of type %s, got a value of the Postgres type with OID %u. The "
+	    "scanner does not know that type and cannot tell whether it is stored like %s.\nPass "
+	    "unknown_types_as_declared=true to read_postgres_binary, or the option UNKNOWN_TYPES_AS_DECLARED to COPY, "
+	    "to read it as %s.",
+	    type.ToString(), value_oid, type.ToString(), type.ToString());
 }
 
 void PostgresBinaryParser::ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec,
@@ -432,7 +454,7 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		auto &list_entry = FlatVector::GetDataMutable<list_entry_t>(out_vec)[output_offset];
 		auto child_offset = ListVector::GetListSize(out_vec);
 
-		if (value_len < 1) {
+		if (value_len < 1 && !checks_unknown_oids) {
 			list_entry.offset = child_offset;
 			list_entry.length = 0;
 			break;
@@ -449,14 +471,14 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		default:
 			break;
 		}
-		if (value_len < 3 * sizeof(uint32_t)) {
+		if (value_len < static_cast<int32_t>(3 * sizeof(uint32_t))) {
 			throw InvalidInputException(
 			    "Postgres binary reader - expected at least %llu bytes for an array header of type %s, got %d",
 			    3 * sizeof(uint32_t), type.ToString(), value_len);
 		}
 		auto array_dim = ReadInteger<uint32_t>();
 		auto array_has_null = ReadInteger<uint32_t>(); // whether or not the array has nulls - ignore
-		auto value_oid = ReadInteger<uint32_t>();      // value_oid - not necessary
+		auto value_oid = ReadInteger<uint32_t>();
 		if (array_dim == 0) {
 			list_entry.offset = child_offset;
 			list_entry.length = 0;
@@ -475,6 +497,13 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 			    "schema but DuckDB requires this.\nSet pg_array_as_varchar=true to read the array as a varchar "
 			    "instead.",
 			    expected_dimensions, array_dim);
+		}
+		if (checks_unknown_oids) {
+			const_reference<PostgresType> element_postgres_type = postgres_type;
+			for (idx_t d = 0; d < expected_dimensions; d++) {
+				element_postgres_type = element_postgres_type.get().children[0];
+			}
+			CheckValueOid(value_oid, current_type.get(), element_postgres_type.get());
 		}
 		auto dimensions = unique_ptr<uint32_t[]>(new uint32_t[array_dim]);
 		for (idx_t d = 0; d < array_dim; d++) {
@@ -499,8 +528,12 @@ void PostgresBinaryParser::ParseValue(const LogicalType &type, const PostgresTyp
 		}
 		for (idx_t c = 0; c < entry_count; c++) {
 			auto &child = child_entries[c];
+			auto &child_postgres_type = postgres_type.children[c];
 			auto value_oid = ReadInteger<uint32_t>();
-			ReadValue(child.GetType(), postgres_type.children[c], child, output_offset);
+			if (checks_unknown_oids) {
+				CheckValueOid(value_oid, child.GetType(), child_postgres_type);
+			}
+			ReadValue(child.GetType(), child_postgres_type, child, output_offset);
 		}
 		break;
 	}

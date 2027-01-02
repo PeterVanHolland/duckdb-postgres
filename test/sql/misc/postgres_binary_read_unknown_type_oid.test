@@ -1,0 +1,339 @@
+# name: test/sql/misc/postgres_binary_read_unknown_type_oid.test
+# description: A file value of an unknown Postgres type is only read as text, bytes, an enum or a nested type
+# group: [misc]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the files below are the bytes that PostgreSQL 17 wrote with COPY in the binary format
+
+# an array of an enum (OID 228740), an array of inet (869) and a composite of that enum and money (790)
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a000000000000000000000300000024000000010000000000037d840000000200000001000000' ||
+'046162636400000004656667680000002c000000010000000000000365000000020000000100000008022000040a0000' ||
+'0100000008022000040a000002000000200000000200037d840000000461626364000003160000000800000000000004' ||
+'d2ffff')) TO '{TEST_DIR}/unknown_types.bin' (FORMAT BLOB);
+
+statement error
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'INTEGER[]', i: 'BIGINT[]', r: 'STRUCT(e INTEGER, m BIGINT)'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228740
+
+statement error
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'INTEGER[]', i: 'BLOB[]', r: 'STRUCT(e VARCHAR, m BLOB)'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228740
+
+statement error
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'VARCHAR[]', i: 'BIGINT[]', r: 'STRUCT(e VARCHAR, m BLOB)'});
+----
+expected a value of type BIGINT, got a value of the Postgres type with OID 869
+
+statement error
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'VARCHAR[]', i: 'BLOB[]', r: 'STRUCT(e INTEGER, m BLOB)'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228740
+
+statement error
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'VARCHAR[]', i: 'BLOB[]', r: 'STRUCT(e VARCHAR, m BIGINT)'});
+----
+expected a value of type BIGINT, got a value of the Postgres type with OID 790
+
+# text, bytes and the labels of an enum are read as before
+statement ok
+CREATE TYPE file_enum AS ENUM ('abcd', 'efgh');
+
+query IIII
+SELECT a, octet_length(i[2]), r.e, octet_length(r.m) FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'VARCHAR[]', i: 'BLOB[]', r: 'STRUCT(e file_enum, m BLOB)'});
+----
+[abcd, efgh]	8	abcd	8
+
+# the caller can ask for the declared types
+query III
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'INTEGER[]', i: 'BIGINT[]', r: 'STRUCT(e INTEGER, m BIGINT)'}, unknown_types_as_declared=true);
+----
+[1633837924, 1701209960]	[153122404678238209, 153122404678238210]	{'e': 1633837924, 'm': 1234}
+
+# an array of a domain over integer (228752)
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a000000000000000000000100000024000000010000000000037d900000000200000001000000' ||
+'04000000010000000400000002ffff')) TO '{TEST_DIR}/domain_array.bin' (FORMAT BLOB);
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/domain_array.bin', columns={v: 'INTEGER[]'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228752
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/domain_array.bin', columns={v: 'INTEGER[]'},
+    unknown_types_as_declared=false);
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228752
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/domain_array.bin', columns={v: 'INTEGER[]'},
+    unknown_types_as_declared=NULL);
+----
+unknown_types_as_declared expects a single boolean value
+
+statement ok
+SET debug_verify_serializer = true;
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/domain_array.bin', columns={v: 'INTEGER[]'},
+    unknown_types_as_declared=true);
+----
+[1, 2]
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/domain_array.bin', columns={v: 'INTEGER[]'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228752
+
+statement ok
+RESET debug_verify_serializer;
+
+statement ok
+CREATE TABLE domain_tbl(v INTEGER[]);
+
+statement ok
+COPY domain_tbl FROM '{TEST_DIR}/domain_array.bin' (FORMAT postgres_binary, UNKNOWN_TYPES_AS_DECLARED);
+
+statement ok
+COPY domain_tbl FROM '{TEST_DIR}/domain_array.bin' (FORMAT postgres_binary, UNKNOWN_TYPES_AS_DECLARED true);
+
+query I
+SELECT v FROM domain_tbl;
+----
+[1, 2]
+[1, 2]
+
+statement error
+COPY domain_tbl FROM '{TEST_DIR}/domain_array.bin' (FORMAT postgres_binary);
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228752
+
+statement error
+COPY domain_tbl FROM '{TEST_DIR}/domain_array.bin' (FORMAT postgres_binary, UNKNOWN_TYPES_AS_DECLARED false);
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228752
+
+statement error
+COPY domain_tbl FROM '{TEST_DIR}/domain_array.bin' (FORMAT postgres_binary, UNKNOWN_TYPES_AS_DECLARED (true, false));
+----
+unknown_types_as_declared expects a single boolean value
+
+query I
+SELECT count(*) FROM domain_tbl;
+----
+2
+
+# an array of a composite (228755) of an integer and an enum (228747), the composite is read by its fields
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a000000000000000000000100000054000000010000000000037d930000000200000001000000' ||
+'1c0000000200000017000000040000000100037d8b00000004616263640000001c000000020000001700000004000000' ||
+'0200037d8b0000000465666768ffff')) TO '{TEST_DIR}/composite_array.bin' (FORMAT BLOB);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/composite_array.bin', columns={v: 'STRUCT(x INTEGER, e VARCHAR)[]'});
+----
+[{'x': 1, 'e': abcd}, {'x': 2, 'e': efgh}]
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/composite_array.bin', columns={v: 'STRUCT(x INTEGER, e INTEGER)[]'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228747
+
+# a composite of an array of that enum (228746) and an integer, the array is read by its elements
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a00000000000000000000010000003c0000000200037d8a00000024000000010000000000037d' ||
+'8b000000020000000100000004616263640000000465666768000000170000000400000007ffff'))
+TO '{TEST_DIR}/composite_enum_array.bin' (FORMAT BLOB);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/composite_enum_array.bin',
+    columns={v: 'STRUCT(a VARCHAR[], n INTEGER)'});
+----
+{'a': [abcd, efgh], 'n': 7}
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/composite_enum_array.bin',
+    columns={v: 'STRUCT(a INTEGER[], n INTEGER)'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228747
+
+# an array of that enum with two dimensions
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a00000000000000000000010000003c000000020000000000037d8b0000000200000001000000' ||
+'02000000010000000461626364000000046566676800000004656667680000000461626364ffff'))
+TO '{TEST_DIR}/enum_array_2d.bin' (FORMAT BLOB);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/enum_array_2d.bin', columns={v: 'VARCHAR[][]'});
+----
+[[abcd, efgh], [efgh, abcd]]
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/enum_array_2d.bin', columns={v: 'INTEGER[][]'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 228747
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/enum_array_2d.bin', columns={v: 'INTEGER[]'});
+----
+Expected an array with 1 dimensions, but this array has 2 dimensions
+
+# an empty array of that enum has no value that could be read as another type
+statement ok
+COPY (SELECT unhex('5047434f50590aff0d0a00000000000000000000010000000c000000000000000000037d8bffff'))
+TO '{TEST_DIR}/empty_enum_array.bin' (FORMAT BLOB);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/empty_enum_array.bin', columns={v: 'INTEGER[]'});
+----
+[]
+
+# a composite of an enum (237536) that is NULL and an integer, the type of a field is checked without a value
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a0000000000000000000001000000180000000200039fe0ffffffff0000001700000004000000' ||
+'07ffff')) TO '{TEST_DIR}/null_enum_field.bin' (FORMAT BLOB);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/null_enum_field.bin', columns={v: 'STRUCT(e VARCHAR, n INTEGER)'});
+----
+{'e': NULL, 'n': 7}
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/null_enum_field.bin', columns={v: 'STRUCT(e INTEGER, n INTEGER)'});
+----
+expected a value of type INTEGER, got a value of the Postgres type with OID 237536
+
+# a composite of a domain over text (237534) that is empty and an integer, a list needs the header of an array
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a0000000000000000000001000000180000000200039fde000000000000001700000004000000' ||
+'07ffff')) TO '{TEST_DIR}/empty_text_field.bin' (FORMAT BLOB);
+
+query II
+SELECT v.e = '', v.n FROM read_postgres_binary('{TEST_DIR}/empty_text_field.bin',
+    columns={v: 'STRUCT(e VARCHAR, n INTEGER)'});
+----
+true	7
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/empty_text_field.bin', columns={v: 'STRUCT(e INTEGER[], n INTEGER)'});
+----
+expected at least 12 bytes for an array header of type INTEGER[], got 0
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/empty_text_field.bin', columns={v: 'STRUCT(e INTEGER[], n INTEGER)'},
+    unknown_types_as_declared=true);
+----
+{'e': [], 'n': 7}
+
+# a list with the length -2 in the place of its bytes, which PostgreSQL does not write
+statement ok
+COPY (SELECT unhex('5047434f50590aff0d0a0000000000000000000001fffffffeffff'))
+TO '{TEST_DIR}/negative_length.bin' (FORMAT BLOB);
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/negative_length.bin', columns={v: 'INTEGER[]'});
+----
+expected at least 12 bytes for an array header of type INTEGER[], got -2
+
+# the array of the domain with the OID 0 in its place, which it does not write either
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a0000000000000000000001000000240000000100000000000000000000000200000001000000' ||
+'04000000010000000400000002ffff')) TO '{TEST_DIR}/no_oid_array.bin' (FORMAT BLOB);
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/no_oid_array.bin', columns={v: 'UINTEGER[]'});
+----
+expected a value of type UINTEGER, got a value of the Postgres type with OID 0
+
+# an array of a domain over bytea (229191) that holds a point, not every value that parses is a geometry
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a00000000000000000000010000002d000000010000000000037f470000000100000001000000' ||
+'150101000000000000000000f03f0000000000000040ffff')) TO '{TEST_DIR}/wkb_domain_array.bin' (FORMAT BLOB);
+
+statement error
+SELECT v FROM read_postgres_binary('{TEST_DIR}/wkb_domain_array.bin', columns={v: 'GEOMETRY[]'});
+----
+expected a value of type GEOMETRY, got a value of the Postgres type with OID 229191
+
+query II
+SELECT len(v), v[1]::VARCHAR FROM read_postgres_binary('{TEST_DIR}/wkb_domain_array.bin', columns={v: 'GEOMETRY[]'},
+    unknown_types_as_declared=true);
+----
+1	POINT (1 2)
+
+# types that the scanner knows are read by their layout, an array of numeric and one of integers in two dimensions
+statement ok
+COPY (SELECT unhex(
+'5047434f50590aff0d0a0000000000000000000001000000340000000100000000000006a40000000200000001000000' ||
+'0c0002000000000002000113880000000c0002000000000002000209c4ffff'))
+TO '{TEST_DIR}/numeric_array.bin' (FORMAT BLOB);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/numeric_array.bin', columns={v: 'DECIMAL(10,2)[]'});
+----
+[1.50, 2.25]
+
+statement ok
+COPY (SELECT [[1, 2], [3, 4]]::INTEGER[][] AS v) TO '{TEST_DIR}/integer_array_2d.bin' (FORMAT postgres_binary);
+
+query I
+SELECT v FROM read_postgres_binary('{TEST_DIR}/integer_array_2d.bin', columns={v: 'INTEGER[][]'});
+----
+[[1, 2], [3, 4]]
+
+# a scan of a table reads the types that Postgres has for its columns, oid is one that has no name here
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES);
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS oid_tbl');
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE IF EXISTS oid_composite');
+
+statement ok
+CALL postgres_execute('s', 'CREATE TYPE oid_composite AS (o oid, n int4)');
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE oid_tbl AS
+SELECT ARRAY[7, 8]::oid[] AS a, ''{}''::oid[] AS e, ROW(9, 1)::oid_composite AS c');
+
+query III
+SELECT a, e, c FROM s.oid_tbl;
+----
+[7, 8]	[]	{'o': 9, 'n': 1}
+
+statement ok
+DROP TABLE s.oid_tbl;
+
+statement ok
+CALL postgres_execute('s', 'DROP TYPE oid_composite');
+
+# a decimal is read by the layout of a numeric
+statement error
+SELECT a, i, r FROM read_postgres_binary('{TEST_DIR}/unknown_types.bin',
+    columns={a: 'VARCHAR[]', i: 'BLOB[]', r: 'STRUCT(e VARCHAR, m DECIMAL(18,2))'});
+----
+to read it as DECIMAL(18,2)

@@ -19,8 +19,8 @@ namespace duckdb {
 
 class PostgresBinaryParser {
 public:
-	PostgresBinaryParser(vector<LogicalType> types, vector<PostgresType> postgres_types,
-	                     PostgresTypeConfig type_config);
+	PostgresBinaryParser(vector<LogicalType> types, vector<PostgresType> postgres_types, PostgresTypeConfig type_config,
+	                     bool checks_unknown_oids = false);
 
 	void SetBuffer(data_ptr_t buf, idx_t len);
 	//! Decode rows from the buffer into output until it is full or the buffer runs out;
@@ -48,6 +48,9 @@ private:
 	vector<LogicalType> types;
 	vector<PostgresType> postgres_types;
 	PostgresTypeConfig type_config;
+	//! Whether a value of a Postgres type that the scanner does not know is only read as text, bytes, the label of
+	//! an enum or a nested type, and a list only from an array header
+	bool checks_unknown_oids;
 
 private:
 	template <class T>
@@ -243,6 +246,14 @@ private:
 	               uint32_t current_count, uint32_t dimensions[], uint32_t ndim);
 
 	void ReadValue(const LogicalType &type, const PostgresType &postgres_type, Vector &out_vec, idx_t output_offset);
+	void CheckUnknownOid(uint32_t value_oid, const LogicalType &type);
+
+	//! Checks the OID of a value unless it is the one that its declared type is written with
+	inline void CheckValueOid(uint32_t value_oid, const LogicalType &type, const PostgresType &postgres_type) {
+		if (!value_oid || value_oid != postgres_type.oid) {
+			CheckUnknownOid(value_oid, type);
+		}
+	}
 
 	bool CheckDecimalKindSetNull(Vector &out_vec, idx_t output_offset, PostgresDecimalKind dec_kind);
 };
