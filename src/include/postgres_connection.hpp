@@ -77,15 +77,16 @@ public:
 
 	//! Runs the query and returns its result as a stream of row chunks (libpq chunked rows mode), so the client
 	//! library holds a single chunk of rows at a time instead of the whole result. The connection cannot run other
-	//! commands until the stream is read to the end or destroyed
+	//! commands until the stream is read to the end or destroyed. Optional settings run before the query in the same
+	//! pipeline
 	unique_ptr<PostgresResultStream> QueryStream(optional_ptr<ClientContext> context, const string &query,
 	                                             const PostgresParameters &params = PostgresParameters(),
-	                                             int format = 0);
+	                                             int format = 0, const string &settings = string());
 	//! Same as QueryStream, executes a statement that was prepared on this connection
 	unique_ptr<PostgresResultStream> QueryStmtStream(optional_ptr<ClientContext> context,
 	                                                 const PostgresPreparedStatement &stmt,
 	                                                 const PostgresParameters &params = PostgresParameters(),
-	                                                 int format = 0);
+	                                                 int format = 0, const string &settings = string());
 
 	//! Prepares a statement, returns the result of the Parse (NULL if it could not be sent)
 	PGresult *Prepare(ClientContext &context, const string &stmt_name, const string &sql);
@@ -137,6 +138,8 @@ public:
 	bool ReadCopyData(ClientContext &context, idx_t stream_id, data_ptr_t &buffer, idx_t &size);
 
 	bool IsOpen();
+	//! Whether the last command left the connection inside a transaction that has not failed
+	bool InTransaction();
 	void Close();
 	bool PingServer(const std::string &health_check_query);
 	//! Checks the connection without a round trip to the server: reads (without blocking) the data that is
@@ -213,9 +216,15 @@ private:
 	[[noreturn]] void ThrowInterrupted(optional_ptr<ClientContext> context);
 	void CloseInternal();
 
+	//! Enters the pipeline mode and queues the settings query of QueryStream if there is one, sent is the return
+	//! code of the libpq send function. Returns whether the command that is sent next joins a pipeline
+	bool BeginSettingsPipeline(const string &settings, int &sent);
+	//! Makes libpq return the result of the command that was just sent in chunks of rows
+	void SetChunkedRowsMode();
 	//! Registers the result stream of the command that was just sent, sent is the return code of the libpq send
-	//! function
-	unique_ptr<PostgresResultStream> BeginStream(optional_ptr<ClientContext> context, int sent, string error_prefix);
+	//! function. Ends the pipeline of BeginSettingsPipeline with a Sync
+	unique_ptr<PostgresResultStream> BeginStream(optional_ptr<ClientContext> context, int sent, string error_prefix,
+	                                             bool pipeline);
 	PGresult *PQExecute(optional_ptr<ClientContext> context, const string &query,
 	                    const PostgresParameters &params = PostgresParameters(), int format = 0,
 	                    bool interruptible = true);
@@ -269,6 +278,10 @@ private:
 	//! The first chunk is read when the stream is created, so the query errors are reported right away
 	unique_ptr<PostgresResult> first_chunk;
 	bool finished = false;
+	//! Whether the query was sent in a pipeline behind a settings query, see PostgresConnection::QueryStream
+	bool pipeline = false;
+	//! Whether the result of the settings query is still to be read
+	bool settings_pending = false;
 };
 
 } // namespace duckdb

@@ -140,6 +140,12 @@ COPY FROM DATABASE duckdb_db TO postgres_db;
 * The statement fails, and nothing is copied, if the target already has an object with the same name or if a row cannot be stored in the target, e.g. a string with a zero byte in Postgres. Postgres also rejects strings longer than about 2700 bytes in a `btree` index, and nested lists of different lengths.
 * It needs Postgres 12 or newer. Copying from one Postgres database to another, and copying with Redshift and other Postgres-compatible servers, is not covered by the above.
 
+### Text Protocol
+
+With the text protocol (`pg_use_text_protocol`, the `USE_TEXT_PROTOCOL` attach option or a text `query_mode` of `postgres_query`), Postgres writes floating point numbers, dates, timestamps and `bytea` values the way its session is set up (`extra_float_digits`, `DateStyle`, `bytea_output`). A read that returns such columns sets these three settings for its statement, so the values arrive as they are stored, whatever the server, the database or the role sets. Inside a transaction it sets them with `SET LOCAL`, and they hold until its end. Outside of a transaction they travel with the read and end with it: in the message of the read, or for a statement with parameters and for a `CALL` in a query in front of it in the same pipeline, without an additional round trip. A cast of such a value to text inside the statement sees the same settings.
+
+A procedure that commits or rolls back ends the transaction that holds the settings. The text results of its `CALL` outside of a transaction follow the settings of the session: under `extra_float_digits = 0` a floating point number comes back with 15 digits. The binary protocol, which is the default, returns it exactly.
+
 ### Connection Pooling
 
 By default, the extension opens a new connection whenever none are idle. Behind a transaction-mode pooler (e.g. PgBouncer `pool_mode=transaction`), this can exceed the pooler's own pool size under load and hang. If that applies to you, cap and wait instead:

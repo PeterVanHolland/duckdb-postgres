@@ -294,6 +294,7 @@ PGresult *PostgresConnection::GetLastResult(optional_ptr<ClientContext> context)
 
 void PostgresConnection::DiscardResults(WaitState &state) {
 	active_stream = 0;
+	bool command_ended = false;
 	while (connection) {
 		PGconn *conn = connection;
 		// a server that sends the results faster than they are discarded never makes this function wait
@@ -302,11 +303,20 @@ void PostgresConnection::DiscardResults(WaitState &state) {
 		}
 		PGresult *result = PQgetResult(conn);
 		if (!result) {
-			break;
+			if (PQpipelineStatus(conn) == PQ_PIPELINE_OFF || command_ended) {
+				break;
+			}
+			// the results of the next command of the pipeline follow
+			command_ended = true;
+			continue;
 		}
+		command_ended = false;
 		auto status = PQresultStatus(result);
 		PQclear(result);
 		switch (status) {
+		case PGRES_PIPELINE_SYNC:
+			PQexitPipelineMode(conn);
+			break;
 		case PGRES_COPY_OUT: {
 			idx_t rows = 0;
 			while (true) {
@@ -438,22 +448,51 @@ bool PostgresConnection::ResetStreamCancelled() {
 //===--------------------------------------------------------------------===//
 // Result streams
 //===--------------------------------------------------------------------===//
-unique_ptr<PostgresResultStream> PostgresConnection::BeginStream(optional_ptr<ClientContext> context, int sent,
-                                                                 string error_prefix) {
-	PGconn *conn = GetConn();
-	if (!sent) {
-		throw Exception(PostgresUtils::GetErrorInfo(nullptr), ExceptionType::INVALID,
-		                error_prefix + PostgresUtils::GetErrorMessage(nullptr, conn));
+bool PostgresConnection::BeginSettingsPipeline(const string &settings, int &sent) {
+	sent = 1;
+	if (settings.empty() || !PQenterPipelineMode(GetConn())) {
+		return false;
 	}
+	sent = PQsendQueryParams(GetConn(), settings.c_str(), 0, nullptr, nullptr, nullptr, nullptr, 0);
+	return true;
+}
+
+void PostgresConnection::SetChunkedRowsMode() {
 	// without this mode libpq reads the whole result into its own memory before it returns the first row
-	if (!PQsetChunkedRowsMode(conn, NumericCast<int>(STANDARD_VECTOR_SIZE))) {
-		string error = PQerrorMessage(conn);
+	if (!PQsetChunkedRowsMode(GetConn(), NumericCast<int>(STANDARD_VECTOR_SIZE))) {
+		string error = PQerrorMessage(GetConn());
 		WaitState state(nullptr);
 		DiscardResults(state);
 		throw InternalException("Failed to read the Postgres query result in chunks: %s", error);
 	}
+}
+
+unique_ptr<PostgresResultStream> PostgresConnection::BeginStream(optional_ptr<ClientContext> context, int sent,
+                                                                 string error_prefix, bool pipeline) {
+	PGconn *conn = GetConn();
+	string error = sent ? string() : PostgresUtils::GetErrorMessage(nullptr, conn);
+	if (pipeline) {
+		// the Sync follows even if a command could not be queued, so the results can be read up to it
+		if (!PQpipelineSync(conn)) {
+			error = sent ? PostgresUtils::GetErrorMessage(nullptr, conn) : error;
+			sent = 0;
+			CloseInternal();
+		} else if (!sent) {
+			WaitState state(nullptr);
+			DiscardResults(state);
+		}
+	}
+	if (!sent) {
+		throw Exception(PostgresUtils::GetErrorInfo(nullptr), ExceptionType::INVALID, error_prefix + error);
+	}
+	if (!pipeline) {
+		SetChunkedRowsMode();
+	}
 	active_stream = ++last_stream;
-	return make_uniq<PostgresResultStream>(*this, context, active_stream, std::move(error_prefix));
+	auto stream = make_uniq<PostgresResultStream>(*this, context, active_stream, std::move(error_prefix));
+	stream->pipeline = pipeline;
+	stream->settings_pending = pipeline;
+	return stream;
 }
 
 void PostgresConnection::ReadFirstChunk(optional_ptr<ClientContext> context, const string &query, int64_t start_time,
@@ -469,7 +508,7 @@ void PostgresConnection::ReadFirstChunk(optional_ptr<ClientContext> context, con
 
 unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<ClientContext> context,
                                                                  const string &query, const PostgresParameters &params,
-                                                                 int format) {
+                                                                 int format, const string &settings) {
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
 	}
@@ -481,13 +520,16 @@ unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<Cl
 		PrepareForCommand(context);
 		PGconn *conn = GetConn();
 		int sent;
-		if (params.Empty() && format == 0) {
-			sent = PQsendQuery(conn, query.c_str());
-		} else {
-			sent = PQsendQueryParams(conn, query.c_str(), params.Count(), params.Types(), params.Values(),
-			                         params.Lengths(), params.Formats(), format);
+		bool pipeline = BeginSettingsPipeline(settings, sent);
+		if (sent) {
+			if (params.Empty() && format == 0 && !pipeline) {
+				sent = PQsendQuery(conn, query.c_str());
+			} else {
+				sent = PQsendQueryParams(conn, query.c_str(), params.Count(), params.Types(), params.Values(),
+				                         params.Lengths(), params.Formats(), format);
+			}
 		}
-		stream = BeginStream(context, sent, "Failed to execute query: ");
+		stream = BeginStream(context, sent, "Failed to execute query: ", pipeline);
 	}
 	ReadFirstChunk(context, query, start_time, *stream);
 	return stream;
@@ -495,7 +537,8 @@ unique_ptr<PostgresResultStream> PostgresConnection::QueryStream(optional_ptr<Cl
 
 unique_ptr<PostgresResultStream> PostgresConnection::QueryStmtStream(optional_ptr<ClientContext> context,
                                                                      const PostgresPreparedStatement &stmt,
-                                                                     const PostgresParameters &params, int format) {
+                                                                     const PostgresParameters &params, int format,
+                                                                     const string &settings) {
 	auto &query = stmt.GetQuery();
 	if (PostgresConnection::DebugPrintQueries()) {
 		Printer::Print(query + "\n");
@@ -507,10 +550,15 @@ unique_ptr<PostgresResultStream> PostgresConnection::QueryStmtStream(optional_pt
 		lock_guard<mutex> guard(connection_lock);
 		PrepareForCommand(context);
 		PGconn *conn = GetConn();
-		int sent = PQsendQueryPrepared(conn, stmt.GetName().c_str(), params.Count(), params.Values(), params.Lengths(),
-		                               params.Formats(), format);
-		stream = BeginStream(context, sent,
-		                     StringUtil::Format("Failed to execute prepared statement \"%s\": ", stmt.GetName()));
+		int sent;
+		bool pipeline = BeginSettingsPipeline(settings, sent);
+		if (sent) {
+			sent = PQsendQueryPrepared(conn, stmt.GetName().c_str(), params.Count(), params.Values(), params.Lengths(),
+			                           params.Formats(), format);
+		}
+		stream =
+		    BeginStream(context, sent,
+		                StringUtil::Format("Failed to execute prepared statement \"%s\": ", stmt.GetName()), pipeline);
 	}
 	ReadFirstChunk(context, query, start_time, *stream);
 	return stream;
@@ -555,21 +603,40 @@ unique_ptr<PostgresResult> PostgresResultStream::Fetch() {
 			throw;
 		}
 		if (!res) {
-			finished = true;
-			con.active_stream = 0;
-			return nullptr;
+			if (!pipeline) {
+				finished = true;
+				con.active_stream = 0;
+				return nullptr;
+			}
+			// the results of the next command of the pipeline follow, the statement comes behind the settings
+			if (settings_pending) {
+				settings_pending = false;
+				try {
+					con.SetChunkedRowsMode();
+				} catch (...) {
+					finished = true;
+					throw;
+				}
+			}
+			continue;
 		}
 		auto result = make_uniq<PostgresResult>(res);
 		switch (PQresultStatus(res)) {
 		case PGRES_TUPLES_CHUNK:
 		case PGRES_TUPLES_OK:
 			// the rows are followed by an empty PGRES_TUPLES_OK result, that is followed by NULL
-			if (result->Count() > 0) {
+			if (result->Count() > 0 && !settings_pending) {
 				return result;
 			}
 			break;
 		case PGRES_COMMAND_OK:
 			break;
+		case PGRES_PIPELINE_SYNC:
+			// the transaction of the pipeline has ended, with it the settings
+			finished = true;
+			con.active_stream = 0;
+			PQexitPipelineMode(con.GetConn());
+			return nullptr;
 		default: {
 			string message = error_prefix + PostgresUtils::GetErrorMessage(res, con.GetConn());
 			auto error_info = PostgresUtils::GetErrorInfo(res);
@@ -974,6 +1041,11 @@ PostgresVersion PostgresConnection::GetPostgresVersion(ClientContext &context) {
 
 bool PostgresConnection::IsOpen() {
 	return connection != nullptr;
+}
+
+bool PostgresConnection::InTransaction() {
+	lock_guard<mutex> guard(connection_lock);
+	return connection && PQtransactionStatus(connection) == PQTRANS_INTRANS;
 }
 
 void PostgresConnection::Close() {

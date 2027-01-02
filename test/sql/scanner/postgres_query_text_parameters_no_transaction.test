@@ -1,0 +1,363 @@
+# name: test/sql/scanner/postgres_query_text_parameters_no_transaction.test
+# description: A text read with parameters outside of a transaction reads a value as it is, whatever the session says
+# group: [scanner]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+# the session settings come from the options of a connection string, a pooler in the transaction mode (PgBouncer)
+# does not take them to the server connection of the read
+require-env POSTGRES_CONNECTION_IS_DIRECT
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c extra_float_digits=0 -c DateStyle=German -c bytea_output=escape''' AS o
+    (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE IF EXISTS text_parameters_no_transaction')
+
+statement ok
+CALL postgres_execute('s', 'CREATE TABLE text_parameters_no_transaction (f float8)')
+
+statement ok
+SET VARIABLE values_query = 'SELECT 3.141592653589793::float8 + $1::int AS f, 2.7182817::float4 AS r, '
+    || 'DATE ''2024-03-04'' + $1::int AS d, TIMESTAMP ''2024-03-04 05:06:07.5'' AS ts, '
+    || 'TIMESTAMPTZ ''2024-03-04 05:06:07+00'' AS tz, ''\x00ff6162''::bytea AS b, '
+    || 'ARRAY[3.141592653589793::float8, 0.1] AS fs'
+
+# the session writes 15 digits, the day first and no hex digits
+query III
+SELECT * FROM postgres_query('o', 'SELECT (3.141592653589793::float8 + $1::int)::text, DATE ''2024-03-04''::text, ' ||
+    '''\x00ff6162''::bytea::text', params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.14159265358979	04.03.2024	\000\377ab
+
+query IIIIIII
+SELECT f = 3.141592653589793::DOUBLE, r = 2.7182817::FLOAT, d = DATE '2024-03-04',
+    ts = TIMESTAMP '2024-03-04 05:06:07.5', tz = TIMESTAMPTZ '2024-03-04 05:06:07+00', b = '\x00\xFFab'::BLOB,
+    fs = [3.141592653589793::DOUBLE, 0.1]
+FROM postgres_query('o', getvariable('values_query'), params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT',
+    use_transaction=false)
+----
+true	true	true	true	true	true	true
+
+# the text protocol of the session in place of the query mode of the call
+statement ok
+SET pg_use_text_protocol = true
+
+query II
+SELECT f = 3.141592653589793::DOUBLE, d = DATE '2024-03-04'
+FROM postgres_query('o', getvariable('values_query'), params=row(0::INTEGER), use_transaction=false)
+----
+true	true
+
+statement ok
+RESET pg_use_text_protocol
+
+# a comment at the end of the read, and rows in the order of the read
+query II
+SELECT count(*), count(*) FILTER (f = 3.141592653589793::DOUBLE + i AND i = 10001 - rowid_in_result)
+FROM (SELECT i, f, row_number() OVER () AS rowid_in_result
+      FROM postgres_query('o', 'SELECT i, 3.141592653589793::float8 + i AS f FROM generate_series(1, $1::int) AS t(i) '
+          || 'ORDER BY i DESC -- the last ones first', params=row(10000::INTEGER), query_mode='PLAIN_QUERY_TEXT',
+          use_transaction=false))
+----
+10000	10000
+
+# comments in front of the read
+query II
+SELECT a.f = 3.141592653589793::DOUBLE, b.f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', '/* a /* b */ */ SELECT 3.141592653589793::float8 + $1::int AS f', params=row(0::INTEGER),
+         query_mode='PLAIN_QUERY_TEXT', use_transaction=false) a,
+     postgres_query('o', '-- a' || chr(10) || 'SELECT 3.141592653589793::float8 + $1::int AS f',
+         params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false) b
+----
+true	true
+
+# a function whose value changes from call to call
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int + floor(random())::int AS f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+# a name that holds a word of a statement that changes data
+query I
+SELECT updated_f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS updated_f', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+# a quote behind a backslash and a comment sign in a string of a session without standard strings
+statement ok
+ATTACH 'dbname=postgresscanner options=''-c extra_float_digits=0 -c standard_conforming_strings=off''' AS q
+    (TYPE POSTGRES)
+
+query II
+SELECT f = 3.141592653589793::DOUBLE, t
+FROM postgres_query('q', 'SELECT 3.141592653589793::float8 + $1::int AS f, ''a\''--b'' AS t', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true	a'--b
+
+# the settings are made in front of the statement, a cast inside of it sees them too
+query II
+SELECT f = 3.141592653589793::DOUBLE, t
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS f, 3.141592653589793::float8::text AS t',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true	3.141592653589793
+
+# the statement is sent as it is and runs once
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', ';-- a' || chr(10) || ' SELECT 3.141592653589793::float8 + $1::int AS f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS f ; /* a */ ; -- b', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+query II
+SELECT f = 3.141592653589793::DOUBLE, t
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS f, ''an update; b'' AS t',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true	an update; b
+
+query I
+SELECT "delete" = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS "delete"', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+query III
+SELECT f = 3.141592653589793::DOUBLE, d = DATE '2024-03-04', b = '\x00\xFFab'::BLOB
+FROM postgres_query('o', 'INSERT INTO text_parameters_no_transaction VALUES (3.141592653589793 + $1::int) '
+    || 'RETURNING f, DATE ''2024-03-04'' AS d, ''\x00ff6162''::bytea AS b', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true	true	true
+
+query I
+SELECT f = 2.718281828459045::DOUBLE
+FROM postgres_query('o', 'WITH added AS (INSERT INTO text_parameters_no_transaction VALUES '
+    || '(2.718281828459045 + $1::int) RETURNING f) SELECT f FROM added', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+query I
+SELECT f = 1.4142135623730951::DOUBLE
+FROM postgres_query('o', '(WITH added AS (WITH source AS (SELECT 1.4142135623730951 + $1::int AS f) INSERT INTO '
+    || 'text_parameters_no_transaction SELECT f FROM source RETURNING f) SELECT f FROM added)',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+true
+
+# the text protocol of the session in place of the query mode of the call
+statement ok
+SET pg_use_text_protocol = true
+
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f WHERE f > $1::int + 3 RETURNING f',
+    params=row(0::INTEGER), use_transaction=false)
+----
+true
+
+statement ok
+RESET pg_use_text_protocol
+
+query I
+SELECT f FROM s.text_parameters_no_transaction ORDER BY f
+----
+1.4142135623730951
+2.718281828459045
+3.141592653589793
+
+# two such statements in one statement
+query II
+SELECT a.f = 1.4142135623730951::DOUBLE, b.f = 2.718281828459045::DOUBLE
+FROM postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f WHERE f < $1::int + 2 RETURNING f',
+         params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false) a,
+     postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f WHERE f > $1::int + 2 AND f < 3 RETURNING f',
+         params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false) b
+----
+true	true
+
+# a procedure, with and without a parameter
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE PROCEDURE text_parameters_no_transaction_p(IN i int, OUT f float8) '
+    || 'LANGUAGE plpgsql AS $$ BEGIN f := 3.141592653589793 + i; END $$')
+
+query II
+SELECT a.f = 3.141592653589793::DOUBLE, b.f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'CALL text_parameters_no_transaction_p($1, NULL)', params=row(0::INTEGER),
+         query_mode='PLAIN_QUERY_TEXT', use_transaction=false) a,
+     postgres_query('o', 'CALL text_parameters_no_transaction_p(0, NULL)', query_mode='PLAIN_QUERY_TEXT',
+         use_transaction=false) b
+----
+true	true
+
+# a procedure that commits still runs, its commit ends the settings
+statement ok
+CALL postgres_execute('s', 'CREATE OR REPLACE PROCEDURE text_parameters_no_transaction_p(IN i int, OUT f float8) '
+    || 'LANGUAGE plpgsql AS $$ BEGIN f := 1.5 + i; COMMIT; END $$')
+
+query II
+SELECT a.f, b.f
+FROM postgres_query('o', 'CALL text_parameters_no_transaction_p($1, NULL)', params=row(1::INTEGER),
+         query_mode='PLAIN_QUERY_TEXT', use_transaction=false) a,
+     postgres_query('o', 'CALL text_parameters_no_transaction_p(2, NULL)', query_mode='PLAIN_QUERY_TEXT',
+         use_transaction=false) b
+----
+2.5	3.5
+
+statement ok
+CALL postgres_execute('s', 'DROP PROCEDURE text_parameters_no_transaction_p(int)')
+
+# the session settings are unchanged after the reads
+query III
+SELECT * FROM postgres_query('o', 'SELECT (3.141592653589793::float8 + $1::int)::text, DATE ''2024-03-04''::text, ' ||
+    '''\x00ff6162''::bytea::text', params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+----
+3.14159265358979	04.03.2024	\000\377ab
+
+# a read on a pinned connection leaves the settings of its session as they are
+statement ok
+SET VARIABLE conn = postgres_pin_connection('o')
+
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'SELECT 3.141592653589793::float8 + $1::int AS f', params=row(0::INTEGER),
+    query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+true
+
+query III
+SELECT * FROM postgres_query('o', 'SELECT current_setting(''extra_float_digits''), current_setting(''DateStyle''), '
+    || 'current_setting(''bytea_output'')', query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+0	German, DMY	escape
+
+# the transaction of the settings ends with the statement, VACUUM cannot run inside of one
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f WHERE f > $1::int + 3 RETURNING f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+true
+
+statement ok
+CALL postgres_execute('o', 'VACUUM text_parameters_no_transaction', connection=getvariable('conn'))
+
+# a read that stops early leaves the statement to finish
+statement ok
+CALL postgres_execute('s', 'INSERT INTO text_parameters_no_transaction SELECT 10 + i FROM generate_series(1, 5000) '
+    || 'AS t(i)')
+
+query I
+SELECT count(*)
+FROM (SELECT f
+      FROM postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f + 0.25 WHERE f > $1::int RETURNING f',
+          params=row(10::INTEGER), query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+      WHERE f > 0
+      LIMIT 1)
+----
+1
+
+statement ok
+CALL postgres_execute('o', 'VACUUM text_parameters_no_transaction', connection=getvariable('conn'))
+
+query II
+SELECT count(*), count(*) FILTER (f - floor(f) = 0.25) FROM s.text_parameters_no_transaction WHERE f > 10
+----
+5000	5000
+
+# inside a transaction of DuckDB the statements behind such a read use its connection
+statement ok
+BEGIN
+
+query I
+SELECT count(*)
+FROM (SELECT f
+      FROM postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f + 0.25 WHERE f > $1::int RETURNING f',
+          params=row(10::INTEGER), query_mode='PLAIN_QUERY_TEXT', use_transaction=false)
+      WHERE f > 0
+      LIMIT 1)
+----
+1
+
+query II
+SELECT count(*), count(*) FILTER (f - floor(f) = 0.5) FROM o.text_parameters_no_transaction WHERE f > 10
+----
+5000	5000
+
+statement ok
+COMMIT
+
+# a statement that fails is rolled back and the connection takes the next one
+statement error
+SELECT f
+FROM postgres_query('o', 'UPDATE text_parameters_no_transaction SET f = f / ($1::int) RETURNING f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+division by zero
+
+statement ok
+CALL postgres_execute('o', 'VACUUM text_parameters_no_transaction', connection=getvariable('conn'))
+
+# so is a statement whose commit fails
+statement ok
+CALL postgres_execute('s', 'ALTER TABLE text_parameters_no_transaction ADD CONSTRAINT '
+    || 'text_parameters_no_transaction_u UNIQUE (f) DEFERRABLE INITIALLY DEFERRED')
+
+statement error
+SELECT f
+FROM postgres_query('o', 'INSERT INTO text_parameters_no_transaction VALUES (3.141592653589793 + $1::int) RETURNING f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+text_parameters_no_transaction_u
+
+statement ok
+CALL postgres_execute('o', 'VACUUM text_parameters_no_transaction', connection=getvariable('conn'))
+
+query I
+SELECT count(*) FROM s.text_parameters_no_transaction
+----
+5003
+
+# inside a transaction of the connection the statement joins it
+statement ok
+CALL postgres_execute('o', 'BEGIN', connection=getvariable('conn'))
+
+query I
+SELECT f = 3.141592653589793::DOUBLE
+FROM postgres_query('o', 'DELETE FROM text_parameters_no_transaction WHERE f > $1::int + 3 AND f < 4 RETURNING f',
+    params=row(0::INTEGER), query_mode='PLAIN_QUERY_TEXT', connection=getvariable('conn'))
+----
+true
+
+statement ok
+CALL postgres_execute('o', 'ROLLBACK', connection=getvariable('conn'))
+
+query I
+SELECT count(*) FROM s.text_parameters_no_transaction
+----
+5003
+
+statement ok
+CALL postgres_execute('s', 'DROP TABLE text_parameters_no_transaction')

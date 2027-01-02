@@ -9,6 +9,7 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
@@ -69,6 +70,10 @@ struct PostgresGlobalState : public GlobalTableFunctionState {
 	ColumnDataScanState scan_state;
 	bool used_main_thread = false;
 	string snapshot;
+	//! The settings that a text read outside of a transaction sends in front of its query
+	string text_output_settings;
+	//! Whether the settings are a query of its own, sent in a pipeline with the read
+	bool text_output_pipeline = false;
 
 	//! Returns the pinned connection if there is one, otherwise the connection of the current transaction
 	PostgresConnection &GetConnection(ClientContext &context);
@@ -380,6 +385,94 @@ static void PostgresScanConnect(ClientContext &context, PostgresConnection &conn
 	}
 }
 
+//! Postgres writes the values of these types as text the way its session is set up, and the reader of the text
+//! protocol expects one form of each. None of the settings changes how Postgres reads a value
+static void AddTextOutputSettings(const LogicalType &type, map<string, string> &settings) {
+	switch (type.id()) {
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		settings["extra_float_digits"] = "3";
+		break;
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		// without an order of day and month, the order that the session reads its input with stays
+		settings["DateStyle"] = "'ISO'";
+		break;
+	case LogicalTypeId::BLOB:
+		settings["bytea_output"] = "'hex'";
+		break;
+	case LogicalTypeId::LIST:
+		AddTextOutputSettings(ListType::GetChildType(type), settings);
+		break;
+	case LogicalTypeId::STRUCT:
+		for (auto &child : StructType::GetChildTypes(type)) {
+			AddTextOutputSettings(child.second, settings);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+//! The first word of a statement in lower case, behind its leading comments and semicolons
+static string FirstWord(const string &sql) {
+	auto tokens = Parser::Tokenize(sql);
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		if (tokens[i].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_COMMENT || sql[tokens[i].start] == ';') {
+			continue;
+		}
+		auto end = i + 1 < tokens.size() ? tokens[i + 1].start : sql.size();
+		auto word = StringUtil::Lower(sql.substr(tokens[i].start, end - tokens[i].start));
+		StringUtil::Trim(word);
+		return word;
+	}
+	return string();
+}
+
+//! Applies the settings of a text read in a transaction. Outside of one it returns them as the prefix of the read, or
+//! as a query that is sent in front of it in a pipeline
+static string SetTextOutputSettings(ClientContext &context, PostgresConnection &conn, const PostgresBindData &bind_data,
+                                    const vector<column_t> &column_ids, bool &pipeline) {
+	if (!bind_data.use_text_protocol) {
+		return string();
+	}
+	if (bind_data.instance_type != PostgresInstanceType::POSTGRES &&
+	    bind_data.instance_type != PostgresInstanceType::AURORA) {
+		// other servers do not have all of these settings
+		return string();
+	}
+	map<string, string> settings;
+	for (auto column_id : column_ids) {
+		if (column_id < bind_data.types.size()) {
+			AddTextOutputSettings(bind_data.types[column_id], settings);
+		}
+	}
+	if (settings.empty()) {
+		return string();
+	}
+	vector<string> set_local;
+	vector<string> set_config;
+	for (auto &setting : settings) {
+		set_local.push_back("SET LOCAL " + setting.first + " = " + setting.second);
+		set_config.push_back("pg_catalog.set_config(" + PostgresUtils::WriteLiteral(setting.first) + ", " +
+		                     setting.second + "::pg_catalog.text, true)");
+	}
+	auto statements = StringUtil::Join(set_local, "; ");
+	if (conn.InTransaction()) {
+		conn.Execute(context, statements);
+		return string();
+	}
+	if (bind_data.params.Empty() && FirstWord(bind_data.sql) != "call") {
+		// the statements of one message share a transaction
+		return statements;
+	}
+	// a statement with parameters is alone in its message, and a procedure that commits fails behind another
+	// statement of its message. A pipeline is one transaction too, a commit of the procedure ends the settings
+	pipeline = true;
+	return "SELECT " + StringUtil::Join(set_config, ", ");
+}
+
 static void HandleCatalogCache(ClientContext &context, const PostgresBindData &bind_data) {
 	if (!bind_data.clear_catalog_cache || bind_data.pinned_connection_id > 0) {
 		return;
@@ -445,6 +538,9 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		result->collection->InitializeScan(result->scan_state);
 		return std::move(result);
 	}
+
+	result->text_output_settings =
+	    SetTextOutputSettings(context, con, bind_data, input.column_ids, result->text_output_pipeline);
 
 	if (bind_data.requires_materialization) {
 		// if requires_materialization is enabled we scan and materialize the table in its entirety up-front
@@ -632,7 +728,13 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 		}
 		if (!exec) {
 			try {
-				reader->BeginCopy(context, sql);
+				const auto &settings = gstate.text_output_settings;
+				if (gstate.text_output_pipeline) {
+					reader->SetSettingsQuery(settings);
+					reader->BeginCopy(context, sql);
+				} else {
+					reader->BeginCopy(context, settings.empty() ? sql : settings + "; " + sql);
+				}
 			} catch (std::exception &ex) {
 				PostgresColumnCheck::ThrowTypeError(bind_data.table_name, ex);
 				throw;
