@@ -125,6 +125,9 @@ private:
 	void AddQueryName(const Identifier &name);
 	optional_ptr<TableCatalogEntry> LookupTable(const BaseTableRef &ref);
 	optional_ptr<TableCatalogEntry> LookupTable(const QualifiedName &qualified_name);
+	//! The base table of a column in the first scope_count queries, "exact" takes it only among plain base tables
+	optional_ptr<TableCatalogEntry> FindColumnTable(const Identifier &name, optional_ptr<const Identifier> binding,
+	                                                idx_t scope_count, bool exact);
 	void AddTableNames(TableCatalogEntry &table);
 	bool IsCTEReference(const BaseTableRef &ref);
 
@@ -243,6 +246,8 @@ private:
 	bool requires_time_zone = false;
 	//! Cache of inferred expression types
 	unordered_map<const ParsedExpression *, LogicalType> type_cache;
+	//! The field names of the column references that are written as a subscript of a POINT
+	unordered_map<const ParsedExpression *, string> point_coordinates;
 	//! The SELECT nodes producing the query result (e.g. the children of a top-level UNION), and the
 	//! types DuckDB binds the result to
 	unordered_set<const QueryNode *> result_nodes;
