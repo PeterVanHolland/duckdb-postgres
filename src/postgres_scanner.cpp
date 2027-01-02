@@ -327,7 +327,15 @@ static void PostgresInitInternal(ClientContext &context, const PostgresBindData 
 	string query;
 	if (bind_data.table_name.empty()) {
 		D_ASSERT(!bind_data.sql.empty());
-		if (col_names_required) {
+		// a statement that returns more columns than the scan reads returns other columns than DuckDB's statement
+		bool reads_all_columns = bind_data.names.size() == lstate.column_ids.size();
+		if (col_names_required && bind_data.modifies_database && reads_all_columns) {
+			// Postgres takes a statement that changes data in a WITH clause only, its columns get the names of the scan
+			auto names = StringUtil::Join(bind_data.names, bind_data.names.size(), ", ",
+			                              [](const string &name) { return PostgresUtils::WriteIdentifier(name); });
+			query = StringUtil::Format("WITH __unnamed_subquery (%s) AS (%s) SELECT %s FROM __unnamed_subquery %s",
+			                           names, bind_data.sql, col_names, filter);
+		} else if (col_names_required) {
 			query =
 			    StringUtil::Format("SELECT %s FROM (%s) AS __unnamed_subquery %s", col_names, bind_data.sql, filter);
 		} else if (!filter.empty()) {

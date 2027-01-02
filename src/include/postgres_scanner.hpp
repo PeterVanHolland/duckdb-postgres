@@ -63,6 +63,8 @@ public:
 	bool requires_materialization = true;
 	bool can_use_main_thread = true;
 	bool read_only = true;
+	//! Set by postgres_query for a statement that is executed in place of a DuckDB statement that changes data
+	bool modifies_database = false;
 	bool emit_ctid = false;
 	bool use_transaction = true;
 	//! Check that the types of the columns have not changed since the table was loaded / the query was bound, see

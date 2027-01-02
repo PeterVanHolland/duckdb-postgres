@@ -356,6 +356,7 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	result->preliminary_queries = std::move(preliminary_queries);
 	result->sql = std::move(sql);
 	result->query_mode = query_mode;
+	result->modifies_database = ExtractFlag(input, "modifies_database", false);
 	result->params = PostgresParameters(std::move(param_types), std::move(param_values));
 	result->use_transaction = use_transaction;
 	result->prepared_statement = std::move(prepared);

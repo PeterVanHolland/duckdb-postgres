@@ -1,0 +1,114 @@
+# name: test/sql/remote_pushdown/remote_pushdown_returning_read_casts.test
+# description: A pushed statement with RETURNING whose result columns are read through a cast
+# group: [remote_pushdown]
+
+require postgres_scanner
+
+require-env POSTGRES_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS pg (TYPE POSTGRES)
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA IF EXISTS rp_returning_casts CASCADE')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE SCHEMA rp_returning_casts')
+
+statement ok
+CALL postgres_execute('pg', $$CREATE TYPE rp_returning_casts.mood AS ENUM ('sad', 'ok', 'happy')$$)
+
+statement ok
+CALL postgres_execute('pg', 'CREATE TABLE rp_returning_casts.t
+	(id INTEGER, addr INET, pnt POINT, m rp_returning_casts.mood, v VARCHAR)')
+
+statement ok
+CALL postgres_execute('pg', $$INSERT INTO rp_returning_casts.t VALUES (1, '10.0.0.1', '(1,2)', 'ok', 'a'),
+	(2, '10.0.0.2', '(3,4)', 'sad', 'b'), (3, '10.0.0.3', '(5,6)', 'happy', 'c')$$)
+
+statement ok
+CALL postgres_execute('pg', 'CREATE TABLE rp_returning_casts.q ("Group" INET)')
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES)
+
+# the statements are sent to Postgres as a whole
+query II
+EXPLAIN UPDATE s.rp_returning_casts.t SET v = 'x' WHERE id = 1 RETURNING *
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*UPDATE "rp_returning_casts"."t" SET "v" = 'x'.*RETURNING \*.*
+
+query ITTTT
+UPDATE s.rp_returning_casts.t SET v = 'x' WHERE id = 1 RETURNING *
+----
+1	10.0.0.1/32	{'x': 1.0, 'y': 2.0}	ok	x
+
+query IT
+UPDATE s.rp_returning_casts.t SET v = 'y' WHERE id = 1 RETURNING id, pnt
+----
+1	{'x': 1.0, 'y': 2.0}
+
+query ITT rowsort
+UPDATE s.rp_returning_casts.t SET v = 'z' WHERE id < 3 RETURNING id, m, v
+----
+1	ok	z
+2	sad	z
+
+query ITTTT
+DELETE FROM s.rp_returning_casts.t WHERE id = 2 RETURNING *
+----
+2	10.0.0.2/32	{'x': 3.0, 'y': 4.0}	sad	z
+
+query ITTTT
+INSERT INTO s.rp_returning_casts.t VALUES (4, '10.0.0.4', NULL, 'ok', 'd') RETURNING *
+----
+4	10.0.0.4/32	NULL	ok	d
+
+query IT
+DELETE FROM s.rp_returning_casts.t WHERE id = 3 RETURNING id, pnt
+----
+3	{'x': 5.0, 'y': 6.0}
+
+# a column that is returned twice
+query ITTTTI
+UPDATE s.rp_returning_casts.t SET v = 'w' WHERE id = 1 RETURNING *, id
+----
+1	10.0.0.1/32	{'x': 1.0, 'y': 2.0}	ok	w	1
+
+# a column whose name needs quotes
+query T
+INSERT INTO s.rp_returning_casts.q VALUES ('10.0.0.9') RETURNING *
+----
+10.0.0.9/32
+
+# a statement with a WITH clause of its own
+query IT
+WITH x AS (SELECT 1 AS k) UPDATE s.rp_returning_casts.t SET v = 'u' WHERE id IN (SELECT k FROM x) RETURNING id, pnt
+----
+1	{'x': 1.0, 'y': 2.0}
+
+# Postgres returns the columns of the other table too, such a statement is not put into a WITH clause
+statement error
+UPDATE s.rp_returning_casts.t SET v = 'n' FROM (SELECT 1 AS k) src WHERE id = src.k RETURNING *
+----
+syntax error
+
+# a statement that changes no row
+query ITTTT
+DELETE FROM s.rp_returning_casts.t WHERE id = 99 RETURNING *
+----
+
+query ITTTT
+SELECT * FROM s.rp_returning_casts.t ORDER BY id
+----
+1	10.0.0.1/32	{'x': 1.0, 'y': 2.0}	ok	u
+4	10.0.0.4/32	NULL	ok	d
+
+# a query keeps its form
+query IT
+SELECT id, pnt FROM s.rp_returning_casts.t WHERE id = 1
+----
+1	{'x': 1.0, 'y': 2.0}
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA rp_returning_casts CASCADE')
