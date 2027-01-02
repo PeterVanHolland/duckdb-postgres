@@ -88,6 +88,109 @@ SELECT p.g, x.id FROM c.p p, LATERAL (SELECT * FROM c.t WHERE t.g = p.g ORDER BY
 ----
 out of range
 
+# a set operation ordered by a name that only a later branch gives is not sent, Postgres does not know the name
+query I
+SELECT id FROM c.t WHERE id <= 2 UNION ALL SELECT g AS k FROM c.p ORDER BY k DESC, 1
+----
+2
+2
+1
+1
+
+query II
+EXPLAIN SELECT id FROM c.t WHERE id <= 2 UNION ALL SELECT g AS k FROM c.p ORDER BY k DESC, 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+query I
+SELECT v FROM c.t WHERE id <= 2 UNION ALL SELECT v AS w FROM c.t WHERE id >= 9 ORDER BY w
+----
+B
+a
+a b
+ab
+
+# a column of the leftmost select list that has an alias, Postgres knows the result by the alias only
+query I
+SELECT id AS x FROM c.t WHERE id <= 2 UNION ALL SELECT g FROM c.p ORDER BY id DESC
+----
+2
+2
+1
+1
+
+# an alias of the third branch, a set operation inside a CTE and one that reads a column of the query around it
+query I
+SELECT id FROM c.t WHERE id <= 2 UNION SELECT g FROM c.p
+UNION SELECT id AS z FROM c.t WHERE id >= 9 ORDER BY z DESC LIMIT 2
+----
+10
+9
+
+query I
+WITH x AS (SELECT id FROM c.t WHERE id <= 2 UNION ALL SELECT g AS k FROM c.p ORDER BY k DESC LIMIT 2)
+SELECT * FROM x ORDER BY 1
+----
+2
+2
+
+query II
+SELECT p.g, x.id FROM c.p p, LATERAL (SELECT id FROM c.t WHERE t.g = p.g AND id > 8
+UNION ALL SELECT g AS k FROM c.p WHERE false ORDER BY k DESC LIMIT 1) x ORDER BY 1
+----
+1	9
+2	10
+
+# the name of a later branch beside an expression without an alias in the leftmost select list
+query I
+SELECT 1 UNION ALL SELECT id AS k FROM c.t ORDER BY k DESC LIMIT 1
+----
+10
+
+query II
+EXPLAIN SELECT 1 UNION ALL SELECT id AS k FROM c.t ORDER BY k DESC LIMIT 1
+----
+physical_plan	<!REGEX>:(?s).*Postgres Query.*
+
+# the name of an expression without an alias in another case, Postgres compares the case of a name
+query I
+SELECT count(*) FROM c.t UNION ALL SELECT g FROM c.p ORDER BY "COUNT_STAR()" DESC LIMIT 1
+----
+10
+
+# a name that the leftmost select list gives is sent as before, by a column, an alias, an expression or a star
+query II
+EXPLAIN SELECT t.id FROM c.t AS t WHERE t.id <= 2 UNION ALL SELECT g AS k FROM c.p ORDER BY id
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "id" ASC NULLS LAST.*
+
+query II
+EXPLAIN SELECT g, id + 0 AS i FROM c.t WHERE id <= 2 UNION ALL SELECT g, g AS k FROM c.p ORDER BY 1, i
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY 1 ASC NULLS LAST, "i" ASC NULLS LAST.*
+
+query I
+SELECT 1 UNION ALL SELECT id AS k FROM c.t ORDER BY "1" DESC LIMIT 2
+----
+10
+9
+
+query II
+EXPLAIN SELECT 1 UNION ALL SELECT id AS k FROM c.t ORDER BY "1" DESC LIMIT 2
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "1" DESC NULLS LAST LIMIT 2.*
+
+query II
+EXPLAIN SELECT * FROM c.t WHERE id <= 2 UNION ALL SELECT * FROM c.t WHERE id >= 9 ORDER BY id DESC LIMIT 1
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "id" DESC NULLS LAST LIMIT 1.*
+
+# a select is ordered by a column of its table that is no result
+query II
+EXPLAIN SELECT v FROM c.t WHERE id <= 2 ORDER BY id DESC
+----
+physical_plan	<REGEX>:(?s).*Postgres Query.*ORDER BY "id" DESC NULLS LAST.*
+
 statement ok
 DETACH c
 

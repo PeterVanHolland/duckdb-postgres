@@ -1359,6 +1359,38 @@ static void PostgresCollectTableNames(QueryNode &node, identifier_set_t &cte_nam
 	    });
 }
 
+//! Whether the leftmost select list of a set operation can give a result column the name
+static bool PostgresLeftmostSelectNames(const QueryNode &node, const Identifier &name) {
+	switch (node.type) {
+	case QueryNodeType::SELECT_NODE:
+		break;
+	case QueryNodeType::SET_OPERATION_NODE:
+		return PostgresLeftmostSelectNames(*node.Cast<SetOperationNode>().children[0], name);
+	default:
+		return true;
+	}
+	for (auto &entry : node.Cast<SelectNode>().select_list) {
+		auto expr_class = entry->GetExpressionClass();
+		if (expr_class == ExpressionClass::STAR) {
+			// the columns of a star are not known here
+			return true;
+		}
+		if (!entry->GetAlias().empty()) {
+			if (entry->GetAlias() == name) {
+				return true;
+			}
+		} else if (expr_class == ExpressionClass::COLUMN_REF) {
+			if (entry->Cast<ColumnRefExpression>().GetColumnName() == name) {
+				return true;
+			}
+		} else if (entry->ToString() == name.GetIdentifierName()) {
+			// an expression without an alias is sent with DuckDB's name for it, Postgres compares the case
+			return true;
+		}
+	}
+	return false;
+}
+
 //! The catalog qualification is stripped from table references before the query is serialized - a qualified
 //! reference to a table with the same name as a CTE would then refer to the CTE
 static bool PostgresHasCTETableNameConflict(const QueryNode &node) {
@@ -1449,6 +1481,9 @@ bool PostgresCapabilities::SupportsPushdown(const QueryNode &node) {
 				bool is_name = expr.GetExpressionClass() == ExpressionClass::COLUMN_REF &&
 				               !expr.Cast<ColumnRefExpression>().IsQualified();
 				if (!is_name && !PostgresIsIntegerLiteral(expr)) {
+					return false;
+				}
+				if (is_name && !PostgresLeftmostSelectNames(node, expr.Cast<ColumnRefExpression>().GetColumnName())) {
 					return false;
 				}
 			}
