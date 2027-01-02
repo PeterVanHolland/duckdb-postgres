@@ -96,6 +96,13 @@ DETACH copied
 statement ok
 DROP TABLE s.idx_def_export.idx_def_plain
 
+# a new attachment no longer has the row type of the dropped table
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
+
 # the column of the index gets a new name
 statement ok
 CREATE TABLE s.idx_def_export.idx_def_one (a INTEGER, c INTEGER)
@@ -166,6 +173,12 @@ DETACH copied
 
 statement ok
 DROP TABLE s.idx_def_export.idx_def_one
+
+statement ok
+DETACH s
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
 
 # and another column gets the old name
 statement ok
@@ -243,6 +256,59 @@ DROP TABLE s.idx_def_export.idx_def_two
 
 statement ok
 DETACH s
+
+# DuckDB itself copies a database that is read through the information schema
+statement ok
+SET pg_use_information_schema_introspection = true
+
+statement ok
+ATTACH 'dbname=postgresscanner' AS s (TYPE POSTGRES, SCHEMA 'idx_def_export')
+
+statement ok
+CREATE TABLE s.idx_def_export.idx_def_info (a INTEGER, c INTEGER)
+
+statement ok
+CREATE UNIQUE INDEX idx_def_info_key ON s.idx_def_export.idx_def_info (a)
+
+statement ok
+INSERT INTO s.idx_def_export.idx_def_info VALUES (1, 10), (2, 20)
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_info RENAME COLUMN a TO b
+
+statement ok
+ALTER TABLE s.idx_def_export.idx_def_info RENAME COLUMN c TO a
+
+statement ok
+ATTACH ':memory:' AS copied
+
+statement ok
+COPY FROM DATABASE s TO copied
+
+query I
+SELECT sql FROM duckdb_indexes() WHERE database_name = 'copied'
+----
+CREATE UNIQUE INDEX idx_def_info_key ON idx_def_export.idx_def_info(b);
+
+statement error
+INSERT INTO copied.idx_def_export.idx_def_info VALUES (1, 30)
+----
+violates unique constraint
+
+statement ok
+INSERT INTO copied.idx_def_export.idx_def_info VALUES (3, 10)
+
+statement ok
+DETACH copied
+
+statement ok
+DROP TABLE s.idx_def_export.idx_def_info
+
+statement ok
+DETACH s
+
+statement ok
+RESET pg_use_information_schema_introspection
 
 endloop
 
